@@ -18,7 +18,7 @@ pub fn joined(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh) -> sculta.mesh.P
 
 pub fn tris(m: sculta.mesh.PolyMesh) -> u64 { sculta.invariants.MeshInvariants.compute(m).tris }
 
-priv fn solid_props() -> Vec<sculta.mesh.PolyMesh> fails { sculta.Error } {
+pub fn solid_props() -> Vec<sculta.mesh.PolyMesh> fails { sculta.Error } {
     let block = sculta.primitives.make_box(3.0, 2.4, 0.8, 1)
     let boss = at(sculta.primitives.make_box(1.4, 1.2, 0.8, 2), 0.2, 0.0, 0.7)
     let bored = cut(sculta.primitives.make_box(3.0, 2.4, 1.2, 1), sculta.primitives.make_cylinder(0.6, 3.0, 28, 2))?
@@ -163,4 +163,22 @@ test "a bevel never opens a closed solid" {
         .Err(e) => { assert e.msg.contains("would leave an open surface") },
     }
     assert refusal(try bevel_edges(twice, sculta.selector.EdgeSelector.parse_simple("on:z>0.069")?, 0.29, 1, 4)).contains("would leave an open surface")
+}
+
+test "a bevel cuts the corner off a side made of several faces" {
+    // The floor around the boss is split into triangles that meet at the corners of the block.
+    let step = solid_props()?[1].clone()
+    for n in [1u64, 2, 3] {
+        let m = bevel_edges(step, .Vertical, 0.07, n, 10)?
+        assert is_solid(m) && !sculta.boolean.has_self_intersections(m)
+        let i = sculta.invariants.MeshInvariants.compute(m)
+        assert near(i.signed_volume, 6.923, 0.003)
+        for f in 0..m.faces.len() {
+            let c = m.face_normal(f)
+            if near(c.z.abs(), 1.0, 1e-6) {
+                let z = m.verts[m.loop_of(f)[0].to_u64()].z
+                assert if z < 0.0 { c.z < 0.0 } else { c.z > 0.0 }
+            }
+        }
+    }
 }

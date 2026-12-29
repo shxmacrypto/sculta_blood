@@ -167,3 +167,10 @@ test "decimated parts stay closed" {
     let plate = cut(at(sculta.primitives.make_box(2.0, 2.0, 1.0, 3), 0.0, 0.0, 0.5), sculta.primitives.make_cylinder(0.3, 2.0, 16, 8))?
     assert is_solid(decimate_mesh(plate, 0.5, .None, 10)?)
 }
+
+test "faces that look every way have no direction to extrude in" {
+    let bored = cut(sculta.primitives.make_box(4.0, 3.0, 2.0, 1), sculta.primitives.make_cylinder(0.5, 3.0, 24, 2))?
+    for m in [bored, sculta.primitives.make_cylinder(1.5, 2.0, 24, 1), sculta.primitives.make_gear(12, 0.3, 0.5, 20.0, 0.0, 1)?] {
+        assert refusal(try extrude_faces(m, .Sides, 0.1, .None, 5)) == "extrude: selected faces have zero average normal"
+    }
+}
