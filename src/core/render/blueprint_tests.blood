@@ -1,0 +1,135 @@
+namespace sculta.render
+
+fn draw_flange(o: BlueprintOptions) -> str fails { sculta.Error } {
+    render_blueprint_svg_string_with_options(test_flange(), "flange", .Millimeter, o)?
+}
+
+/// Lines drawn in the visible group of each view.
+fn visible_lines(svg: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let groups = svg.split("<g stroke=\"#0f172a\"")
+    for i in 1..groups.len() { out.push(count_of(groups[i].split("</g>")[0], "<line")) }
+    out
+}
+
+test "bore and bolt circle callouts are opt-in" {
+    let plain = draw_flange(BlueprintOptions.default())?
+    assert plain == render_blueprint_svg_string_with_unit(test_flange(), "flange", .Millimeter)?
+    assert !plain.contains("feature-callouts") && !plain.contains("bolt circle") && !plain.contains("Ø")
+    assert plain.contains("WATERTIGHT (NM=0)") && plain.contains("GENUS: 5")
+
+    let noted = draw_flange(BlueprintOptions { feature_callouts: true, fit_callouts: [] })?
+    assert noted.contains(">Ø20<") && noted.contains(">4 × Ø5 on Ø36 bolt circle<")
+    // Fits are never made up.
+    assert !noted.contains("H7")
+
+    for spec in ["H7", "20=H7", "Ø20 : H7"] {
+        let fit = draw_flange(BlueprintOptions { feature_callouts: true, fit_callouts: [FitCalloutSpec.parse(spec)?] })?
+        assert fit.contains(">Ø20 H7<") && fit.contains(">4 × Ø5 on Ø36 bolt circle<")
+    }
+    let small = draw_flange(BlueprintOptions { fit_callouts: [FitCalloutSpec.parse("5=<H8>")?] })?
+    assert small.contains(">Ø20<") && small.contains(">4 × Ø5 &lt;H8&gt; on Ø36 bolt circle<")
+}
+
+test "fit specs" {
+    let a = FitCalloutSpec.parse(" H7/g6 ")?
+    assert a.nominal_diameter.is_none() && a.designation == "H7/g6"
+    let b = FitCalloutSpec.parse("ø 12.5 = H7")?
+    assert b.nominal_diameter == .Some(12.5) && b.designation == "H7"
+    for pair in [
+        ("  ", "fit callout specification must not be empty"),
+        ("20=", "missing fit designation in '20='"),
+        ("x=H7", "invalid nominal bore diameter 'x' in fit spec 'x=H7'"),
+        ("-3:H7", "invalid nominal bore diameter '-3' in fit spec '-3:H7'"),
+        ("nan=H7", "invalid nominal bore diameter 'nan' in fit spec 'nan=H7'"),
+        ("inf=H7", "invalid nominal bore diameter 'inf' in fit spec 'inf=H7'"),
+    ] {
+        assert (try FitCalloutSpec.parse(pair.0)) is .Err(e) && e.msg == pair.1
+    }
+}
+
+fn at(deg: f64) -> Bore {
+    let (s, c) = std.f64.sin_cos(sculta.math.to_radians(deg))
+    Bore { u: 7.0 + 30.0 * c, v: -2.0 + 30.0 * s, radius: 2.0, dia: 4.0 }
+}
+
+test "a bolt circle needs three bores, on a full circle or an arc" {
+    assert bolt_circle([at(0.0), at(180.0)], 4.0).is_none()
+    for angles in [[0.0f64, 120.0, 240.0], [10.0, 35.0, 80.0]] {
+        let b: Vec<Bore> = [at(a) for a in angles]
+        assert bolt_circle(b, 4.0) is .Some(r) && (r.r - 30.0).abs() < 1e-9 && (r.u - 7.0).abs() < 1e-9 && (r.v + 2.0).abs() < 1e-9
+    }
+    let row: Vec<Bore> = [Bore { u: i.to_f64() * 10.0, v: 0.0, radius: 2.0, dia: 4.0 } for i in 0..4]
+    assert bolt_circle(row, 4.0).is_none()
+}
+
+test "callout numbers drop trailing zeros" {
+    assert number(20.0) == "20" && number(2.5) == "2.5" && number(1.23456) == "1.235"
+    assert number(100.0) == "100" && number(0.0) == "0" && number(-0.0001) == "0" && number(0.0004) == "0"
+}
+
+test "every view outlines a smooth surface" {
+    let sphere = visible_lines(render_blueprint_svg_string(test_sphere(1.0, 32, 16), "a")?)
+    assert sphere.len() == 4
+    for n in sphere { assert n >= 16 }
+    // Two caps seen edge-on and the two side outlines.
+    assert visible_lines(render_blueprint_svg_string(test_cylinder(0.5, 2.0, 32), "a")?)[0] >= 4
+}
+
+test "the isometric view of a cube shows nine edges" {
+    let svg = render_blueprint_svg_string(test_box([2.0, 2.0, 2.0], [0.0, 0.0, 0.0]), "cube")?
+    let iso = svg.split("ISOMETRIC 3/4")[1].split("</g>")[0].clone()
+    assert count_of(iso, "<line ") == 9 && !iso.contains("stroke-dasharray")
+    let tiny = render_blueprint_svg_string(test_box([0.01, 0.01, 0.01], [0.0, 0.0, 0.0]), "tiny")?
+    assert tiny.contains("VOL:  1.000e-6 m^3")
+}
+
+test "hidden lines are cut where a nearer face ends" {
+    let m = test_box([1.0, 1.0, 1.0], [0.0, 0.0, 0.0])
+    let cam = OrthoCam.from_dir(sculta.math.Y, sculta.math.Z)
+    let edges = [Seg { a: sculta.math.v3(-2.0, 3.0, 0.1), b: sculta.math.v3(2.0, 3.0, 0.1) }, Seg { a: sculta.math.v3(-2.0, -3.0, 0.1), b: sculta.math.v3(2.0, -3.0, 0.1) }]
+    let seen: Vec<Seg> = []
+    let hidden: Vec<Seg> = []
+    clip_edges(m, cam, edges, mut seen, mut hidden)
+    assert hidden.len() == 1 && (hidden[0].a.x + 0.5).abs() < 1e-9 && (hidden[0].b.x - 0.5).abs() < 1e-9
+    assert seen.len() == 3 && (seen[0].b.x + 0.5).abs() < 1e-9 && (seen[1].a.x - 0.5).abs() < 1e-9 && seen[2].a.y == -3.0
+    clip_edges(m, cam, [], mut seen, mut hidden)
+    assert seen.len() == 0 && hidden.len() == 0
+}
+
+test "titles are escaped and open meshes are marked" {
+    let m = test_box([2.0, 2.0, 2.0], [0.0, 0.0, 0.0])
+    let _ = m.faces.pop()?
+    let svg = render_blueprint_svg_string(m, "a<b>&\"$$x~1")?
+    assert svg.contains("PART: a&lt;b>&amp;\"$$x~1</text>") && svg.contains("NON-MANIFOLD")
+    assert svg.starts_with("<svg ") && svg.ends_with("</svg>\n") && svg.contains("SIZE: 2.000 x 2.000 x 2.000 m<")
+}
+
+test "empty meshes are refused, odd ones are drawn" {
+    let r = try render_blueprint_svg_string(sculta.mesh.PolyMesh.new(), "x")
+    assert r is .Err(e) && e.msg == "cannot draw blueprint of empty mesh"
+    let nan = test_box([1.0, 1.0, 1.0], [0.0, 0.0, 0.0])
+    nan.verts[0] = sculta.math.v3(std.f64.NAN, 0.0, 0.0)
+    for m in [nan, test_box([0.0, 0.0, 0.0], [3.0, 0.0, 0.0]), test_box([1.0, 1.0, 0.0], [0.0, 0.0, 0.0]), test_sphere(1e6, 12, 8), test_sphere(1e-6, 12, 8)] {
+        assert render_blueprint_svg_string(m, "x")?.ends_with("</svg>\n")
+    }
+}
+
+test "the PDF holds the drawing" {
+    let o = BlueprintOptions { feature_callouts: true, fit_callouts: [] }
+    let pdf = render_blueprint_pdf_bytes_with_options(test_flange(), "fl(an)ge", .Millimeter, o)?
+    let text = std.text.from_utf8_lossy(pdf)
+    assert text.starts_with("%PDF-1.4") && text.ends_with("%%EOF\n")
+    assert text.contains("(PART: fl\\(an\\)ge) Tj ET\n") && text.contains("(4 \\327 \\3305 on \\33036 bolt circle)")
+    // Hidden lines keep their dashes and their gray.
+    assert text.contains("[3 2] 0 d 0.580 0.639 0.722 RG") && text.contains(" m ") && text.contains(" l S\n")
+    assert !text.contains("NaN") && pdf == render_blueprint_pdf_bytes_with_options(test_flange(), "fl(an)ge", .Millimeter, o)?
+    // Every object starts where the table says.
+    let at = std.num.parse_u64(text.split("startxref\n")[1].split("\n")[0])?
+    assert pdf[at..at + 4] == b"xref"
+    let rows = text.split("65535 f \n")[1].split("\n")
+    for i in 0..5 {
+        let from = std.num.parse_u64(rows[i][0..10])?
+        assert std.text.from_utf8_lossy(pdf[from..from + 7]) == "${i + 1} 0 obj"
+    }
+}

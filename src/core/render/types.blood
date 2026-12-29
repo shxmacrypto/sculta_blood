@@ -1,0 +1,96 @@
+namespace sculta.render
+
+/// Diagnostic mode of a preview.
+@derive(Copy, Eq, Show)
+pub enum RenderMode {
+    /// Studio shading with PBR colours, feature edges and contact shading.
+    Shaded
+    /// Cutaway through the middle, with a hatched cap.
+    Section
+    /// Clay shading with every polygon edge.
+    Wire
+    /// Shaded with rulers, a grid, a scale bar and the bounding size.
+    Scale
+}
+
+pub fn RenderMode.default() -> RenderMode { .Shaded }
+
+pub fn RenderMode.parse(s: str) -> RenderMode fails { sculta.Error } {
+    let name = std.text.ascii_lower_str(s.trim())
+    match name {
+        "shaded" | "default" | "studio" => .Shaded,
+        "section" | "cutaway" | "cross" => .Section,
+        "wire" | "wireframe" | "clay" => .Wire,
+        "scale" | "ruler" | "dim" | "dimensioned" => .Scale,
+        _ => fail sculta.Error { msg: "unknown render mode '$name' (expected shaded|section|wire|scale)" },
+    }
+}
+
+pub fn RenderMode.as_str(m: RenderMode) -> str {
+    match m { .Shaded => "shaded", .Section => "section", .Wire => "wire", .Scale => "scale" }
+}
+
+/// Appearance of a named preview. The default is the labelled view on the opaque studio background.
+@derive(Eq, Show)
+pub struct PreviewOptions {
+    /// Write RGBA with a transparent background instead of opaque RGB.
+    pub transparent: bool = false
+    /// Leave out view names and dividers, and centre each view in its whole panel.
+    pub hide_labels: bool = false
+    pub mode: RenderMode = .Shaded
+    /// Unit symbol shown by `RenderMode.Scale`.
+    pub unit_label: Option<str> = .None
+    /// Draw the geometry at twice the size and average it down.
+    pub aa: bool = false
+    /// Feature-edge angle in degrees instead of the smoothing policy's.
+    pub crease_angle_deg: Option<f64> = .None
+}
+
+pub fn PreviewOptions.default() -> PreviewOptions { PreviewOptions {} }
+
+@derive(Copy, Eq, Show)
+pub enum PreviewFormat { Png }
+
+pub const JPEG_ENABLED: bool = false
+
+pub fn PreviewFormat.from_path(path: str) -> Option<PreviewFormat> {
+    if std.text.ascii_lower_str(path).ends_with(".png") { .Some(.Png) } else { .None }
+}
+
+pub fn PreviewFormat.mime_type(f: PreviewFormat) -> str { match f { .Png => "image/png" } }
+
+/// Width and height actually used for a square named view.
+pub fn preview_size(size: u64) -> u64 { std.num.clamp(size, 128, 2048) }
+
+/// Pixel rectangle; `x1` and `y1` are exclusive.
+@derive(Copy, Eq, Show)
+struct Rect { x0: i64, y0: i64, x1: i64, y1: i64 }
+
+@derive(Copy)
+struct OrthoCam {
+    right: sculta.math.Vec3
+    up: sculta.math.Vec3
+    /// From the camera into the scene.
+    fwd: sculta.math.Vec3
+}
+
+fn OrthoCam.from_dir(dir: sculta.math.Vec3, world_up: sculta.math.Vec3) -> OrthoCam {
+    let fwd = dir.normalized()
+    let right = fwd.cross(world_up).normalized()
+    OrthoCam { right, up: right.cross(fwd).normalized(), fwd }
+}
+
+@inline fn OrthoCam.to_view(c: OrthoCam, p: sculta.math.Vec3) -> sculta.math.Vec3 {
+    sculta.math.v3(p.dot(c.right), p.dot(c.up), p.dot(c.fwd))
+}
+
+/// Bounds of `verts` along right, up and forward.
+fn OrthoCam.bounds(c: OrthoCam, verts: [sculta.math.Vec3]) -> sculta.math.Aabb {
+    let b = sculta.math.Aabb.empty()
+    for p in verts { b.include(c.to_view(p)) }
+    b
+}
+
+priv fn iso_dir() -> sculta.math.Vec3 { sculta.math.v3(-1.0, 1.0, -0.78) }
+
+@inline priv fn edge_key(u: u32, v: u32) -> u64 { (std.num.min(u, v).to_u64() << 32) | std.num.max(u, v).to_u64() }
