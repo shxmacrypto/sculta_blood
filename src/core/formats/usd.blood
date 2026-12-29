@@ -178,6 +178,13 @@ priv fn strip_comments(s: [u8]) -> Vec<u8> {
 /// For every `{`, `[` and `(` outside strings, the position of its partner. One pass, so a file of
 /// unmatched openers stays linear.
 priv fn partners(s: [u8]) -> Vec<u32> {
+    let (pair, open_string) = scan_partners(s, false)
+    if !open_string { return pair }
+    // A stray quote would hide every later prim: end strings at the line end instead.
+    scan_partners(s, true).0
+}
+
+priv fn scan_partners(s: [u8], by_line: bool) -> (Vec<u32>, bool) {
     let out: Vec<u32> = Vec.filled(s.len(), NO_MATCH)
     let braces: Vec<u32> = []
     let squares: Vec<u32> = []
@@ -191,7 +198,7 @@ priv fn partners(s: [u8]) -> Vec<u32> {
                 escaped = false
             } else if c == '\\' {
                 escaped = true
-            } else if c == '"' {
+            } else if c == '"' || by_line && c == '\n' {
                 in_str = false
             }
         } else if c == '"' {
@@ -210,7 +217,7 @@ priv fn partners(s: [u8]) -> Vec<u32> {
             close_partner(mut rounds, mut out, i)
         }
     }
-    out
+    (out, in_str)
 }
 
 priv fn close_partner(mut open: Vec<u32>, mut out: Vec<u32>, at: u64) {
