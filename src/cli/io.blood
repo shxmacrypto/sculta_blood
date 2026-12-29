@@ -1,0 +1,133 @@
+/// Standard streams and the ways a command stops.
+namespace sculta.cli
+
+/// The command ends now with this exit status; its messages are already written.
+@derive(Copy)
+pub struct Exit { code: u8 }
+
+/// One line on stdout. `false` when a downstream pipe (`head`, `grep -q`) has closed.
+pub fn out_line(line: str) -> bool needs { std.sys.Stdio } fails { Exit } {
+    let b = std.bytes.Bytes.with_capacity(line.len() + 1)
+    b.push_str(line)
+    b.push_byte('\n')
+    try { std.sys.Stdio.write_out_or_broken_pipe(b.view_of())? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("ERR: stdout write failed: ${kind}")
+            fail Exit { code: 1 }
+        }
+    }
+}
+
+pub fn err_line(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+/// Report a problem on stderr as `ERR: ...` and end with `code`.
+@cold
+pub fn die<T>(code: u8, problem: str) -> T needs { std.sys.Stdio } fails { Exit } {
+    std.sys.Stdio.eprintln("ERR: $problem")
+    fail Exit { code }
+}
+
+/// Everything on standard input, as text.
+pub fn read_stdin() -> str needs { std.sys.Stdio } fails { sculta.Error } {
+    try {
+        let all = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+        all.to_str()?
+    } catch {
+        std.sys.IoError { kind, .. } => fail sculta.Error { msg: "${kind}" },
+        std.Malformed { .. } => fail sculta.Error { msg: "stream did not contain valid UTF-8" },
+    }
+}
+
+/// A text file, with the reason in the words Rust's standard library uses.
+pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { sculta.Error } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail sculta.Error { msg: os_reason(kind) },
+        std.Malformed { .. } => fail sculta.Error { msg: "stream did not contain valid UTF-8" },
+    }
+}
+
+/// The system's sentence for a failed file operation, as Rust prints an `io::Error` on Windows.
+@cold
+pub fn os_reason(kind: std.sys.IoKind) -> str {
+    let windows = std.os.target() is .Windows
+    // The standard library reports some of these as the plain errno.
+    let code: i32 = match kind {
+        .NotFound => 2,
+        .Denied => 13,
+        .Exists => 17,
+        .Other { code } => code,
+        _ => 0,
+    }
+    match code {
+        2 => if windows { "The system cannot find the file specified. (os error 2)" } else { "No such file or directory (os error 2)" },
+        13 => if windows { "Access is denied. (os error 5)" } else { "Permission denied (os error 13)" },
+        17 => if windows { "Cannot create a file when that file already exists. (os error 183)" } else { "File exists (os error 17)" },
+        _ => "${kind}",
+    }
+}
+
+pub fn write_file(path: str, move bytes: Vec<u8>) needs { std.sys.Fs } fails { sculta.Error } {
+    try { std.sys.Fs.write(path, bytes)? } catch {
+        std.sys.IoError { kind, .. } => fail sculta.Error { msg: os_reason(kind) },
+    }
+}
+
+/// Milliseconds since an earlier `std.sys.Clock.now()`.
+pub fn ms_since(t0: u64) -> f64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+}
+
+pub fn fixed2(x: f64) -> str { std.text.fmt_f64_fixed_ties_even(x, 2) }
+
+/// The lower-cased extension of a path, or "" when it has none.
+pub fn extension(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        let c = path.byte(i - 1)
+        if c == '/' || (c == '\\' && std.os.target() is .Windows) { break }
+        if c == '.' {
+            // A leading dot names a hidden file, not an extension.
+            if i == 1 { break }
+            let p = path.byte(i - 2)
+            if p == '/' || p == '\\' { break }
+            return sculta.formats.lower_str(path[i..])
+        }
+        i -= 1
+    }
+    ""
+}
+
+/// The file name without its last extension.
+pub fn file_stem(path: str) -> str {
+    let from: u64 = 0
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == '/' || c == '\\' { from = i + 1 }
+    }
+    let to = path.len()
+    let i = path.len()
+    while i > from + 1 {
+        if path.byte(i - 1) == '.' {
+            to = i - 1
+            break
+        }
+        i -= 1
+    }
+    path[from..to].clone()
+}
+
+/// The folder part of a path, or "" for a bare name.
+pub fn parent_dir(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        let c = path.byte(i - 1)
+        if c == '/' || c == '\\' { return if i == 1 { path[..1].clone() } else { path[..i - 1].clone() } }
+        i -= 1
+    }
+    ""
+}
+
+/// Whether a path does not depend on the working directory.
+pub fn is_absolute(path: str) -> bool {
+    path.starts_with("/") || path.starts_with("\\") || (path.len() > 1 && path.byte(1) == ':')
+}

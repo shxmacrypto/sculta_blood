@@ -1,0 +1,52 @@
+namespace sculta.cli
+
+priv fn status(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    try { run("sculta", args)? } catch { Exit { code } => code }
+}
+
+test "bad command lines end with status 2" {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.Host } {
+            assert status(["bogus"]) == 2
+            assert status(["eval", "--bogus"]) == 2
+            assert status(["convert"]) == 2
+            assert status(["inspect"]) == 2
+            assert status(["draw"]) == 2
+            assert status(["render", "x.sculta"]) == 2
+            assert status(["convert", "a.obj"]) == 2
+            assert status(["eval", "--size", "0"]) == 2
+            assert status(["eval", "--turntable", "3"]) == 2
+            assert status(["spec", "--topic", "nope"]) != 0
+        }
+    }
+}
+
+test "help and version succeed" {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.Host } {
+            assert status([]) == 0
+            assert status(["--version"]) == 0
+            assert status(["help", "convert"]) == 0
+            assert status(["eval", "--help"]) == 0
+            assert status(["mcp", "--help"]) == 0
+            assert status(["serve", "--help"]) == 0
+        }
+    }
+}
+
+test "every command in the main help has a usage line" {
+    for name in ["eval", "lint", "render", "draw", "inspect", "convert", "ledger", "spec", "doctor", "version", "mcp", "serve"] {
+        assert command_usage(name).is_some()
+    }
+    assert command_usage("nope").is_none()
+}
+
+test "path helpers" {
+    assert extension("a/b.TXT") == "txt"
+    assert extension("a.b/c") == ""
+    assert file_stem("a/b.glb") == "b"
+    assert parent_dir("a/b.glb") == "a"
+    assert is_absolute("/x")
+    assert is_absolute("C:\\x")
+    assert !is_absolute("x/y")
+}

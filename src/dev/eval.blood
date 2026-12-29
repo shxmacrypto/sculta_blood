@@ -1,0 +1,88 @@
+/// A small stand-in for `sculta`, enough to run the script corpus:
+/// `eval [--json] [--strict] [--unit U] [--dialect D] [--out FILE] [--scene] FILE` and `spec [--topic T | --gbnf | --dialect D]`.
+namespace sculta.dev.evaluate
+
+pub fn main() -> u8 {
+    let code: u8 = 2
+    provide { std.sys.Host } {
+        code = run(std.os.args()) catch { _ => 2 }
+    }
+    code
+}
+
+fn run(args: [str]) -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+    let sc = sculta.scene.Scene.new()
+    sc.strict_manifold = true
+    sc.allow_fs_import = true
+    let dialect: sculta.lang.Dialect = .Pipe
+    let path = ""
+    let topic = ""
+    let out: Vec<str> = []
+    let gbnf = false
+    let whole = false
+    let i: u64 = 1
+    while i < args.len() {
+        let value: str = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        match args[i] {
+            "--json" | "--strict" => {}
+            "--no-strict" => { sc.strict_manifold = false }
+            "--no-fs" => { sc.allow_fs_import = false }
+            "--gbnf" => { gbnf = true }
+            "--scene" => { whole = true }
+            "--topic" | "--unit" | "-u" | "--dialect" | "--out" | "--fs-root" | "--allow-import-dir" | "--chord-tol" | "--profile" | "--contact-tolerance" | "--smooth" | "--pivot" => {
+                i += 1
+                match args[i - 1] {
+                    "--topic" => { topic = value }
+                    "--out" => out.push(value)
+                    "--fs-root" | "--allow-import-dir" => {
+                        sc.allow_fs_import = true
+                        sc.fs_import_root = .Some(value)
+                    }
+                    "--chord-tol" => sc.set_chord_tol((try std.num.parse_f64(value)).ok())
+                    "--unit" | "-u" => { sc.set_unit(sculta.units.Unit.parse(value) catch { e => { return complain(e.msg) } }) }
+                    "--dialect" => { dialect = sculta.lang.Dialect.parse_name(value) catch { e => { return complain(e.msg) } } }
+                    _ => {}
+                }
+            }
+            _ => { if !args[i].starts_with("-") { path = args[i].clone() } }
+        }
+        i += 1
+    }
+    if args.len() > 0 && args[0] == "spec" {
+        let text = if gbnf { sculta.lang.SPEC_PIPE_GBNF } else if dialect is .Compact { sculta.lang.SPEC_COMPACT } else { sculta.lang.SPEC_PIPE }
+        if !topic.is_empty() {
+            match try sculta.lang.spec_topic(topic) {
+                .Ok(t) => { text = t }
+                .Err(e) => { return complain(e.msg) }
+            }
+        }
+        std.sys.Stdio.write_out("$text\n")?
+        return 0
+    }
+    let slash: u64 = 0
+    for k in 0..path.len() { if path.byte(k) == '/' || path.byte(k) == '\\' { slash = k } }
+    if slash > 0 { sc.set_script_dir(.Some(path[..slash].clone())) }
+    let src = std.sys.Fs.read_text(path)?
+    match try sculta.lang.eval_script_typed(mut sc, dialect, src) {
+        .Ok(seen) => {
+            for o in out {
+                let wrote = if whole { (try sc.export_scene_path(o)).is_ok() } else { (try sc.export(o, .None)).is_ok() }
+                if !wrote { return complain("export failed: $o") }
+            }
+            std.sys.Stdio.write_out("${seen.to_json()}\n")?
+            if sc.strict_manifold && !seen.ok { 3 } else { 0 }
+        }
+        .Err(e) => {
+            let line = "{\"error\":"
+            sculta.scene.push_json_str(mut line, e.text())
+            line.push(",\"ok\":false}\n")
+            std.sys.Stdio.write_out(line)?
+            if sc.strict_manifold && e.is_invariant_violation() { 3 } else { 1 }
+        }
+    }
+}
+
+fn complain(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("ERR: $msg")
+    2
+}

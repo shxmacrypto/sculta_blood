@@ -22,9 +22,9 @@ test "numbers print like the reference" {
 }
 
 test "floor division and remainder follow Python" {
-    let .Some(a) = floored_div_rem(1.0, 0.1) else { return }
+    let a = floored_div_rem(1.0, 0.1) ?? (0.0, 0.0)
     assert a.0 == 9.0
-    let .Some(b) = floored_div_rem(-7.0, 2.0) else { return }
+    let b = floored_div_rem(-7.0, 2.0) ?? (0.0, 0.0)
     assert b.0 == -4.0 && b.1 == 1.0
     assert floored_div_rem(1.0, 0.0) is .None
 }

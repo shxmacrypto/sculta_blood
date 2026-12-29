@@ -1,0 +1,125 @@
+namespace sculta.mcp
+
+priv fn session() -> Session { Session { scene: sculta.scene.Scene.new(), roots: [] } }
+
+priv fn json(text: str) -> sculta.cli.Json {
+    (try sculta.cli.parse_json(std.bytes.of_str(text))).ok() ?? sculta.cli.Json.Null
+}
+
+priv fn rejected(method: str, params: str) -> str {
+    try { guidance(method, json(params))? } catch { sculta.Error { msg } => msg.clone() }
+}
+
+test "prompts are listed and filled in" {
+    let listed = rejected("prompts/list", "null")
+    for name in ["print-ready-part", "visual-review", "assembly-check"] { assert listed.contains("\"name\":\"$name\"") }
+    let named = rejected("prompts/get", "{\"name\":\"visual-review\",\"arguments\":{\"part\":\"  bracket\\n\"}}")
+    assert named.contains("Review how bracket looks")
+    let general = rejected("prompts/get", "{\"name\":\"visual-review\"}")
+    for vague in ["{}", "[]", "{\"part\":\" \\t\"}", "{\"part\":5}", "{\"other\":\"x\"}"] {
+        assert rejected("prompts/get", "{\"name\":\"visual-review\",\"arguments\":$vague}") == general
+    }
+    for params in ["null", "[]", "{}", "{\"name\":3}", "{\"name\":\"Visual-Review\"}"] {
+        assert rejected("prompts/get", params) == "unknown prompt; use one of: print-ready-part, visual-review, assembly-check"
+    }
+}
+
+test "resources are listed and readable" {
+    let listed = rejected("resources/list", "null")
+    for topic in ["patterns", "deform", "curves", "uv", "normals", "remesh", "scene"] {
+        assert listed.contains("sculta://spec/$topic")
+        let read = rejected("resources/read", "{\"uri\":\"sculta://spec/$topic\"}")
+        assert read.contains("\"mimeType\":\"text/plain\"")
+    }
+    for params in ["null", "{}", "{\"uri\":1}", "{\"uri\":\"sculta://spec/\"}", "{\"uri\":\"sculta://spec/limits\"}"] {
+        assert rejected("resources/read", params).starts_with("unknown resource; use one of: sculta://spec, ")
+    }
+}
+
+test "the tools list names four tools and their argument names" {
+    let list = tools_list()
+    for tool in ["eval", "inspect", "tx", "export"] {
+        assert list.contains("\"name\":\"$tool\"")
+        assert !tool_arguments(tool).is_empty()
+        for argument in tool_arguments(tool) { assert list.contains("\"$argument\":{") }
+    }
+}
+
+test "unknown arguments and bad types are refused" {
+    provide { std.sys.Host } {
+        let s = session()
+        let typo = handle_tool_call(mut s, "eval", json("{\"stirct\":true}"))
+        assert typo.is_error
+        assert typo.text == "ERR: eval: unknown argument 'stirct' (valid: code, inline, mode, out, part, scene, size, strict, view)"
+        assert handle_tool_call(mut s, "eval", json("{}")).text == "ERR: missing 'code' string"
+        assert handle_tool_call(mut s, "inspect", json("{\"lint\":\"yes\"}")).text == "ERR: 'lint' must be a boolean, got \"yes\""
+        assert handle_tool_call(mut s, "export", json("[1]")).text == "ERR: tool arguments must be an object"
+        assert handle_tool_call(mut s, "export", json("{}")).text == "ERR: missing 'path' or non-empty 'paths'"
+        assert handle_tool_call(mut s, "zap", json("{}")).text == "ERR: unknown tool 'zap' (valid: eval, inspect, tx, export)"
+    }
+}
+
+test "the normals topic is served" {
+    provide { std.sys.Host } {
+        let s = session()
+        let served = handle_tool_call(mut s, "inspect", json("{\"topic\":\"normals\"}"))
+        assert !served.is_error
+        assert served.text.contains("Smooth Normals")
+    }
+}
+
+test "checkpoint, reset and rollback of an empty scene" {
+    provide { std.sys.Host } {
+        let s = session()
+        assert handle_tool_call(mut s, "tx", json("{\"action\":\"checkpoint\",\"tag\":\"v1\"}")).text == "OK checkpoint 'v1' saved (parts=0, rev=r0)"
+        assert handle_tool_call(mut s, "tx", json("{\"action\":\"reset\"}")).text == "OK scene reset"
+        assert handle_tool_call(mut s, "tx", json("{\"action\":\"rollback\",\"tag\":\"v1\"}")).is_error
+        assert handle_tool_call(mut s, "tx", json("{\"action\":\"jump\"}")).is_error
+    }
+}
+
+test "the journal path comes from --log, then the environment" {
+    assert log_path(["--log", "a.jsonl"], .Some("e")) == .Some("a.jsonl")
+    assert log_path(["--log=b.jsonl"], .None) == .Some("b.jsonl")
+    assert log_path(["--log", "  "], .Some(" e ")) == .Some("e")
+    assert log_path([], .Some("")) == .None
+    assert log_path(["--log"], .None) == .None
+}
+
+test "a journal record is one JSON line with its telemetry" {
+    let scene = sculta.scene.Scene.new()
+    let res = ToolResult { is_error: true, text: "ERR: no\nmore", images: [] }
+    let line = journal_record(scene, 3, "eval", json("{\"code\":\"ab\"}"), res, 1.2345, true)
+    assert line.ends_with("\n")
+    assert line.contains("\"rec\":\"r3\"")
+    assert line.contains("\"ms\":1.23,")
+    assert line.contains("\"summary\":\"ERR: no\"")
+    assert line.contains("\"code_bytes\":2")
+    assert line.contains("\"is_retry\":true")
+    assert (try sculta.cli.parse_json(std.bytes.of_str(line.trim()))) is .Ok(_)
+}
+
+test "content blocks carry images only on success" {
+    let images: Vec<(sculta.render.PreviewFormat, Vec<u8>)> = [(sculta.render.PreviewFormat.Png, [0x89, 0x50, 0x4e, 0x47])]
+    let res = ToolResult { is_error: false, text: "ok", images: images }
+    assert content_json(res) == "{\"content\":[{\"text\":\"ok\",\"type\":\"text\"},{\"data\":\"iVBORw==\",\"mimeType\":\"image/png\",\"type\":\"image\"}],\"isError\":false}"
+    assert png_dimensions([1, 2, 3]) == .None
+}
+
+test "output paths are confined to the roots" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sculta-mcp-root")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let base: str = dir.path().clone()
+        std.sys.Fs.make_dir_all("$base/root")?
+        std.sys.Fs.make_dir_all("$base/outside")?
+        let roots = sculta.fs_roots.parse_roots_from(["--root", "$base/root"], .None)?
+        assert roots.len() == 1
+        let s = Session { scene: sculta.scene.Scene.new(), roots: roots }
+        for bad in ["$base/outside/c.stl", "$base/root/../outside/b.stl"] {
+            let r = handle_tool_call(mut s, "export", json("{\"path\":${sculta.cli.quoted(bad)}}"))
+            assert r.is_error
+            assert r.text.contains("outside the allowed --root")
+        }
+    }
+}

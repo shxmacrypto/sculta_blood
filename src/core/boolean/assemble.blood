@@ -1,8 +1,9 @@
 namespace sculta.boolean
 
 /// A face of the result, as points `corners[c0..c0 + n]`, cut from face `face` of operand `side`.
+/// Triangles with the same `area` number fill one facet without overlap. Source faces have none.
 @derive(Copy)
-pub struct OutFace { side: u32, face: u32, c0: u32, n: u32 }
+pub struct OutFace { side: u32, face: u32, area: u32, c0: u32, n: u32 }
 
 /// The first `kept` faces are source faces, or triangles of bent ones, left as they were.
 pub struct Built { faces: Vec<OutFace>, corners: Vec<u32>, kept: u64 }
@@ -19,11 +20,11 @@ pub struct Built { faces: Vec<OutFace>, corners: Vec<u32>, kept: u64 }
     }
 }
 
-pub fn Built.add(mut o: Built, side: u32, face: u32, flip: bool, loop_points: [u32]) {
+pub fn Built.add(mut o: Built, side: u32, face: u32, area: u32, flip: bool, loop_points: [u32]) {
     let c0 = o.corners.len().to_u32()
     let n = loop_points.len()
     for i in 0..n { o.corners.push(loop_points[if flip { n - 1 - i } else { i }]) }
-    o.faces.push(OutFace { side, face, c0, n: n.to_u32() })
+    o.faces.push(OutFace { side, face, area, c0, n: n.to_u32() })
 }
 
 /// Edges with one face in the arrangement. The face behind them never came near the other solid.
@@ -167,7 +168,7 @@ pub fn Arr.collect(k: Arr, a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op:
                 } else {
                     for v in b.loop_of(pr.face.to_u64()) { pts.push(k.weld[(v + k.nb0).to_u64()]) }
                 }
-                out.add(side, pr.face, flip, pts)
+                out.add(side, pr.face, NONE, flip, pts)
             }
         }
         p = q
@@ -180,7 +181,7 @@ pub fn Arr.collect(k: Arr, a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op:
         let face = k.prims[f.rep.to_u64()].face
         let flip = f.side == 1 && op == .Difference
         if state[fi] == PIECES {
-            for i in f.s0.to_u64()..f.s1.to_u64() { if ok[i] { out.add(f.side, face, flip, k.pieces[i].v) } }
+            for i in f.s0.to_u64()..f.s1.to_u64() { if ok[i] { out.add(f.side, face, fi.to_u32(), flip, k.pieces[i].v) } }
             continue
         }
         r.outline.clear()
@@ -207,7 +208,7 @@ pub fn Arr.collect(k: Arr, a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op:
         }
         if !r.fill(k, f) { return false }
         for t in 0..r.inside.len() {
-            if r.inside[t] != NONE { out.add(f.side, face, flip, [point_of(r, 3 * t), point_of(r, 3 * t + 1), point_of(r, 3 * t + 2)]) }
+            if r.inside[t] != NONE { out.add(f.side, face, fi.to_u32(), flip, [point_of(r, 3 * t), point_of(r, 3 * t + 1), point_of(r, 3 * t + 2)]) }
         }
     }
     true
@@ -264,11 +265,11 @@ priv fn wedge_order(k: Arr, o: Built, face_of: [u32], uses: [u32], lo: u32, hi: 
             }
         }
         if f.n == 3 && l.len() == 4 {
-            o.add(f.side, f.face, false, [l[at], l[(at + 1) % 4], l[(at + 2) % 4]])
-            o.add(f.side, f.face, false, [l[at], l[(at + 2) % 4], l[(at + 3) % 4]])
+            o.add(f.side, f.face, f.area, false, [l[at], l[(at + 1) % 4], l[(at + 2) % 4]])
+            o.add(f.side, f.face, f.area, false, [l[at], l[(at + 2) % 4], l[(at + 3) % 4]])
             if fi < kept { o.kept += 1 }
         } else {
-            o.add(f.side, f.face, false, l)
+            o.add(f.side, f.face, f.area, false, l)
         }
     }
 }
