@@ -84,3 +84,59 @@ test "a connection answers Expect: 100-continue and refuses a bad Content-Length
         }
     }
 }
+
+test "shifted booleans are never exported" {
+    provide { std.sys.Host } {
+        let code = "p=box(2,2,2)|add(box(1,1,1)|rot(0,0,0.0000001),at=(1.499999,1,1.5))"
+        let cases: [(bool, str, u16)] = [(true, "json", 422), (true, "stl", 422), (false, "json", 200), (false, "stl", 422), (false, "glb", 422)]
+        for (strict, format, expected) in cases {
+            let resp = handle_eval(std.bytes.of_str("{\"code\":\"$code\",\"strict\":$strict,\"format\":\"$format\"}"))
+            assert resp.status == expected
+            let text = std.text.from_utf8_slice(resp.body.view_of()) ?? ""
+            assert text.contains("SCULTA_BOOLEAN_APPROXIMATE")
+            if expected == 200 { assert text.contains("\"boolean_approximate\":true") } else { assert text.contains("\"ok\":false") }
+        }
+    }
+}
+
+test "exact booleans are not marked" {
+    provide { std.sys.Host } {
+        let resp = handle_eval(std.bytes.of_str("{\"code\":\"p=box(2,2,2)|add(box(2,2,2),at=(1,0,0))\"}"))
+        assert resp.status == 200
+        assert (std.text.from_utf8_slice(resp.body.view_of()) ?? "").contains("\"boolean_approximate\":false")
+    }
+}
+
+test "the unit field sets the scene unit and bad names are client errors" {
+    provide { std.sys.Host } {
+        assert handle_eval(std.bytes.of_str("{\"code\":\"p = box(1,1,1)\",\"unit\":\"mm\",\"format\":\"3mf\"}")).status == 200
+        let bad = handle_eval(std.bytes.of_str("{\"code\":\"p = box(1,1,1)\",\"unit\":\"parsec\"}"))
+        assert bad.status == 400 && bad.reason == "Bad Request"
+        assert (std.text.from_utf8_slice(bad.body.view_of()) ?? "").contains("\"ok\":false")
+    }
+}
+
+priv fn processed(format: str, asset: [u8], out: str, unit: str) -> sculta.math.Vec3 needs { std.sys.Host } fails { sculta.Error } {
+    let data = sculta.codecs.base64_encode(asset)
+    let body = "{\"asset_base64\":\"$data\",\"input_format\":\"$format\",\"output_format\":\"$out\",\"unit\":\"$unit\"}"
+    let resp = handle_process(std.bytes.of_str(body))
+    assert resp.status == 200
+    sculta.import.import_mesh_bytes(resp.body.view_of(), out)?.aabb().size()
+}
+
+priv fn close(a: sculta.math.Vec3, b: sculta.math.Vec3, scale: f64) -> bool {
+    let limit = 1.0e-6 * scale
+    std.f64.abs(a.x - b.x) < limit && std.f64.abs(a.y - b.y) < limit && std.f64.abs(a.z - b.z) < limit
+}
+
+test "process converts GLB metres to the requested unit" {
+    let glb = sculta.export.export_mesh_bytes(sculta.primitives.make_box(0.1, 0.2, 0.3, 1), "glb")?
+    let metres = sculta.import.import_mesh_bytes(glb.view_of(), "glb")?.aabb().size()
+    let stl = sculta.export.export_mesh_bytes(sculta.primitives.make_box(10.0, 20.0, 30.0, 1), "stl")?
+    provide { std.sys.Host } {
+        for unit in ["m", "cm", "mm", "in"] { assert close(processed("glb", glb.view_of(), "glb", unit)?, metres, 0.3) }
+        let mm = sculta.math.Vec3 { x: metres.x * 1000.0, y: metres.y * 1000.0, z: metres.z * 1000.0 }
+        assert close(processed("glb", glb.view_of(), "stl", "mm")?, mm, 300.0)
+        assert close(processed("stl", stl.view_of(), "stl", "mm")?, sculta.math.Vec3 { x: 10.0, y: 20.0, z: 30.0 }, 30.0)
+    }
+}
