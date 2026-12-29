@@ -1,0 +1,31 @@
+namespace sculta.cad
+
+priv const FLANGE: str = """
+    units("mm")
+    width = 50.0    # [20..120, step=1] mm: Outer flange width
+    bore_r = 6.0    # [2..20, step=0.5] mm: Center bore radius
+    thick = 8.0     # [4..25] mm: Plate thickness
+
+    flange = box(width, 30, thick) | cut(cyl(bore_r, thick * 2, segs=32))
+    """
+
+test "params: ranges are read, enforced and applied" {
+    provide { std.sys.Host } {
+        let p = extract_params(FLANGE).params
+        assert p.len() == 3 && p[0].name == "width" && p[0].min == .Some(20.0) && p[0].max == .Some(120.0) && p[0].step == .Some(1.0) && p[0].unit == .Some("mm")
+        assert (try apply_param_overrides(FLANGE, [("width", 250.0)], true)).is_err()
+        assert (try apply_param_overrides(FLANGE, [("width", std.f64.NAN)], false)).is_err()
+        assert (try apply_param_overrides(FLANGE, [("nobody", 1.0)], false)).is_err()
+        let r = eval_with_params(FLANGE, [("width", 80.0), ("bore_r", 10.0)], true, true)?
+        assert r.schema.params[0].drifted
+        assert (r.scene.get_part("flange")?.aabb().size().x - 80.0).abs() < 1e-3
+    }
+}
+
+test "params: comments that are no range leave the number alone" {
+    for tail in ["", "#", "# [", "# []", "# [..]", "# [5..]", "# [9..1] mm", "# [nan..inf]", "# é: ü", "# [1..2, step=x]: "] {
+        let p = extract_params("a = 4 $tail\n").params
+        assert p.len() == 1 && p[0].value == 4.0
+    }
+    assert extract_params("").params.is_empty() && extract_params("= 4\na =\n b == 3\nf(a = 4)").params.is_empty()
+}

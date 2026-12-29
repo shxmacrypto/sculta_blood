@@ -1,0 +1,29 @@
+namespace sculta.cad
+
+test "probe: a bore is known by its surface, and spots tell what moved" {
+    provide { std.sys.Host } {
+        let v1 = built("units(\"mm\")\nplate = box(40, 40, 10) | cut(cyl(8.0, 20, segs=32))")?
+        let hit = probe_scene_surface(v1, sculta.math.v3(7.9, 0.0, 0.0), .None)?
+        let words = hit.to_json()
+        assert hit.surface is .Exact { surface, same_sense } && surface.kind == .Cylinder && (surface.r0 - 8.0).abs() < 5e-3 && !same_sense
+        assert words.contains("\"concave_bore\"")
+        let spots = [
+            NamedAnchor { name: "top_datum", part: .Some("plate"), point: sculta.math.v3(15.0, 0.0, 5.0), expected_normal: .Some(sculta.math.Z) },
+            NamedAnchor { name: "bore_wall", part: .Some("plate"), point: sculta.math.v3(8.0, 0.0, 0.0) },
+        ]
+        assert [c.status for c in verify_anchors(v1, spots, 0.25, 4.0, 10.0)] == [AnchorStatus.OnSurface, .OnSurface]
+        let v2 = built("units(\"mm\")\nplate = box(20, 40, 10) | cut(cyl(9.0, 20, segs=32))")?
+        assert [c.status for c in verify_anchors(v2, spots, 0.25, 4.5, 10.0)] == [AnchorStatus.Detached, .Drifted]
+        assert verify_anchors(sculta.scene.Scene.new(), spots, 0.25, 4.5, 10.0)[0].status == .Detached
+    }
+}
+
+test "probe: no part, an unknown part and points that are no points" {
+    provide { std.sys.Host } {
+        let empty = sculta.scene.Scene.new()
+        assert (try probe_scene_surface(empty, sculta.math.ZERO, .None)).is_err()
+        let s = built("a = box(1,1,1)")?
+        assert (try probe_scene_surface(s, sculta.math.ZERO, .Some("b"))).is_err()
+        for bad in [std.f64.NAN, std.f64.INFINITY] { assert (try probe_scene_surface(s, sculta.math.v3(bad, 0.0, 0.0), .None)).is_err() }
+    }
+}
