@@ -1,0 +1,387 @@
+/// JSON as the Rust programs read and write it (serde_json): object keys sorted, a repeated key
+/// keeps the last value, and the same words for a parse error.
+namespace sculta.cli
+
+pub enum Json {
+    Null
+    Bool { b: bool }
+    /// The number as serde_json would print it.
+    Num { text: str }
+    Str { s: str }
+    Arr { items: Vec<Json> }
+    Obj { keys: Vec<str>, vals: Vec<Json> }
+}
+
+const MAX_DEPTH: u64 = 128
+
+priv struct Parser {
+    at: u64 = 0
+    depth: u64 = 0
+}
+
+/// serde_json's message: what is wrong, and where the reader stood.
+@cold
+priv fn oops(src: [u8], at: u64, what: str) -> str {
+    let line: u64 = 1
+    let col: u64 = 0
+    let end = std.num.min(at, src.len())
+    for i in 0..end {
+        if src[i] == '\n' {
+            line += 1
+            col = 0
+        } else {
+            col += 1
+        }
+    }
+    "$what at line $line column $col"
+}
+
+@inline
+priv fn blank(src: [u8], mut p: Parser) {
+    while p.at < src.len() {
+        let c = src[p.at]
+        if c != ' ' && c != '\n' && c != '\t' && c != '\r' { break }
+        p.at += 1
+    }
+}
+
+pub struct JsonError { msg: str }
+
+/// Read one JSON value that fills the whole of `src`.
+pub fn parse_json(src: [u8]) -> Json fails { JsonError } {
+    let p = Parser {}
+    let v = value(src, mut p)?
+    blank(src, mut p)
+    if p.at < src.len() { fail JsonError { msg: oops(src, p.at + 1, "trailing characters") } }
+    v
+}
+
+priv fn word(src: [u8], mut p: Parser, w: str) fails { JsonError } {
+    for i in 0..w.len() {
+        if p.at >= src.len() { fail JsonError { msg: oops(src, p.at, "EOF while parsing a value") } }
+        p.at += 1
+        if src[p.at - 1] != w.byte(i) { fail JsonError { msg: oops(src, p.at, "expected ident") } }
+    }
+}
+
+priv fn value(src: [u8], mut p: Parser) -> Json fails { JsonError } {
+    blank(src, mut p)
+    if p.at >= src.len() { fail JsonError { msg: oops(src, p.at, "EOF while parsing a value") } }
+    let c = src[p.at]
+    if c == 'n' {
+        word(src, mut p, "null")?
+        return .Null
+    }
+    if c == 't' {
+        word(src, mut p, "true")?
+        return .Bool(true)
+    }
+    if c == 'f' {
+        word(src, mut p, "false")?
+        return .Bool(false)
+    }
+    if c == '"' {
+        p.at += 1
+        return .Str(string(src, mut p)?)
+    }
+    if c == '-' || (c >= '0' && c <= '9') { return number(src, mut p)? }
+    if c != '[' && c != '{' { fail JsonError { msg: oops(src, p.at + 1, "expected value") } }
+    p.depth += 1
+    if p.depth >= MAX_DEPTH { fail JsonError { msg: oops(src, p.at + 1, "recursion limit exceeded") } }
+    p.at += 1
+    let v = if c == '[' { array(src, mut p)? } else { object(src, mut p)? }
+    p.depth -= 1
+    v
+}
+
+priv fn array(src: [u8], mut p: Parser) -> Json fails { JsonError } {
+    let items: Vec<Json> = []
+    loop {
+        blank(src, mut p)
+        if p.at >= src.len() { fail JsonError { msg: oops(src, p.at, "EOF while parsing a list") } }
+        if src[p.at] == ']' {
+            p.at += 1
+            break
+        }
+        if !items.is_empty() {
+            if src[p.at] != ',' { fail JsonError { msg: oops(src, p.at + 1, "expected `,` or `]`") } }
+            p.at += 1
+            blank(src, mut p)
+            if p.at >= src.len() { fail JsonError { msg: oops(src, p.at, "EOF while parsing a value") } }
+            if src[p.at] == ']' { fail JsonError { msg: oops(src, p.at + 1, "trailing comma") } }
+        }
+        items.push(value(src, mut p)?)
+    }
+    .Arr(items)
+}
+
+priv fn object(src: [u8], mut p: Parser) -> Json fails { JsonError } {
+    let keys: Vec<str> = []
+    let vals: Vec<Json> = []
+    let first = true
+    loop {
+        blank(src, mut p)
+        if p.at >= src.len() { fail JsonError { msg: oops(src, p.at, "EOF while parsing an object") } }
+        if src[p.at] == '}' {
+            p.at += 1
+            break
+        }
+        if !first {
+            if src[p.at] != ',' { fail JsonError { msg: oops(src, p.at + 1, "expected `,` or `}`") } }
+            p.at += 1
+            blank(src, mut p)
+            if p.at >= src.len() { fail JsonError { msg: oops(src, p.at, "EOF while parsing a value") } }
+            if src[p.at] == '}' { fail JsonError { msg: oops(src, p.at + 1, "trailing comma") } }
+        }
+        first = false
+        if src[p.at] != '"' { fail JsonError { msg: oops(src, p.at + 1, "key must be a string") } }
+        p.at += 1
+        let key = string(src, mut p)?
+        blank(src, mut p)
+        if p.at >= src.len() { fail JsonError { msg: oops(src, p.at, "EOF while parsing an object") } }
+        if src[p.at] != ':' { fail JsonError { msg: oops(src, p.at + 1, "expected `:`") } }
+        p.at += 1
+        put_member(mut keys, mut vals, move key, value(src, mut p)?)
+    }
+    .Obj { keys, vals }
+}
+
+/// Insert into the sorted members; a repeated key replaces the value.
+priv fn put_member(mut keys: Vec<str>, mut vals: Vec<Json>, move key: str, move v: Json) {
+    let lo: u64 = 0
+    let hi = keys.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        match keys[mid].cmp(key) {
+            .Less => { lo = mid + 1 },
+            .Greater => { hi = mid },
+            .Equal => {
+                vals[mid] = v
+                return
+            },
+        }
+    }
+    keys.insert(lo, key)
+    vals.insert(lo, v)
+}
+
+priv fn hex4(src: [u8], mut p: Parser) -> u32 fails { JsonError } {
+    if p.at + 4 > src.len() { fail JsonError { msg: oops(src, src.len(), "EOF while parsing a string") } }
+    let n: u32 = 0
+    for _ in 0..4 {
+        let c = src[p.at]
+        p.at += 1
+        let d: u8 = if c >= '0' && c <= '9' {
+            c - '0'
+        } else if c >= 'a' && c <= 'f' {
+            c - 'a' + 10
+        } else if c >= 'A' && c <= 'F' {
+            c - 'A' + 10
+        } else {
+            fail JsonError { msg: oops(src, p.at, "invalid escape") }
+        }
+        n = n * 16 + d.to_u32()
+    }
+    n
+}
+
+priv fn push_utf8(mut out: std.bytes.Bytes, c: u32) {
+    if c < 0x80 {
+        out.push_byte(c.to_u8())
+    } else if c < 0x800 {
+        out.push_byte((0xC0 | (c >> 6)).to_u8())
+        out.push_byte((0x80 | (c & 63)).to_u8())
+    } else if c < 0x10000 {
+        out.push_byte((0xE0 | (c >> 12)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (c & 63)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (c >> 18)).to_u8())
+        out.push_byte((0x80 | ((c >> 12) & 63)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (c & 63)).to_u8())
+    }
+}
+
+/// The rest of a string whose opening quote has been read.
+priv fn string(src: [u8], mut p: Parser) -> str fails { JsonError } {
+    let out = std.bytes.Bytes.new()
+    loop {
+        let from = p.at
+        while p.at < src.len() && src[p.at] != '"' && src[p.at] != '\\' && src[p.at] >= 32 { p.at += 1 }
+        out.push_bytes(src[from..p.at])
+        if p.at >= src.len() { fail JsonError { msg: oops(src, p.at, "EOF while parsing a string") } }
+        let c = src[p.at]
+        p.at += 1
+        if c == '"' { break }
+        if c != '\\' {
+            fail JsonError { msg: oops(src, p.at, "control character (\\u0000-\\u001F) found while parsing a string") }
+        }
+        if p.at >= src.len() { fail JsonError { msg: oops(src, p.at, "EOF while parsing a string") } }
+        let e = src[p.at]
+        p.at += 1
+        match e {
+            '"' | '\\' | '/' => out.push_byte(e),
+            'b' => out.push_byte(8),
+            'f' => out.push_byte(12),
+            'n' => out.push_byte(10),
+            'r' => out.push_byte(13),
+            't' => out.push_byte(9),
+            'u' => {
+                let hi = hex4(src, mut p)?
+                if hi >= 0xDC00 && hi < 0xE000 {
+                    fail JsonError { msg: oops(src, p.at, "lone leading surrogate in hex escape") }
+                }
+                if hi >= 0xD800 && hi < 0xDC00 {
+                    if p.at + 2 > src.len() || src[p.at] != '\\' || src[p.at + 1] != 'u' {
+                        fail JsonError { msg: oops(src, p.at, "unexpected end of hex escape") }
+                    }
+                    p.at += 2
+                    let lo = hex4(src, mut p)?
+                    if lo < 0xDC00 || lo >= 0xE000 {
+                        fail JsonError { msg: oops(src, p.at, "lone leading surrogate in hex escape") }
+                    }
+                    push_utf8(mut out, 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00))
+                } else {
+                    push_utf8(mut out, hi)
+                }
+            },
+            _ => fail JsonError { msg: oops(src, p.at, "invalid escape") },
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => fail JsonError { msg: oops(src, p.at, "invalid unicode code point") } }
+}
+
+priv fn digits(src: [u8], mut p: Parser) -> u64 {
+    let from = p.at
+    while p.at < src.len() && src[p.at] >= '0' && src[p.at] <= '9' { p.at += 1 }
+    p.at - from
+}
+
+priv fn number(src: [u8], mut p: Parser) -> Json fails { JsonError } {
+    let from = p.at
+    if src[p.at] == '-' { p.at += 1 }
+    let lead = if p.at < src.len() { src[p.at] } else { 0 }
+    let n = digits(src, mut p)
+    if n == 0 { fail JsonError { msg: oops(src, p.at + 1, "invalid number") } }
+    if n > 1 && lead == '0' { fail JsonError { msg: oops(src, p.at - n + 2, "invalid number") } }
+    let float = false
+    if p.at < src.len() && src[p.at] == '.' {
+        p.at += 1
+        float = true
+        if digits(src, mut p) == 0 { fail JsonError { msg: oops(src, p.at + 1, "invalid number") } }
+    }
+    if p.at < src.len() && (src[p.at] == 'e' || src[p.at] == 'E') {
+        p.at += 1
+        float = true
+        if p.at < src.len() && (src[p.at] == '+' || src[p.at] == '-') { p.at += 1 }
+        if digits(src, mut p) == 0 { fail JsonError { msg: oops(src, p.at + 1, "invalid number") } }
+    }
+    let text = std.text.from_utf8_lossy(src[from..p.at])
+    // Integers that fit in 64 bits stay as written; everything else is a double, as in serde_json.
+    if !float {
+        let fits = if src[from] == '-' {
+            try { std.num.parse_i64(text)? != 0 } catch { _ => false }
+        } else {
+            try {
+                let _ = std.num.parse_u64(text)?
+                true
+            } catch { _ => false }
+        }
+        if fits { return .Num(text) }
+    }
+    let x = try { std.num.parse_f64(text)? } catch { _ => fail JsonError { msg: oops(src, p.at, "number out of range") } }
+    if !std.f64.is_finite(x) { fail JsonError { msg: oops(src, p.at, "number out of range") } }
+    let shown = ""
+    push_num(mut shown, x)
+    .Num(shown)
+}
+
+/// A double as serde_json prints it; NaN and infinities are null.
+pub fn push_num(mut out: str, x: f64) { sculta.scene.push_json_f64(mut out, x) }
+
+pub fn push_quoted(mut out: str, s: str) { sculta.scene.push_json_str(mut out, s) }
+
+pub fn quoted(s: str) -> str {
+    let out = ""
+    push_quoted(mut out, s)
+    out
+}
+
+/// Compact text of a value.
+pub fn push_json(mut out: str, v: Json) {
+    match v {
+        .Null => out.push("null"),
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Num(text) => out.push(text),
+        .Str(s) => push_quoted(mut out, s),
+        .Arr(items) => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                push_json(mut out, items[i])
+            }
+            out.push("]")
+        },
+        .Obj { keys, vals } => {
+            out.push("{")
+            for i in 0..keys.len() {
+                if i > 0 { out.push(",") }
+                push_quoted(mut out, keys[i])
+                out.push(":")
+                push_json(mut out, vals[i])
+            }
+            out.push("}")
+        },
+    }
+}
+
+pub fn json_text(v: Json) -> str {
+    let out = ""
+    push_json(mut out, v)
+    out
+}
+
+/// The same text with every object's keys sorted. `text` is JSON this program wrote.
+pub fn sorted_json(text: str) -> str {
+    try { json_text(parse_json(text)?) } catch { JsonError { .. } => text.clone() }
+}
+
+pub fn Json.member(v: Json, key: str) -> Option<view Json> from { v } {
+    if v is .Obj { keys, vals } {
+        for i in 0..keys.len() {
+            if keys[i] == key { return .Some(vals[i]) }
+        }
+    }
+    .None
+}
+
+pub fn Json.text(v: Json) -> Option<str> {
+    if v is .Str(s) { .Some(s.clone()) } else { .None }
+}
+
+pub fn Json.flag(v: Json) -> Option<bool> {
+    if v is .Bool(b) { .Some(b) } else { .None }
+}
+
+pub fn Json.float(v: Json) -> Option<f64> {
+    if v is .Num(text) { (try std.num.parse_f64(text)).ok() } else { .None }
+}
+
+/// A non-negative integer written without a point or exponent.
+pub fn Json.count(v: Json) -> Option<u64> {
+    if v is .Num(text) { (try std.num.parse_u64(text)).ok() } else { .None }
+}
+
+/// `v[key]` as text, when `v` is an object that holds a string there.
+pub fn str_at(v: Json, key: str) -> Option<str> {
+    if v.member(key) is .Some(m) { m.text() } else { .None }
+}
+
+pub fn count_at(v: Json, key: str) -> Option<u64> {
+    if v.member(key) is .Some(m) { m.count() } else { .None }
+}
+
+pub fn flag_at(v: Json, key: str) -> Option<bool> {
+    if v.member(key) is .Some(m) { m.flag() } else { .None }
+}

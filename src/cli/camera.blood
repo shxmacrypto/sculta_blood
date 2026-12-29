@@ -1,0 +1,54 @@
+/// One camera frame from a JSON file, and the turntable orbit.
+namespace sculta.cli
+
+pub fn render_camera_file(mesh: sculta.mesh.PolyMesh, path: str, format: sculta.render.PreviewFormat) -> Vec<u8> needs { std.sys.Fs } fails { sculta.Error } {
+    let text = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => fail sculta.Error { msg: "read $path: ${os_reason(kind)}" },
+    }
+    let camera = try { sculta.render.Camera.from_json(text.view_of())? } catch {
+        sculta.Error { msg } => fail sculta.Error { msg: "camera $path: $msg" }
+    }
+    sculta.render.render_camera_bytes(mesh, camera, format)?
+}
+
+/// `frames` equally spaced orbit PNGs, `frame_0000.png` and on, in `dir`.
+pub fn render_turntable(scene: sculta.scene.Scene, all: bool, frames: u64, size: u64, dir: str) needs { std.sys.Fs } fails { sculta.Error } {
+    let merged = if all { try scene.merged_scene_mesh() } else { try scene.merged_mesh(.None) }
+    let mesh = match move merged {
+        .Ok(m) => m,
+        .Err(e) => fail sculta.Error { msg: e.text() },
+    }
+    let bb = mesh.aabb()
+    if !bb.is_valid() { fail sculta.Error { msg: "turntable: scene has empty bounding box" } }
+    let center = bb.center()
+    let radius = std.num.max(bb.size().len() * 0.5, 0.001)
+    let dist = radius * 2.8
+    let elevation = 24.0 * std.f64.PI / 180.0
+    let flat = dist * std.f64.cos(elevation)
+    let rise = dist * std.f64.sin(elevation)
+    let dim = std.num.clamp(size, 64, 2048)
+
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { kind, .. } => fail sculta.Error { msg: "create $dir: ${os_reason(kind)}" },
+    }
+    let sep = if std.os.target() is .Windows { "\\" } else { "/" }
+    for i in 0..frames {
+        let az = 2.0 * std.f64.PI * i.to_f64() / frames.to_f64()
+        let camera = sculta.render.Camera {
+            eye: [center.x + flat * std.f64.cos(az), center.y + flat * std.f64.sin(az), center.z + rise],
+            target: [center.x, center.y, center.z],
+            up: [0.0, 0.0, 1.0],
+            width: dim,
+            height: dim,
+            ortho_height: .None,
+            fov_y_degrees: .Some(35.0),
+        }
+        let png = sculta.render.render_camera_png_bytes(mesh, camera)?
+        let digits = "$i"
+        while digits.len() < 4 { digits = "0$digits" }
+        let frame = "$dir${sep}frame_$digits.png"
+        try { std.sys.Fs.write(frame, png)? } catch {
+            std.sys.IoError { kind, .. } => fail sculta.Error { msg: "write $frame: ${os_reason(kind)}" },
+        }
+    }
+}

@@ -1,0 +1,177 @@
+/// `sculta inspect`: invariants and features of a mesh or 2D file, part by part.
+namespace sculta.cli
+
+priv struct Loaded {
+    mesh: sculta.mesh.PolyMesh
+    parts: Vec<(str, sculta.invariants.MeshInvariants)>
+}
+
+/// One mesh for the whole file, plus the invariants of each part when there are several.
+priv fn collect_parts(move parts: Vec<(str, sculta.mesh.PolyMesh)>) -> Loaded fails { sculta.Error } {
+    let invs: Vec<(str, sculta.invariants.MeshInvariants)> = []
+    if parts.len() > 1 {
+        for i in 0..parts.len() {
+            invs.push((parts[i].0.clone(), sculta.invariants.MeshInvariants.compute(parts[i].1)))
+        }
+    }
+    Loaded { mesh: sculta.formats.merge_parts(move parts, "file")?, parts: invs }
+}
+
+priv fn scale_parts(src: sculta.units.Unit, unit: sculta.units.Unit, move parts: Vec<(str, sculta.mesh.PolyMesh)>) -> Loaded fails { sculta.Error } {
+    let k = src.meters_per_unit() / unit.meters_per_unit()
+    if (k - 1.0).abs() > 1e-12 {
+        for i in 0..parts.len() { parts[i].1.scale(sculta.math.Vec3 { x: k, y: k, z: k }) }
+    }
+    collect_parts(move parts)?
+}
+
+priv fn whole(scene: sculta.scene.Scene, path: str, yup: Option<bool>) -> Loaded needs { std.sys.Fs } fails { sculta.Error } {
+    Loaded { mesh: scene.load_asset_mesh_with_opts(path, yup)?, parts: [] }
+}
+
+priv fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { sculta.Error } {
+    try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => fail sculta.Error { msg: "read $path: ${os_reason(kind)}" },
+    }
+}
+
+priv fn load(scene: sculta.scene.Scene, path: str, unit: sculta.units.Unit, yup: Option<bool>) -> Loaded needs { std.sys.Fs } fails { sculta.Error } {
+    match extension(path) {
+        "glb" => {
+            // Helper-only GLBs have no visual nodes: keep the plain mesh import for them.
+            let parts = try scene.load_glb_parts(path, yup)
+            match move parts {
+                .Ok(p) => collect_parts(move p)?,
+                .Err(_) => whole(scene, path, yup)?,
+            }
+        },
+        "gltf" => {
+            let parts = try sculta.import.read_gltf_parts_with_groups_file(path, yup)
+            match move parts {
+                .Ok(p) => {
+                    let named: Vec<(str, sculta.mesh.PolyMesh)> = []
+                    for part in move p {
+                        let (name, _, mesh) = part
+                        named.push((move name, move mesh))
+                    }
+                    scale_parts(.Meter, unit, move named)?
+                },
+                .Err(_) => whole(scene, path, yup)?,
+            }
+        },
+        "3mf" => {
+            let (src, parts) = sculta.formats.read_3mf_parts(read_bytes(path)?)?
+            scale_parts(src, unit, move parts)?
+        },
+        "usda" => {
+            let (src, _, parts) = sculta.formats.read_usda_parts(read_bytes(path)?)?
+            scale_parts(src, unit, move parts)?
+        },
+        "usdz" => {
+            let (src, _, parts) = sculta.formats.read_usdz_parts(read_bytes(path)?)?
+            scale_parts(src, unit, move parts)?
+        },
+        "dae" => {
+            let (src, _, parts) = sculta.formats.read_dae_parts(read_bytes(path)?)?
+            scale_parts(src, unit, move parts)?
+        },
+        "amf" => {
+            let (src, parts) = sculta.formats.read_amf_parts(read_bytes(path)?)?
+            scale_parts(src, unit, move parts)?
+        },
+        "x3d" => collect_parts(sculta.formats.read_x3d_parts(read_bytes(path)?, yup ?? true)?)?,
+        "wrl" | "vrml" => collect_parts(sculta.formats.read_wrl_parts(read_bytes(path)?, yup ?? true)?)?,
+        "fbx" => {
+            let (src, _, parts) = sculta.formats.read_fbx_parts(read_bytes(path)?)?
+            scale_parts(src, unit, move parts)?
+        },
+        "vox" => collect_parts(sculta.formats.read_vox_parts(read_bytes(path)?)?)?,
+        "obj" => collect_parts(sculta.formats.read_obj_parts(read_bytes(path)?, yup)?)?,
+        _ => whole(scene, path, yup)?,
+    }
+}
+
+priv fn inspect(args: [str]) -> u8 needs { std.sys.Host } fails { Exit } {
+    let unit = sculta.units.Unit.Meter
+    let as_json = false
+    let yup: Option<bool> = .None
+    let file: Option<str> = .None
+    let i: u64 = 1
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        if arg == "--unit" || arg == "-u" {
+            unit = unit_argument(args, i)?
+            i += 2
+        } else if arg == "--json" {
+            as_json = true
+            i += 1
+        } else if arg == "--yup" {
+            yup = .Some(true)
+            i += 1
+        } else if arg == "--no-yup" {
+            yup = .Some(false)
+            i += 1
+        } else if arg.starts_with("-") {
+            return die(2, "unknown flag '$arg' for `sculta inspect`. Run `sculta --help`.")?
+        } else if file.is_none() {
+            file = .Some(arg.clone())
+            i += 1
+        } else {
+            return die(2, "unexpected extra argument '$arg' for `sculta inspect`")?
+        }
+    }
+    let .Some(path) = file else {
+        return die(2, "`sculta inspect` requires a mesh or 2D file (.glb, .gltf, .obj, .stl, .3mf, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .fbx, .vox, .dxf, or .svg)")?
+    }
+    let t0 = std.time.Instant.now()
+    let scene = sculta.scene.Scene.new()
+    scene.set_unit(unit)
+    try {
+        // Multi-part files are welded part by part, so touching parts keep separate vertices.
+        let loaded = load(scene, path, unit, yup)?
+        let inv = sculta.invariants.MeshInvariants.compute(loaded.mesh)
+        let feats = sculta.features.extract_features(loaded.mesh)
+        let ms = ms_since(t0)
+        let stem = file_stem(path)
+        let name: str = if stem.is_empty() { "mesh" } else { stem.clone() }
+        // One line per node; the tags line is left out, it only repeats `imported`.
+        let text = "OK [${fixed2(ms)}ms]\n"
+        text.push(inv.summary_line(name))
+        for part in loaded.parts {
+            let lines = part.1.summary_line(part.0).lines()
+            if lines.len() > 0 {
+                text.push("\n  ")
+                text.push(lines[0])
+            }
+        }
+        text.push("\n")
+        text.push(feats.summary(name, unit))
+        if as_json {
+            let ms_text = ""
+            push_num(mut ms_text, ms)
+            let report = "{\"ok\":true,\"elapsed_ms\":$ms_text,\"part\":${quoted(name)},\"unit\":\"${unit.symbol()}\",\"invariants\":${invariants_json(inv)},\"features\":${features_json(feats)},\"text\":${quoted(text)}"
+            if !loaded.parts.is_empty() {
+                report.push(",\"parts\":[")
+                for k in 0..loaded.parts.len() {
+                    if k > 0 { report.push(",") }
+                    report.push("{\"name\":${quoted(loaded.parts[k].0)},\"invariants\":${invariants_json(loaded.parts[k].1)}}")
+                }
+                report.push("]")
+            }
+            report.push("}")
+            let _ = out_line(sorted_json(report))?
+        } else {
+            let _ = out_line(text)?
+        }
+        0
+    } catch {
+        sculta.Error { msg } => {
+            if as_json {
+                let _ = out_line("{\"error\":${quoted(msg)},\"ok\":false}")?
+            } else {
+                err_line("ERR: $msg")
+            }
+            1
+        }
+    }
+}

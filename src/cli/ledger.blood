@@ -1,0 +1,570 @@
+/// Per-session token ledger for the MCP server's JSONL journal (`--log` / `SCULTA_MCP_LOG`) and
+/// optional host agent transcripts (`--transcript`). Spend is split into five buckets:
+/// documentation, script source, retries after errors, diagnostics and renders, exports.
+namespace sculta.cli
+
+/// Estimated tokens of the 4-tool `tools/list` schema.
+pub const DEFAULT_MCP_SCHEMA_TOKENS: u64 = 900
+/// A 512x512 inline PNG when its size is unknown.
+pub const DEFAULT_VISION_TOKENS_PER_IMAGE: u64 = 350
+
+pub struct LedgerOptions {
+    pub schema_tokens: u64 = 900
+    pub skill_files: Vec<str>
+    pub transcript_files: Vec<str>
+    pub vision_tokens_override: Option<u64> = .None
+}
+
+pub fn LedgerOptions.new() -> LedgerOptions { LedgerOptions { skill_files: [], transcript_files: [] } }
+
+const BUCKETS: [str; 5] = ["skill_docs", "script_source", "retries_after_errors", "diagnostics_renders", "exports"]
+const DOCS: u64 = 0
+const SCRIPT: u64 = 1
+const RETRIES: u64 = 2
+const DIAG: u64 = 3
+const EXPORTS: u64 = 4
+
+pub struct SkillFileEntry {
+    pub path: str
+    pub bytes: u64
+    pub tokens: u64
+}
+
+pub struct HostSummary {
+    pub turns: u64 = 0
+    pub doc_read_calls: u64 = 0
+    pub doc_read_tokens: u64 = 0
+    pub api_prompt_tokens: u64 = 0
+    pub api_completion_tokens: u64 = 0
+    pub api_cached_tokens: u64 = 0
+}
+
+/// A count per name, kept sorted by name.
+pub struct Tally { pub rows: Vec<(str, u64)> }
+
+pub fn Tally.add(mut t: Tally, name: str) {
+    let i: u64 = 0
+    while i < t.rows.len() && t.rows[i].0.cmp(name) is .Less { i += 1 }
+    if i < t.rows.len() && t.rows[i].0 == name {
+        t.rows[i].1 += 1
+    } else {
+        t.rows.insert(i, (name.clone(), 1))
+    }
+}
+
+pub fn Tally.count(t: Tally, name: str) -> u64 {
+    for row in t.rows {
+        if row.0 == name { return row.1 }
+    }
+    0
+}
+
+pub struct LedgerReport {
+    pub records: u64 = 0
+    pub strict_verified: bool = false
+    pub errors: u64 = 0
+    pub retries: u64 = 0
+    pub lint_fix_turns: u64 = 0
+    pub inline_images: u64 = 0
+    pub stale_render_end: bool = false
+    pub stale_export_end: bool = false
+    pub buckets: [u64; 5]
+    pub total_direct_tokens: u64 = 0
+    pub estimated_cumulative_tokens: u64 = 0
+    pub cached_prefix_replay_tokens: u64 = 0
+    pub estimated_cached_effective_tokens: u64 = 0
+    pub largest_bucket: str
+    pub largest_bucket_pct: f64 = 0.0
+    pub tool_counts: Tally
+    pub error_taxonomy: Tally
+    pub servers: Tally
+    pub skill_files: Vec<SkillFileEntry>
+    pub host: Option<HostSummary>
+}
+
+/// About four bytes a token; empty text costs nothing.
+@inline
+pub fn estimate_text_tokens(text: str) -> u64 { (text.len() + 3) / 4 }
+
+/// The area rule for an inline image: `ceil(w * h / 750)`, at least 85.
+pub fn estimate_image_tokens(width: u64, height: u64) -> u64 {
+    let pixels = std.num.min(width, 4294967295) * std.num.min(height, 4294967295)
+    if pixels == 0 { return DEFAULT_VISION_TOKENS_PER_IMAGE }
+    std.num.max((pixels + 749) / 750, 85)
+}
+
+priv fn has(text: str, words: [str]) -> bool {
+    for w in words {
+        if text.contains(w) { return true }
+    }
+    false
+}
+
+/// Name the root cause of a failed call.
+pub fn classify_error(tool: str, text: str) -> str {
+    let lower = sculta.formats.lower_str(text)
+    if has(lower, ["exceeds limit", "exceeded face limit", "exceeding safety budget", "exceeding max_faces_per_part", "exceeds max subdiv", "statement limit"])
+        || (lower.contains("exceeds ") && lower.contains("limit")) {
+        return "limit_hit"
+    }
+    if has(lower, ["invariant violation", "sculta_boolean_approximate", "non-manifold", "watertight"]) { return "strict_manifold" }
+    if tool == "export" || tool == "print_export" || has(lower, ["export '", "failed writing", "outside the allowed --root"]) {
+        return "export_error"
+    }
+    if has(lower, ["line ", "unknown argument", "unknown keyword", "unknown identifier", "expected ", "unexpected ", "missing ", "must be ", "parse error"]) {
+        return "syntax_error"
+    }
+    "other_error"
+}
+
+priv fn is_doc_read_tool(name: str) -> bool {
+    let lower = sculta.formats.lower_str(name)
+    ["read", "read_file", "view_file", "glob", "grep", "grep_search", "find_by_name", "list_dir", "ls"].contains(lower)
+}
+
+priv fn content_text(val: Json, mut out: str) {
+    match val {
+        .Str(s) => out.push(s),
+        .Arr(items) => {
+            for i in 0..items.len() {
+                if str_at(items[i], "text") is .Some(t) {
+                    out.push(t)
+                    out.push("\n")
+                } else if items[i].member("content") is .Some(c) {
+                    content_text(c, mut out)
+                }
+            }
+        },
+        .Obj { .. } => {
+            if str_at(val, "text") is .Some(t) { out.push(t) } else { push_json(mut out, val) }
+        },
+        _ => {},
+    }
+}
+
+priv fn content_tokens(msg: Json) -> u64 {
+    let text = ""
+    if msg.member("content") is .Some(c) { content_text(c, mut text) }
+    estimate_text_tokens(text)
+}
+
+/// Token counts, cached reads and out-of-band document reads from a host transcript.
+priv fn ingest_transcript(raw: str, mut summary: HostSummary) fails { sculta.Error } {
+    let doc_ids: Set<str> = []
+    let lines = raw.lines()
+    for idx in 0..lines.len() {
+        let line = lines[idx].trim()
+        if line.is_empty() { continue }
+        let rec = try { parse_json(line)? } catch {
+            JsonError { msg } => fail sculta.Error { msg: "invalid JSON on transcript line ${idx + 1}: $msg" }
+        }
+        read_usage(rec, mut summary)
+        if rec.member("message") is .Some(m) {
+            read_message(m, mut summary, mut doc_ids)
+        } else {
+            read_message(rec, mut summary, mut doc_ids)
+        }
+    }
+}
+
+priv fn read_usage(rec: Json, mut summary: HostSummary) {
+    if rec.member("usage") is .Some(u) {
+        add_usage(u, mut summary)
+    } else if rec.member("message") is .Some(m) {
+        if m.member("usage") is .Some(u) { add_usage(u, mut summary) }
+    }
+}
+
+priv fn either(v: Json, a: str, b: str) -> u64 {
+    if v.member(a) is .Some(m) { return m.count() ?? 0 }
+    count_at(v, b) ?? 0
+}
+
+priv fn add_usage(u: Json, mut summary: HostSummary) {
+    let prompt = either(u, "prompt_tokens", "input_tokens")
+    let comp = either(u, "completion_tokens", "output_tokens")
+    let cached: u64 = 0
+    if count_at(u, "cache_read_input_tokens") is .Some(n) {
+        cached = n
+    } else if u.member("prompt_tokens_details") is .Some(d) {
+        cached = count_at(d, "cached_tokens") ?? 0
+    }
+    if prompt > 0 || comp > 0 {
+        summary.turns += 1
+        summary.api_prompt_tokens += prompt
+        summary.api_completion_tokens += comp
+        summary.api_cached_tokens += cached
+    }
+}
+
+priv fn read_message(msg: Json, mut summary: HostSummary, mut doc_ids: Set<str>) {
+    // Assistant tool calls, OpenAI style.
+    if msg.member("tool_calls") is .Some(calls) && calls is .Arr(items) {
+        for i in 0..items.len() {
+            let name = ""
+            let args = ""
+            if items[i].member("function") is .Some(f) {
+                name = str_at(f, "name") ?? ""
+                if f.member("arguments") is .Some(a) { push_json(mut args, a) }
+            }
+            if name.is_empty() { name = str_at(items[i], "name") ?? "" }
+            if is_doc_read_tool(name) {
+                summary.doc_read_calls += 1
+                summary.doc_read_tokens += estimate_text_tokens(args)
+                if str_at(items[i], "id") is .Some(id) { let _ = doc_ids.insert(id) }
+            }
+        }
+    }
+    // Anthropic content blocks.
+    if msg.member("content") is .Some(content) && content is .Arr(blocks) {
+        for i in 0..blocks.len() {
+            let kind = str_at(blocks[i], "type") ?? ""
+            if kind == "tool_use" {
+                if is_doc_read_tool(str_at(blocks[i], "name") ?? "") {
+                    summary.doc_read_calls += 1
+                    let input = ""
+                    if blocks[i].member("input") is .Some(v) { push_json(mut input, v) }
+                    summary.doc_read_tokens += estimate_text_tokens(input)
+                    if str_at(blocks[i], "id") is .Some(id) { let _ = doc_ids.insert(id) }
+                }
+            } else if kind == "tool_result" {
+                if doc_ids.contains(str_at(blocks[i], "tool_use_id") ?? "") {
+                    summary.doc_read_tokens += content_tokens(blocks[i])
+                }
+            }
+        }
+    }
+    // An OpenAI `tool` reply to one of those reads.
+    if (str_at(msg, "role") ?? "") == "tool" && doc_ids.contains(str_at(msg, "tool_call_id") ?? "") {
+        summary.doc_read_tokens += content_tokens(msg)
+    }
+}
+
+priv fn image_tokens(rec: Json, images: u64, per_image: Option<u64>) -> u64 {
+    if images == 0 { return 0 }
+    if per_image is .Some(fixed) { return images * fixed }
+    if rec.member("telemetry") is .Some(t) && t.member("image_dims") is .Some(dims) && dims is .Arr(pairs) {
+        if !pairs.is_empty() {
+            let sum: u64 = 0
+            for i in 0..pairs.len() {
+                let w: u64 = 512
+                let h: u64 = 512
+                if pairs[i] is .Arr(wh) {
+                    if wh.len() > 0 { w = wh[0].count() ?? 512 }
+                    if wh.len() > 1 { h = wh[1].count() ?? 512 }
+                }
+                sum += estimate_image_tokens(w, h)
+            }
+            return sum
+        }
+    }
+    images * DEFAULT_VISION_TOKENS_PER_IMAGE
+}
+
+/// Tokens of the lines `pick` accepts, and of the rest.
+priv fn split_lines(text: str, pick: str -> bool) -> (u64, u64) {
+    let yes: u64 = 0
+    let no: u64 = 0
+    for line in text.lines() {
+        if pick(line) { yes += line.len() + 1 } else { no += line.len() + 1 }
+    }
+    ((yes + 3) / 4, (no + 3) / 4)
+}
+
+priv fn is_export_receipt(line: str) -> bool {
+    line.starts_with("OK exported ") || line.starts_with("OK drew ")
+        || line.starts_with("NOTE: exported last part") || line.starts_with("note: scene includes ")
+}
+
+priv fn bad_solid(text: str) -> bool { text.contains("WT=BAD") || text.contains("ERR [") }
+
+/// Fold a journal into the five buckets.
+pub fn analyze_jsonl(jsonl: str, opts: LedgerOptions) -> LedgerReport needs { std.sys.Fs } fails { sculta.Error } {
+    let r = LedgerReport { buckets: [0, 0, 0, 0, 0], largest_bucket: "", tool_counts: Tally { rows: [] }, error_taxonomy: Tally { rows: [] }, servers: Tally { rows: [] }, skill_files: [], host: .None }
+    r.buckets[DOCS] = opts.schema_tokens
+    for path in opts.skill_files {
+        let content = try { read_text(path)? } catch {
+            sculta.Error { msg } => fail sculta.Error { msg: "cannot read skill file '$path': $msg" }
+        }
+        let toks = estimate_text_tokens(content)
+        r.buckets[DOCS] += toks
+        r.skill_files.push(SkillFileEntry { path: path.clone(), bytes: content.len(), tokens: toks })
+    }
+    if !opts.transcript_files.is_empty() {
+        let hs = HostSummary {}
+        for path in opts.transcript_files {
+            let raw = try { read_text(path)? } catch {
+                sculta.Error { msg } => fail sculta.Error { msg: "cannot read transcript '$path': $msg" }
+            }
+            ingest_transcript(raw, mut hs)?
+        }
+        r.buckets[DOCS] += hs.doc_read_tokens
+        r.host = .Some(hs)
+    }
+
+    let strict_ok = false
+    let non_strict = false
+    let other_ok = false
+    let watertight_bad = false
+    let context = r.buckets[DOCS]
+    let cumulative = r.buckets[DOCS]
+    let replayed: u64 = 0
+    let failed = false
+    let lint_warned = false
+
+    let lines = jsonl.lines()
+    for idx in 0..lines.len() {
+        let line = lines[idx].trim()
+        if line.is_empty() { continue }
+        let rec = try { parse_json(line)? } catch {
+            JsonError { msg } => fail sculta.Error { msg: "invalid JSON on journal line ${idx + 1}: $msg" }
+        }
+        r.records += 1
+        let server = str_at(rec, "server") ?? "sculta-mcp"
+        r.servers.add(server)
+        let tool = str_at(rec, "tool") ?? "unknown"
+        r.tool_counts.add(tool)
+
+        let ok = flag_at(rec, "ok") ?? true
+        let args = Json.Null
+        if rec.member("args") is .Some(a) { args = a.clone() }
+        let text = str_at(rec, "text") ?? ""
+        let images = count_at(rec, "images") ?? 0
+        r.stale_render_end = flag_at(rec, "stale_render") ?? false
+        r.stale_export_end = flag_at(rec, "stale_export") ?? false
+
+        let args_toks = estimate_text_tokens(json_text(args))
+        let text_toks = estimate_text_tokens(text)
+        let pix = image_tokens(rec, images, opts.vision_tokens_override)
+        r.inline_images += images
+
+        let delta = args_toks + text_toks + pix
+        replayed += context
+        cumulative += context + delta
+        context += delta
+
+        let retry_flag = false
+        if rec.member("telemetry") is .Some(t) { retry_flag = flag_at(t, "is_retry") ?? false }
+
+        if !ok {
+            r.errors += 1
+            r.error_taxonomy.add(classify_error(tool, text))
+            r.buckets[RETRIES] += args_toks + text_toks
+            failed = true
+            continue
+        }
+        if failed || retry_flag { r.retries += 1 }
+        failed = false
+
+        match tool.clone() {
+            "eval" => {
+                if flag_at(args, "strict") ?? true { strict_ok = true } else { non_strict = true }
+                watertight_bad = bad_solid(text)
+                let is_fix = lint_warned
+                if is_fix {
+                    r.lint_fix_turns += 1
+                    r.error_taxonomy.add("lint_fix")
+                }
+                lint_warned = text.contains("lint[WARN|")
+                let code_toks = estimate_text_tokens(str_at(args, "code") ?? "")
+                let out_toks: u64 = 0
+                if args.member("out") is .Some(o) { out_toks = estimate_text_tokens(json_text(o)) }
+                let other = if args_toks > code_toks + out_toks { args_toks - code_toks - out_toks } else { 0 }
+                r.buckets[if is_fix { RETRIES } else { SCRIPT }] += code_toks + other
+                r.buckets[EXPORTS] += out_toks
+                let (exp, diag) = split_lines(text, is_export_receipt)
+                r.buckets[DIAG] += diag + pix
+                r.buckets[EXPORTS] += exp
+            },
+            "inspect" => {
+                if !(str_at(args, "topic") ?? "").trim().is_empty() {
+                    r.buckets[DOCS] += args_toks + text_toks
+                } else {
+                    if bad_solid(text) { watertight_bad = true }
+                    r.buckets[DIAG] += args_toks + text_toks + pix
+                }
+            },
+            "export" | "print_export" => {
+                if tool == "print_export" { other_ok = true }
+                let (render, exp) = split_lines(text, { l => l.starts_with("OK rendered ") })
+                r.buckets[EXPORTS] += args_toks + exp
+                r.buckets[DIAG] += render + pix
+            },
+            "print_profiles" | "cad_iso_fit" => {
+                other_ok = true
+                r.buckets[DOCS] += args_toks + text_toks
+            },
+            "print_check" | "print_prep" | "cad_cnc_check" | "cad_inspect_step" | "cad_import_step" | "cad_params" | "cad_probe" => {
+                other_ok = true
+                if str_at(args, "out") is .Some(out) {
+                    let out_toks = estimate_text_tokens(out)
+                    r.buckets[EXPORTS] += out_toks
+                    r.buckets[DIAG] += (if args_toks > out_toks { args_toks - out_toks } else { 0 }) + text_toks + pix
+                } else {
+                    r.buckets[DIAG] += args_toks + text_toks + pix
+                }
+            },
+            "tx" => r.buckets[DIAG] += args_toks + text_toks,
+            _ => r.buckets[DIAG] += args_toks + text_toks + pix,
+        }
+    }
+
+    r.strict_verified = (strict_ok || (!non_strict && other_ok)) && !non_strict && !watertight_bad
+        && !r.stale_render_end && !r.stale_export_end
+    r.estimated_cumulative_tokens = cumulative
+    r.cached_prefix_replay_tokens = replayed
+    // Ties go to the later bucket, as with Rust's `max_by_key`.
+    let best: u64 = 0
+    for i in 0..5 {
+        r.total_direct_tokens += r.buckets[i]
+        if r.buckets[i] >= r.buckets[best] { best = i }
+    }
+    r.estimated_cached_effective_tokens = r.total_direct_tokens + (replayed + 9) / 10
+    r.largest_bucket = if r.buckets[best] > 0 { BUCKETS[best].clone() } else { "none" }
+    if r.total_direct_tokens > 0 {
+        r.largest_bucket_pct = std.f64.round(r.buckets[best].to_f64() / r.total_direct_tokens.to_f64() * 1000.0) / 10.0
+    }
+    r
+}
+
+priv fn push_tally(mut out: str, t: Tally) {
+    out.push("{")
+    for i in 0..t.rows.len() {
+        if i > 0 { out.push(",") }
+        push_quoted(mut out, t.rows[i].0)
+        out.push(":${t.rows[i].1}")
+    }
+    out.push("}")
+}
+
+/// Compact machine-readable report.
+pub fn LedgerReport.to_json(r: LedgerReport) -> str {
+    let b = r.buckets
+    let per = if r.strict_verified { "${r.total_direct_tokens}" } else { "null" }
+    let per_cum = if r.strict_verified { "${r.estimated_cumulative_tokens}" } else { "null" }
+    let pct = ""
+    push_num(mut pct, r.largest_bucket_pct)
+    let out = "{\"records\":${r.records},\"strict_verified\":${r.strict_verified},\"errors\":${r.errors},\"retries\":${r.retries},\"lint_fix_turns\":${r.lint_fix_turns},\"inline_images\":${r.inline_images},\"stale_render_end\":${r.stale_render_end},\"stale_export_end\":${r.stale_export_end},\"buckets\":{\"skill_docs\":${b[0]},\"script_source\":${b[1]},\"retries_after_errors\":${b[2]},\"diagnostics_renders\":${b[3]},\"exports\":${b[4]}},\"total_direct_tokens\":${r.total_direct_tokens},\"estimated_cumulative_tokens\":${r.estimated_cumulative_tokens},\"cached_prefix_replay_tokens\":${r.cached_prefix_replay_tokens},\"estimated_cached_effective_tokens\":${r.estimated_cached_effective_tokens},\"largest_bucket\":\"${r.largest_bucket}\",\"largest_bucket_pct\":$pct,\"tokens_per_verified_result\":$per,\"cumulative_tokens_per_verified_result\":$per_cum,\"token_estimator\":\"utf8_bytes_div_4_plus_png_area_750\",\"servers\":["
+    for i in 0..r.servers.rows.len() {
+        if i > 0 { out.push(",") }
+        push_quoted(mut out, r.servers.rows[i].0)
+    }
+    out.push("],\"tool_counts\":")
+    push_tally(mut out, r.tool_counts)
+    out.push(",\"error_taxonomy\":")
+    push_tally(mut out, r.error_taxonomy)
+    out.push(",\"skill_files\":[")
+    for i in 0..r.skill_files.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"bytes\":${r.skill_files[i].bytes},\"path\":")
+        push_quoted(mut out, r.skill_files[i].path)
+        out.push(",\"tokens\":${r.skill_files[i].tokens}}")
+    }
+    out.push("]")
+    if r.host is .Some(h) {
+        out.push(",\"host_transcript\":{\"turns\":${h.turns},\"doc_read_calls\":${h.doc_read_calls},\"doc_read_tokens\":${h.doc_read_tokens},\"api_prompt_tokens\":${h.api_prompt_tokens},\"api_completion_tokens\":${h.api_completion_tokens},\"api_cached_tokens\":${h.api_cached_tokens}}")
+    }
+    out.push("}")
+    sorted_json(out)
+}
+
+priv fn pad(text: str, width: u64, left: bool) -> str {
+    let spaces = ""
+    let n = text.len()
+    while n + spaces.len() < width { spaces.push(" ") }
+    if left { "$spaces$text" } else { "$text$spaces" }
+}
+
+priv fn pairs(t: Tally) -> str {
+    let out = ""
+    for i in 0..t.rows.len() {
+        if i > 0 { out.push(" ") }
+        out.push("${t.rows[i].0}=${t.rows[i].1}")
+    }
+    out
+}
+
+pub fn LedgerReport.format_text(r: LedgerReport) -> str {
+    let verified = if r.strict_verified { "PASS" } else { "FAIL" }
+    let big = std.text.fmt_f64_fixed_ties_even(r.largest_bucket_pct, 1)
+    let out = "TOKEN LEDGER | calls=${r.records} errors=${r.errors} retries=${r.retries} lint_fixes=${r.lint_fix_turns} images=${r.inline_images} strict_verified=$verified\nTOTAL: direct=${r.total_direct_tokens} tok | est_cumulative=${r.estimated_cumulative_tokens} tok (cached_90pct=${r.estimated_cached_effective_tokens} tok) | largest=${r.largest_bucket} ($big%)"
+    for i in 0..5 {
+        let pct = if r.total_direct_tokens > 0 { r.buckets[i].to_f64() / r.total_direct_tokens.to_f64() * 100.0 } else { 0.0 }
+        let name = pad(BUCKETS[i], 22, false)
+        let toks = pad("${r.buckets[i]}", 7, true)
+        let share = pad(std.text.fmt_f64_fixed_ties_even(pct, 1), 5, true)
+        out.push("\n  $name $toks tok ($share%)")
+    }
+    if !r.error_taxonomy.rows.is_empty() { out.push("\nerror_taxonomy: ${pairs(r.error_taxonomy)}") }
+    if r.host is .Some(h) {
+        out.push("\nhost_transcript: turns=${h.turns} api_prompt=${h.api_prompt_tokens} api_comp=${h.api_completion_tokens} api_cached=${h.api_cached_tokens} doc_reads=${h.doc_read_calls} (${h.doc_read_tokens} tok)")
+    }
+    if !r.skill_files.is_empty() {
+        out.push("\nskill_files: ")
+        for i in 0..r.skill_files.len() {
+            if i > 0 { out.push(", ") }
+            out.push("${r.skill_files[i].path} (${r.skill_files[i].tokens} tok)")
+        }
+    }
+    if !r.tool_counts.rows.is_empty() { out.push("\ntools: ${pairs(r.tool_counts)}") }
+    out
+}
+
+priv fn count_argument(args: [str], i: u64, flag: str) -> u64 needs { std.sys.Stdio } fails { Exit } {
+    let val = value_of(args, i, "$flag requires a non-negative integer")?
+    try { std.num.parse_u64(val)? } catch { _ => die(2, "invalid $flag '$val' (expected integer >= 0)")? }
+}
+
+priv fn ledger_command(args: [str]) -> u8 needs { std.sys.Host } fails { Exit } {
+    let as_json = false
+    let opts = LedgerOptions.new()
+    let file: Option<str> = .None
+    let i: u64 = 1
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        if arg == "--json" {
+            as_json = true
+            i += 1
+        } else if arg == "--schema-tokens" {
+            opts.schema_tokens = count_argument(args, i, "--schema-tokens")?
+            i += 2
+        } else if arg == "--skill-file" {
+            opts.skill_files.push(value_of(args, i, "--skill-file requires a file path")?)
+            i += 2
+        } else if arg == "--transcript" {
+            opts.transcript_files.push(value_of(args, i, "--transcript requires a host agent JSONL transcript path")?)
+            i += 2
+        } else if arg == "--vision-tokens-per-image" {
+            opts.vision_tokens_override = .Some(count_argument(args, i, "--vision-tokens-per-image")?)
+            i += 2
+        } else if arg.starts_with("-") && arg != "-" {
+            return die(2, "unknown flag '$arg' for `sculta ledger`. Run `sculta help ledger`.")?
+        } else {
+            set_input_file(mut file, arg)?
+            i += 1
+        }
+    }
+    let raw = source_text(file)?
+    try {
+        let report = analyze_jsonl(raw, opts)?
+        let _ = out_line(if as_json { report.to_json() } else { report.format_text() })?
+        0
+    } catch {
+        sculta.Error { msg } => {
+            if as_json {
+                let _ = out_line("{\"error\":${quoted(msg)},\"ok\":false}")?
+            } else {
+                err_line("ERR: $msg")
+            }
+            1
+        }
+    }
+}
+
+/// The text of the named file, or of standard input for none or `-`. A failure ends with exit 1.
+priv fn source_text(file: Option<str>) -> str needs { std.sys.Stdio, std.sys.Fs } fails { Exit } {
+    if file is .Some(path) && path != "-" {
+        return try { read_text(path)? } catch { sculta.Error { msg } => die(1, "cannot read '$path': $msg")? }
+    }
+    try { read_stdin()? } catch { sculta.Error { msg } => die(1, "stdin read failed: $msg")? }
+}
