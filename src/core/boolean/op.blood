@@ -6,11 +6,13 @@ pub struct Pass { mesh: sculta.mesh.PolyMesh, bad: u64, spot: sculta.math.Aabb, 
 
 const NEVER: u64 = 0xFFFF_FFFF
 
-priv fn near_faces(m: sculta.mesh.PolyMesh, s: Solid, box: sculta.math.Aabb, pad: f64, mut near: Vec<bool>, mut list: Vec<u32>) {
+priv fn near_faces(m: sculta.mesh.PolyMesh, box: sculta.math.Aabb, pad: f64, mut near: Vec<bool>, mut list: Vec<u32>) {
     near.clear()
     list.clear()
+    let around = sculta.math.Vec3.splat(pad)
+    let sides = beyond_sides(m.verts, sculta.math.Aabb { min: box.min.sub(around), max: box.max.add(around) })
     for fi in 0..m.faces.len() {
-        let hit = s.boxes[fi].overlaps(box, pad)
+        let hit = !misses(sides, m.loop_of(fi))
         near.push(hit)
         if hit { list.push(fi.to_u32()) }
     }
@@ -55,8 +57,8 @@ priv fn run_pass(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, mut solid_a: 
     let near_b: Vec<bool> = []
     let list_a: Vec<u32> = []
     let list_b: Vec<u32> = []
-    near_faces(a, solid_a, box_b, 4.0 * eps, mut near_a, mut list_a)
-    near_faces(b, solid_b, box_a, 4.0 * eps, mut near_b, mut list_b)
+    near_faces(a, box_b, 4.0 * eps, mut near_a, mut list_a)
+    near_faces(b, box_a, 4.0 * eps, mut near_b, mut list_b)
     let nv = a.verts.len() + b.verts.len()
     let pos = Vec.with_capacity<sculta.math.Vec3>(nv + nv / 4 + 64)
     pos.append_copy(a.verts)

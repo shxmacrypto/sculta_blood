@@ -399,30 +399,71 @@ priv fn new_faces_cross(m: sculta.mesh.PolyMesh, first: u64, regions: [u32]) -> 
     for i in 0..sets.len() { trees.push(sets[i].sorted_tree()) }
     let (r, _) = first_crossing_in(sets[0], trees[0], LAST_BUDGET)
     if r != .Clear { return r }
-    for i in 1..sets.len() {
-        for j in 0..i {
-            let swap = sets[i].tris.len() < sets[j].tris.len()
-            let few = if swap { i } else { j }
-            let many = if swap { j } else { i }
-            for k in 0..sets[few].tris.len() { if crosses_tree(sets[few].verts[k], sets[few].tris[k], sets[many], trees[many]) { return .Overlap } }
-        }
-    }
     let old = Tris.new(4)
-    for fi in 0..first {
-        let box = sculta.math.Aabb.empty()
-        for v in m.loop_of(fi) { box.include(points[v.to_u64()]) }
-        old.tris.clear()
-        for s in 0..sets.len() {
-            if !box.overlaps(trees[s].root_aabb, 2.0 * BOX_EPS) { continue }
-            if old.tris.len() == 0 {
-                old.verts.clear()
-                old.owner.clear()
-                old.add_face(m, points, fi, 0, mut buf)
-            }
-            for i in 0..old.tris.len() { if crosses_tree(old.verts[i], old.tris[i], sets[s], trees[s]) { return .Overlap } }
+    let pad = sculta.math.Vec3.splat(3.0 * BOX_EPS)
+    for i in 0..sets.len() {
+        if trees[i].is_empty() { continue }
+        let plane: Option<Tri> = if i > 0 { plane_of(sets[i]) } else { .None }
+        for j in 0..i { for k in 0..sets[j].tris.len() { if reaches(sets[j].verts[k], sets[j].tris[k], sets[i], trees[i], plane) { return .Overlap } } }
+        if first == 0 { continue }
+        let sides = beyond_sides(points, sculta.math.Aabb { min: trees[i].root_aabb.min.sub(pad), max: trees[i].root_aabb.max.add(pad) })
+        for fi in 0..first {
+            if misses(sides, m.loop_of(fi)) { continue }
+            old.tris.clear()
+            old.verts.clear()
+            old.owner.clear()
+            old.add_face(m, points, fi, 0, mut buf)
+            for k in 0..old.tris.len() { if reaches(old.verts[k], old.tris[k], sets[i], trees[i], plane) { return .Overlap } }
         }
     }
     .Clear
+}
+
+/// Triangle `a` crosses one of `t`, which all lie on `plane` when there is one.
+@inline priv fn reaches(va: [u32; 3], a: Tri, t: Tris, tree: sculta.bvh4.Bvh4, plane: Option<Tri>) -> bool {
+    if !a.box.overlaps(tree.root_aabb, 2.0 * BOX_EPS) { return false }
+    if plane is .Some(p) { if only_touches(p, a) { return false } }
+    crosses_tree(va, a, t, tree)
+}
+
+/// Distance from a plane that counts as on it, next to `PLANE_EPS` for the length of a crossing.
+const ON_PLANE: f64 = 1e-10
+
+/// The plane all triangles of a region lie on, when they do.
+priv fn plane_of(t: Tris) -> Option<Tri> {
+    if t.tris.len() == 0 { return .None }
+    let best: u64 = 0
+    let size: f64 = 0.0
+    for i in 0..t.tris.len() {
+        let s = t.tris[i].v[1].sub(t.tris[i].v[0]).cross(t.tris[i].v[2].sub(t.tris[i].v[0])).len_sq()
+        if s > size {
+            size = s
+            best = i
+        }
+    }
+    let p = t.tris[best]
+    for x in t.tris {
+        let d = heights(p, x)
+        if !(max3(d) <= ON_PLANE && min3(d) >= -ON_PLANE) { return .None }
+    }
+    .Some(p)
+}
+
+/// Triangle `a` stays on one side of the plane and touches it at one corner at most, too steeply to
+/// run along it for any length.
+priv fn only_touches(plane: Tri, a: Tri) -> bool {
+    let d = heights(plane, a)
+    let on: u64 = 3
+    let side: f64 = 0.0
+    for i in 0..3 {
+        if d[i].abs() <= 2.0 * ON_PLANE {
+            if on < 3 { return false }
+            on = i
+        } else if d[i] * side < 0.0 { return false } else { side = d[i] }
+    }
+    if on == 3 { return true }
+    for i in 0..3 { if i != on && d[i].abs() < 0.05 * a.v[i].sub(a.v[on]).len() { return false } }
+    true
 }
 
 /// Triangle `a` crosses one of `t`.
