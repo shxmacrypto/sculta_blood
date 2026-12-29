@@ -1,0 +1,328 @@
+namespace sculta.deform
+
+// Helpers shared by the deformers. Faces are built straight into `corners`, and tag sets are
+// copied by id, so no face owns heap memory.
+
+priv const NONE: u32 = 0xFFFF_FFFF
+
+/// An empty mesh with the materials, shading policy, pivot and tag sets of `m`.
+pub fn empty_like(m: sculta.mesh.PolyMesh) -> sculta.mesh.PolyMesh {
+    let out = sculta.mesh.PolyMesh.new()
+    out.materials = m.materials.clone()
+    out.tagsets = m.tagsets.clone()
+    out.smooth_angle_deg = m.smooth_angle_deg
+    out.weighted_normals = m.weighted_normals
+    out.pivot = m.pivot
+    out
+}
+
+@inline pub fn push_tri(mut m: sculta.mesh.PolyMesh, a: u32, b: u32, c: u32, tags: u32, mat_id: u16, op_id: u32) {
+    let start = m.corners.len().to_u32()
+    m.corners.push(a)
+    m.corners.push(b)
+    m.corners.push(c)
+    let lineage = m.alloc_lineage()
+    m.faces.push(sculta.mesh.Face { start, n: 3, tags, mat_id, op_id, lineage })
+}
+
+/// Triangles of `mesh`, keeping each face's tags and material.
+pub fn triangulate_copy(mesh: sculta.mesh.PolyMesh, op_id: u32) -> sculta.mesh.PolyMesh {
+    let cur = empty_like(mesh)
+    cur.verts = mesh.verts.clone()
+    for fi in 0..mesh.faces.len() {
+        let f = mesh.faces[fi]
+        for t in mesh.triangulate_face(fi) { push_tri(mut cur, t[0], t[1], t[2], f.tags, f.mat_id, op_id) }
+    }
+    cur
+}
+
+@inline pub fn edge_key(a: u32, b: u32) -> u64 {
+    if a < b { (a.to_u64() << 32) | b.to_u64() } else { (b.to_u64() << 32) | a.to_u64() }
+}
+
+priv fn midpoint(mut cache: Map<u64, u32>, mut verts: Vec<sculta.math.Vec3>, a: u32, b: u32) -> u32 {
+    let k = edge_key(a, b)
+    if cache.lookup(k) is .Some(id) { return id }
+    let id = verts.len().to_u32()
+    let p = verts[a.to_u64()].add(verts[b.to_u64()]).mul(0.5)
+    verts.push(p)
+    cache.insert(k, id)
+    id
+}
+
+/// Longest edge of a triangle mesh.
+priv fn longest_edge(m: sculta.mesh.PolyMesh) -> f64 {
+    let best = 0.0
+    for fi in 0..m.faces.len() {
+        let l = m.loop_of(fi)
+        if l.len() != 3 { continue }
+        for i in 0..3 {
+            best = std.f64.max(best, m.verts[l[i].to_u64()].sub(m.verts[l[(i + 1) % 3].to_u64()]).len())
+        }
+    }
+    best
+}
+
+/// One uniform 1-to-4 split of a triangle mesh; shared edges share their midpoint.
+priv fn split_four(cur: sculta.mesh.PolyMesh, op_id: u32) -> sculta.mesh.PolyMesh {
+    let next = empty_like(cur)
+    next.verts = cur.verts.clone()
+    let cache: Map<u64, u32> = Map.new()
+    for fi in 0..cur.faces.len() {
+        let f = cur.faces[fi]
+        if f.n != 3 { continue }
+        let l = cur.loop_of(fi)
+        let a = l[0]
+        let b = l[1]
+        let c = l[2]
+        let ab = midpoint(mut cache, mut next.verts, a, b)
+        let bc = midpoint(mut cache, mut next.verts, b, c)
+        let ca = midpoint(mut cache, mut next.verts, c, a)
+        push_tri(mut next, a, ab, ca, f.tags, f.mat_id, op_id)
+        push_tri(mut next, ab, b, bc, f.tags, f.mat_id, op_id)
+        push_tri(mut next, ca, bc, c, f.tags, f.mat_id, op_id)
+        push_tri(mut next, ab, bc, ca, f.tags, f.mat_id, op_id)
+    }
+    next
+}
+
+/// Up to `passes` uniform splits until the longest edge is at most `target_len`
+/// (`always` skips that test), stopping before 40,000 triangles.
+pub fn refine_uniform(move cur: sculta.mesh.PolyMesh, target_len: f64, passes: u64, always: bool, op_id: u32) -> sculta.mesh.PolyMesh {
+    for _pass in 0..passes {
+        if cur.faces.len() * 4 > 40_000 { break }
+        if !always && longest_edge(cur) <= target_len * 1.15 { break }
+        cur = split_four(cur, op_id)
+    }
+    cur
+}
+
+pub fn axis_index(axis: u8) -> u64 {
+    if axis == 'x' || axis == 'X' { 0 } else if axis == 'y' || axis == 'Y' { 1 } else { 2 }
+}
+
+/// x, y or z in either case.
+pub fn check_axis(axis: u8) fails { sculta.Error } {
+    if !(axis == 'x' || axis == 'X' || axis == 'y' || axis == 'Y' || axis == 'z' || axis == 'Z') {
+        fail sculta.Error { msg: "invalid deform axis '${axis_name(axis)}' (use x, y, z)" }
+    }
+}
+
+pub fn axis_name(axis: u8) -> str {
+    let b: Vec<u8> = [axis]
+    try { std.text.from_utf8_slice(b)? } catch { std.Malformed => "?" }
+}
+
+/// Subdivide until edges are about `axis extent / steps` long.
+pub fn subdivide_for_deform(mesh: sculta.mesh.PolyMesh, axis: u8, steps: u64, op_id: u32) -> sculta.mesh.PolyMesh {
+    let count = std.num.clamp(steps, 1, 24)
+    let axis_len = mesh.aabb().size().at(axis_index(axis))
+    let target = std.f64.max(axis_len / count.to_f64(), 1e-4)
+    refine_uniform(triangulate_copy(mesh, op_id), target, 4, false, op_id)
+}
+
+/// Number of planes strictly below `v` (`planes` ascending).
+priv fn count_below(planes: [f64], v: f64, inclusive: bool) -> u64 {
+    loop (lo: u64 = 0, hi: u64 = planes.len()) {
+        if lo >= hi { break lo }
+        let mid = (lo + hi) / 2
+        if planes[mid] < v || (inclusive && planes[mid] == v) { continue(mid + 1, hi) }
+        continue(lo, mid)
+    }
+}
+
+/// The planes strictly inside the span `ta..tb`, as an index range.
+priv fn between(planes: [f64], ta: f64, tb: f64, eps: f64) -> (u64, u64) {
+    let start = count_below(planes, std.f64.min(ta, tb) + eps, true)
+    let end = count_below(planes, std.f64.max(ta, tb) - eps, false)
+    (start, std.num.max(end, start))
+}
+
+priv fn tri_span(m: sculta.mesh.PolyMesh, fi: u64, ax: u64) -> (f64, f64) {
+    let l = m.loop_of(fi)
+    let a = m.verts[l[0].to_u64()].at(ax)
+    let b = m.verts[l[1].to_u64()].at(ax)
+    let c = m.verts[l[2].to_u64()].at(ax)
+    (std.f64.min(std.f64.min(a, b), c), std.f64.max(std.f64.max(a, b), c))
+}
+
+/// Triangles that cutting the triangle mesh `m` at `planes` would give, at most.
+pub fn planes_tri_estimate(m: sculta.mesh.PolyMesh, ax: u64, planes: [f64], eps: f64) -> u64 {
+    let total: u64 = 0
+    for fi in 0..m.faces.len() {
+        let (t0, t1) = tri_span(m, fi, ax)
+        let (start, end) = between(planes, t0, t1, eps)
+        total += 2 * (end - start) + 1
+    }
+    total
+}
+
+/// Refinement for deforms that move each slice across `axis` as one affine piece: cut at
+/// `steps - 1` evenly spaced planes. Fewer planes are used past 40,000 triangles.
+pub fn subdivide_across_axis(mesh: sculta.mesh.PolyMesh, axis: u8, steps: u64, op_id: u32) -> sculta.mesh.PolyMesh {
+    let ax = axis_index(axis)
+    let bb = mesh.aabb()
+    let lo = bb.min.at(ax)
+    let len = bb.size().at(ax)
+    let cur = triangulate_copy(mesh, op_id)
+    let eps = 1e-9 * std.f64.max(len.abs(), 1e-9)
+    let planes: Vec<f64> = []
+    let slabs = std.num.clamp(steps, 1, 24)
+    while slabs >= 1 {
+        planes.clear()
+        for k in 1..slabs { planes.push(lo + len * k.to_f64() / slabs.to_f64()) }
+        if planes_tri_estimate(cur, ax, planes, eps) <= 40_000 { break }
+        slabs -= 1
+    }
+    cut_at_planes(move cur, axis, planes, eps, op_id)
+}
+
+/// Cut a triangle mesh at strictly increasing coordinates `planes` of `axis`. A shared edge
+/// gets the same cut points from both sides, so the mesh stays watertight.
+pub fn cut_at_planes(move cur: sculta.mesh.PolyMesh, axis: u8, planes: [f64], eps: f64, op_id: u32) -> sculta.mesh.PolyMesh {
+    if planes.len() == 0 { return cur }
+    let ax = axis_index(axis)
+    let out = empty_like(cur)
+    out.verts = cur.verts.clone()
+    // The cut points of an edge are consecutive vertices in rising coordinate; keep the first.
+    let first_cut: Map<u64, u32> = Map.new()
+    let ring_id: Vec<u32> = []
+    let ring_t: Vec<f64> = []
+    let bounds: Vec<f64> = []
+    let piece: Vec<u32> = []
+    for fi in 0..cur.faces.len() {
+        let f = cur.faces[fi]
+        let l = cur.loop_of(fi)
+        let v: [u32; 3] = [l[0], l[1], l[2]]
+        let (t0, t1) = tri_span(cur, fi, ax)
+        let (cs, ce) = between(planes, t0, t1, eps)
+        if cs == ce {
+            push_tri(mut out, v[0], v[1], v[2], f.tags, f.mat_id, op_id)
+            continue
+        }
+        // The triangle's boundary with its cut points, each with its axis coordinate.
+        ring_id.clear()
+        ring_t.clear()
+        for k in 0..3 {
+            let a = v[k]
+            let b = v[(k + 1) % 3]
+            let pa = cur.verts[a.to_u64()]
+            let pb = cur.verts[b.to_u64()]
+            let ta = pa.at(ax)
+            let tb = pb.at(ax)
+            ring_id.push(a)
+            ring_t.push(ta)
+            let (s, e) = between(planes, ta, tb, eps)
+            if s == e { continue }
+            let key = edge_key(a, b)
+            let first = first_cut.lookup(key) ?? NONE
+            if first == NONE {
+                let up = ta <= tb
+                let lo_p = if up { pa } else { pb }
+                let hi_p = if up { pb } else { pa }
+                let lo_t = if up { ta } else { tb }
+                let hi_t = if up { tb } else { ta }
+                first = out.verts.len().to_u32()
+                for i in s..e {
+                    out.verts.push(lo_p.add_scaled(hi_p.sub(lo_p), (planes[i] - lo_t) / (hi_t - lo_t)))
+                }
+                first_cut.insert(key, first)
+            }
+            for i in 0..e - s {
+                let j = if ta <= tb { i } else { e - s - 1 - i }
+                ring_id.push(first + j.to_u32())
+                ring_t.push(planes[s + j])
+            }
+        }
+        // Each slab holds the ring points within it, in ring order: a convex polygon to fan.
+        bounds.clear()
+        bounds.push(t0)
+        for i in cs..ce { bounds.push(planes[i]) }
+        bounds.push(t1)
+        for w in 0..bounds.len() - 1 {
+            piece.clear()
+            for i in 0..ring_id.len() {
+                if ring_t[i] >= bounds[w] - eps && ring_t[i] <= bounds[w + 1] + eps { piece.push(ring_id[i]) }
+            }
+            if piece.len() < 3 { continue }
+            for i in 1..piece.len() - 1 {
+                push_tri(mut out, piece[0], piece[i], piece[i + 1], f.tags, f.mat_id, op_id)
+            }
+        }
+    }
+    out
+}
+
+/// Reverse the corners of face `fi`, with their UVs and colours.
+pub fn reverse_face(mut m: sculta.mesh.PolyMesh, fi: u64) {
+    let f = m.faces[fi]
+    let i = f.start.to_u64()
+    if f.n == 0 { return }
+    let j = i + f.n.to_u64() - 1
+    while i < j {
+        let c = m.corners[i]
+        m.corners[i] = m.corners[j]
+        m.corners[j] = c
+        if m.uvs.len() > 0 {
+            let u = m.uvs[i]
+            m.uvs[i] = m.uvs[j]
+            m.uvs[j] = u
+        }
+        if m.colors.len() > 0 {
+            let col = m.colors[i]
+            m.colors[i] = m.colors[j]
+            m.colors[j] = col
+        }
+        i += 1
+        j -= 1
+    }
+}
+
+/// Forget the exact surfaces behind the faces.
+pub fn drop_surfaces(mut m: sculta.mesh.PolyMesh) {
+    m.surfaces.clear()
+    for fi in 0..m.faces.len() { m.faces[fi].surf = sculta.mesh.NO_SURF }
+}
+
+/// Connected face groups and their signed volumes before a vertex-moving deform.
+pub struct Shells { pub faces: Vec<Vec<u64>>, pub volumes: Vec<f64> }
+
+priv fn group_volume(m: sculta.mesh.PolyMesh, faces: [u64]) -> f64 {
+    let bb = sculta.math.Aabb.empty()
+    for fi in faces {
+        for vi in m.loop_of(fi) { bb.include(m.verts[vi.to_u64()]) }
+    }
+    if !bb.is_valid() { return 0.0 }
+    let o = bb.min
+    let vol = 0.0
+    for fi in faces {
+        for t in m.triangulate_face(fi) {
+            let a = m.verts[t[0].to_u64()].sub(o)
+            vol += a.dot(m.verts[t[1].to_u64()].sub(o).cross(m.verts[t[2].to_u64()].sub(o)))
+        }
+    }
+    vol / 6.0
+}
+
+pub fn capture_shells(m: sculta.mesh.PolyMesh) -> Shells {
+    let faces = sculta.boolean.connected_face_groups(m)
+    let volumes: Vec<f64> = []
+    for i in 0..faces.len() { volumes.push(group_volume(m, faces[i])) }
+    Shells { faces, volumes }
+}
+
+/// Flip each component whose signed volume changed sign; inward cavities stay inward.
+pub fn restore_winding(mut m: sculta.mesh.PolyMesh, pre: Shells) {
+    if pre.faces.len() <= 1 {
+        m.ensure_outward_winding()
+        return
+    }
+    for s in 0..pre.faces.len() {
+        let before = pre.volumes[s]
+        if before.abs() <= 1e-18 { continue }
+        let after = group_volume(m, pre.faces[s])
+        if (before > 0.0 && after < 0.0) || (before < 0.0 && after > 0.0) {
+            for i in 0..pre.faces[s].len() { reverse_face(mut m, pre.faces[s][i]) }
+        }
+    }
+}

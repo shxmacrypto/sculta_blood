@@ -1,0 +1,287 @@
+namespace sculta.deform
+
+priv fn lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    try { out.to_str()? } catch { std.Malformed => s.clone() }
+}
+
+@inline priv fn with_axis(mut v: sculta.math.Vec3, ax: u64, value: f64) {
+    if ax == 0 { v.x = value } else if ax == 1 { v.y = value } else { v.z = value }
+}
+
+/// Shear along `axis`, moving vertices along `dir` by `(coord(axis) - min) * factor`.
+pub fn deform_shear(mesh: sculta.mesh.PolyMesh, axis: u8, dir: u8, factor: f64, subdivs: u64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    check_axis(axis)?
+    check_axis(dir)?
+    let ax = axis_index(axis)
+    let dr = axis_index(dir)
+    if ax == dr {
+        fail sculta.Error { msg: "deform('shear'): shear direction '${axis_name(dir)}' must differ from axis '${axis_name(axis)}'" }
+    }
+    if !factor.is_finite() { fail sculta.Error { msg: "deform('shear'): factor must be finite (got $factor)" } }
+    if mesh.faces.len() == 0 { fail sculta.Error { msg: "deform: empty mesh" } }
+    let out = if subdivs > 0 {
+        subdivide_across_axis(mesh, axis, std.num.clamp(subdivs, 2, 24), op_id)
+    } else {
+        let c = mesh.clone()
+        drop_surfaces(mut c)
+        c
+    }
+    let pre = capture_shells(out)
+    let min_t = out.aabb().min.at(ax)
+    for i in 0..out.verts.len() {
+        let v = out.verts[i]
+        let p = v
+        with_axis(mut p, dr, v.at(dr) + (v.at(ax) - min_t) * factor)
+        out.verts[i] = p
+    }
+    restore_winding(mut out, pre)
+    out
+}
+
+/// Bend, twist, taper or shear along one axis (Barr, SIGGRAPH 1984).
+pub fn deform_simple(mesh: sculta.mesh.PolyMesh, mode: str, axis: u8, angle_deg: f64, factor: f64, subdivs: u64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let m = lower(mode)
+    if m == "shear" {
+        let dir: u8 = if axis_index(axis) == 2 && (axis == 'z' || axis == 'Z') { 'x' } else if axis == 'x' || axis == 'X' || axis == 'y' || axis == 'Y' { 'z' } else { 'x' }
+        return deform_shear(mesh, axis, dir, factor, subdivs, op_id)?
+    }
+    check_axis(axis)?
+    if mesh.faces.len() == 0 { fail sculta.Error { msg: "deform: empty mesh" } }
+    let steps = if subdivs > 0 {
+        std.num.clamp(subdivs, 2, 24)
+    } else if m == "taper" {
+        8
+    } else {
+        std.num.clamp((angle_deg.abs() / 12.0).ceil().to_u64(), 8, 24)
+    }
+    if m != "twist" && m != "taper" && m != "bend" {
+        fail sculta.Error { msg: "deform: unknown mode '$m' (expected bend|twist|taper|shear|curve|lattice)" }
+    }
+    let out = subdivide_across_axis(mesh, axis, steps, op_id)
+    let pre = capture_shells(out)
+    let bb = out.aabb()
+    let c = bb.center()
+    let ax = axis_index(axis)
+    let min_t = bb.min.at(ax)
+    let span = std.f64.max(bb.size().at(ax), 1e-6)
+    let total = sculta.math.to_radians(angle_deg)
+    if m == "twist" {
+        for i in 0..out.verts.len() {
+            let v = out.verts[i]
+            let rel = v.sub(c)
+            let (s, cs) = std.f64.sin_cos(((v.at(ax) - min_t) / span - 0.5) * total)
+            out.verts[i] = if ax == 0 {
+                sculta.math.v3(v.x, c.y + rel.y * cs - rel.z * s, c.z + rel.y * s + rel.z * cs)
+            } else if ax == 1 {
+                sculta.math.v3(c.x + rel.x * cs + rel.z * s, v.y, c.z - rel.x * s + rel.z * cs)
+            } else {
+                sculta.math.v3(c.x + rel.x * cs - rel.y * s, c.y + rel.x * s + rel.y * cs, v.z)
+            }
+        }
+    } else if m == "taper" {
+        let k = std.f64.max(-0.95, std.f64.min(factor, 4.0))
+        for i in 0..out.verts.len() {
+            let v = out.verts[i]
+            let scale = std.f64.max(1.0 + k * ((v.at(ax) - min_t) / span), 0.05)
+            out.verts[i] = taper_point(v, c, ax, scale)
+        }
+    } else if total.abs() > 1e-5 {
+        // R = L / theta keeps the arc length of the neutral axis.
+        let radius = span / total
+        for i in 0..out.verts.len() {
+            let v = out.verts[i]
+            let rel = v.sub(c)
+            // X and Y bend towards +Z, Z bends towards +X.
+            let along = rel.at(ax)
+            let theta = along / radius
+            let r = radius - (if ax == 2 { rel.x } else { rel.z })
+            let (s, cs) = std.f64.sin_cos(theta)
+            out.verts[i] = if ax == 0 {
+                sculta.math.v3(c.x + r * s, v.y, c.z + radius - r * cs)
+            } else if ax == 1 {
+                sculta.math.v3(v.x, c.y + r * s, c.z + radius - r * cs)
+            } else {
+                sculta.math.v3(c.x + radius - r * cs, v.y, c.z + r * s)
+            }
+        }
+    }
+    restore_winding(mut out, pre)
+    out
+}
+
+/// Deform along a polyline with twist-free parallel transport frames.
+pub fn deform_curve(mesh: sculta.mesh.PolyMesh, path: [sculta.math.Vec3], axis: u8, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    deform_curve_subdivs(mesh, path, axis, 1, op_id)?
+}
+
+priv fn curve_planes(cum: [f64], lo: f64, span: f64, eps: f64, k_sub: u64) -> Vec<f64> {
+    let n = cum.len()
+    let total = cum[n - 1]
+    let ps: Vec<f64> = []
+    for i in 0..n - 1 {
+        let s0 = cum[i]
+        let s1 = cum[i + 1]
+        if s1 - s0 <= 1e-12 { continue }
+        for step in 0..k_sub {
+            if step == 0 && i == 0 { continue }
+            let s = s0 + (s1 - s0) * step.to_f64() / k_sub.to_f64()
+            let q = lo + (s / total) * span
+            if q > lo + eps && q < lo + span - eps { ps.push(q) }
+        }
+    }
+    std.slice.sort_f64(mut ps.items.slice_mut(0, ps.len()))
+    let out: Vec<f64> = []
+    for q in ps {
+        if out.len() == 0 || q - out[out.len() - 1] > 1e-7 * span { out.push(q) }
+    }
+    out
+}
+
+/// `deform_curve` with `subdivs - 1` extra cuts per path segment, so flat faces fold along rows.
+pub fn deform_curve_subdivs(mesh: sculta.mesh.PolyMesh, path: [sculta.math.Vec3], axis: u8, subdivs: u64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    check_axis(axis)?
+    let n = path.len()
+    if n < 2 { fail sculta.Error { msg: "deform_curve requires at least 2 path points" } }
+    if n > 256 { fail sculta.Error { msg: "deform_curve exceeds 256 path points" } }
+    if subdivs == 0 { fail sculta.Error { msg: "deform_curve requires subdivs >= 1" } }
+    let cum: Vec<f64> = [0.0]
+    for i in 1..n { cum.push(cum[i - 1] + path[i].sub(path[i - 1]).len()) }
+    let total = cum[n - 1]
+    if !(total >= 1e-6) { fail sculta.Error { msg: "deform_curve path has zero length" } }
+
+    let ax = axis_index(axis)
+    let bb0 = mesh.aabb()
+    let lo0 = bb0.min.at(ax)
+    let span0 = std.f64.max(bb0.size().at(ax), 1e-6)
+    let eps = 1e-9 * std.f64.max(span0.abs(), 1e-9)
+    let sub = std.num.clamp(subdivs, 1, 16)
+    let cur = triangulate_copy(mesh, op_id)
+    let planes = curve_planes(cum, lo0, span0, eps, sub)
+    while sub > 1 && planes_tri_estimate(cur, ax, planes, eps) > 40_000 {
+        sub -= 1
+        planes = curve_planes(cum, lo0, span0, eps, sub)
+    }
+    while planes.len() > 2 && planes_tri_estimate(cur, ax, planes, eps) > 40_000 {
+        let half: Vec<f64> = []
+        for i in 0..planes.len() {
+            if i % 2 == 0 { half.push(planes[i]) }
+        }
+        planes = half
+    }
+
+    let out = cut_at_planes(move cur, axis, planes, eps, op_id)
+    let pre = capture_shells(out)
+    let bb = out.aabb()
+    let c = bb.center()
+    let tangents: Vec<sculta.math.Vec3> = []
+    for i in 0..n {
+        let t = if i == 0 { path[1].sub(path[0]) } else if i == n - 1 { path[n - 1].sub(path[n - 2]) } else { path[i + 1].sub(path[i - 1]) }
+        tangents.push(t.normalized())
+    }
+    let normals: Vec<sculta.math.Vec3> = []
+    let binormals: Vec<sculta.math.Vec3> = []
+    let t0 = tangents[0]
+    let cn = t0.cross(if t0.z.abs() < 0.9 { sculta.math.Z } else { sculta.math.Y }).normalized()
+    let cb = t0.cross(cn).normalized()
+    normals.push(cn)
+    binormals.push(cb)
+    for i in 1..n {
+        let turn = tangents[i - 1].cross(tangents[i])
+        let sa = turn.len()
+        if sa > 1e-9 {
+            let k = turn.div(sa)
+            let ang = std.f64.atan2(sa, std.f64.max(-1.0, std.f64.min(tangents[i - 1].dot(tangents[i]), 1.0)))
+            let (s, cs) = std.f64.sin_cos(ang)
+            cn = cn.mul(cs).add(k.cross(cn).mul(s)).add(k.mul(k.dot(cn) * (1.0 - cs))).normalized()
+            cb = tangents[i].cross(cn).normalized()
+        }
+        normals.push(cn)
+        binormals.push(cb)
+    }
+
+    let min_t = bb.min.at(ax)
+    let span = std.f64.max(bb.size().at(ax), 1e-6)
+    for vi in 0..out.verts.len() {
+        let v = out.verts[vi]
+        let u = (v.at(ax) - min_t) / span
+        let lx = if ax == 0 { v.y - c.y } else { v.x - c.x }
+        let ly = if ax == 2 { v.y - c.y } else { v.z - c.z }
+        let target = std.f64.max(0.0, std.f64.min(u, 1.0)) * total
+        let below: u64 = 0
+        while below < n && cum[below] < target { below += 1 }
+        let idx = std.num.min(if below == 0 { 0 } else { below - 1 }, n - 2)
+        let seg = std.f64.max(cum[idx + 1] - cum[idx], 1e-9)
+        let frac = std.f64.max(0.0, std.f64.min((target - cum[idx]) / seg, 1.0))
+        let p = path[idx].lerp(path[idx + 1], frac)
+        let nn = normals[idx].lerp(normals[idx + 1], frac).normalized()
+        let nb = binormals[idx].lerp(binormals[idx + 1], frac).normalized()
+        out.verts[vi] = p.add_scaled(nn, lx).add_scaled(nb, ly)
+    }
+    restore_winding(mut out, pre)
+    out
+}
+
+/// Free-form deformation of the bounding box into 8 corners, in `000, 100, 010, 110, 001, ...` order.
+pub fn deform_lattice(mesh: sculta.mesh.PolyMesh, corners: [sculta.math.Vec3], op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if mesh.faces.len() == 0 { fail sculta.Error { msg: "lattice: empty mesh" } }
+    if corners.len() != 8 { fail sculta.Error { msg: "lattice: expected 8 corner points" } }
+    let out = subdivide_for_deform(mesh, 'z', 6, op_id)
+    let pre = capture_shells(out)
+    let bb = out.aabb()
+    let sz = bb.size()
+    let sx = std.f64.max(sz.x, 1e-6)
+    let sy = std.f64.max(sz.y, 1e-6)
+    let sl = std.f64.max(sz.z, 1e-6)
+    for i in 0..out.verts.len() {
+        let v = out.verts[i]
+        let u = std.f64.max(0.0, std.f64.min((v.x - bb.min.x) / sx, 1.0))
+        let w = std.f64.max(0.0, std.f64.min((v.y - bb.min.y) / sy, 1.0))
+        let t = std.f64.max(0.0, std.f64.min((v.z - bb.min.z) / sl, 1.0))
+        let c0 = corners[0].lerp(corners[1], u).lerp(corners[2].lerp(corners[3], u), w)
+        let c1 = corners[4].lerp(corners[5], u).lerp(corners[6].lerp(corners[7], u), w)
+        out.verts[i] = c0.lerp(c1, t)
+    }
+    restore_winding(mut out, pre)
+    out
+}
+
+priv fn taper_point(p: sculta.math.Vec3, o: sculta.math.Vec3, ax: u64, scale: f64) -> sculta.math.Vec3 {
+    let q = o.add(p.sub(o).mul(scale))
+    let r = q
+    with_axis(mut r, ax, p.at(ax))
+    r
+}
+
+/// Positions after a linear taper about the axis through the local origin: the cross-section
+/// at coordinate `s` is scaled by `1 + factor * s / extent`.
+pub fn taper_positions(mesh: sculta.mesh.PolyMesh, axis: u8, factor: f64) -> Vec<sculta.math.Vec3> fails { sculta.Error } {
+    if !(axis == 'x' || axis == 'X' || axis == 'y' || axis == 'Y' || axis == 'z' || axis == 'Z') {
+        fail sculta.Error { msg: "taper_positions: axis must be x, y or z (got '${axis_name(axis)}')" }
+    }
+    let slot = axis_index(axis)
+    if !factor.is_finite() { fail sculta.Error { msg: "taper_positions: factor must be finite" } }
+    if mesh.verts.len() == 0 { fail sculta.Error { msg: "taper_positions: empty mesh" } }
+    let bb = mesh.aabb()
+    let lo = bb.min.at(slot)
+    let hi = bb.max.at(slot)
+    let scale_of = std.f64.max(1.0, std.f64.max(lo.abs(), hi.abs()))
+    if !(hi - lo > 1e-12 * scale_of) {
+        fail sculta.Error { msg: "taper_positions: the mesh has no extent along ${axis_name(axis)}" }
+    }
+    let slope = factor / (hi - lo)
+    let out: Vec<sculta.math.Vec3> = Vec.with_capacity(mesh.verts.len())
+    for i in 0..mesh.verts.len() {
+        let p = mesh.verts[i]
+        let scale = 1.0 + slope * p.at(slot)
+        if !p.is_finite() || !scale.is_finite() || scale <= 0.0 {
+            fail sculta.Error { msg: "taper_positions: vertex $i would be scaled by $scale" }
+        }
+        out.push(taper_point(p, sculta.math.ZERO, slot, scale))
+    }
+    out
+}

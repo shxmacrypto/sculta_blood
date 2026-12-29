@@ -1,0 +1,374 @@
+namespace sculta.deform
+
+/// How a detail mesh is mapped onto a target surface.
+@derive(Copy, Eq, Show)
+pub enum SurfaceMapMode {
+    /// Orthographic ray projection onto the target from the outward direction `dir`.
+    Project
+    /// Radial wrap around `axis`: detail X is the angle, Y the height, Z the normal height.
+    Wrap
+    /// Spherical projection towards the target's box centre.
+    Radial
+}
+
+/// Which height plane of the detail sits at `surface + normal * offset`.
+@derive(Copy, Eq, Show)
+pub enum SurfaceAnchor { Base, Center, Top }
+
+priv fn word(s: str) -> str {
+    let t = s.trim()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    try { out.to_str()? } catch { std.Malformed => s.clone() }
+}
+
+pub fn SurfaceMapMode.parse(s: str) -> SurfaceMapMode fails { sculta.Error } {
+    let w = word(s)
+    if w == "project" || w == "planar" || w == "ortho" { return .Project }
+    if w == "wrap" || w == "cyl" || w == "cylindrical" { return .Wrap }
+    if w == "radial" || w == "sphere" || w == "spherical" { return .Radial }
+    fail sculta.Error { msg: "map_surface: unknown mode '$w' (expected \"project\", \"wrap\", or \"radial\")" }
+}
+
+pub fn SurfaceAnchor.parse(s: str) -> SurfaceAnchor fails { sculta.Error } {
+    let w = word(s)
+    if w == "base" || w == "min" || w == "bottom" { return .Base }
+    if w == "center" || w == "mid" || w == "middle" { return .Center }
+    if w == "top" || w == "max" { return .Top }
+    fail sculta.Error { msg: "map_surface: unknown anchor '$w' (expected \"base\", \"center\", or \"top\")" }
+}
+
+pub struct MapSurfaceParams {
+    pub mode: SurfaceMapMode = SurfaceMapMode.Project
+    /// Outward side for projection, pole for radial.
+    pub dir: sculta.math.Vec3 = sculta.math.Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    /// Wrap axis: x, y or z.
+    pub axis: u8 = 'z'
+    /// Extra displacement along the target's outward normal.
+    pub offset: f64 = 0.0
+    pub anchor: SurfaceAnchor = SurfaceAnchor.Base
+    /// Centre azimuth in degrees for wrap and radial.
+    pub angle_deg: f64 = 0.0
+    /// Angular span in degrees for wrap; 0 keeps the arc length.
+    pub span_deg: f64 = 0.0
+    /// Refinement passes: 0 chooses by size, 1 to 4 are explicit.
+    pub subdivs: u64 = 0
+}
+
+priv struct SurfTri {
+    v: [sculta.math.Vec3; 3]
+    vn: [sculta.math.Vec3; 3]
+    fnrm: sculta.math.Vec3
+}
+
+priv struct SurfaceQuery { tris: Vec<SurfTri>, bvh: sculta.bvh4.Bvh4 }
+
+/// A surface point and its smooth outward normal; `found` is false for a miss.
+@derive(Copy)
+priv struct Hit { found: bool, t: f64, p: sculta.math.Vec3, n: sculta.math.Vec3 }
+
+priv fn build_query(mesh: sculta.mesh.PolyMesh) -> SurfaceQuery fails { sculta.Error } {
+    let corners: Vec<[u32; 3]> = []
+    let normals: Vec<sculta.math.Vec3> = []
+    let areas: Vec<f64> = []
+    // (vertex, triangle) pairs, sorted, list the triangles around each vertex.
+    let around: Vec<u64> = []
+    for fi in 0..mesh.faces.len() {
+        for t in mesh.triangulate_face(fi) {
+            let a = mesh.verts[t[0].to_u64()]
+            let cr = mesh.verts[t[1].to_u64()].sub(a).cross(mesh.verts[t[2].to_u64()].sub(a))
+            let area = cr.len()
+            if !(area > 1e-18) { continue }
+            let ti = corners.len()
+            corners.push(t)
+            normals.push(cr.div(area))
+            areas.push(area)
+            for k in 0..3 { around.push((t[k].to_u64() << 32) | ti) }
+        }
+    }
+    if corners.len() == 0 { fail sculta.Error { msg: "map_surface: target mesh has no valid triangles" } }
+    std.slice.sort_u64(mut around.items.slice_mut(0, around.len()))
+    let first: Vec<u64> = Vec.filled(mesh.verts.len(), around.len())
+    for i in 0..around.len() {
+        let v = around[around.len() - 1 - i] >> 32
+        first[v] = around.len() - 1 - i
+    }
+    // Crease-aware area-weighted normals: faces over 60 degrees away do not tilt them.
+    let tris: Vec<SurfTri> = Vec.with_capacity(corners.len())
+    let boxes: Vec<sculta.math.Aabb> = Vec.with_capacity(corners.len())
+    for i in 0..corners.len() {
+        let t = corners[i]
+        let fnrm = normals[i]
+        let vn: [sculta.math.Vec3; 3] = [fnrm, fnrm, fnrm]
+        let v: [sculta.math.Vec3; 3] = [mesh.verts[t[0].to_u64()], mesh.verts[t[1].to_u64()], mesh.verts[t[2].to_u64()]]
+        for k in 0..3 {
+            let vi = t[k].to_u64()
+            let acc = sculta.math.ZERO
+            let j = first[vi]
+            while j < around.len() && around[j] >> 32 == vi {
+                let tj = around[j].to_u32().to_u64()
+                if tj == i || normals[tj].dot(fnrm) > 0.5 { acc = acc.add_scaled(normals[tj], areas[tj]) }
+                j += 1
+            }
+            if acc.len_sq() > 1e-18 { vn[k] = acc.normalized() }
+        }
+        let bb = sculta.math.Aabb.empty()
+        for k in 0..3 { bb.include(v[k]) }
+        boxes.push(bb)
+        tris.push(SurfTri { v, vn, fnrm })
+    }
+    let bvh = sculta.bvh4.Bvh4.build(tris.len(), { i => boxes[i] }, { i => boxes[i].center() })
+    SurfaceQuery { tris, bvh }
+}
+
+priv fn smooth_normal(t: [sculta.math.Vec3; 3], fnrm: sculta.math.Vec3, w0: f64, w1: f64, w2: f64) -> sculta.math.Vec3 {
+    let n = t[0].mul(w0).add_scaled(t[1], w1).add_scaled(t[2], w2)
+    if n.len_sq() > 1e-18 { n.normalized() } else { fnrm }
+}
+
+/// Nearest ray hit with `t >= 0`.
+priv fn raycast(q: SurfaceQuery, origin: sculta.math.Vec3, dir: sculta.math.Vec3) -> Hit {
+    let best_t = std.f64.INFINITY
+    let hit = Hit { found: false, t: 0.0, p: sculta.math.ZERO, n: sculta.math.ZERO }
+    q.bvh.traverse_ray_ordered(origin, dir, 1e-7, mut best_t) { leaf, mut best =>
+        for idx in leaf {
+            let tri = q.tris[idx.to_u64()].v
+            match ray_tri(origin, dir, tri) {
+                .Some(r) => {
+                    if r.0 >= 0.0 && r.0 < best {
+                        best = r.0
+                        let u = std.f64.max(0.0, std.f64.min(r.1, 1.0))
+                        let v = std.f64.max(0.0, std.f64.min(r.2, 1.0))
+                        let w = std.f64.max(0.0, std.f64.min(1.0 - r.1 - r.2, 1.0))
+                        let n = smooth_normal(q.tris[idx.to_u64()].vn, q.tris[idx.to_u64()].fnrm, w, u, v)
+                        hit = Hit { found: true, t: r.0, p: origin.add_scaled(dir, r.0), n }
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    hit
+}
+
+/// Closest surface point to `p`.
+priv fn closest_point(q: SurfaceQuery, p: sculta.math.Vec3) -> Hit {
+    let query = sculta.math.Aabb { min: p, max: p }
+    let best_d2 = std.f64.INFINITY
+    let hit = Hit { found: true, t: 0.0, p: q.tris[0].v[0], n: q.tris[0].fnrm }
+    q.bvh.traverse_closest(query, mut best_d2, false) { leaf, mut best =>
+        for idx in leaf {
+            let i = idx.to_u64()
+            let (c, w) = closest_on_tri(p, q.tris[i].v[0], q.tris[i].v[1], q.tris[i].v[2])
+            let d2 = p.sub(c).len_sq()
+            if d2 < best {
+                best = d2
+                hit = Hit { found: true, t: 0.0, p: c, n: smooth_normal(q.tris[i].vn, q.tris[i].fnrm, w[0], w[1], w[2]) }
+                if d2 == 0.0 { return true }
+            }
+        }
+        false
+    }
+    hit
+}
+
+priv fn ray_tri(origin: sculta.math.Vec3, dir: sculta.math.Vec3, v: [sculta.math.Vec3; 3]) -> Option<(f64, f64, f64)> {
+    let e1 = v[1].sub(v[0])
+    let e2 = v[2].sub(v[0])
+    let pv = dir.cross(e2)
+    let det = e1.dot(pv)
+    if det.abs() <= 1e-14 { return .None }
+    let inv = 1.0 / det
+    let tv = origin.sub(v[0])
+    let u = tv.dot(pv) * inv
+    if !(u >= -1e-7 && u <= 1.0 + 1e-7) { return .None }
+    let qv = tv.cross(e1)
+    let w = dir.dot(qv) * inv
+    if w < -1e-7 || u + w > 1.0 + 1e-7 { return .None }
+    let t = e2.dot(qv) * inv
+    if t >= -1e-9 { .Some((std.f64.max(t, 0.0), u, w)) } else { .None }
+}
+
+/// Closest point on triangle `abc` and its barycentric weights.
+priv fn closest_on_tri(p: sculta.math.Vec3, a: sculta.math.Vec3, b: sculta.math.Vec3, c: sculta.math.Vec3) -> (sculta.math.Vec3, [f64; 3]) {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0 && d2 <= 0.0 { return (a, [1.0, 0.0, 0.0]) }
+    let bp = p.sub(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0 && d4 <= d3 { return (b, [0.0, 1.0, 0.0]) }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3)
+        return (a.add_scaled(ab, v), [1.0 - v, v, 0.0])
+    }
+    let cp = p.sub(c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0 && d5 <= d6 { return (c, [0.0, 0.0, 1.0]) }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6)
+        return (a.add_scaled(ac, w), [1.0 - w, 0.0, w])
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return (b.add_scaled(c.sub(b), w), [0.0, 1.0 - w, w])
+    }
+    let k = 1.0 / (va + vb + vc)
+    let v = vb * k
+    let w = vc * k
+    (a.add_scaled(ab, v).add_scaled(ac, w), [1.0 - v - w, v, w])
+}
+
+priv fn anchor_height(anchor: SurfaceAnchor, lo: f64, hi: f64) -> f64 {
+    match anchor { .Base => lo, .Center => 0.5 * (lo + hi), .Top => hi }
+}
+
+/// The hit normal when it faces `dir` enough, else `dir`.
+priv fn facing(n: sculta.math.Vec3, dir: sculta.math.Vec3) -> sculta.math.Vec3 {
+    if n.dot(dir) > 0.05 { n } else { dir }
+}
+
+/// Wrap or project a detail mesh onto a curved `target` along its smooth outward normals.
+pub fn map_surface(detail: sculta.mesh.PolyMesh, target: sculta.mesh.PolyMesh, params: MapSurfaceParams, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if detail.faces.len() == 0 { fail sculta.Error { msg: "map_surface: detail mesh is empty" } }
+    if target.faces.len() == 0 { fail sculta.Error { msg: "map_surface: target mesh is empty" } }
+    if !params.offset.is_finite() || !params.angle_deg.is_finite() || !params.span_deg.is_finite() {
+        fail sculta.Error { msg: "map_surface: offset, angle, and span must be finite numbers" }
+    }
+    if params.span_deg < 0.0 { fail sculta.Error { msg: "map_surface: span must be >= 0 (got ${params.span_deg})" } }
+    if params.mode == .Wrap { check_axis(params.axis)? }
+
+    let q = build_query(target)?
+    let tbb = target.aabb()
+    let diag = std.f64.max(tbb.size().len(), 1e-6)
+    let ax = axis_index(params.axis)
+    let u_ax = if ax == 0 { sculta.math.Y } else if ax == 1 { sculta.math.Z } else { sculta.math.X }
+    let v_ax = if ax == 0 { sculta.math.Z } else if ax == 1 { sculta.math.X } else { sculta.math.Y }
+    let a_ax = if ax == 0 { sculta.math.X } else if ax == 1 { sculta.math.Y } else { sculta.math.Z }
+    let tc = tbb.center()
+    let tc_a = tc.dot(a_ax)
+    let tc_uv = tc.add_scaled(a_ax, -tc_a)
+    let far = diag + 1.0
+
+    // The wrap radius comes first so the edge length matches the curvature.
+    let r_ref = diag * 0.5
+    if params.mode == .Wrap {
+        let dbb = detail.aabb()
+        let axis_pt = tc_uv.add_scaled(a_ax, tc_a + 0.5 * (dbb.min.y + dbb.max.y))
+        let radii: Vec<f64> = []
+        for k in 0..16 {
+            let (s, c) = std.f64.sin_cos(k.to_f64() * (std.f64.TAU / 16.0))
+            let dir = u_ax.mul(c).add_scaled(v_ax, s)
+            let h = raycast(q, axis_pt.add_scaled(dir, far), dir.neg())
+            if h.found {
+                let r = h.p.sub(axis_pt).len()
+                if r > 1e-6 { radii.push(r) }
+            }
+        }
+        if radii.len() > 0 {
+            std.slice.sort_f64(mut radii.items.slice_mut(0, radii.len()))
+            r_ref = radii[radii.len() / 2]
+        } else {
+            let ru = tbb.size().dot(u_ax).abs() * 0.5
+            let rv = tbb.size().dot(v_ax).abs() * 0.5
+            r_ref = std.f64.max(0.5 * (ru + rv), 1e-4)
+        }
+    }
+    let auto_len = std.f64.max(if params.mode == .Project { diag / 20.0 } else { std.f64.min(diag / 20.0, r_ref * (std.f64.PI / 16.0)) }, 1e-4)
+    let passes = if params.subdivs > 0 { std.num.clamp(params.subdivs, 1, 4) } else { 3 }
+    let out = refine_uniform(triangulate_copy(detail, op_id), auto_len, passes, params.subdivs > 0, op_id)
+    drop_surfaces(mut out)
+
+    match params.mode {
+        .Project => {
+            if !(params.dir.len_sq() > 1e-18) { fail sculta.Error { msg: "map_surface: projection dir must be non-zero" } }
+            let d = params.dir.normalized()
+            let lo = std.f64.INFINITY
+            let hi = std.f64.NEG_INFINITY
+            for i in 0..out.verts.len() {
+                let h = out.verts[i].dot(d)
+                lo = std.f64.min(lo, h)
+                hi = std.f64.max(hi, h)
+            }
+            let h_ref = anchor_height(params.anchor, lo, hi)
+            let t_max = std.f64.max(tbb.min.dot(d), tbb.max.dot(d)) + far
+            for i in 0..out.verts.len() {
+                let v = out.verts[i]
+                let proj = v.dot(d)
+                let h = proj - h_ref + params.offset
+                let hit = raycast(q, v.add_scaled(d, t_max - proj), d.neg())
+                if hit.found {
+                    out.verts[i] = hit.p.add_scaled(facing(hit.n, d), h)
+                } else {
+                    let near = closest_point(q, v)
+                    // Keep the sideways overhang so oversized cutters never collapse.
+                    out.verts[i] = v.add_scaled(d, near.p.sub(v).dot(d)).add_scaled(facing(near.n, d), h)
+                }
+            }
+        },
+        .Wrap => {
+            let dbb = out.aabb()
+            let x_mid = 0.5 * (dbb.min.x + dbb.max.x)
+            let x_span = std.f64.max(dbb.max.x - dbb.min.x, 1e-6)
+            let h_ref = anchor_height(params.anchor, dbb.min.z, dbb.max.z)
+            let angle = sculta.math.to_radians(params.angle_deg)
+            let span = sculta.math.to_radians(params.span_deg)
+            for i in 0..out.verts.len() {
+                let v = out.verts[i]
+                let theta = if params.span_deg > 0.0 { angle + ((v.x - x_mid) / x_span) * span } else { angle + v.x / r_ref }
+                let h = v.z - h_ref + params.offset
+                let (s, c) = std.f64.sin_cos(theta)
+                let dir = u_ax.mul(c).add_scaled(v_ax, s)
+                let axis_pt = tc_uv.add_scaled(a_ax, tc_a + v.y)
+                let hit = raycast(q, axis_pt.add_scaled(dir, far), dir.neg())
+                if hit.found {
+                    out.verts[i] = hit.p.add_scaled(facing(hit.n, dir), h)
+                } else {
+                    let near = closest_point(q, axis_pt.add_scaled(dir, r_ref))
+                    let r = std.f64.max(near.p.sub(tc_uv.add_scaled(a_ax, near.p.dot(a_ax))).len(), 1e-4)
+                    out.verts[i] = axis_pt.add_scaled(dir, r).add_scaled(facing(near.n, dir), h)
+                }
+            }
+        },
+        .Radial => {
+            if !(params.dir.len_sq() > 1e-18) { fail sculta.Error { msg: "map_surface: radial pole dir must be non-zero" } }
+            let pole = params.dir.normalized()
+            let up = if pole.z.abs() < 0.9 { sculta.math.Z } else { sculta.math.Y }
+            let u_tan = up.cross(pole).normalized()
+            let v_tan = pole.cross(u_tan).normalized()
+            let dbb = out.aabb()
+            let h_ref = anchor_height(params.anchor, dbb.min.z, dbb.max.z)
+            let top = raycast(q, tc.add_scaled(pole, far), pole.neg())
+            let r = if top.found { top.p.sub(tc).len() } else { 0.0 }
+            let dome = std.f64.max(if r > 1e-6 { r } else { r_ref }, 1e-4)
+            let angle = sculta.math.to_radians(params.angle_deg)
+            for i in 0..out.verts.len() {
+                let v = out.verts[i]
+                let phi = std.f64.min(std.f64.hypot(v.x, v.y) / dome, std.f64.PI * 0.99)
+                let (sp, cp) = std.f64.sin_cos(phi)
+                let (s, c) = std.f64.sin_cos(std.f64.atan2(v.y, v.x) + angle)
+                let dir = pole.mul(cp).add_scaled(u_tan.mul(c).add_scaled(v_tan, s), sp)
+                let h = v.z - h_ref + params.offset
+                let hit = raycast(q, tc.add_scaled(dir, far), dir.neg())
+                if hit.found {
+                    out.verts[i] = hit.p.add_scaled(facing(hit.n, dir), h)
+                } else {
+                    let near = closest_point(q, tc.add_scaled(dir, dome))
+                    out.verts[i] = near.p.add_scaled(facing(near.n, dir), h)
+                }
+            }
+        },
+    }
+    out.ensure_outward_winding()
+    out
+}
