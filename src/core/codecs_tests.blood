@@ -1,0 +1,62 @@
+namespace sculta.codecs
+
+priv fn decode_fails(text: str, cap: u64) -> bool {
+    let failed = false
+    try { let _ = base64_decode(text, cap)? } catch { sculta.Error { .. } => failed = true }
+    failed
+}
+
+priv fn inflate_fails(data: [u8], cap: u64) -> bool {
+    let failed = false
+    try { let _ = inflate_raw(data, cap)? } catch { sculta.Error { .. } => failed = true }
+    failed
+}
+
+priv fn same(a: [u8], b: [u8]) -> bool { std.slice.eq(a, b) }
+
+test "base64 round trips and rejects" {
+    let lens: [u64; 9] = [0, 1, 2, 3, 4, 5, 17, 64, 255]
+    for len in lens {
+        let data: Vec<u8> = []
+        for i in 0..len { data.push((i * 37 + 11).to_u8()) }
+        let dec = base64_decode(base64_encode(data), 1024)?
+        assert same(dec, data)
+    }
+    let ws = base64_decode("SGVs\r\nbG8g\nV29y bGQh", 64)?
+    assert same(ws, b"Hello World!")
+    assert decode_fails("SGVsbG8=", 2)
+    assert decode_fails("@@@@", 64)
+    assert decode_fails("SGVsbG8=x", 64)
+    assert decode_fails("A", 64)
+}
+
+test "inflate handles stored, fixed and back references under a cap" {
+    let stored: [u8; 10] = [1, 5, 0, 0xFA, 0xFF, 'h', 'e', 'l', 'l', 'o']
+    let a = inflate_raw(stored, 64)?
+    assert same(a, b"hello")
+    let rep: [u8; 10] = [203, 72, 205, 201, 201, 87, 200, 64, 144, 0]
+    let b = inflate_raw(rep, 64)?
+    assert same(b, b"hello hello hello")
+    assert inflate_fails(rep, 8)
+    let z: [u8; 13] = [0x78, 0x9C, 0xCB, 0x48, 0xCD, 0xC9, 0xC9, 0x07, 0x00, 0x06, 0x2C, 0x02, 0x15]
+    let c = inflate_zlib(z, 64)?
+    assert same(c, b"hello")
+}
+
+test "aligned stored zips read back for every filename remainder" {
+    for name_len in 1u64..=68 {
+        let name: str = ""
+        for _ in 0..name_len { name.push("a") }
+        let z = ZipWriter.new(0, 64)
+        z.add(name, b"usdz-test-payload")
+        z.add("second.usda", b"ok")
+        let zip = ZipWriter.finish(move z)
+        let nl = zip[26].to_u64() | (zip[27].to_u64() << 8)
+        let el = zip[28].to_u64() | (zip[29].to_u64() << 8)
+        assert (30 + nl + el) % 64 == 0
+        let entries = read_zip_entries(zip, 4096)?
+        assert entries.len() == 2
+        assert same(entries[0].data, b"usdz-test-payload")
+        assert same(entries[1].data, b"ok") && entries[1].name == "second.usda"
+    }
+}
