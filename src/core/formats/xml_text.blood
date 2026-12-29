@@ -35,7 +35,7 @@ pub fn u64_list(s: [u8]) -> Vec<u64> {
 /// Turn a Y-up (1) or X-up (0) document point into Z-up.
 pub fn doc_point(m: [[f64; 4]; 4], p: sculta.math.Vec3, up: u64) -> sculta.math.Vec3 { to_zup(mat4_apply(m, p), up) }
 
-pub fn keep_parts(parts: [(str, sculta.mesh.PolyMesh)]) -> Vec<u64> {
+pub fn keep_parts(parts: [(str, view sculta.mesh.PolyMesh)]) -> Vec<u64> {
     let keep: Vec<u64> = []
     for i in 0..parts.len() {
         if parts[i].1.verts.len() > 0 && parts[i].1.faces.len() > 0 { keep.push(i) }
