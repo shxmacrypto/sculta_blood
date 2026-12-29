@@ -1,0 +1,381 @@
+namespace sculta.mesh
+
+/// "No smoothing" in the per-face cosine array: no cosine exceeds 1.
+const FLAT: f64 = 2.0
+const NO_GROUP: u32 = 0xFFFF_FFFF
+
+/// Everything the corner-normal passes share.
+priv struct Shade {
+    /// Slot of face `fi`'s first corner in the output; one more entry than faces.
+    off: Vec<u64>
+    /// Cosine of the smoothing angle per face, or `FLAT`.
+    cos: Vec<f64>
+    weighted: Vec<bool>
+    span: Vec<u32>
+    bevel: Vec<bool>
+    /// Normal of the face's coplanar group, zero for a face without area.
+    n: Vec<sculta.math.Vec3>
+    /// Area of the face's coplanar group (weighted shading) or of the face.
+    area: Vec<f64>
+    /// Own area of each face; empty when nothing reads it.
+    raw: Vec<f64>
+    group: Vec<u32>
+    /// Incident corners per vertex: `inc[ptr[v]..ptr[v + 1]]`, each `face << 32 | slot`.
+    ptr: Vec<u32>
+    inc: Vec<u64>
+    /// Area- and angle-weighted normal of each corner, filled per face on first use.
+    corner: Vec<sculta.math.Vec3>
+    ready: Vec<bool>
+}
+
+priv fn smooth_cos(deg: Option<f64>) -> f64 {
+    let d = deg ?? 0.0
+    if d > 0.0 { std.f64.cos(sculta.math.to_radians(d.min(180.0))) } else { FLAT }
+}
+
+priv fn bevel_faces(m: PolyMesh) -> Vec<bool> {
+    let sets: Vec<bool> = [n.names.contains("bevel") || n.names.contains("bevel_corner") for n in m.tagsets]
+    [sets[f.tags.to_u64()] for f in m.faces]
+}
+
+/// Unit shading normal of every face corner. Face `fi` owns `normals[offsets[fi]..offsets[fi + 1]]`.
+pub fn PolyMesh.compute_corner_normals_flat(m: PolyMesh) -> (Vec<sculta.math.Vec3>, Vec<u64>) {
+    let nf = m.faces.len()
+    let off: Vec<u64> = Vec.with_capacity(nf + 1)
+    let total: u64 = 0
+    off.push(0)
+    for f in m.faces {
+        total += f.n.to_u64()
+        off.push(total)
+    }
+    if nf == 0 { return ([], off) }
+
+    let cos: Vec<f64> = Vec.with_capacity(nf)
+    let weighted: Vec<bool> = Vec.with_capacity(nf)
+    let span: Vec<u32> = Vec.filled(nf, 0)
+    let any_smooth = false
+    let any_weighted = false
+    let spans = m.smooth_spans.len()
+    if spans == 0 {
+        let c = smooth_cos(m.smooth_angle_deg)
+        any_smooth = c != FLAT
+        any_weighted = any_smooth && m.weighted_normals
+        for _ in 0..nf {
+            cos.push(c)
+            weighted.push(any_weighted)
+        }
+    } else {
+        let si: u64 = 0
+        for fi in 0..nf {
+            while si < spans && fi >= m.smooth_spans[si].face_end { si += 1 }
+            let angle = if si < spans { m.smooth_spans[si].smooth_angle_deg } else { m.smooth_angle_deg }
+            let w = if si < spans { m.smooth_spans[si].weighted_normals } else { m.weighted_normals }
+            let c = smooth_cos(angle)
+            if c != FLAT {
+                any_smooth = true
+                if w { any_weighted = true }
+            }
+            cos.push(c)
+            weighted.push(w)
+            span[fi] = si.to_u32()
+        }
+    }
+
+    let normals: Vec<sculta.math.Vec3> = Vec.with_capacity(nf)
+    let raw: Vec<f64> = Vec.with_capacity(if any_weighted { nf } else { 0 })
+    let any_degen = false
+    let vs: [sculta.math.Vec3] = m.verts
+    for fi in 0..nf {
+        let newell = m.newell(fi)
+        let len = newell.len()
+        let unit = if len > 1e-15 { newell.div(len) } else { sculta.math.ZERO }
+        if unit.len_sq() <= 1e-18 { any_degen = true }
+        normals.push(unit)
+        if any_weighted { raw.push((0.5 * len).max(1e-12)) }
+    }
+
+    if !any_weighted && !any_smooth && !any_degen {
+        let flat: Vec<sculta.math.Vec3> = Vec.with_capacity(total)
+        for fi in 0..nf {
+            for _ in off[fi]..off[fi + 1] { flat.push(normals[fi]) }
+        }
+        return (flat, off)
+    }
+    if !any_weighted && any_degen {
+        // Even unweighted shading needs areas to repair faces without one.
+        for fi in 0..nf { raw.push(m.face_area(fi).max(1e-12)) }
+    }
+
+    // Vertex -> incident corners, in face order.
+    let nv = m.verts.len()
+    let ptr: Vec<u32> = Vec.filled(nv + 2, 0)
+    for fi in 0..nf {
+        for v in m.loop_of(fi) { ptr[v.to_u64() + 2] += 1 }
+    }
+    for i in 2..nv + 2 { ptr[i] += ptr[i - 1] }
+    let inc: Vec<u64> = Vec.filled(total, 0)
+    for fi in 0..nf {
+        let slot = off[fi]
+        for v in m.loop_of(fi) {
+            let at = ptr[v.to_u64() + 1].to_u64()
+            inc[at] = (fi << 32) | slot
+            ptr[v.to_u64() + 1] = (at + 1).to_u32()
+            slot += 1
+        }
+    }
+
+    let s = Shade {
+        off, cos, weighted, span, bevel: bevel_faces(m), n: normals, area: [], raw,
+        group: [], ptr, inc, corner: Vec.filled(total, sculta.math.ZERO), ready: Vec.filled(nf, false),
+    }
+    if any_weighted { join_coplanar(m, mut s) }
+
+    let flat: Vec<sculta.math.Vec3> = Vec.filled(total, sculta.math.ZERO)
+    let any_bevel = s.bevel.contains(true)
+    let simple = spans == 0 && any_weighted && !any_degen && !any_bevel
+    // Faces within half the smoothing angle of one face are within the angle of each other.
+    let half = if spans == 0 && s.cos[0] != FLAT {
+        if s.cos[0] <= -1.0 { -2.0 } else { ((1.0 + s.cos[0]) * 0.5).sqrt() + 1e-6 }
+    } else {
+        FLAT
+    }
+    for vi in 0..nv {
+        let from = s.ptr[vi].to_u64()
+        let to = s.ptr[vi + 1].to_u64()
+        if from == to { continue }
+        if simple && half != FLAT && to - from >= 2 && blend_fan(m, mut s, from, to, half, mut flat) { continue }
+        let last_group = NO_GROUP
+        let last = sculta.math.ZERO
+        for k in from..to {
+            let fi = s.inc[k] >> 32
+            let slot = s.inc[k] & 0xFFFF_FFFF
+            let group = if s.group.len() > 0 && s.cos[fi] != FLAT && s.n[fi].len_sq() > 1e-18 { s.group[fi] } else { NO_GROUP }
+            if group != NO_GROUP && group == last_group {
+                flat[slot] = last
+                continue
+            }
+            let out = corner_normal(m, mut s, fi, vi, from, to)
+            flat[slot] = out
+            last_group = group
+            last = out
+        }
+    }
+    (flat, std.mem.take(mut s.off))
+}
+
+/// One normal for a whole fan whose faces all sit close together. False when they do not.
+priv fn blend_fan(m: PolyMesh, mut s: Shade, from: u64, to: u64, half: f64, mut flat: Vec<sculta.math.Vec3>) -> bool {
+    let n0 = s.n[s.inc[from] >> 32]
+    let max_area: f64 = 0.0
+    let same = true
+    for k in from..to {
+        let fi = s.inc[k] >> 32
+        let n = s.n[fi]
+        if n != n0 {
+            same = false
+            if n0.dot(n) < half { return false }
+        }
+        max_area = max_area.max(s.area[fi])
+    }
+    let out = n0
+    if !same {
+        let acc = sculta.math.ZERO
+        for k in from..to {
+            let fi = s.inc[k] >> 32
+            if s.area[fi] * 16.0 >= max_area {
+                fill_face(m, mut s, fi)
+                acc = acc.add(s.corner[s.inc[k] & 0xFFFF_FFFF])
+            }
+        }
+        if acc.len_sq() <= 1e-18 { return false }
+        out = acc.normalized()
+    }
+    for k in from..to { flat[s.inc[k] & 0xFFFF_FFFF] = out }
+    true
+}
+
+/// Faces within the smoothing angle of `fi` around vertex `vi`, summed with their weights.
+priv fn corner_normal(m: PolyMesh, mut s: Shade, fi: u64, vi: u64, from: u64, to: u64) -> sculta.math.Vec3 {
+    let n0 = s.n[fi]
+    let valid = n0.len_sq() > 1e-18
+    let c = s.cos[fi]
+    if c == FLAT && valid { return n0 }
+    let acc = sculta.math.ZERO
+    if c != FLAT && valid {
+        let thresh = c - 1e-6
+        let span = s.span[fi]
+        // Flat CAD planes beat bevels, and slivers below 1/16 of the largest area are ignored.
+        let max_plain: f64 = 0.0
+        let max_any: f64 = 0.0
+        let cut: f64 = 0.0
+        let primary_only = false
+        if s.weighted[fi] {
+            for k in from..to {
+                let g = s.inc[k] >> 32
+                if s.n[g].len_sq() > 1e-18 && s.span[g] == span && n0.dot(s.n[g]) >= thresh {
+                    max_any = max_any.max(s.area[g])
+                    if !s.bevel[g] { max_plain = max_plain.max(s.area[g]) }
+                }
+            }
+            primary_only = max_plain > 0.0
+            cut = if primary_only { max_plain } else { max_any }
+        }
+        for k in from..to {
+            let g = s.inc[k] >> 32
+            if s.n[g].len_sq() <= 1e-18 || s.span[g] != span || n0.dot(s.n[g]) < thresh { continue }
+            if s.weighted[fi] && ((primary_only && s.bevel[g]) || s.area[g] * 16.0 < cut) { continue }
+            fill_face(m, mut s, g)
+            acc = acc.add(s.corner[s.inc[k] & 0xFFFF_FFFF])
+        }
+    }
+    if acc.len_sq() > 1e-18 {
+        acc.normalized()
+    } else if valid {
+        n0
+    } else {
+        borrowed_normal(m, s, fi, vi)
+    }
+}
+
+/// Fill the weighted corner vectors of face `fi` once.
+priv fn fill_face(m: PolyMesh, mut s: Shade, fi: u64) {
+    if s.ready[fi] { return }
+    s.ready[fi] = true
+    let n = s.n[fi]
+    if n.len_sq() <= 1e-18 { return }
+    let base = if !s.weighted[fi] { 1.0 } else if s.area.len() > 0 { s.area[fi] } else { 1.0 }
+    let l = m.loop_of(fi)
+    let k = l.len()
+    let vs: [sculta.math.Vec3] = m.verts
+    let p = vs[l[0].to_u64()]
+    let closing = p.sub(vs[l[k - 1].to_u64()]).normalized()
+    let incoming = closing.neg()
+    let slot = s.off[fi]
+    for i in 0..k {
+        let outgoing = closing
+        if i + 1 < k {
+            let q = vs[l[i + 1].to_u64()]
+            outgoing = q.sub(p).normalized()
+            p = q
+        }
+        let dot = incoming.dot(outgoing)
+        let angle = if dot == 0.0 {
+            std.f64.HALF_PI
+        } else {
+            std.f64.acos(dot.max(-1.0).min(1.0)).max(1e-4)
+        }
+        s.corner[slot + i] = n.mul(base * angle)
+        incoming = outgoing.neg()
+    }
+}
+
+/// Area-weighted normal of the faces with an area around vertex `vi`.
+priv fn normal_around(s: Shade, vi: u64) -> sculta.math.Vec3 {
+    let acc = sculta.math.ZERO
+    for k in s.ptr[vi].to_u64()..s.ptr[vi + 1].to_u64() {
+        let g = s.inc[k] >> 32
+        if s.n[g].len_sq() > 1e-18 { acc = acc.add_scaled(s.n[g], s.raw[g]) }
+    }
+    acc
+}
+
+/// A normal for a corner of a face without area: from the faces at this corner, else at any of
+/// its corners, else up.
+@cold priv fn borrowed_normal(m: PolyMesh, s: Shade, fi: u64, vi: u64) -> sculta.math.Vec3 {
+    let out = normal_around(s, vi).normalized()
+    if out == sculta.math.ZERO {
+        for v in m.loop_of(fi) { out = out.add(normal_around(s, v.to_u64())) }
+        out = out.normalized()
+    }
+    if (out.len_sq() - 1.0).abs() < 1e-6 { out } else { sculta.math.Z }
+}
+
+/// Group edge-connected coplanar faces (under about 0.08 degrees) of the same bevel-ness and span,
+/// so uneven boolean slivers never skew the normals of a flat region.
+priv fn join_coplanar(m: PolyMesh, mut s: Shade) {
+    let nf = m.faces.len()
+    // Unassigned faces hold a value at or above `nf` naming their kind.
+    let plain = nf.to_u32()
+    let beveled = plain + 1
+    let degen = plain + 2
+    let unweighted = plain + 3
+    let spans = m.smooth_spans.len() > 0
+    s.group = Vec.with_capacity(nf)
+    for fi in 0..nf {
+        s.group.push(if s.n[fi].len_sq() <= 1e-18 {
+            degen
+        } else if spans && (!s.weighted[fi] || s.cos[fi] == FLAT) {
+            unweighted
+        } else if s.bevel[fi] {
+            beveled
+        } else {
+            plain
+        })
+    }
+    s.area = s.raw.clone()
+    let queue: Vec<u32> = []
+    for seed in 0..nf {
+        let pending = s.group[seed]
+        if pending < plain { continue }
+        s.group[seed] = seed.to_u32()
+        if pending == degen {
+            s.n[seed] = sculta.math.ZERO
+            continue
+        }
+        if pending == unweighted { continue }
+        let n_seed = s.n[seed]
+        let span = s.span[seed]
+        let sum_a = 0.0
+        let sum_n = sculta.math.ZERO
+        queue.clear()
+        queue.push(seed.to_u32())
+        let head: u64 = 0
+        while head < queue.len() {
+            let cur = queue[head].to_u64()
+            head += 1
+            sum_a += s.raw[cur]
+            sum_n = sum_n.add_scaled(s.n[cur], s.raw[cur])
+            let l = m.loop_of(cur)
+            for i in 0..l.len() {
+                let u = l[i].to_u64()
+                let v = l[if i + 1 < l.len() { i + 1 } else { 0 }].to_u64()
+                if u == v { continue }
+                // Scan the smaller fan; the other endpoint must be its neighbour, not a diagonal.
+                let other = v
+                let at = u
+                if s.ptr[u + 1] - s.ptr[u] > s.ptr[v + 1] - s.ptr[v] {
+                    other = u
+                    at = v
+                }
+                for k in s.ptr[at].to_u64()..s.ptr[at + 1].to_u64() {
+                    let nb = s.inc[k] >> 32
+                    if s.group[nb] != pending || s.span[nb] != span || n_seed.dot(s.n[nb]) < 1.0 - 1e-6 { continue }
+                    let ring = m.loop_of(nb)
+                    let c = (s.inc[k] & 0xFFFF_FFFF) - s.off[nb]
+                    let prev = ring[if c == 0 { ring.len() - 1 } else { c - 1 }].to_u64()
+                    let next = ring[if c + 1 == ring.len() { 0 } else { c + 1 }].to_u64()
+                    if prev == other || next == other {
+                        s.group[nb] = seed.to_u32()
+                        queue.push(nb.to_u32())
+                    }
+                }
+            }
+        }
+        let n = if sum_n.len_sq() > 1e-18 { sum_n.normalized() } else { n_seed }
+        for g in queue {
+            s.n[g.to_u64()] = n
+            s.area[g.to_u64()] = sum_a.max(1e-12)
+        }
+    }
+}
+
+pub fn PolyMesh.compute_corner_normals(m: PolyMesh) -> Vec<Vec<sculta.math.Vec3>> {
+    let (flat, off) = m.compute_corner_normals_flat()
+    let out: Vec<Vec<sculta.math.Vec3>> = Vec.with_capacity(m.faces.len())
+    for fi in 0..m.faces.len() {
+        let row: Vec<sculta.math.Vec3> = Vec.with_capacity(off[fi + 1] - off[fi])
+        for i in off[fi]..off[fi + 1] { row.push(flat[i]) }
+        out.push(row)
+    }
+    out
+}

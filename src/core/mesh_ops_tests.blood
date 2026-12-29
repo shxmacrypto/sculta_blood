@@ -138,3 +138,30 @@ test "pivot parses, resolves and labels" {
 priv fn Pivot.parse_err(name: str) -> str {
     try { Pivot.parse(name)?.label() } catch { sculta.Error { msg } => msg.clone() }
 }
+
+test "a box shades flat under 35 degrees and blends at 100" {
+    let m = test_box(v(0.0, 0.0, 0.0), v(1.0, 1.0, 1.0))
+    let (n, off) = m.compute_corner_normals_flat()
+    assert n.len() == 24 && off.len() == 7
+    for fi in 0..6 {
+        for i in off[fi]..off[fi + 1] { assert n[i].dot(m.face_normal(fi)) > 1.0 - 1e-9 }
+    }
+    m.smooth_angle_deg = .Some(100.0)
+    let (s, _) = m.compute_corner_normals_flat()
+    for x in s {
+        assert (x.len() - 1.0).abs() < 1e-9 && (x.x.abs() - 0.5773502691896258).abs() < 1e-9
+    }
+    m.smooth_angle_deg = .None
+    m.weighted_normals = false
+    assert m.compute_corner_normals()[1][0] == sculta.math.Z
+}
+
+test "a face without area borrows a unit normal" {
+    let m = test_box(v(0.0, 0.0, 0.0), v(1.0, 1.0, 1.0))
+    let _ = m.add_face([0, 1, 1], 1)
+    let _ = m.add_vert(v(5.0, 5.0, 5.0))
+    let _ = m.add_face([8, 8, 8], 1)
+    let (n, off) = m.compute_corner_normals_flat()
+    for x in n { assert (x.len() - 1.0).abs() < 1e-9 }
+    assert n[off[7]] == sculta.math.Z
+}
