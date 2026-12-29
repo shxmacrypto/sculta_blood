@@ -103,56 +103,6 @@ priv fn FaceTris.need(mut t: FaceTris, m: sculta.mesh.PolyMesh, fi: u64) {
     t.count[fi] = t.tris.len().to_u32() - t.from[fi]
 }
 
-/// Quads that are not flat become the triangles their source face has.
-priv fn split_bent_quads(mut m: sculta.mesh.PolyMesh) {
-    let bent: Vec<u64> = []
-    for fi in 0..m.faces.len() {
-        if m.faces[fi].n != 4 { continue }
-        let l = m.loop_of(fi)
-        let p: [sculta.math.Vec3; 4] = [m.verts[l[0].to_u64()], m.verts[l[1].to_u64()], m.verts[l[2].to_u64()], m.verts[l[3].to_u64()]]
-        let k: u64 = if sculta.mesh.quad_uses_02(p[0], p[1], p[2], p[3]) { 0 } else { 1 }
-        let d = p[k + 2].sub(p[k])
-        let n0 = p[k + 1].sub(p[k]).cross(d).normalized()
-        let n1 = d.cross(p[(k + 3) % 4].sub(p[k])).normalized()
-        if n0.dot(n1) < 1.0 - 1e-6 { bent.push(fi) }
-    }
-    if bent.len() == 0 { return }
-    let old = std.mem.replace(mut m.faces, [])
-    let corners = std.mem.replace(mut m.corners, [])
-    let colors = std.mem.replace(mut m.colors, [])
-    let at: u64 = 0
-    let tris: Vec<[u32; 3]> = []
-    for fi in 0..old.len() {
-        let f = old[fi]
-        tris.clear()
-        let whole = at == bent.len() || bent[at] != fi
-        if !whole {
-            at += 1
-            let c = f.start.to_u64()
-            let p: [sculta.math.Vec3; 4] = [m.verts[corners[c].to_u64()], m.verts[corners[c + 1].to_u64()], m.verts[corners[c + 2].to_u64()], m.verts[corners[c + 3].to_u64()]]
-            if sculta.mesh.quad_uses_02(p[0], p[1], p[2], p[3]) {
-                tris.push([0, 1, 2])
-                tris.push([0, 2, 3])
-            } else {
-                tris.push([1, 2, 3])
-                tris.push([1, 3, 0])
-            }
-        }
-        let pieces = if whole { 1 } else { tris.len() }
-        for i in 0..pieces {
-            let g = f
-            g.start = m.corners.len().to_u32()
-            g.n = if whole { f.n } else { 3 }
-            for j in 0..g.n {
-                let c = (f.start + if whole { j } else { tris[i][j.to_u64()] }).to_u64()
-                m.corners.push(corners[c])
-                if colors.len() > 0 { m.colors.push(colors[c]) }
-            }
-            m.faces.push(g)
-        }
-    }
-}
-
 /// Where output corner `i`, at `p`, lies on face `fi` of `m`.
 priv fn corner_sample(m: sculta.mesh.PolyMesh, fi: u64, t: FaceTris, i: u64, p: sculta.math.Vec3, tol: f64) -> CornerSample fails { sculta.Error } {
     let l = m.loop_of(fi)
@@ -208,10 +158,11 @@ pub fn boolean_op_with_corner_map(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMe
     check_uvs(b, "tool")?
     let na = a.faces.len()
     let nb = b.faces.len()
-    let out = boolean_op(numbered(a, 1), numbered(b, na + 1), op, b_name, op_id)?
+    let (m, c, _) = certified(numbered(a, 1), .Some(a.certificates()), numbered(b, na + 1), op, b_name, op_id, true)?
+    let out = m
+    out.add_certificates(c.0, c.1)
     let nudges = take_tool_nudges(mut out)
     if nudges.len() > 0 { fail sculta.Error { msg: tool_nudge_warning(nudges) ?? "boolean required tool perturbation" } }
-    split_bent_quads(mut out)
     out.nudges.append_copy(a.nudges)
     out.nudges.append_copy(b.nudges)
     out.next_lineage = if a.next_lineage > b.next_lineage { a.next_lineage } else { b.next_lineage }

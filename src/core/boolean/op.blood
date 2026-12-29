@@ -52,7 +52,7 @@ priv fn weld_copies(m: sculta.mesh.PolyMesh, base: u32, mut weld: Vec<u32>, mut 
 }
 
 /// Combine `a` and `b`, treating points within `eps` as the same.
-priv fn run_pass(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, mut solid_a: Solid, mut solid_b: Solid, box_a: sculta.math.Aabb, box_b: sculta.math.Aabb, op: BoolOp, b_name: Option<str>, op_id: u32, eps: f64) -> Pass {
+priv fn run_pass(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, mut solid_a: Solid, mut solid_b: Solid, box_a: sculta.math.Aabb, box_b: sculta.math.Aabb, op: BoolOp, b_name: Option<str>, op_id: u32, eps: f64, divide: Divide) -> Pass {
     let near_a: Vec<bool> = []
     let near_b: Vec<bool> = []
     let list_a: Vec<u32> = []
@@ -94,10 +94,10 @@ priv fn run_pass(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, mut solid_a: 
     let pinned = Vec.filled<bool>(k.pos.len(), false)
     let lone = k.lone_edges(mut pinned)
     let built = Built { faces: [], corners: [], kept: 0 }
-    if !k.collect(a, b, op, place, true, pinned, mut r, mut built) { let _ = k.collect(a, b, op, place, false, pinned, mut r, mut built) }
+    if !k.collect(a, b, op, place, divide, true, pinned, mut r, mut built) { let _ = k.collect(a, b, op, place, divide, false, pinned, mut r, mut built) }
     let spot = sculta.math.Aabb.empty()
     let bad = k.close_up(mut built, lone, mut pinned, mut spot)
-    let (mesh, copied) = k.write(a, b, near_a, near_b, op != .Intersect, op == .Union, built, b_name, op_id, op == .Difference)
+    let (mesh, copied) = k.write(a, b, near_a, near_b, op != .Intersect, op == .Union, divide, built, b_name, op_id, op == .Difference)
     let regions = Vec.with_capacity<u32>(built.faces.len() - built.kept)
     for i in built.kept..built.faces.len() { regions.push(built.faces[i].area) }
     Pass { mesh, bad, spot, copied, regions, foreign: op == .Union && list_b.len() < b.faces.len() }

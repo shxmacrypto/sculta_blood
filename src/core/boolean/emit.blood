@@ -159,7 +159,7 @@ const NO_COLOR: [f32; 4] = [std.f32.NAN, std.f32.NAN, std.f32.NAN, std.f32.NAN]
 }
 
 /// Weighted UV and colour at `p` on face `fi`.
-priv fn Writer.blend_corner(mut w: Writer, m: sculta.mesh.PolyMesh, fi: u64, p: sculta.math.Vec3) {
+pub fn Writer.blend_corner(mut w: Writer, m: sculta.mesh.PolyMesh, fi: u64, p: sculta.math.Vec3) {
     let (s, _) = sample_face(m, fi, p)
     let start = m.faces[fi].start.to_u64()
     if w.uvs {
@@ -189,7 +189,7 @@ priv fn Writer.blend_corner(mut w: Writer, m: sculta.mesh.PolyMesh, fi: u64, p: 
 /// Write the result: untouched faces in their order, then rebuilt ones, `a` before `b`. `near_a` and
 /// `near_b` tell which faces took part in the arrangement, `keep_a` and `keep_b` whether the others stay.
 /// Also returns how many of the first faces are exact copies of faces of `a`.
-pub fn Arr.write(k: Arr, a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, near_a: [bool], near_b: [bool], keep_a: bool, keep_b: bool, built: Built, b_name: Option<str>, op_id: u32, flip: bool) -> (sculta.mesh.PolyMesh, u64) {
+pub fn Arr.write(k: Arr, a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, near_a: [bool], near_b: [bool], keep_a: bool, keep_b: bool, divide: Divide, built: Built, b_name: Option<str>, op_id: u32, flip: bool) -> (sculta.mesh.PolyMesh, u64) {
     let from_b = keep_b
     for o in built.faces { if o.side == 1 { from_b = true } }
     let w = Writer.new(a, b, from_b, b_name, op_id, flip)
@@ -225,6 +225,7 @@ pub fn Arr.write(k: Arr, a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, near_
     w.out.faces.reserve(face_count)
     let at: u64 = 0
     let copied: u64 = 0
+    let tris: Vec<[u32; 3]> = []
     let exact = true
     for side in 0..2 {
         let base = if side == 0 { 0 } else { k.nb0 }
@@ -239,24 +240,29 @@ pub fn Arr.write(k: Arr, a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, near_
                     let attrs = if side == 0 { src } else { w.tool_face(b, src) }
                     if side == 0 { w.put_built(k, a, 0, attrs, o, built.corners, slot) } else { w.put_built(k, b, base, attrs, o, built.corners, slot) }
                     at += 1
-                    if o.n != src.n || side == 1 { exact = false }
+                    if side == 1 { exact = false }
                     if exact { copied += 1 }
                 }
             } else if keep {
-                let start = w.out.corners.len()
                 let attrs = if side == 0 { src } else { w.tool_face(b, src) }
-                for c in src.start.to_u64()..(src.start + src.n).to_u64() {
-                    if side == 0 {
-                        w.out.corners.push(slot[a.corners[c].to_u64()])
-                        w.copy_corner(a, c)
-                    } else {
-                        w.out.corners.push(slot[(b.corners[c] + base).to_u64()])
-                        w.copy_corner(b, c)
-                    }
-                }
-                w.finish_face(attrs, start)
+                if side == 0 { divide.cuts(0, a, fi, mut tris) } else { divide.cuts(1, b, fi, mut tris) }
+                let first = src.start.to_u64()
                 if side == 1 { exact = false }
-                if exact { copied += 1 }
+                for t in 0..(if tris.len() == 0 { 1 } else { tris.len() }) {
+                    let start = w.out.corners.len()
+                    for i in 0..(if tris.len() == 0 { src.n.to_u64() } else { 3 }) {
+                        let c = first + if tris.len() == 0 { i } else { tris[t][i].to_u64() }
+                        if side == 0 {
+                            w.out.corners.push(slot[a.corners[c].to_u64()])
+                            w.copy_corner(a, c)
+                        } else {
+                            w.out.corners.push(slot[(b.corners[c] + base).to_u64()])
+                            w.copy_corner(b, c)
+                        }
+                    }
+                    w.finish_face(attrs, start)
+                    if exact { copied += 1 }
+                }
             }
         }
     }

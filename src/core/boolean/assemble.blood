@@ -60,7 +60,7 @@ priv fn Bend.add(mut v: Bend, p: u32) {
 
 /// Collect the faces to keep. With `simplify`, points and seams no longer needed disappear.
 /// Returns `false` when a simplified region cannot be filled.
-pub fn Arr.collect(k: Arr, a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op: BoolOp, place: [Place], simplify: bool, pinned: [bool], mut r: Region, mut out: Built) -> bool {
+pub fn Arr.collect(k: Arr, a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op: BoolOp, place: [Place], divide: Divide, simplify: bool, pinned: [bool], mut r: Region, mut out: Built) -> bool {
     let nf = k.facets.len()
     out.faces.clear()
     out.corners.clear()
@@ -146,6 +146,7 @@ pub fn Arr.collect(k: Arr, a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op:
     }
     // Faces kept as they are, in their order. A bent face stays whole when all its triangles do.
     let pts: Vec<u32> = []
+    let tris: Vec<[u32; 3]> = []
     let p: u64 = 0
     while p < k.prims.len() {
         let pr = k.prims[p]
@@ -168,7 +169,10 @@ pub fn Arr.collect(k: Arr, a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op:
                 } else {
                     for v in b.loop_of(pr.face.to_u64()) { pts.push(k.weld[(v + k.nb0).to_u64()]) }
                 }
-                out.add(side, pr.face, NONE, flip, pts)
+                tris.clear()
+                if q - p == 1 || all { if side == 0 { divide.cuts(0, a, pr.face.to_u64(), mut tris) } else { divide.cuts(1, b, pr.face.to_u64(), mut tris) } }
+                if tris.len() == 0 { out.add(side, pr.face, NONE, flip, pts) }
+                for t in tris { out.add(side, pr.face, NONE, flip, [pts[t[0].to_u64()], pts[t[1].to_u64()], pts[t[2].to_u64()]]) }
             }
         }
         p = q

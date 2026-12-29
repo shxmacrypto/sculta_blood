@@ -124,8 +124,9 @@ pub struct Outcome { mesh: sculta.mesh.PolyMesh, clean: bool, copied: u64 = 0, f
 /// `a` or `b` as it is.
 priv fn unchanged(m: sculta.mesh.PolyMesh, is_a: bool) -> Outcome { Outcome { mesh: m.clone(), clean: true, copied: if is_a { m.faces.len() } else { 0 }, foreign: !is_a } }
 
-/// `a op b` without looking for a lost result. Always gives a mesh.
-priv fn combine(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op: BoolOp, b_name: Option<str>, wanted_id: u32) -> Outcome {
+/// `a op b` without looking for a lost result. Always gives a mesh. With `quads`, flat quads of `a`
+/// that stay whole are never divided.
+priv fn combine(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op: BoolOp, b_name: Option<str>, wanted_id: u32, quads: bool = false) -> Outcome {
     let op_id = wanted_id
     for f in a.faces { if f.op_id >= op_id { op_id = if f.op_id == 0xFFFF_FFFF { f.op_id } else { f.op_id + 1 } } }
     let box_a = a.aabb()
@@ -148,6 +149,10 @@ priv fn combine(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op: BoolOp, b_
         }
         return r
     }
+    if combine_boxes(a, b, box_a, box_b, op, b_name, op_id) is .Some(m) { return Outcome { mesh: m, clean: true } }
+    if cut_at_plane(a, b, box_a, box_b, op, b_name, op_id) is .Some(m) { return Outcome { mesh: m, clean: true } }
+    let divide = faces_to_divide(a, b, box_a, box_b, op)
+    if quads { divide.quads = true }
     let solid_a = Solid.new()
     let solid_b = Solid.new()
     let reach = box_a.min.min(box_b.min).neg().max(box_a.max.max(box_b.max))
@@ -155,15 +160,15 @@ priv fn combine(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op: BoolOp, b_
     let best = Pass { mesh: sculta.mesh.PolyMesh.new(), bad: NEVER + 1, spot: sculta.math.Aabb.empty(), copied: 0, foreign: false }
     let steps: [f64; 5] = [1e-11, 1e-10, 1e-9, 1e-8, 1e-7]
     for s in steps {
-        let r = run_pass(a, b, mut solid_a, mut solid_b, box_a, box_b, op, b_name, op_id, (s * scale).max(ulps))
+        let r = run_pass(a, b, mut solid_a, mut solid_b, box_a, box_b, op, b_name, op_id, (s * scale).max(ulps), divide)
         if r.bad == 0 { return Outcome { mesh: std.mem.replace(mut r.mesh, sculta.mesh.PolyMesh.new()), clean: true, copied: r.copied, foreign: r.foreign, regions: std.mem.replace(mut r.regions, []) } }
         if r.bad < best.bad { best = r }
     }
-    retry_shifted(a, b, mut solid_a, box_a, box_b, op, b_name, op_id, scale, ulps, move best)
+    retry_shifted(a, b, mut solid_a, box_a, box_b, op, b_name, op_id, scale, ulps, divide, move best)
 }
 
 /// Last resort: move the tool a little, and report it.
-@cold priv fn retry_shifted(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, mut solid_a: Solid, box_a: sculta.math.Aabb, box_b: sculta.math.Aabb, op: BoolOp, b_name: Option<str>, op_id: u32, scale: f64, ulps: f64, move first: Pass) -> Outcome {
+@cold priv fn retry_shifted(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, mut solid_a: Solid, box_a: sculta.math.Aabb, box_b: sculta.math.Aabb, op: BoolOp, b_name: Option<str>, op_id: u32, scale: f64, ulps: f64, divide: Divide, move first: Pass) -> Outcome {
     let best = first
     let unit = if scale >= 0.25 && scale <= 8.0 { 1.0 } else { scale }
     let h = failure_hint(box_a, box_b, best.spot)
@@ -175,7 +180,7 @@ priv fn combine(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op: BoolOp, b_
     for i in 0..NUDGES {
         let (tool, moved) = shifted_tool(b, i, unit)
         let solid_b = Solid.new()
-        let r = run_pass(a, tool, mut solid_a, mut solid_b, box_a, tool.aabb(), op, b_name, op_id, (1e-11 * scale).max(ulps))
+        let r = run_pass(a, tool, mut solid_a, mut solid_b, box_a, tool.aabb(), op, b_name, op_id, (1e-11 * scale).max(ulps), divide)
         event.attempt = i
         event.displacement = moved
         if r.bad == 0 && r.mesh.faces.len() > 0 {
