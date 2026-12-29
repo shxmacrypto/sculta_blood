@@ -1,0 +1,700 @@
+namespace sculta.uv
+
+// Exact charts for faces that carry a cylinder, cone, sphere or torus surface.
+
+priv fn usable(s: sculta.analytic.Surface) -> bool {
+    if !(s.origin.is_finite() && s.axis.is_finite() && s.ref_dir.is_finite() && s.r0.is_finite()) { return false }
+    match s.kind {
+        .Plane => false,
+        .Cylinder => s.axis.len_sq() > 0.5 && s.r0 > 1e-9,
+        .Cone => s.axis.len_sq() > 0.5 && s.r0 >= 0.0 && s.r1.is_finite() && s.r1 > 1e-7 && s.r1 < std.f64.HALF_PI - 1e-7,
+        .Sphere => s.r0 > 1e-9,
+        .Torus => s.r0 > 1e-9 && s.r1.is_finite() && s.r1 > 1e-9,
+    }
+}
+
+/// Diagonal of the box around all vertices, at least 1e-6.
+pub fn diagonal(m: sculta.mesh.PolyMesh) -> f64 {
+    let lo = m.verts[0]
+    let hi = m.verts[0]
+    for v in m.verts {
+        lo = lo.min(v)
+        hi = hi.max(v)
+    }
+    std.f64.max(hi.sub(lo).len(), 1e-6)
+}
+
+/// Unroll every connected patch of one curved surface. A patch is claimed only when all its faces
+/// end up in fold-free charts.
+pub fn analytic_charts(mesh: sculta.mesh.PolyMesh, prep: Prep, mut claimed: Vec<bool>, mut out: Vec<Chart>) {
+    let nf = mesh.faces.len()
+    if mesh.surfaces.is_empty() || mesh.verts.is_empty() { return }
+    let diag = diagonal(mesh)
+    let visited: Vec<bool> = Vec.filled(nf, false)
+    for start in 0..nf {
+        if visited[start] || prep.face_a[start] <= 1e-14 { continue }
+        let first = mesh.faces[start]
+        if first.surf == sculta.mesh.NO_SURF || first.surf.to_u64() >= mesh.surfaces.len() { continue }
+        let surf = mesh.surfaces[first.surf.to_u64()]
+        if !usable(surf) { continue }
+        visited[start] = true
+        let patch: Vec<u64> = [start]
+        let head: u64 = 0
+        while head < patch.len() {
+            let fi = patch[head]
+            head += 1
+            for nb in prep.nbrs[fi].view_of() {
+                let f = mesh.faces[nb]
+                if !visited[nb] && prep.face_a[nb] > 1e-14 && f.surf == first.surf && f.same_sense == first.same_sense {
+                    visited[nb] = true
+                    patch.push(nb)
+                }
+            }
+        }
+        if patch.len() < 2 { continue }
+        patch.sort()
+        let built = curved_charts(mesh, prep, surf, patch.view_of(), diag)
+        if built is .Some(parts) {
+            claim(parts.clone(), patch.view_of(), mut claimed, mut out)
+        }
+    }
+}
+
+priv fn curved_charts(mesh: sculta.mesh.PolyMesh, prep: Prep, s: sculta.analytic.Surface, faces: [u64], diag: f64) -> Option<Vec<Chart>> {
+    match s.kind {
+        .Sphere => sphere_charts(mesh, prep, s, faces, diag),
+        .Torus => torus_charts(mesh, prep, s, faces),
+        _ => unroll_patch(mesh, prep, s, faces, diag),
+    }
+}
+
+/// Keep the charts if they cover the whole patch without folds.
+pub fn claim(move parts: Vec<Chart>, patch: [u64], mut claimed: Vec<bool>, mut out: Vec<Chart>) {
+    let covered: u64 = 0
+    for i in 0..parts.len() {
+        if parts[i].bad != 0 { return }
+        covered += parts[i].faces.len()
+    }
+    if covered != patch.len() { return }
+    for fi in patch { claimed[fi] = true }
+    for c in move parts { out.push(move c) }
+}
+
+/// Assemble a chart from 2D coordinates per face corner: mirror it if it faces down, merge corners
+/// of one vertex that landed together, and reject it on any fold.
+pub fn chart_from_corners(mesh: sculta.mesh.PolyMesh, prep: Prep, faces: [u64], mut corner: Vec<Vec<[f64; 2]>>) -> Option<Chart> {
+    if faces.is_empty() || faces.len() != corner.len() { return .None }
+    let area = 0.0
+    let signed = 0.0
+    let max_coord = 1e-6
+    for i in 0..faces.len() {
+        area += prep.face_a[faces[i]]
+        let cu = corner[i].view_of()
+        if cu.len() != mesh.loop_of(faces[i]).len() { return .None }
+        for p in cu {
+            if !p[0].is_finite() || !p[1].is_finite() { return .None }
+            max_coord = std.f64.max(max_coord, std.f64.max(p[0].abs(), p[1].abs()))
+        }
+        for c in mesh.triangulate_face_corners(faces[i]) {
+            let a = cu[c[0].to_u64()]
+            let b = cu[c[1].to_u64()]
+            let d = cu[c[2].to_u64()]
+            signed += 0.5 * ((b[0] - a[0]) * (d[1] - a[1]) - (d[0] - a[0]) * (b[1] - a[1]))
+        }
+    }
+    if signed.abs() <= 1e-16 { return .None }
+    let mirror = if signed < 0.0 { -1.0 } else { 1.0 }
+
+    let q = 1e8 / max_coord
+    let ids: Map<(u32, i64, i64), u32> = Map.new()
+    let uvs: Vec<[f64; 2]> = []
+    let lv: Vec<Vec<u32>> = Vec.with_capacity(faces.len())
+    for i in 0..faces.len() {
+        let l = mesh.loop_of(faces[i])
+        let local: Vec<u32> = Vec.with_capacity(l.len())
+        for c in 0..l.len() {
+            let p: [f64; 2] = [corner[i][c][0] * mirror, corner[i][c][1]]
+            let key = (l[c], (p[0] * q).round().to_i64(), (p[1] * q).round().to_i64())
+            if ids.lookup(key) is .Some(id) {
+                local.push(id)
+            } else {
+                let id = uvs.len().to_u32()
+                ids.insert(key, id)
+                uvs.push(p)
+                local.push(id)
+            }
+        }
+        lv.push(local)
+    }
+    if count_bad(chart_tris(mesh, faces, lv.view_of()), uvs.view_of(), area) > 0 { return .None }
+    let out = orient_chart(mesh, faces, move lv, move uvs, area, 0)
+    out.iso = true
+    .Some(out)
+}
+
+/// The frame of a cylinder or cone patch.
+priv struct Frame {
+    origin: sculta.math.Vec3
+    axis: sculta.math.Vec3
+    u: sculta.math.Vec3
+    v: sculta.math.Vec3
+    cone: bool
+    radius: f64
+    sin_a: f64
+    apex: sculta.math.Vec3
+    apex_tol: f64
+    min_radial: f64
+}
+
+priv fn Frame.is_apex(f: Frame, mesh: sculta.mesh.PolyMesh, vi: u32) -> bool {
+    f.cone && mesh.verts[vi.to_u64()].sub(f.apex).len() <= f.apex_tol
+}
+
+priv fn Frame.height(f: Frame, mesh: sculta.mesh.PolyMesh, vi: u32) -> f64 { mesh.verts[vi.to_u64()].sub(f.origin).dot(f.axis) }
+
+/// Angle and height of a vertex; `.None` on the axis.
+priv fn Frame.angle(f: Frame, mesh: sculta.mesh.PolyMesh, vi: u32) -> Option<(f64, f64)> {
+    let d = mesh.verts[vi.to_u64()].sub(f.origin)
+    let z = d.dot(f.axis)
+    let rv = d.sub(f.axis.mul(z))
+    if rv.len() <= f.min_radial { return .None }
+    .Some((std.f64.atan2(rv.dot(f.v), rv.dot(f.u)), z))
+}
+
+/// The flat image of a vertex `dth` radians from the middle of the chart.
+priv fn Frame.flat(f: Frame, mesh: sculta.mesh.PolyMesh, vi: u32, dth: f64, z: f64) -> Option<[f64; 2]> {
+    if !f.cone { return .Some([f.radius * dth, z]) }
+    let phi = f.sin_a * dth
+    if phi.abs() >= std.f64.PI * 0.97 { return .None }
+    let s = mesh.verts[vi.to_u64()].sub(f.apex).len()
+    .Some([s * phi.cos(), s * phi.sin()])
+}
+
+/// An interior edge of a patch between two of its faces.
+@derive(Copy)
+priv struct Dual { a: u64, b: u64, u: u32, v: u32 }
+
+/// A patch being unrolled.
+priv struct Patch {
+    frame: Frame
+    faces: Vec<u64>
+    /// Mean angle of every face.
+    th: Vec<f64>
+    inner: Vec<Dual>
+    rim: Vec<(u32, u32)>
+    /// Angles of the outline edges that are not on an end of the surface.
+    holes: Vec<f64>
+    apex: Option<u32>
+    z_min: f64
+    z_max: f64
+    z_span: f64
+    rim_tol: f64
+}
+
+priv fn frame_of(mesh: sculta.mesh.PolyMesh, s: sculta.analytic.Surface, diag: f64) -> Option<Frame> {
+    let axis = s.axis.normalized()
+    let cone = match s.kind { .Cone => true, _ => false }
+    let apex = sculta.math.ZERO
+    let sin_a = 0.0
+    if cone {
+        let tan_a = s.r1.sin() / s.r1.cos()
+        if tan_a.abs() <= 1e-7 { return .None }
+        apex = s.origin.sub(axis.mul(s.r0 / tan_a))
+        sin_a = s.r1.sin()
+    }
+    let u = sculta.analytic.ortho_ref_dir(axis, .Some(s.ref_dir))
+    .Some(Frame {
+        origin: s.origin,
+        axis,
+        u,
+        v: axis.cross(u).normalized(),
+        cone,
+        radius: s.r0,
+        sin_a,
+        apex,
+        apex_tol: 1e-4 * diag,
+        min_radial: 1e-6 * diag,
+    })
+}
+
+priv fn survey(mesh: sculta.mesh.PolyMesh, prep: Prep, move frame: Frame, faces: [u64], diag: f64) -> Option<Patch> {
+    let p = Patch { frame, faces: [], th: [], inner: [], rim: [], holes: [], apex: .None, z_min: std.f64.INFINITY, z_max: std.f64.NEG_INFINITY, z_span: 0.0, rim_tol: 0.0 }
+    for fi in faces {
+        p.faces.push(fi)
+        let cs = 0.0
+        let sn = 0.0
+        let count: u64 = 0
+        for vi in mesh.loop_of(fi) {
+            let z = p.frame.height(mesh, vi)
+            p.z_min = std.f64.min(p.z_min, z)
+            p.z_max = std.f64.max(p.z_max, z)
+            if p.frame.is_apex(mesh, vi) {
+                p.apex = .Some(vi)
+                continue
+            }
+            let (th, _) = p.frame.angle(mesh, vi)?
+            cs += th.cos()
+            sn += th.sin()
+            count += 1
+        }
+        if count < 2 { return .None }
+        p.th.push(std.f64.atan2(sn, cs))
+    }
+    p.z_span = std.f64.max(p.z_max - p.z_min, 1e-6 * diag)
+    p.rim_tol = 0.03 * p.z_span
+
+    let links = edge_links(mesh, faces)
+    let i: u64 = 0
+    while i < links.len() {
+        let j = run_end(links.view_of(), i)
+        let u = (links[i].k >> 32).to_u32()
+        let v = (links[i].k & 0xFFFF_FFFF).to_u32()
+        if j - i == 2 {
+            p.inner.push(Dual { a: links[i].v, b: links[i + 1].v, u, v })
+        } else if j - i == 1 {
+            p.rim.push((u, v))
+            let zu = p.frame.height(mesh, u)
+            let zv = p.frame.height(mesh, v)
+            let on_end = ((zu - p.z_min).abs() <= p.rim_tol && (zv - p.z_min).abs() <= p.rim_tol) || ((zu - p.z_max).abs() <= p.rim_tol && (zv - p.z_max).abs() <= p.rim_tol)
+            if !on_end {
+                if p.frame.angle(mesh, u) is .Some(a) {
+                    if p.frame.angle(mesh, v) is .Some(b) {
+                        p.holes.push(std.f64.atan2(a.0.sin() + b.0.sin(), a.0.cos() + b.0.cos()))
+                    }
+                }
+            }
+        }
+        i = j
+    }
+    .Some(p)
+}
+
+/// Unroll some faces of a patch around the angle `centre`, without any cut.
+priv fn unroll_around(mesh: sculta.mesh.PolyMesh, prep: Prep, p: Patch, subset: [u64], centre: f64) -> Option<Chart> {
+    let faces: Vec<u64> = Vec.with_capacity(subset.len())
+    let corner: Vec<Vec<[f64; 2]>> = Vec.with_capacity(subset.len())
+    for li in subset {
+        let fi = p.faces[li]
+        faces.push(fi)
+        let mid = wrap_pi(p.th[li] - centre)
+        if mid.abs() > 0.90 * std.f64.PI { return .None }
+        let cu: Vec<[f64; 2]> = []
+        for vi in mesh.loop_of(fi) {
+            if p.frame.is_apex(mesh, vi) {
+                cu.push([0.0, 0.0])
+                continue
+            }
+            let (th, z) = p.frame.angle(mesh, vi)?
+            let dth = mid + wrap_pi(th - p.th[li])
+            if dth.abs() > 0.94 * std.f64.PI { return .None }
+            cu.push(p.frame.flat(mesh, vi, dth, z)?)
+        }
+        corner.push(cu)
+    }
+    chart_from_corners(mesh, prep, faces.view_of(), mut corner)
+}
+
+/// Cylinders and cones: a partial arc opens without a cut; a full turn without holes takes one
+/// seam; a pierced pipe falls into at most two half shells.
+priv fn unroll_patch(mesh: sculta.mesh.PolyMesh, prep: Prep, s: sculta.analytic.Surface, faces: [u64], diag: f64) -> Option<Vec<Chart>> {
+    let frame = frame_of(mesh, s, diag)?
+    let p = survey(mesh, prep, move frame, faces, diag)?
+    let cs = 0.0
+    let sn = 0.0
+    let all: Vec<u64> = Vec.with_capacity(p.faces.len())
+    for li in 0..p.faces.len() {
+        cs += p.th[li].cos() * prep.face_a[p.faces[li]]
+        sn += p.th[li].sin() * prep.face_a[p.faces[li]]
+        all.push(li)
+    }
+    if unroll_around(mesh, prep, p, all.view_of(), std.f64.atan2(sn, cs)) is .Some(one) {
+        let out: Vec<Chart> = [move one]
+        return .Some(out)
+    }
+    if p.holes.is_empty() {
+        if single_seam(mesh, prep, p) is .Some(one) {
+            let out: Vec<Chart> = [move one]
+            return .Some(out)
+        }
+    }
+    half_shells(mesh, prep, p)
+}
+
+/// The vertices of the two end rims (of the apex and the rim for a pointed cone).
+priv fn end_rims(mesh: sculta.mesh.PolyMesh, p: Patch) -> (Set<u32>, Set<u32>) {
+    let bot: Set<u32> = Set.new()
+    let top: Set<u32> = Set.new()
+    if p.apex is .Some(apex) {
+        bot.insert(apex)
+        for e in p.rim {
+            if e.0 != apex { top.insert(e.0) }
+            if e.1 != apex { top.insert(e.1) }
+        }
+    } else {
+        for e in p.rim {
+            let ends: [u32; 2] = [e.0, e.1]
+            for vi in ends {
+                let z = p.frame.height(mesh, vi)
+                if (z - p.z_min).abs() <= p.rim_tol * 1.5 {
+                    bot.insert(vi)
+                } else if (z - p.z_max).abs() <= p.rim_tol * 1.5 {
+                    top.insert(vi)
+                }
+            }
+        }
+    }
+    (bot, top)
+}
+
+/// Where the seam starts: the apex, or the bottom rim vertex nearest the back meridian, lowest
+/// number on a tie.
+priv fn seam_start(mesh: sculta.mesh.PolyMesh, p: Patch, bot: Set<u32>) -> u32 {
+    if p.apex is .Some(apex) { return apex }
+    let best: u32 = 0
+    let best_t = -1.0
+    for v in bot.items_view() {
+        let t = match p.frame.angle(mesh, v) { .Some(a) => a.0.abs(), .None => 0.0 }
+        if t > best_t || (t == best_t && v < best) {
+            best = v
+            best_t = t
+        }
+    }
+    best
+}
+
+/// The cheapest edge path from the bottom rim to the top rim, preferring rulings, as indices into
+/// `p.inner`.
+priv fn seam_path(mesh: sculta.mesh.PolyMesh, p: Patch, start: u32, top: Set<u32>) -> Set<u64> {
+    let adj: Map<u32, Vec<(u32, u64, f64)>> = Map.new()
+    for ei in 0..p.inner.len() {
+        let e = p.inner[ei]
+        let len = mesh.verts[e.v.to_u64()].sub(mesh.verts[e.u.to_u64()]).len()
+        let dth = 0.0
+        if p.frame.angle(mesh, e.u) is .Some(a) {
+            if p.frame.angle(mesh, e.v) is .Some(b) {
+                if !p.frame.is_apex(mesh, e.u) && !p.frame.is_apex(mesh, e.v) { dth = wrap_pi(b.0 - a.0).abs() }
+            }
+        }
+        let cost = len * (1.0 + 12.0 * dth) + 1e-9
+        add_step(mut adj, e.u, (e.v, ei, cost))
+        add_step(mut adj, e.v, (e.u, ei, cost))
+    }
+    let dist: Map<u32, f64> = Map.new()
+    let prev: Map<u32, (u32, u64)> = Map.new()
+    let heap: std.BinaryHeap<Visit> = std.BinaryHeap.new()
+    dist.insert(start, 0.0)
+    heap.push(Visit.at(0.0, start.to_u64()))
+    let hit: Option<u32> = .None
+    while heap.pop() is .Some(item) {
+        let d = std.f64.from_bits(item.bits())
+        let cur = item.id().to_u32()
+        if d > (dist.lookup(cur) ?? std.f64.INFINITY) + 1e-15 { continue }
+        if cur != start && top.contains(cur) {
+            hit = .Some(cur)
+            break
+        }
+        if adj.get_view(cur) is .Some(steps) {
+            for step in steps {
+                let (next, ei, w) = step
+                let nd = d + w
+                if nd + 1e-15 < (dist.lookup(next) ?? std.f64.INFINITY) {
+                    dist.insert(next, nd)
+                    prev.insert(next, (cur, ei))
+                    heap.push(Visit.at(nd, next.to_u64()))
+                }
+            }
+        }
+    }
+    let cut: Set<u64> = Set.new()
+    if hit is .Some(end) {
+        let cur = end
+        while cur != start {
+            if prev.lookup(cur) is .Some(back) {
+                cut.insert(back.1)
+                cur = back.0
+            } else {
+                cut.clear()
+                break
+            }
+        }
+    }
+    cut
+}
+
+priv fn add_step(mut adj: Map<u32, Vec<(u32, u64, f64)>>, at: u32, step: (u32, u64, f64)) {
+    let list = adj.remove(at) ?? []
+    list.push(step)
+    adj.insert(at, move list)
+}
+
+/// Cut a closed band or pointed cone along one path and unroll it in one piece.
+priv fn single_seam(mesh: sculta.mesh.PolyMesh, prep: Prep, p: Patch) -> Option<Chart> {
+    let (bot, top) = end_rims(mesh, p)
+    if bot.len() == 0 || top.len() == 0 { return .None }
+    let start = seam_start(mesh, p, bot)
+    let cut = seam_path(mesh, p, start, top)
+    if cut.len() == 0 { return .None }
+    let n = p.faces.len()
+    let adj: Vec<Vec<u64>> = Vec.with_capacity(n)
+    for _ in 0..n { adj.push([]) }
+    for ei in 0..p.inner.len() {
+        if cut.contains(ei) { continue }
+        let e = p.inner[ei]
+        adj[e.a].push(e.b)
+        adj[e.b].push(e.a)
+    }
+    // Unwind the face angles across the faces that are still joined.
+    let seen: Vec<bool> = Vec.filled(n, false)
+    let turn: Vec<f64> = Vec.filled(n, 0.0)
+    seen[0] = true
+    turn[0] = p.th[0]
+    let queue: Vec<u64> = [0]
+    let head: u64 = 0
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    while head < queue.len() {
+        let cur = queue[head]
+        head += 1
+        lo = std.f64.min(lo, turn[cur])
+        hi = std.f64.max(hi, turn[cur])
+        for nb in adj[cur].view_of() {
+            if !seen[nb] {
+                seen[nb] = true
+                turn[nb] = turn[cur] + wrap_pi(p.th[nb] - p.th[cur])
+                queue.push(nb)
+            }
+        }
+    }
+    let tau = std.f64.TAU
+    let sector_ok = !p.frame.cone || (p.frame.sin_a >= 0.04 && p.frame.sin_a <= 0.92 && (hi - lo) * p.frame.sin_a <= tau * 0.94)
+    if !(queue.len() == n && hi - lo <= tau + 0.35 && sector_ok) { return .None }
+    let mid = 0.5 * (lo + hi)
+    let corner: Vec<Vec<[f64; 2]>> = Vec.with_capacity(n)
+    for li in 0..n {
+        let cu: Vec<[f64; 2]> = []
+        for vi in mesh.loop_of(p.faces[li]) {
+            if p.frame.is_apex(mesh, vi) {
+                cu.push([0.0, 0.0])
+                continue
+            }
+            let (raw, z) = p.frame.angle(mesh, vi)?
+            let k = ((turn[li] - raw) / tau).round()
+            cu.push(p.frame.flat(mesh, vi, raw + k * tau - mid, z)?)
+        }
+        corner.push(cu)
+    }
+    chart_from_corners(mesh, prep, p.faces.view_of(), mut corner)
+}
+
+/// The angle of a meridian cut that keeps clear of holes, follows rulings and stays short.
+priv fn best_cut_angle(mesh: sculta.mesh.PolyMesh, p: Patch) -> f64 {
+    let pi = std.f64.PI
+    let half = std.f64.HALF_PI
+    let best = 0.0
+    let best_score = std.f64.NEG_INFINITY
+    for k in 0..36 {
+        let cand = pi * k.to_f64() / 36.0
+        let mid = cand + half
+        let clear = half
+        for h in p.holes {
+            let d0 = wrap_pi(h - cand).abs()
+            let d1 = wrap_pi(h - (cand + pi)).abs()
+            clear = std.f64.min(clear, std.f64.min(d0, d1))
+        }
+        let penalty = 0.0
+        let length = 0.0
+        for e in p.inner {
+            let a = wrap_pi(p.th[e.a] - mid).abs() <= half
+            let b = wrap_pi(p.th[e.b] - mid).abs() <= half
+            if a != b {
+                let seg = mesh.verts[e.v.to_u64()].sub(mesh.verts[e.u.to_u64()])
+                let len = seg.len()
+                length += len
+                if !p.frame.cone && len > 1e-9 {
+                    let axial = seg.div(len).dot(p.frame.axis).abs()
+                    penalty += (1.0 - axial) * len * 12.0
+                }
+            }
+        }
+        let score = clear * 4.0 * p.z_span - penalty - 0.15 * length
+        if score > best_score {
+            best_score = score
+            best = cand
+        }
+    }
+    best
+}
+
+priv fn half_shells(mesh: sculta.mesh.PolyMesh, prep: Prep, p: Patch) -> Option<Vec<Chart>> {
+    let mid = best_cut_angle(mesh, p) + std.f64.HALF_PI
+    let n = p.faces.len()
+    let side: Vec<bool> = Vec.with_capacity(n)
+    for th in p.th { side.push(wrap_pi(th - mid).abs() > std.f64.HALF_PI) }
+    let adj: Vec<Vec<u64>> = Vec.with_capacity(n)
+    for _ in 0..n { adj.push([]) }
+    for e in p.inner {
+        if side[e.a] == side[e.b] {
+            adj[e.a].push(e.b)
+            adj[e.b].push(e.a)
+        }
+    }
+    let seen: Vec<bool> = Vec.filled(n, false)
+    let out: Vec<Chart> = []
+    for seed in 0..n {
+        if seen[seed] { continue }
+        seen[seed] = true
+        let comp: Vec<u64> = [seed]
+        let head: u64 = 0
+        let cs = 0.0
+        let sn = 0.0
+        while head < comp.len() {
+            let cur = comp[head]
+            head += 1
+            cs += p.th[cur].cos() * prep.face_a[p.faces[cur]]
+            sn += p.th[cur].sin() * prep.face_a[p.faces[cur]]
+            for nb in adj[cur].view_of() {
+                if !seen[nb] {
+                    seen[nb] = true
+                    comp.push(nb)
+                }
+            }
+        }
+        comp.sort()
+        out.push(unroll_around(mesh, prep, p, comp.view_of(), std.f64.atan2(sn, cs))?)
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// The solved chart of one component, `.None` when it folds.
+priv fn solved(mesh: sculta.mesh.PolyMesh, prep: Prep, sorted: [u64]) -> Option<Chart> {
+    let ch = solve_chart(mesh, prep, sorted)
+    if ch.bad > 0 { .None } else { .Some(ch) }
+}
+
+/// A shallow cap stays in one chart; anything more is divided like the faces of a cube.
+priv fn sphere_charts(mesh: sculta.mesh.PolyMesh, prep: Prep, s: sculta.analytic.Surface, faces: [u64], diag: f64) -> Option<Vec<Chart>> {
+    if s.r0 <= 1e-6 * diag { return .None }
+    let avg = sculta.math.ZERO
+    for fi in faces { avg = avg.add_scaled(prep.face_n[fi], prep.face_a[fi]) }
+    if avg.len_sq() > 1e-18 {
+        let dir = avg.normalized()
+        let shallow = true
+        for fi in faces {
+            if !(prep.face_n[fi].dot(dir) >= 0.32) {
+                shallow = false
+                break
+            }
+        }
+        if shallow {
+            let ch = solve_chart(mesh, prep, faces)
+            if ch.bad == 0 {
+                let out: Vec<Chart> = [move ch]
+                return .Some(out)
+            }
+        }
+    }
+    let ez = if s.axis.len_sq() > 1e-16 { s.axis.normalized() } else { sculta.math.Z }
+    let ex = sculta.analytic.ortho_ref_dir(ez, .Some(s.ref_dir))
+    let ey = ez.cross(ex).normalized()
+    let normals: [sculta.math.Vec3; 6] = [ex, ex.neg(), ey, ey.neg(), ez, ez.neg()]
+    let buckets: Vec<Vec<u64>> = Vec.with_capacity(6)
+    for _ in 0..6 { buckets.push([]) }
+    for fi in faces {
+        let d = prep.face_c[fi].sub(s.origin)
+        let w = if d.len_sq() > 1e-18 { d.normalized() } else { prep.face_n[fi] }
+        let best: u64 = 0
+        let best_dot = std.f64.NEG_INFINITY
+        for i in 0..6 {
+            let dot = w.dot(normals[i])
+            if dot > best_dot {
+                best_dot = dot
+                best = i
+            }
+        }
+        buckets[best].push(fi)
+    }
+    let out: Vec<Chart> = []
+    for bucket in buckets {
+        for comp in split_components(bucket.view_of(), prep.nbrs.view_of()) {
+            let part = comp.clone()
+            part.sort()
+            out.push(solved(mesh, prep, part.view_of())?)
+        }
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// Angles of a point around the torus axis and around its tube.
+priv fn torus_angles(s: sculta.analytic.Surface, axis: sculta.math.Vec3, u: sculta.math.Vec3, v: sculta.math.Vec3, p: sculta.math.Vec3) -> Option<(f64, f64)> {
+    let d = p.sub(s.origin)
+    let z = d.dot(axis)
+    let rv = d.sub(axis.mul(z))
+    let r = rv.len()
+    if r <= 1e-9 { return .None }
+    .Some((std.f64.atan2(rv.dot(v), rv.dot(u)), std.f64.atan2(z, r - s.r0)))
+}
+
+/// Four quadrants, each unrolled by its two angles, or solved when it reaches too far round.
+priv fn torus_charts(mesh: sculta.mesh.PolyMesh, prep: Prep, s: sculta.analytic.Surface, faces: [u64]) -> Option<Vec<Chart>> {
+    let axis = s.axis.normalized()
+    let u = sculta.analytic.ortho_ref_dir(axis, .Some(s.ref_dir))
+    let v = axis.cross(u).normalized()
+    let buckets: Vec<Vec<u64>> = Vec.with_capacity(4)
+    for _ in 0..4 { buckets.push([]) }
+    for fi in faces {
+        let (th, phi) = torus_angles(s, axis, u, v, prep.face_c[fi])?
+        let major: u64 = if th < 0.0 { 1 } else { 0 }
+        let minor: u64 = if phi < 0.0 { 1 } else { 0 }
+        buckets[major * 2 + minor].push(fi)
+    }
+    let out: Vec<Chart> = []
+    for bucket in buckets {
+        for found in split_components(bucket.view_of(), prep.nbrs.view_of()) {
+            let comp = found.clone()
+            comp.sort()
+            let cs_th = 0.0
+            let sn_th = 0.0
+            let cs_ph = 0.0
+            let sn_ph = 0.0
+            for fi in comp.view_of() {
+                let (th, phi) = torus_angles(s, axis, u, v, prep.face_c[fi])?
+                let w = prep.face_a[fi]
+                cs_th += th.cos() * w
+                sn_th += th.sin() * w
+                cs_ph += phi.cos() * w
+                sn_ph += phi.sin() * w
+            }
+            let th_c = std.f64.atan2(sn_th, cs_th)
+            let ph_c = std.f64.atan2(sn_ph, cs_ph)
+            let corner: Vec<Vec<[f64; 2]>> = Vec.with_capacity(comp.len())
+            let ok = true
+            for fi in comp.view_of() {
+                let cu: Vec<[f64; 2]> = []
+                for vi in mesh.loop_of(fi) {
+                    if torus_angles(s, axis, u, v, mesh.verts[vi.to_u64()]) is .Some(a) {
+                        let dth = wrap_pi(a.0 - th_c)
+                        let dph = wrap_pi(a.1 - ph_c)
+                        if dth.abs() > 0.92 * std.f64.PI || dph.abs() > 0.92 * std.f64.PI {
+                            ok = false
+                            break
+                        }
+                        cu.push([s.r0 * dth, s.r1 * dph])
+                    } else {
+                        ok = false
+                        break
+                    }
+                }
+                if !ok { break }
+                corner.push(cu)
+            }
+            if ok {
+                if chart_from_corners(mesh, prep, comp.view_of(), mut corner) is .Some(ch) {
+                    out.push(ch.clone())
+                    continue
+                }
+            }
+            out.push(solved(mesh, prep, comp.view_of())?)
+        }
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}

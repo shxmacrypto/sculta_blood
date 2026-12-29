@@ -1,0 +1,280 @@
+namespace sculta.uv
+
+// The unwrapping passes: solve charts, divide the poor ones, pack the atlas and write the UVs.
+
+priv struct Pending { faces: Vec<u64>, chart: Option<Chart>, depth: u64 }
+
+/// Unwrap into non-overlapping `[0, 1]` squared coordinates, one per face corner, with the strategy
+/// the policy model picks. `margin` is the gap between charts as a share of the atlas.
+pub fn unwrap_lscm(mut mesh: sculta.mesh.PolyMesh, angle_deg: f64, margin: f32) -> UvStats fails { sculta.Error } {
+    if mesh.faces.is_empty() || mesh.verts.is_empty() { fail sculta.Error { msg: "unwrap: empty mesh" } }
+    let prep = Prep.new(mesh)
+    let features = sculta.uv_policy.extract_uv_features_cached(mesh, angle_deg, prep.face_n.view_of(), prep.face_c.view_of(), prep.face_a.view_of(), prep.total_area)
+    let arm = sculta.uv_policy.predict_arm_from_features(features)
+    unwrap_prepared(mut mesh, prep, angle_deg, margin, sculta.uv_policy.UV_POLICY_ARMS[arm])
+}
+
+/// `unwrap_lscm` with an explicit strategy.
+pub fn unwrap_lscm_with_policy(mut mesh: sculta.mesh.PolyMesh, angle_deg: f64, margin: f32, policy: sculta.uv_policy.UvPolicy) -> UvStats fails { sculta.Error } {
+    if mesh.faces.is_empty() || mesh.verts.is_empty() { fail sculta.Error { msg: "unwrap: empty mesh" } }
+    let prep = Prep.new(mesh)
+    unwrap_prepared(mut mesh, prep, angle_deg, margin, policy)
+}
+
+priv fn unwrap_prepared(mut mesh: sculta.mesh.PolyMesh, prep: Prep, angle_deg: f64, margin: f32, policy: sculta.uv_policy.UvPolicy) -> UvStats {
+    let claimed: Vec<bool> = Vec.filled(mesh.faces.len(), false)
+    let charts: Vec<Chart> = []
+    analytic_charts(mesh, prep, mut claimed, mut charts)
+    grid_charts(mesh, prep, mut claimed, angle_deg, mut charts)
+    let lists = segment_charts(mesh, prep, claimed.view_of(), angle_deg, policy.seed_dot_min, policy.absorb_small)
+    solve_all(mesh, prep, move lists, policy, mut charts)
+    let charts = shorten_long_charts(mesh, prep, move charts, policy)
+    pack_and_write(mut mesh, charts.view_of(), margin, policy)
+}
+
+/// First pass: solve every chart, halve the folded ones, then try to split wasteful outlines.
+priv fn solve_all(mesh: sculta.mesh.PolyMesh, prep: Prep, move lists: Vec<Vec<u64>>, policy: sculta.uv_policy.UvPolicy, mut charts: Vec<Chart>) {
+    let pending: std.VecDeque<Pending> = std.VecDeque.new()
+    for faces in move lists { pending.push_back(Pending { faces: move faces, chart: .None, depth: 0 }) }
+    while pending.pop_front() is .Some(job) {
+        let depth = job.depth
+        let ch = match job.chart.clone() {
+            .Some(c) => c,
+            .None => solve_chart(mesh, prep, job.faces.view_of()),
+        }
+        // A folded chart is halved until every part unfolds; a lone face has a fold-free layout.
+        if ch.bad > 0 {
+            if job.faces.len() == 1 {
+                let relaid = convex_face_chart(mesh, prep, job.faces[0])
+                charts.push(if relaid.bad < ch.bad { relaid } else { ch })
+                continue
+            }
+            let (a, b) = halve_by_distance(prep, job.faces.view_of())
+            push_parts(prep, a.view_of(), depth, mut pending)
+            push_parts(prep, b.view_of(), depth, mut pending)
+            continue
+        }
+        if try_split(mesh, prep, ch, depth, policy, mut pending) { continue }
+        charts.push(move ch)
+    }
+}
+
+priv fn push_parts(prep: Prep, faces: [u64], depth: u64, mut pending: std.VecDeque<Pending>) {
+    for comp in split_components(faces, prep.nbrs.view_of()) {
+        pending.push_back(Pending { faces: comp.clone(), chart: .None, depth: depth + 1 })
+    }
+}
+
+/// Solve the parts of one cut. `.None` when a part folds or the parts' padded boxes reach `limit`.
+priv fn solve_parts(mesh: sculta.mesh.PolyMesh, prep: Prep, a: [u64], b: [u64], pad: f64, limit: f64) -> Option<(f64, Vec<Pending>)> {
+    let parts: Vec<Pending> = []
+    let sum = 0.0
+    let halves: [[u64]; 2] = [a, b]
+    for h in 0..2 {
+        for comp in split_components(halves[h], prep.nbrs.view_of()) {
+            let sub = solve_chart(mesh, prep, comp.view_of())
+            if sub.bad > 0 { return .None }
+            sum += (sub.w + pad) * (sub.h + pad)
+            if sum >= limit { return .None }
+            parts.push(Pending { faces: comp.clone(), chart: .Some(move sub), depth: 0 })
+        }
+    }
+    .Some((sum, parts))
+}
+
+/// A chart that fills little of its box may pack better in parts: solve the three best ranked cuts
+/// and queue the smallest result.
+priv fn try_split(mesh: sculta.mesh.PolyMesh, prep: Prep, ch: Chart, depth: u64, policy: sculta.uv_policy.UvPolicy, mut pending: std.VecDeque<Pending>) -> bool {
+    let ch_bb = std.f64.max(ch.w * ch.h, 1e-9)
+    let area = 0.0
+    for fi in ch.faces.view_of() { area += prep.face_a[fi] }
+    let fill = area / ch_bb
+    let wasteful = ch_bb - area > policy.waste_frac * std.f64.max(prep.total_area, 1e-6)
+    let min_faces = if policy.split_min_faces > 2 { policy.split_min_faces } else { 2 }
+    if !(depth < policy.split_max_depth && ch.faces.len() >= min_faces && fill < policy.split_fill_thresh && wasteful) { return false }
+
+    let min_child: u64 = if policy.split_min_faces <= 4 { 1 } else { 2 }
+    let cuts = cut_candidates(ch, prep.face_a.view_of(), ch_bb, area, fill, depth, min_child)
+    cuts.sort_by { a, b => b.score.cmp(a.score) }
+    let gain_limit = ch_bb * policy.split_gain_ratio
+    let pad = 0.0050 * std.f64.max(ch.w, ch.h)
+    let best: Vec<Pending> = []
+    let best_bb = std.f64.INFINITY
+    let limit = if cuts.len() < 3 { cuts.len() } else { 3 }
+    for i in 0..limit {
+        let (a, b) = partition_by_cut(ch, cuts[i])
+        if a.len() < min_child || b.len() < min_child { continue }
+        if solve_parts(mesh, prep, a.view_of(), b.view_of(), pad, std.f64.min(gain_limit, best_bb)) is .Some(found) {
+            best_bb = found.0
+            best = found.1.clone()
+        }
+    }
+    if !(best_bb < std.f64.INFINITY) { return false }
+    for part in move best {
+        pending.push_back(Pending { faces: part.faces.clone(), chart: part.chart.clone(), depth: depth + 1 })
+    }
+    true
+}
+
+priv fn widest(sizes: [(f64, f64)]) -> f64 {
+    let m = 0.0
+    for s in sizes { m = std.f64.max(m, std.f64.max(s.0, s.1)) }
+    m
+}
+
+/// A bin that holds all charts in one row.
+priv fn row_bin(sizes: [(f64, f64)]) -> f64 {
+    let sum = 0.0
+    for s in sizes { sum += std.f64.max(s.0, s.1) }
+    std.f64.max(sum, 1e-3) * 1.1
+}
+
+/// The atlas: chart corners, bin side and margin share after a binary search on the side.
+priv fn layout(sizes: [(f64, f64)], margin: f32, policy: sculta.uv_policy.UvPolicy) -> (Vec<Spot>, f64) {
+    let total = 0.0
+    for s in sizes { total += s.0 * s.1 }
+    let max_dim = widest(sizes)
+    let m_frac = if margin.is_finite() { std.f64.min(std.f64.max(margin.to_f64(), 0.0), 0.05) } else { 0.0 }
+    if !sizes.is_empty() && m_frac > 0.0 {
+        // Keep the padding of many charts from filling the whole bin.
+        m_frac = std.f64.min(m_frac, (0.45 / sizes.len().to_f64()).sqrt())
+    }
+
+    let lo = std.f64.max(total.sqrt(), max_dim) * 0.96
+    let hi = std.f64.max(total.sqrt() * 2.5, max_dim * 2.0) + 1e-4
+    let grow: u64 = 0
+    while pack_maxrects(sizes, hi, hi * m_frac, policy).is_none() {
+        hi *= 1.5
+        grow += 1
+        if !hi.is_finite() || grow >= 64 {
+            m_frac = 0.0
+            hi = row_bin(sizes)
+            break
+        }
+    }
+    // Packing with `bin + pad` lets the outer edges skip a margin while islands keep it.
+    let spots: Vec<Spot> = []
+    if pack_maxrects(sizes, hi + hi * m_frac, hi * m_frac, policy) is .Some(p) {
+        spots = p.clone()
+    } else {
+        m_frac = 0.0
+        hi = row_bin(sizes)
+        if pack_maxrects(sizes, hi, 0.0, policy) is .Some(p) {
+            spots = p.clone()
+        } else {
+            // A plain strip always works.
+            let x = 0.0
+            for s in sizes {
+                spots.push(Spot { x, y: 0.0, rot: false })
+                x += s.0
+            }
+            hi = std.f64.max(std.f64.max(x, max_dim), 1e-4)
+        }
+    }
+
+    let best = hi
+    for _ in 0..16 {
+        let mid = 0.5 * (lo + hi)
+        let pad = mid * m_frac
+        if pack_maxrects(sizes, mid + pad, pad, policy) is .Some(p) {
+            if all_inside(sizes, p.view_of(), pad, mid) {
+                for i in 0..p.len() {
+                    spots[i] = Spot { x: std.f64.max(p[i].x - pad * 0.5, 0.0), y: std.f64.max(p[i].y - pad * 0.5, 0.0), rot: p[i].rot }
+                }
+                best = mid
+                hi = mid
+            } else {
+                lo = mid
+            }
+        } else {
+            lo = mid
+        }
+    }
+    (spots, best)
+}
+
+priv fn all_inside(sizes: [(f64, f64)], spots: [Spot], pad: f64, side: f64) -> bool {
+    for i in 0..spots.len() {
+        let w = if spots[i].rot { sizes[i].1 } else { sizes[i].0 }
+        let h = if spots[i].rot { sizes[i].0 } else { sizes[i].1 }
+        let x = spots[i].x - pad * 0.5
+        let y = spots[i].y - pad * 0.5
+        if !(x >= -1e-9 && y >= -1e-9 && x + w <= side + 1e-6 && y + h <= side + 1e-6) { return false }
+    }
+    true
+}
+
+priv fn unit(x: f64) -> f32 { std.f64.min(std.f64.max(x, 0.0), 1.0).to_f32() }
+
+/// Give the mesh one UV slot per corner, keeping what it has.
+pub fn ensure_corner_uvs(mut mesh: sculta.mesh.PolyMesh) {
+    let n = mesh.corners.len()
+    if mesh.uvs.len() == n { return }
+    let nan = std.f64.NAN.to_f32()
+    mesh.uvs = Vec.filled(n, [nan, nan])
+}
+
+priv fn pack_and_write(mut mesh: sculta.mesh.PolyMesh, charts: [Chart], margin: f32, policy: sculta.uv_policy.UvPolicy) -> UvStats {
+    let sizes: Vec<(f64, f64)> = Vec.with_capacity(charts.len())
+    for i in 0..charts.len() { sizes.push((charts[i].w, charts[i].h)) }
+    let (spots, side) = layout(sizes.view_of(), margin, policy)
+    let inv = 1.0 / std.f64.max(side, 1e-9)
+    ensure_corner_uvs(mut mesh)
+
+    let total = 0.0
+    let stretch_sum = 0.0
+    let max_stretch = 1.0
+    let tris: u64 = 0
+    let inverted: u64 = 0
+    let density = Density {}
+    for ci in 0..charts.len() {
+        let chart: view Chart = charts[ci]
+        let spot = spots[ci]
+        let packed: Vec<[f32; 2]> = Vec.with_capacity(chart.uvs.len())
+        for p in chart.uvs.view_of() {
+            let ru = if spot.rot { p[1] } else { p[0] }
+            let rv = if spot.rot { chart.w - p[0] } else { p[1] }
+            packed.push([unit((spot.x + ru) * inv), unit((spot.y + rv) * inv)])
+        }
+        for i in 0..chart.faces.len() {
+            let fi = chart.faces[i]
+            let face = mesh.faces[fi]
+            let local = chart.lv[i].view_of()
+            for c in mesh.triangulate_face_corners(fi) {
+                let ua = wide(packed[local[c[0].to_u64()].to_u64()])
+                let ub = wide(packed[local[c[1].to_u64()].to_u64()])
+                let uc = wide(packed[local[c[2].to_u64()].to_u64()])
+                let signed = 0.5 * ((ub[0] - ua[0]) * (uc[1] - ua[1]) - (uc[0] - ua[0]) * (ub[1] - ua[1]))
+                if signed < -1e-10 { inverted += 1 }
+                let uv_a = signed.abs()
+                total += uv_a
+                let l = mesh.loop_of(fi)
+                let va = mesh.verts[l[c[0].to_u64()].to_u64()]
+                let vb = mesh.verts[l[c[1].to_u64()].to_u64()]
+                let vc = mesh.verts[l[c[2].to_u64()].to_u64()]
+                let a3 = 0.5 * vb.sub(va).cross(vc.sub(va)).len()
+                if a3 > 1e-12 && uv_a > 1e-12 {
+                    let rho = (uv_a / a3).sqrt()
+                    density.sum += a3 * rho
+                    density.sq += a3 * rho * rho
+                    density.w += a3
+                    let ratio = stretch_of(va, vb, vc, ua, ub, uc, a3, uv_a)
+                    stretch_sum += ratio
+                    max_stretch = std.f64.max(max_stretch, ratio)
+                    tris += 1
+                }
+            }
+            for k in 0..local.len() { mesh.uvs[face.start.to_u64() + k] = packed[local[k].to_u64()] }
+        }
+    }
+    UvStats {
+        charts: charts.len(),
+        utilization: std.f64.min(std.f64.max(total, 0.0), 1.0),
+        mean_stretch: if tris > 0 { stretch_sum / tris.to_f64() } else { 1.0 },
+        max_stretch,
+        inverted_tris: inverted,
+        texel_cv: density.cv(),
+    }
+}
+
+@inline priv fn wide(p: [f32; 2]) -> [f64; 2] { [p[0].to_f64(), p[1].to_f64()] }

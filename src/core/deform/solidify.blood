@@ -1,0 +1,490 @@
+namespace sculta.deform
+
+priv fn angle_between(a: sculta.math.Vec3, b: sculta.math.Vec3) -> f64 {
+    std.f64.max(std.f64.acos(std.f64.max(-1.0, std.f64.min(a.dot(b), 1.0))), 1e-4)
+}
+
+/// Per-vertex offset over `faces`: the angle-weighted pseudonormal times `thickness`,
+/// lengthened at corners (miter clamped to 2.2).
+priv fn vertex_offsets(m: sculta.mesh.PolyMesh, faces: [u64], thickness: f64) -> Vec<sculta.math.Vec3> {
+    let nv = m.verts.len()
+    let sum: Vec<sculta.math.Vec3> = Vec.filled(nv, sculta.math.ZERO)
+    let normals: Vec<sculta.math.Vec3> = Vec.with_capacity(faces.len())
+    for fi in faces {
+        let fnrm = m.face_normal(fi)
+        normals.push(fnrm)
+        if fnrm.len_sq() < 1e-12 { continue }
+        let l = m.loop_of(fi)
+        let k = l.len()
+        if k < 3 { continue }
+        for ci in 0..k {
+            let vi = l[ci].to_u64()
+            let p = m.verts[vi]
+            let e1 = m.verts[l[(ci + k - 1) % k].to_u64()].sub(p).normalized()
+            let e2 = m.verts[l[(ci + 1) % k].to_u64()].sub(p).normalized()
+            sum[vi] = sum[vi].add_scaled(fnrm, angle_between(e1, e2))
+        }
+    }
+    let min_dot: Vec<f64> = Vec.filled(nv, 1.0)
+    for i in 0..sum.len() { sum[i] = sum[i].normalized() }
+    for i in 0..faces.len() {
+        let fnrm = normals[i]
+        if fnrm.len_sq() < 1e-12 { continue }
+        let l = m.loop_of(faces[i])
+        if l.len() < 3 { continue }
+        for c in l {
+            let vi = c.to_u64()
+            let d = sum[vi].dot(fnrm)
+            if d > 0.1 { min_dot[vi] = std.f64.min(min_dot[vi], d) }
+        }
+    }
+    for i in 0..nv {
+        if sum[i].len_sq() < 1e-12 {
+            sum[i] = sculta.math.ZERO
+            continue
+        }
+        let miter = std.f64.max(1.0, std.f64.min(1.0 / std.f64.max(min_dot[i], 0.45), 2.2))
+        sum[i] = sum[i].mul(thickness * miter)
+    }
+    sum
+}
+
+priv fn z_average(m: sculta.mesh.PolyMesh, fi: u64) -> f64 {
+    let l = m.loop_of(fi)
+    let sum = 0.0
+    for vi in l { sum += m.verts[vi.to_u64()].z }
+    sum / std.num.max(l.len(), 1).to_f64()
+}
+
+priv fn all_at_z(m: sculta.mesh.PolyMesh, fi: u64, z: f64, tol: f64) -> bool {
+    for vi in m.loop_of(fi) {
+        if !((m.verts[vi.to_u64()].z - z).abs() < tol) { return false }
+    }
+    true
+}
+
+/// A flat cap at the bottom (`sign` -1) or top (+1) of the box.
+priv fn is_cap(m: sculta.mesh.PolyMesh, fi: u64, z: f64, sign: f64, tol: f64) -> bool {
+    let n = m.face_normal(fi)
+    (n.z * sign > 0.85 && (z_average(m, fi) - z).abs() < tol) || (n.len_sq() < 1e-12 && all_at_z(m, fi, z, tol))
+}
+
+/// The tag set of `src` with `first` put in front.
+priv fn tags_with(mut out: sculta.mesh.PolyMesh, mut cache: Map<u32, u32>, src: u32, first: str) -> u32 {
+    if cache.lookup(src) is .Some(id) { return id }
+    let names: Vec<str> = [first.clone()]
+    for i in 0..out.tagsets[src.to_u64()].names.len() {
+        let n = out.tagsets[src.to_u64()].names[i].clone()
+        if n != first { names.push(n) }
+    }
+    let id = out.intern_tags(names)
+    cache.insert(src, id)
+    id
+}
+
+/// Append a face over `verts`. Returns its index.
+priv fn push_face(mut m: sculta.mesh.PolyMesh, verts: [u32], tags: u32, mat_id: u16, op_id: u32) -> u64 {
+    let start = m.corners.len().to_u32()
+    for v in verts { m.corners.push(v) }
+    let lineage = m.alloc_lineage()
+    m.faces.push(sculta.mesh.Face { start, n: verts.len().to_u32(), tags, mat_id, op_id, lineage })
+    m.faces.len() - 1
+}
+
+/// Directed edges `a << 32 | b` of `faces`, sorted.
+priv fn directed_edges(m: sculta.mesh.PolyMesh, faces: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for fi in faces {
+        let l = m.loop_of(fi)
+        for ci in 0..l.len() {
+            out.push((l[ci].to_u64() << 32) | l[(ci + 1) % l.len()].to_u64())
+        }
+    }
+    std.slice.sort_u64(mut out.items.slice_mut(0, out.len()))
+    out
+}
+
+/// Edges used once with no opposite: the rim to bridge, in ascending `(a, b)` order.
+priv fn open_edges(m: sculta.mesh.PolyMesh, faces: [u64]) -> Vec<(u32, u32)> {
+    let keys = directed_edges(m, faces)
+    let out: Vec<(u32, u32)> = []
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if (i > 0 && keys[i - 1] == k) || (i + 1 < keys.len() && keys[i + 1] == k) { continue }
+        let a = (k >> 32).to_u32()
+        let b = k.to_u32()
+        if a != b && count_of(keys, (b.to_u64() << 32) | a.to_u64()) == 0 { out.push((a, b)) }
+    }
+    out
+}
+
+/// Normal-offset solidify with angle-weighted pseudonormals and a clamped miter. With
+/// `open_top` the flat top faces are removed first and the rim is bridged.
+/// `offset`: -1 grows inward only, 0 both ways, +1 outward only.
+pub fn solidify_mesh(mesh: sculta.mesh.PolyMesh, thickness: f64, offset: f64, open_top: bool, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if !(thickness.abs() >= 1e-9) || !thickness.is_finite() { fail sculta.Error { msg: "solidify thickness must be non-zero" } }
+    if mesh.faces.len() == 0 || mesh.verts.len() == 0 { fail sculta.Error { msg: "solidify: empty mesh" } }
+    let bb = mesh.aabb()
+    let z_tol = std.f64.max(1e-4 * bb.size().z, 1e-9)
+    let keep: Vec<u64> = Vec.with_capacity(mesh.faces.len())
+    let skipped: u64 = 0
+    for fi in 0..mesh.faces.len() {
+        if open_top && is_cap(mesh, fi, bb.max.z, 1.0, z_tol) {
+            skipped += 1
+            continue
+        }
+        keep.push(fi)
+    }
+    if open_top && skipped == 0 {
+        fail sculta.Error { msg: "open_top=true found no flat top face to open (cut a flat top first or pass open_top=false)" }
+    }
+    if keep.len() == 0 { fail sculta.Error { msg: "solidify: no faces left after removing top" } }
+
+    let nv = mesh.verts.len()
+    let disp = vertex_offsets(mesh, keep, thickness)
+    let off = if offset.is_nan() { 0.0 } else { std.f64.max(-1.0, std.f64.min(offset, 1.0)) }
+    let outer_fac = (off + 1.0) * 0.5
+    let inner_fac = (off - 1.0) * 0.5
+
+    let out = empty_like(mesh)
+    // Offset surfaces of every source surface: outer and inner, for both face senses.
+    let shifts: [f64; 4] = [thickness * outer_fac, thickness * inner_fac, -thickness * outer_fac, -thickness * inner_fac]
+    let surf_map: Vec<u32> = Vec.with_capacity(mesh.surfaces.len() * 4)
+    for i in 0..mesh.surfaces.len() {
+        for s in 0..4 {
+            match mesh.surfaces[i].offset(shifts[s]) {
+                .Some(os) => surf_map.push(out.add_surface(os)),
+                .None => surf_map.push(NONE),
+            }
+        }
+    }
+
+    let outer_map: Vec<u32> = Vec.filled(nv, NONE)
+    let inner_map: Vec<u32> = Vec.filled(nv, NONE)
+    for fi in keep {
+        for c in mesh.loop_of(fi) {
+            let vi = c.to_u64()
+            if outer_map[vi] == NONE {
+                outer_map[vi] = out.add_vert(mesh.verts[vi].add_scaled(disp[vi], outer_fac))
+                inner_map[vi] = out.add_vert(mesh.verts[vi].add_scaled(disp[vi], inner_fac))
+            }
+        }
+    }
+
+    let cavity = out.intern_tags(["cavity"])
+    let rim = out.intern_tags(["rim"])
+    let outer_cache: Map<u32, u32> = Map.new()
+    let pinched = false
+    let inside_out = false
+    let ov: Vec<u32> = []
+    let iv: Vec<u32> = []
+    for fi in keep {
+        let f = mesh.faces[fi]
+        let l = mesh.loop_of(fi)
+        let k = l.len()
+        ov.clear()
+        iv.clear()
+        for ci in 0..k { ov.push(outer_map[l[ci].to_u64()]) }
+        for ci in 0..k { iv.push(inner_map[l[k - 1 - ci].to_u64()]) }
+        let tags = tags_with(mut out, mut outer_cache, f.tags, "outer")
+        let ofi = push_face(mut out, ov, tags, f.mat_id, op_id)
+        let ifi = push_face(mut out, iv, cavity, f.mat_id, op_id)
+        if f.surf != sculta.mesh.NO_SURF && f.surf.to_u64() < mesh.surfaces.len() {
+            let base = f.surf.to_u64() * 4 + (if f.same_sense { 0 } else { 2 })
+            if surf_map[base] != NONE {
+                out.faces[ofi].surf = surf_map[base]
+                out.faces[ofi].same_sense = f.same_sense
+            }
+            if surf_map[base + 1] != NONE {
+                out.faces[ifi].surf = surf_map[base + 1]
+                out.faces[ifi].same_sense = !f.same_sense
+            }
+        }
+
+        // Excessive thickness folds or inverts offset faces.
+        let orig_n = mesh.face_normal(fi)
+        if orig_n.len_sq() > 1e-12 {
+            let in_n = out.face_normal(ifi)
+            if out.face_normal(ofi).dot(orig_n) <= 1e-4 {
+                fail sculta.Error { msg: "solidify thickness (${num(thickness)}) inverts outer offset faces / self-intersects; reduce thickness" }
+            }
+            if in_n.len_sq() < 1e-12 {
+                pinched = true
+            } else if in_n.neg().dot(orig_n) <= 1e-4 {
+                // Densely ringed flat caps: trim the cavity at the offset Z planes instead.
+                if thickness > 0.0 && inner_fac < -1e-9 {
+                    match trimmed_z_caps(mesh, keep, disp, thickness, outer_fac, inner_fac, open_top, op_id) {
+                        .Some(t) => return t,
+                        .None => {},
+                    }
+                }
+                fail sculta.Error { msg: "solidify thickness (${num(thickness)}) inverts offset faces / self-intersects; reduce thickness" }
+            }
+        }
+
+        // A rim can fold past the axis without flipping a face normal.
+        if !inside_out && inner_fac != 0.0 {
+            for ci in 0..k {
+                let a = l[ci].to_u64()
+                let b = l[(ci + 1) % k].to_u64()
+                let edge = mesh.verts[b].sub(mesh.verts[a])
+                let len_sq = edge.len_sq()
+                let inner = out.verts[inner_map[b].to_u64()].sub(out.verts[inner_map[a].to_u64()])
+                if len_sq >= 1e-18 && inner.dot(edge) < -1e-9 * len_sq { inside_out = true }
+            }
+        }
+    }
+
+    for e in open_edges(mesh, keep) {
+        let a = e.0.to_u64()
+        let b = e.1.to_u64()
+        let quad: [u32; 4] = [outer_map[b], outer_map[a], inner_map[a], inner_map[b]]
+        push_face(mut out, quad, rim, 0, op_id)
+    }
+
+    if pinched { out.weld_and_clean(std.f64.max(1e-9, std.f64.min(bb.size().len() * 1e-7, 1e-6))) }
+    out.ensure_outward_winding()
+    if out.faces.len() <= 8_000 {
+        if sculta.boolean.has_self_intersections(out) {
+            fail sculta.Error { msg: "solidify thickness (${num(thickness)}) produces a self-intersecting shell; reduce thickness" }
+        }
+        out.add_certificates(true, false)
+    }
+    if inside_out {
+        fail sculta.Error { msg: "solidify thickness (${num(thickness)}) turns the inner wall inside out. Reduce the thickness" }
+    }
+    out
+}
+
+/// The working state of `clip_and_cap`: signed distances and the old-to-new vertex map.
+priv struct Clip {
+    sd: Vec<f64>
+    map: Vec<u32>
+    cuts: Map<u64, u32>
+    z: f64
+    eps: f64
+}
+
+priv fn kept_vert(mut c: Clip, wall: sculta.mesh.PolyMesh, mut out: sculta.mesh.PolyMesh, vi: u64) -> u32 {
+    if c.map[vi] != NONE { return c.map[vi] }
+    let p = wall.verts[vi]
+    if c.sd[vi].abs() <= c.eps { p.z = c.z }
+    let id = out.add_vert(p)
+    c.map[vi] = id
+    id
+}
+
+priv fn cut_vert(mut c: Clip, wall: sculta.mesh.PolyMesh, mut out: sculta.mesh.PolyMesh, u: u32, v: u32) -> u32 {
+    if c.sd[u.to_u64()].abs() <= c.eps { return kept_vert(mut c, wall, mut out, u.to_u64()) }
+    if c.sd[v.to_u64()].abs() <= c.eps { return kept_vert(mut c, wall, mut out, v.to_u64()) }
+    let key = edge_key(u, v)
+    if c.cuts.lookup(key) is .Some(id) { return id }
+    let a = (key >> 32).to_u32().to_u64()
+    let b = key.to_u32().to_u64()
+    let t = std.f64.max(0.0, std.f64.min(c.sd[a] / (c.sd[a] - c.sd[b]), 1.0))
+    let p = wall.verts[a].lerp(wall.verts[b], t)
+    p.z = c.z
+    let id = out.add_vert(p)
+    c.cuts.insert(key, id)
+    id
+}
+
+/// Add a clipped triangle unless it flipped against the face it came from.
+priv fn emit(mut out: sculta.mesh.PolyMesh, mut normals: Vec<sculta.math.Vec3>, orig: sculta.math.Vec3, a: u32, b: u32, c: u32, mat_id: u16, op_id: u32) -> bool {
+    if a == b || b == c || c == a { return true }
+    let p = out.verts[a.to_u64()]
+    let n = out.verts[b.to_u64()].sub(p).cross(out.verts[c.to_u64()].sub(p))
+    let len = n.len()
+    if len > 1e-14 && orig.len_sq() > 1e-12 && n.div(len).dot(orig) <= 1e-4 { return false }
+    push_tri(mut out, a, b, c, 0, mat_id, op_id)
+    normals.push(orig)
+    true
+}
+
+/// Clip the triangle mesh `wall` at `z = c.z` (keeping above when `keep_above`), cap the
+/// opening, and update `orig_to_wall`. `None` when the result would fold.
+priv fn clip_and_cap(wall: sculta.mesh.PolyMesh, orig_normals: [sculta.math.Vec3], mut orig_to_wall: Vec<u32>, z: f64, keep_above: bool, cap_mat: u16, op_id: u32) -> Option<(sculta.mesh.PolyMesh, Vec<sculta.math.Vec3>)> {
+    let bb = wall.aabb()
+    if !bb.is_valid() { return .None }
+    let eps = std.f64.max(1e-6 * bb.size().len(), 1e-10)
+    // Caps face down (-Z) when the part above is kept; `flip` mirrors the 2D frame to match.
+    let dir = if keep_above { sculta.math.Z.neg() } else { sculta.math.Z }
+    let c = Clip { sd: [], map: Vec.filled(wall.verts.len(), NONE), cuts: Map.new(), z, eps }
+    for i in 0..wall.verts.len() {
+        c.sd.push(if keep_above { z - wall.verts[i].z } else { wall.verts[i].z - z })
+    }
+    let out = sculta.mesh.PolyMesh.new()
+    out.materials = wall.materials.clone()
+    let normals: Vec<sculta.math.Vec3> = Vec.with_capacity(wall.faces.len())
+    for fi in 0..wall.faces.len() {
+        let f = wall.faces[fi]
+        if f.n != 3 { continue }
+        let l = wall.loop_of(fi)
+        let tri: [u32; 3] = [l[0], l[1], l[2]]
+        let orig = orig_normals[fi]
+        let kept: [bool; 3] = [c.sd[tri[0].to_u64()] <= eps, c.sd[tri[1].to_u64()] <= eps, c.sd[tri[2].to_u64()] <= eps]
+        let count: u64 = 0
+        for k in 0..3 {
+            if kept[k] { count += 1 }
+        }
+        if count == 3 {
+            if c.sd[tri[0].to_u64()] < -eps || c.sd[tri[1].to_u64()] < -eps || c.sd[tri[2].to_u64()] < -eps {
+                let a = kept_vert(mut c, wall, mut out, tri[0].to_u64())
+                let b = kept_vert(mut c, wall, mut out, tri[1].to_u64())
+                let d = kept_vert(mut c, wall, mut out, tri[2].to_u64())
+                if !emit(mut out, mut normals, orig, a, b, d, f.mat_id, op_id) { return .None }
+            }
+        } else if count == 1 {
+            let k: u64 = if kept[0] { 0 } else if kept[1] { 1 } else { 2 }
+            let ao = tri[k]
+            if c.sd[ao.to_u64()] < -eps {
+                let a = kept_vert(mut c, wall, mut out, ao.to_u64())
+                let ab = cut_vert(mut c, wall, mut out, ao, tri[(k + 1) % 3])
+                let ac = cut_vert(mut c, wall, mut out, ao, tri[(k + 2) % 3])
+                if !emit(mut out, mut normals, orig, a, ab, ac, f.mat_id, op_id) { return .None }
+            }
+        } else if count == 2 {
+            let cp: u64 = if !kept[0] { 0 } else if !kept[1] { 1 } else { 2 }
+            let ao = tri[(cp + 1) % 3]
+            let bo = tri[(cp + 2) % 3]
+            let co = tri[cp]
+            if c.sd[ao.to_u64()].abs() <= eps && c.sd[bo.to_u64()].abs() <= eps { continue }
+            let a = kept_vert(mut c, wall, mut out, ao.to_u64())
+            let b = kept_vert(mut c, wall, mut out, bo.to_u64())
+            let bc = cut_vert(mut c, wall, mut out, bo, co)
+            let ac = cut_vert(mut c, wall, mut out, ao, co)
+            if !emit(mut out, mut normals, orig, a, b, bc, f.mat_id, op_id) { return .None }
+            if !emit(mut out, mut normals, orig, a, bc, ac, f.mat_id, op_id) { return .None }
+        }
+    }
+    if out.faces.len() == 0 { return .None }
+    for i in 0..orig_to_wall.len() {
+        if orig_to_wall[i] != NONE { orig_to_wall[i] = c.map[orig_to_wall[i].to_u64()] }
+    }
+
+    // Boundary loops on the plane, walked against the open half-edges.
+    let plane_tol = std.f64.max(2.0 * eps, 1e-9)
+    let keys = all_directed_edges(out)
+    let pairs: Vec<u64> = []
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if i > 0 && keys[i - 1] == k { continue }
+        let u = k >> 32
+        let v = k.to_u32().to_u64()
+        let cnt = count_of(keys, k)
+        let rev = count_of(keys, (v << 32) | u)
+        if cnt > rev && (out.verts[u].z - z).abs() <= plane_tol && (out.verts[v].z - z).abs() <= plane_tol {
+            if cnt - rev != 1 { return .None }
+            pairs.push((v << 32) | u)
+        }
+    }
+    if pairs.len() < 3 { return .None }
+    std.slice.sort_u64(mut pairs.items.slice_mut(0, pairs.len()))
+    let bv = dir.cross(sculta.math.X)
+    let flat: Vec<(f64, f64)> = Vec.with_capacity(out.verts.len())
+    for i in 0..out.verts.len() { flat.push((out.verts[i].x, out.verts[i].dot(bv))) }
+    let added = cap_loops(mut out, pairs, flat, true, 0, cap_mat, op_id)?
+    for _i in 0..added { normals.push(dir) }
+    .Some((out, normals))
+}
+
+/// Cavity fallback for solids with flat Z caps and densely spaced side rings: offset the side
+/// walls along side-only normals, then trim and cap the cavity at the exact offset Z planes.
+priv fn trimmed_z_caps(mesh: sculta.mesh.PolyMesh, keep: [u64], outer_disp: [sculta.math.Vec3], thickness: f64, outer_fac: f64, inner_fac: f64, open_top: bool, op_id: u32) -> Option<sculta.mesh.PolyMesh> {
+    let bb = mesh.aabb()
+    let z_tol = std.f64.max(1e-4 * bb.size().z, 1e-9)
+    let inward = thickness * -inner_fac
+    if inward <= 1e-12 || inward >= bb.size().z - 2.0 * z_tol { return .None }
+    let sides: Vec<u64> = []
+    let bot: u64 = mesh.faces.len()
+    let top: u64 = mesh.faces.len()
+    for fi in keep {
+        if is_cap(mesh, fi, bb.min.z, -1.0, z_tol) {
+            if bot == mesh.faces.len() { bot = fi }
+        } else if !open_top && is_cap(mesh, fi, bb.max.z, 1.0, z_tol) {
+            if top == mesh.faces.len() { top = fi }
+        } else {
+            sides.push(fi)
+        }
+    }
+    let has_bot = bot < mesh.faces.len()
+    let has_top = top < mesh.faces.len()
+    if sides.len() == 0 || (!has_bot && !has_top) { return .None }
+    let z_floor = bb.min.z + inward
+    let z_ceil = bb.max.z - inward
+    if has_bot && has_top && z_floor >= z_ceil - 2.0 * z_tol { return .None }
+
+    let nv = mesh.verts.len()
+    let side_disp = vertex_offsets(mesh, sides, thickness)
+    let wall = sculta.mesh.PolyMesh.new()
+    wall.materials = mesh.materials.clone()
+    let to_wall: Vec<u32> = Vec.filled(nv, NONE)
+    let normals: Vec<sculta.math.Vec3> = []
+    for fi in sides {
+        let mat = mesh.faces[fi].mat_id
+        for t in mesh.triangulate_face(fi) {
+            let pa = mesh.verts[t[0].to_u64()]
+            let n = mesh.verts[t[1].to_u64()].sub(pa).cross(mesh.verts[t[2].to_u64()].sub(pa)).normalized()
+            let tv: [u32; 3] = [0, 0, 0]
+            for s in 0..3 {
+                let vi = t[s].to_u64()
+                if to_wall[vi] == NONE { to_wall[vi] = wall.add_vert(mesh.verts[vi].add_scaled(side_disp[vi], inner_fac)) }
+                tv[s] = to_wall[vi]
+            }
+            push_tri(mut wall, tv[0], tv[1], tv[2], 0, mat, op_id)
+            normals.push(n)
+        }
+    }
+    if has_bot {
+        let (w, n) = clip_and_cap(wall, normals, mut to_wall, z_floor, true, mesh.faces[bot].mat_id, op_id)?
+        wall = w
+        normals = n
+    }
+    if has_top {
+        let (w, n) = clip_and_cap(wall, normals, mut to_wall, z_ceil, false, mesh.faces[top].mat_id, op_id)?
+        wall = w
+        normals = n
+    }
+
+    let out = empty_like(mesh)
+    let outer_map: Vec<u32> = Vec.filled(nv, NONE)
+    let outer_cache: Map<u32, u32> = Map.new()
+    let ov: Vec<u32> = []
+    for fi in keep {
+        let f = mesh.faces[fi]
+        ov.clear()
+        for c in mesh.loop_of(fi) {
+            let vi = c.to_u64()
+            if outer_map[vi] == NONE { outer_map[vi] = out.add_vert(mesh.verts[vi].add_scaled(outer_disp[vi], outer_fac)) }
+            ov.push(outer_map[vi])
+        }
+        let tags = tags_with(mut out, mut outer_cache, f.tags, "outer")
+        let ofi = push_face(mut out, ov, tags, f.mat_id, op_id)
+        let n = mesh.face_normal(fi)
+        if n.len_sq() > 1e-12 && out.face_normal(ofi).dot(n) <= 1e-4 { return .None }
+    }
+    let base = out.verts.len().to_u32()
+    for i in 0..wall.verts.len() { out.verts.push(wall.verts[i]) }
+    let cavity = out.intern_tags(["cavity"])
+    for fi in 0..wall.faces.len() {
+        let l = wall.loop_of(fi)
+        ov.clear()
+        for i in 0..l.len() { ov.push(base + l[l.len() - 1 - i]) }
+        push_face(mut out, ov, cavity, wall.faces[fi].mat_id, op_id)
+    }
+    let rim = out.intern_tags(["rim"])
+    for e in open_edges(mesh, keep) {
+        let a = e.0.to_u64()
+        let b = e.1.to_u64()
+        if to_wall[a] == NONE || to_wall[b] == NONE { return .None }
+        let quad: [u32; 4] = [outer_map[b], outer_map[a], base + to_wall[a], base + to_wall[b]]
+        push_face(mut out, quad, rim, 0, op_id)
+    }
+    out.ensure_outward_winding()
+    let inv = sculta.invariants.MeshInvariants.compute(out)
+    if !inv.watertight || !inv.consistent_winding || inv.non_manifold_edges != 0 || inv.boundary_edges != 0 || inv.signed_volume <= 0.0 {
+        return .None
+    }
+    if sculta.boolean.check_self_intersections(out, 4_000_000) == .Overlap { return .None }
+    .Some(out)
+}
