@@ -253,22 +253,20 @@ test "scene modeling: an empty result is refused by a strict scene and kept with
     }
 }
 
-test "scene modeling: only a permissive scene takes a result from a shifted tool" {
+/// The Rust kernel had to shift the tool here and strict scenes refused the result. This one solves it
+/// exactly. How a shift is refused is tested with the parts.
+test "scene modeling: a barely turned tool that barely overlaps needs no shift" {
     let plug = sculta.primitives.make_box(1.0, 1.0, 1.0, 2)
     plug.rotate_deg(0.0, 0.0, 1e-7)
     plug.translate(v(1.499999, 1.0, 1.5))
     let s = strict_scene()
     let _ = s.add_box("host", 2.0, 2.0, 2.0, sculta.math.ZERO)?
     let _ = s.set_part("plug", plug)?
-    let rev = s.revision()
-    for keep in [true, false] {
-        assert (try s.boolean_parts("host", "plug", .Union, keep)) is .Err(e) && e.text().contains(sculta.boolean.BOOLEAN_APPROXIMATE_CODE)
-        assert s.revision() == rev && s.part_names() == ["host", "plug"] && !s.observe(0.1, .None).boolean_approximate
-    }
-    s.strict_manifold = false
-    let _ = s.boolean_parts("host", "plug", .Union, false)?
+    // They share no volume: the plug stands on the plane of the host's top.
+    let inv = s.boolean_parts("host", "plug", .Union, false)?
     let o = s.observe(0.1, .None)
-    assert s.part_names() == ["host"] && o.boolean_approximate && std.text.join(o.warnings, " ").contains(sculta.boolean.BOOLEAN_APPROXIMATE_CODE)
+    assert solid(inv) && (inv.volume - 9.0).abs() < 1e-12 && s.part_names() == ["host"]
+    assert o.ok && !o.boolean_approximate && o.warnings.is_empty()
 }
 
 test "scene modeling: placing, moving, clearance and features" {

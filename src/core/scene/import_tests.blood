@@ -1,0 +1,214 @@
+namespace sculta.scene
+
+fn brick() -> sculta.mesh.PolyMesh { sculta.primitives.make_box(100.0, 50.0, 20.0, 1) }
+
+fn in_unit(unit: sculta.units.Unit) -> Scene {
+    let s = Scene.new()
+    s.set_unit(unit)
+    s
+}
+
+fn why<T>(move r: Result<T, sculta.Error>) -> str {
+    match r { .Ok(_) => "", .Err(e) => e.msg.clone() }
+}
+
+fn near(a: f64, b: f64) -> bool { (a / b - 1.0).abs() < 1e-6 }
+
+/// The same GLB with its JSON changed.
+fn with_json(glb: [u8], json: str) -> Vec<u8> {
+    let old = glb[12].to_u64() | glb[13].to_u64() << 8 | glb[14].to_u64() << 16
+    let text = json.clone()
+    while text.len() % 4 != 0 { text.push(" ") }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(glb[0..8])
+    out.push_u32_le((glb.len() - old + text.len()).to_u32())
+    out.push_u32_le(text.len().to_u32())
+    out.push_str("JSON")
+    out.push_str(text)
+    out.push_bytes(glb[20 + old..])
+    std.bytes.Bytes.into_vec(out)
+}
+
+test "scene import: a GLB arrives in the unit of the scene, unitless files as they are" {
+    provide { std.sys.Host } {
+        for into in [sculta.units.Unit.Millimeter, .Inch, .Meter] {
+            for from in [sculta.units.Unit.Millimeter, .Inch, .Meter] {
+                for ext in ["glb", "gltf", "3mf"] {
+                    let s = in_unit(into)
+                    s.insert_asset("part.$ext", in_unit(from).export_mesh_bytes(brick(), ext)?)
+                    let size = s.load_asset_mesh("part.$ext")?.aabb().size()
+                    let k = from.meters_per_unit() / into.meters_per_unit()
+                    assert near(size.x, 100.0 * k) && near(size.y, 50.0 * k) && near(size.z, 20.0 * k)
+                }
+            }
+            for ext in ["stl", "obj", "ply", "off"] {
+                let s = in_unit(into)
+                s.insert_asset("part.$ext", Scene.new().export_mesh_bytes(brick(), ext)?)
+                assert near(s.load_asset_mesh("part.$ext")?.aabb().size().x, 100.0)
+            }
+        }
+    }
+}
+
+test "scene import: a scene comes back from its GLB with names, groups and frames" {
+    provide { std.sys.Host } {
+        let s = in_unit(.Millimeter)
+        let _ = s.add_box("base", 40.0, 30.0, 5.0, sculta.math.ZERO)?
+        let _ = s.add_box("pin", 6.0, 6.0, 10.0, sculta.math.v3(3.0, 0.0, 7.5))?
+        s.set_part_group("base", "assembly")?
+        s.set_part_group("pin", "assembly/top")?
+        s.set_group_pivot("assembly/top", .Base)?
+        let glb = s.export_scene_bytes("glb")?
+        for keep in [false, true] {
+            let t = in_unit(.Centimeter)
+            t.strict_manifold = true
+            t.insert_asset("a.glb", glb.clone())
+            // The reader visits the last child of a node first.
+            assert t.import_glb_scene("a.glb", .None, keep)? == ["pin", "base"]
+            assert t.part_group("pin") == .Some("assembly/top") && t.part_group("base") == .Some("assembly")
+            assert near(t.get_invariants("pin")?.volume, 0.36) && near(t.get_invariants("pin")?.bbox_max[2], 1.25)
+            let frame = t.group_transforms()
+            assert t.now.group_frames.is_empty() != keep
+            if keep {
+                let top = find(t.now.group_frames, "assembly/top")
+                assert top is .Some(i) && (t.now.group_frames[i].1.translation[0] - 0.3).abs() < 1e-6 && (t.now.group_frames[i].1.translation[2] - 0.25).abs() < 1e-6
+                assert !frame.is_empty()
+            }
+            let parts = t.load_glb_parts_with_groups("a.glb", .None)?
+            assert parts.len() == 2 && parts[0].0 == "pin" && parts[0].1 == "assembly/top"
+            assert t.load_glb_parts("a.glb", .None)?.len() == 2
+        }
+    }
+}
+
+test "scene import: parents that are no rigid frames matter only when frames are asked for" {
+    provide { std.sys.Host } {
+        let s = Scene.new()
+        let _ = s.add_box("pin", 1.0, 1.0, 1.0, sculta.math.ZERO)?
+        s.set_part_group("pin", "arm")?
+        let glb = s.export_scene_bytes("glb")?
+        let json = json_of(glb)
+        assert json.contains("\"name\":\"arm\"")
+        for case in [("\"name\":\"arm\",\"scale\":[2.0,2.0,2.0]", 8.0f64), ("\"scale\":[1.0,2.0,1.0]", 2.0)] {
+            let t = Scene.new()
+            t.insert_asset("a.glb", with_json(glb, json.replace("\"name\":\"arm\"", case.0)))
+            assert (try t.import_glb_scene("a.glb", .None, true)) is .Err(e) && e.text().contains("frames=true") && t.part_names().is_empty()
+            assert t.import_glb_scene("a.glb", .None, false)? == ["pin"] && near(t.get_invariants("pin")?.volume, case.1)
+            assert t.load_glb_parts("a.glb", .None)?.len() == 1
+        }
+    }
+}
+
+test "scene import: a refused part leaves the scene as it was" {
+    let s = Scene.new()
+    s.strict_manifold = true
+    let _ = s.add_box("keep", 1.0, 1.0, 1.0, sculta.math.ZERO)?
+    let rev = s.revision()
+    let open = sculta.primitives.make_box(1.0, 1.0, 1.0, 1)
+    open.faces.truncate(5)
+    let parts: Vec<(str, str, sculta.mesh.PolyMesh)> = [("good", "g", sculta.primitives.make_box(1.0, 1.0, 1.0, 1)), ("bad", "", open)]
+    assert (try s.place_parts(parts, [("g", sculta.instancing.IDENTITY)], true)).is_err()
+    assert s.revision() == rev && s.part_names() == ["keep"] && s.now.group_frames.is_empty() && s.part_group("good").is_none()
+}
+
+test "scene import: texture features that are lost are named once" {
+    provide { std.sys.Host } {
+        let s = Scene.new()
+        let glb = s.export_mesh_bytes(sculta.primitives.make_box(1.0, 1.0, 1.0, 1), "glb")?
+        let json = json_of(glb)
+        s.insert_asset("plain.glb", glb.clone())
+        let mats = "{\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0,\"texCoord\":1},\"metallicRoughnessTexture\":{\"index\":0}},\"normalTexture\":{\"index\":0},\"occlusionTexture\":{\"index\":0}}],"
+        let unused = "$mats${json[1..]}"
+        s.insert_asset("unused.glb", with_json(glb, unused))
+        let used = unused.replace("\"POSITION\":0", "\"POSITION\":0,\"TEXCOORD_1\":0").replace("\"mode\":4", "\"material\":0,\"mode\":4")
+        let a = used.find("\"primitives\":[")? + 14
+        let e = used.find_from("\"mode\":4}", a)? + 9
+        s.insert_asset("dropped.glb", with_json(glb, "${used[..e]},${used[a..]}"))
+        for name in ["plain.glb", "unused.glb"] {
+            let w = sculta.import.GlbImportWarnings.default()
+            let _ = s.load_asset_mesh_with_warnings(name, .None, mut w)?
+            assert w.message().is_none()
+        }
+        let w = sculta.import.GlbImportWarnings.default()
+        let _ = s.load_asset_mesh_with_warnings("dropped.glb", .None, mut w)?
+        assert w.message() == .Some("GLB features not kept on import: normal maps, occlusion maps, metallic-roughness maps, textures sampled from TEXCOORD_1+, extra UV sets TEXCOORD_1+")
+    }
+}
+
+test "scene import: only coloured parts carry colours in a scene file" {
+    let s = Scene.new()
+    let red = sculta.primitives.make_box(1.0, 1.0, 1.0, 1)
+    red.colors = [[0.3f32, 0.7, 0.9, 1.0] for _ in 0..red.corners.len()]
+    let _ = s.set_part("colored", red)?
+    let _ = s.set_part("plain", sculta.primitives.make_box(1.0, 1.0, 1.0, 2))?
+    assert json_of(s.export_scene_bytes("glb")?).split("\"COLOR_0\"").len() == 2
+}
+
+test "scene import: what a script may read" {
+    provide { std.sys.Host } {
+        let base = std.r#test.TempDir.with_prefix("sculta-import")?.keep()
+        std.sys.Fs.make_dir_all("$base/in/sub")?
+        std.sys.Fs.make_dir_all("$base/more")?
+        let stl = Scene.new().export_mesh_bytes(brick(), "stl")?
+        for p in ["in/a.stl", "out.stl", "more/b.stl"] { std.sys.Fs.write("$base/$p", stl.clone())? }
+
+        let s = Scene.new()
+        s.allow_fs_import = false
+        assert why(try s.load_asset_mesh("$base/in/a.stl")) == "filesystem import disabled in sandboxed mode; upload '$base/in/a.stl' in request assets"
+        assert why(try s.load_asset_mesh("x.step")).contains("sculta-cad import-step")
+        s.insert_asset("in.stl", stl.clone())
+        assert near(s.load_asset_mesh("in.stl")?.aabb().size().x, 100.0)
+        assert s.read_sandboxed_asset_bytes("in.stl")? == stl
+
+        s.allow_fs_import = true
+        assert near(s.load_asset_mesh("$base/out.stl")?.aabb().size().x, 100.0)
+        s.fs_import_root = .Some("$base/in")
+        assert near(s.load_asset_mesh("$base/in/a.stl")?.aabb().size().x, 100.0)
+        for path in ["$base/out.stl", "$base/in/../out.stl", "$base/in/sub/../../more/b.stl"] {
+            assert why(try s.load_asset_mesh(path)) == "filesystem import path '$path' escapes allowed directory '$base/in'"
+        }
+        assert why(try s.load_asset_mesh("$base/in/none.stl")).ends_with("file not found")
+        s.set_fs_import_roots(["$base/more"])
+        assert s.fs_import_roots() == ["$base/more"]
+        assert near(s.load_asset_mesh("$base/more/b.stl")?.aabb().size().x, 100.0)
+        assert why(try s.load_asset_mesh("$base/out.stl")) == "filesystem import path '$base/out.stl' is outside the allowed --root folder(s): $base/in, $base/more"
+    }
+}
+
+test "scene import: includes start from the folder of the script that names them" {
+    provide { std.sys.Host } {
+        let base = std.r#test.TempDir.with_prefix("sculta-include")?.keep()
+        std.sys.Fs.make_dir_all("$base/lib")?
+        std.sys.write_text("$base/lib/a.sculta", "a = 1")?
+        std.sys.write_text("$base/lib/b.sculta", "b = 2")?
+        std.sys.Fs.write("$base/bad.sculta", [0xFF, 0xFE])?
+        let s = Scene.new()
+        s.set_script_dir(.Some(base.clone()))
+        assert s.script_dir() == .Some(base.clone())
+        let (text, key, dir) = s.load_include_text("lib/a.sculta", .None)?
+        assert text == "a = 1" && key.ends_with("a.sculta") && dir.is_some()
+        assert s.load_include_text("b.sculta", dir)?.0 == "b = 2"
+        assert why(try s.load_include_text("b.sculta", .None)).starts_with("cannot read include 'b.sculta': ")
+        assert why(try s.load_include_text("bad.sculta", .None)) == "cannot read include 'bad.sculta': not valid UTF-8"
+
+        // Attached files come first and need no disk.
+        s.allow_fs_import = false
+        s.insert_asset("lib/c.sculta", std.bytes.of_str("c = 3"))
+        s.insert_asset("lib/d.sculta", std.bytes.of_str("d = 4"))
+        let (c, ckey, cdir) = s.load_include_text("lib/c.sculta", .None)?
+        assert c == "c = 3" && ckey == "asset:lib/c.sculta" && cdir == .Some("lib")
+        assert s.load_include_text("d.sculta", cdir)?.1 == "asset:lib/d.sculta"
+        s.insert_asset("big", Vec.filled<u8>(2097153, 32))
+        assert why(try s.load_include_text("big", .None)) == "include 'big' exceeds maximum size (2097152 bytes)"
+        s.insert_asset("bin", [0xFF])
+        assert why(try s.load_include_text("bin", .None)) == "include 'bin' is not valid UTF-8"
+    }
+}
+
+test "scene import: 32 attached files are kept, the oldest goes first" {
+    let s = Scene.new()
+    for i in 0..33 { s.insert_asset("a$i", [i.to_u8()]) }
+    s.insert_asset("a5", [99])
+    assert s.assets.len() == 32 && find(s.assets, "a0").is_none() && find(s.assets, "a32").is_some()
+    assert find(s.assets, "a5") is .Some(i) && s.assets[i].1 == [99]
+}
