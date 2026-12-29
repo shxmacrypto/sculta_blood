@@ -1,0 +1,221 @@
+namespace sculta.invariants
+
+priv fn v(x: f64, y: f64, z: f64) -> sculta.math.Vec3 { sculta.math.v3(x, y, z) }
+
+/// Append an axis-aligned box of outward quads; `weld` reuses vertex `weld` for corner 0.
+priv fn add_box(mut m: sculta.mesh.PolyMesh, lo: sculta.math.Vec3, s: sculta.math.Vec3, weld: Option<u32>) {
+    let base = m.verts.len().to_u32()
+    let ids: Vec<u32> = []
+    for i: u64 in 0..8 {
+        if i == 0 && weld.is_some() {
+            ids.push(weld ?? 0)
+            continue
+        }
+        let x = if i == 1 || i == 2 || i == 5 || i == 6 { s.x } else { 0.0 }
+        let y = if i == 2 || i == 3 || i == 6 || i == 7 { s.y } else { 0.0 }
+        let z = if i >= 4 { s.z } else { 0.0 }
+        ids.push(m.add_vert(lo.add(v(x, y, z))))
+    }
+    let quads: [[u64; 4]; 6] = [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [2, 3, 7, 6], [1, 2, 6, 5], [3, 0, 4, 7]]
+    for q in quads { let _ = m.add_face([ids[q[0]], ids[q[1]], ids[q[2]], ids[q[3]]], 1) }
+    let _ = base
+}
+
+priv fn cube() -> sculta.mesh.PolyMesh {
+    let m = sculta.mesh.PolyMesh.new()
+    add_box(mut m, v(-1.0, -1.0, -1.0), v(2.0, 2.0, 2.0), .None)
+    m
+}
+
+test "cube invariants and summary line" {
+    let m = cube()
+    let inv = MeshInvariants.compute(m)
+    assert inv.watertight && inv.consistent_winding && inv.is_valid_solid()
+    assert inv.verts == 8 && inv.edges == 12 && inv.faces == 6 && inv.tris == 12
+    assert inv.genus == 0 && inv.components == 1 && inv.euler == 2
+    assert (inv.volume - 8.0).abs() < 1e-12 && (inv.surface_area - 24.0).abs() < 1e-12
+    assert inv.summary_line("b") == "- b: V=8 F=6 WT=ok NM=0 B=0 g=0 vol=8.000 bbox=[-1.00,-1.00,-1.00]..[1.00,1.00,1.00] size=[2.00,2.00,2.00]"
+    assert MeshInvariants.check_manifold_closure(m) == (true, 0, 0)
+}
+
+test "tags are counted by name and listed sorted" {
+    let m = cube()
+    m.add_tag(0, "top")
+    m.add_tag(1, "side")
+    m.add_tag(2, "side")
+    m.add_tag(2, "top")
+    let inv = MeshInvariants.compute(m)
+    assert inv.tag_count("top") == 2 && inv.tag_count("side") == 2
+    assert inv.summary_line("b").ends_with("\n  tags: side(2) top(2)")
+}
+
+test "open, doubled, pinched and NaN meshes" {
+    let open = cube()
+    open.faces.truncate(5)
+    let o = MeshInvariants.compute(open)
+    assert !o.watertight && o.boundary_edges == 4 && o.non_manifold_edges == 0
+
+    let nm = cube()
+    let _ = nm.add_face([0, 3, 2, 1], 1)
+    let d = MeshInvariants.compute(nm)
+    assert !d.watertight && d.non_manifold_edges == 4 && !d.consistent_winding
+
+    let pinch = cube()
+    add_box(mut pinch, v(1.0, 1.0, 1.0), v(2.0, 2.0, 2.0), .Some(6))
+    let p = MeshInvariants.compute(pinch)
+    assert p.boundary_edges == 0 && p.non_manifold_edges == 0
+    assert p.non_manifold_verts == 1 && !p.watertight && p.components == 2
+    assert MeshInvariants.check_manifold_closure(pinch) == (false, 0, 0)
+
+    let bad = cube()
+    bad.verts[0].x = std.f64.NAN
+    let n = MeshInvariants.compute(bad)
+    assert n.nan_verts == 1 && !n.watertight
+    assert n.summary_line("x").contains(" NaN=1 ")
+}
+
+test "repeated index, repeated consecutive index and short faces" {
+    let tris: [[u32; 3]; 3] = [[0, 0, 1], [0, 1, 1], [0, 1, 0]]
+    for tri in tris {
+        let m = cube()
+        let _ = m.add_face([tri[0], tri[1], tri[2]], 1)
+        let inv = MeshInvariants.compute(m)
+        assert !inv.watertight && inv.non_manifold_edges == 1
+    }
+    let dup = cube()
+    dup.faces = []
+    dup.corners = []
+    let quads: [[u32; 4]; 6] = [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [2, 3, 7, 6], [1, 2, 6, 5], [3, 0, 4, 7]]
+    for q in quads {
+        let _ = dup.add_face([q[0], q[0], q[1], q[2], q[3]], 1)
+    }
+    let inv = MeshInvariants.compute(dup)
+    assert inv.watertight && inv.non_manifold_verts == 0
+    let outside = cube()
+    let _ = outside.add_face([0, 1, 99], 1)
+    assert !MeshInvariants.compute(outside).watertight
+}
+
+test "empty mesh and two bodies" {
+    let e = MeshInvariants.compute(sculta.mesh.PolyMesh.new())
+    assert !e.watertight && e.verts == 0 && e.components == 0 && e.has_negligible_volume()
+    assert e.size == [0.0, 0.0, 0.0]
+    let two = cube()
+    add_box(mut two, v(4.0, 0.0, 0.0), v(1.0, 1.0, 1.0), .None)
+    let inv = MeshInvariants.compute(two)
+    assert inv.watertight && inv.components == 2 && inv.genus == 0
+    assert (inv.volume - 9.0).abs() < 1e-12
+}
+
+test "volume holds at huge and tiny scales and for flat sheets" {
+    let scales: [f64; 3] = [1e-6, 1.0, 1e6]
+    for scale in scales {
+        let m = sculta.mesh.PolyMesh.new()
+        add_box(mut m, v(scale, scale, scale), v(2.0 * scale, 3.0 * scale, 4.0 * scale), .None)
+        let inv = MeshInvariants.compute(m)
+        assert (inv.volume / (scale * scale * scale) - 24.0).abs() < 1e-6
+        assert !inv.has_negligible_volume()
+    }
+    let sheet = sculta.mesh.PolyMesh.new()
+    add_box(mut sheet, v(0.0, 0.0, 0.0), v(1.0, 1.0, 0.0), .None)
+    assert MeshInvariants.compute(sheet).has_negligible_volume()
+}
+
+test "display volumes print like the reference" {
+    assert display_volume(8.0) == "8.000"
+    assert display_volume(0.0) == "0.000"
+    assert display_volume(-0.0) == "-0.000"
+    assert display_volume(0.0000123) == "1.23e-5"
+    assert display_volume(-0.0000123) == "-1.23e-5"
+    assert display_volume(0.00456) == "0.00456"
+    assert display_volume(1.5705) == "1.571" || display_volume(1.5705) == "1.570"
+    let s = ""
+    push_display_volume_signed(mut s, 2.0)
+    assert s == "+2.000"
+}
+
+test "blueprint splits sharp from smooth edges" {
+    let b = MeshInvariants.compute_for_blueprint(cube(), 0.9)
+    assert b.watertight && b.genus == 0 && b.feature_edges.len() == 12 && b.smooth_edges.len() == 0
+    assert (b.volume - 8.0).abs() < 1e-12
+    let soft = MeshInvariants.compute_for_blueprint(cube(), -1.0)
+    assert soft.smooth_edges.len() == 12 && soft.feature_edges.len() == 0
+}
+
+test "profiles parse and keep their thresholds" {
+    assert (LintProfile.parse(" MECH ") catch { sculta.Error { .. } => .General }) == .Mechanical
+    let msg = try { let _ = LintProfile.parse("x")?; "" } catch { sculta.Error { msg } => msg }
+    assert msg == "unknown lint profile 'x' (valid: general, mechanical, print, visual)"
+    assert LintOptions.for_profile(.Print).aspect_max == 20.0
+    assert LintOptions.for_profile(.Visual).allow_seated_hardware_overlaps
+    assert LintOptions.default().sheet_aspect_max == 200.0
+}
+
+test "part lint texts" {
+    let open = cube()
+    open.faces.truncate(5)
+    let out: Vec<LintFinding> = []
+    lint_part_invariants("a", MeshInvariants.compute(open), 1, LintOptions.default(), mut out)
+    assert out.len() == 1 && out[0].code == "INVALID_SOLID"
+    assert out[0].message == "non-manifold/open solid (WT=false CW=true NM=0 NMV=0 B=4)"
+
+    let thin = sculta.mesh.PolyMesh.new()
+    add_box(mut thin, v(0.0, 0.0, 0.0), v(100.0, 1.0, 1.0), .None)
+    out = []
+    lint_part_invariants("rod", MeshInvariants.compute(thin), 1, LintOptions.default(), mut out)
+    assert out.len() == 2 && out[0].code == "THIN_WALL" && out[1].code == "EXTREME_ASPECT"
+    assert out[0].message == "paper-thin geometry (wall_proxy=0.0050 < 0.0050)" || out[0].message.starts_with("paper-thin geometry (wall_proxy=")
+    assert out[1].message == "extreme aspect ratio (100.0:1 > 45.0:1)"
+
+    let two = cube()
+    add_box(mut two, v(4.0, 0.0, 0.0), v(1.0, 1.0, 1.0), .None)
+    out = []
+    let opts = LintOptions { include_raw_box: true }
+    lint_part_invariants("t", MeshInvariants.compute(two), 1, opts, mut out)
+    assert out.len() == 1 && out[0].message == "2 disconnected shells in one part (overlap/union or split into named parts)"
+    out = []
+    lint_part_invariants("c", MeshInvariants.compute(cube()), 1, opts, mut out)
+    assert out.len() == 1 && out[0].code == "RAW_BOX" && out[0].severity == .Info
+    let report = LintReport { clean: false, findings: out, contacts: [] }
+    assert !report.has_warnings()
+    assert (report.critique_text() ?? "") == "lint[INFO|RAW_BOX]: c: un-beveled raw 6-face CAD box (consider bevel() or feature detail)"
+    assert report.full_text() == "LINT: 1 finding(s)\n- [INFO|RAW_BOX] c: un-beveled raw 6-face CAD box (consider bevel() or feature detail)"
+    let clean = LintReport { clean: true, findings: [], contacts: [] }
+    assert clean.critique_text().is_none() && clean.full_text() == "OK lint: 0 findings"
+}
+
+test "random soups keep the counts consistent" {
+    let x: u64 = 0x2545F4914F6CDD1D
+    for case: u64 in 0..500 {
+        let m = sculta.mesh.PolyMesh.new()
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        let nv = 3 + (x >> 8) % 30
+        for i in 0..nv {
+            let h = (x >> (i % 32)) % 1000
+            let c = h.to_f64() / 100.0
+            let _ = m.add_vert(v(if h % 41 == 0 { std.f64.NAN } else { c }, (i % 5).to_f64(), (i % 3).to_f64()))
+        }
+        for _ in 0..1 + case % 40 {
+            x = x ^ (x << 17)
+            x = x ^ (x >> 11)
+            x = x ^ (x << 5)
+            let ids: Vec<u32> = []
+            for k: u64 in 0..3 + x % 3 { ids.push(((x >> (k * 9)) % nv).to_u32()) }
+            let _ = m.add_face(ids.view_of(), 1)
+        }
+        let inv = MeshInvariants.compute(m)
+        assert inv.verts == nv && inv.faces == 1 + case % 40
+        // Faces on NaN vertices make the measures NaN, as in the reference.
+        if inv.nan_verts == 0 {
+            assert inv.volume >= 0.0 && inv.surface_area >= 0.0
+            assert inv.volume.is_finite() && inv.surface_area.is_finite()
+        }
+        assert inv.components >= 1 && inv.components <= inv.faces
+        let (ok, boundary, nm) = MeshInvariants.check_manifold_closure(m)
+        assert boundary == inv.boundary_edges && nm == inv.non_manifold_edges
+        assert ok == (boundary == 0 && nm == 0)
+        let text = inv.summary_line("s")
+        assert text.contains("NaN=") == (inv.nan_verts > 0)
+    }
+}

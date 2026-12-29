@@ -1,0 +1,312 @@
+namespace sculta.spatial
+
+priv fn v(x: f64, y: f64, z: f64) -> sculta.math.Vec3 { sculta.math.v3(x, y, z) }
+
+priv fn face(mut m: sculta.mesh.PolyMesh, ids: [u32], surf: u32, same: bool) {
+    let fi = m.add_face(ids, 1)
+    m.faces[fi].surf = surf
+    m.faces[fi].same_sense = same
+}
+
+priv fn surface(mut m: sculta.mesh.PolyMesh, kind: sculta.analytic.Kind, origin: sculta.math.Vec3, axis: sculta.math.Vec3, r0: f64) -> u32 {
+    let id = m.surfaces.len().to_u32()
+    m.surfaces.push(sculta.analytic.Surface { kind, origin, axis, ref_dir: sculta.math.X, r0 })
+    id
+}
+
+/// A box centred on the origin, with its six planes.
+pub fn t_box(sx: f64, sy: f64, sz: f64) -> sculta.mesh.PolyMesh {
+    let m = sculta.mesh.PolyMesh.new()
+    let hx = sx * 0.5
+    let hy = sy * 0.5
+    let hz = sz * 0.5
+    let p: [u32; 8] = [
+        m.add_vert(v(-hx, -hy, -hz)), m.add_vert(v(hx, -hy, -hz)), m.add_vert(v(hx, hy, -hz)), m.add_vert(v(-hx, hy, -hz)),
+        m.add_vert(v(-hx, -hy, hz)), m.add_vert(v(hx, -hy, hz)), m.add_vert(v(hx, hy, hz)), m.add_vert(v(-hx, hy, hz)),
+    ]
+    let quads: [[u64; 4]; 6] = [[4, 5, 6, 7], [0, 3, 2, 1], [0, 1, 5, 4], [2, 3, 7, 6], [3, 0, 4, 7], [1, 2, 6, 5]]
+    let normals: [sculta.math.Vec3; 6] = [v(0.0, 0.0, 1.0), v(0.0, 0.0, -1.0), v(0.0, -1.0, 0.0), v(0.0, 1.0, 0.0), v(-1.0, 0.0, 0.0), v(1.0, 0.0, 0.0)]
+    let half: [f64; 6] = [hz, hz, hy, hy, hx, hx]
+    for f: u64 in 0..6 {
+        let s = surface(mut m, .Plane, normals[f].mul(half[f]), normals[f], 0.0)
+        let q = quads[f]
+        face(mut m, [p[q[0]], p[q[1]], p[q[2]], p[q[3]]], s, true)
+    }
+    m
+}
+
+priv fn ring(mut m: sculta.mesh.PolyMesh, r: f64, z: f64, segs: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..segs {
+        let (s, c) = std.f64.sin_cos(2.0 * std.f64.PI * i.to_f64() / segs.to_f64())
+        out.push(m.add_vert(v(r * c, r * s, z)))
+    }
+    out
+}
+
+/// A prism along Z; 16 sides or more carry a cylinder surface.
+pub fn t_cylinder(r: f64, h: f64, segs: u64) -> sculta.mesh.PolyMesh {
+    let m = sculta.mesh.PolyMesh.new()
+    let bot = ring(mut m, r, -h * 0.5, segs)
+    let top = ring(mut m, r, h * 0.5, segs)
+    let st = surface(mut m, .Plane, v(0.0, 0.0, h * 0.5), v(0.0, 0.0, 1.0), 0.0)
+    let sb = surface(mut m, .Plane, v(0.0, 0.0, -h * 0.5), v(0.0, 0.0, -1.0), 0.0)
+    let side = if segs >= 16 { surface(mut m, .Cylinder, sculta.math.ZERO, sculta.math.Z, r) } else { sculta.mesh.NO_SURF }
+    for i in 0..segs {
+        let j = (i + 1) % segs
+        face(mut m, [bot[i], bot[j], top[j], top[i]], side, true)
+    }
+    face(mut m, top.view_of(), st, true)
+    let under: Vec<u32> = []
+    for i in 0..segs { under.push(bot[segs - 1 - i]) }
+    face(mut m, under.view_of(), sb, true)
+    m
+}
+
+pub fn t_pipe(ro: f64, ri: f64, h: f64, segs: u64) -> sculta.mesh.PolyMesh {
+    let m = sculta.mesh.PolyMesh.new()
+    let ob = ring(mut m, ro, -h * 0.5, segs)
+    let ot = ring(mut m, ro, h * 0.5, segs)
+    let ib = ring(mut m, ri, -h * 0.5, segs)
+    let it = ring(mut m, ri, h * 0.5, segs)
+    let st = surface(mut m, .Plane, v(0.0, 0.0, h * 0.5), v(0.0, 0.0, 1.0), 0.0)
+    let sb = surface(mut m, .Plane, v(0.0, 0.0, -h * 0.5), v(0.0, 0.0, -1.0), 0.0)
+    let so = if segs >= 16 { surface(mut m, .Cylinder, sculta.math.ZERO, sculta.math.Z, ro) } else { sculta.mesh.NO_SURF }
+    let si = if segs >= 16 { surface(mut m, .Cylinder, sculta.math.ZERO, sculta.math.Z, ri) } else { sculta.mesh.NO_SURF }
+    for i in 0..segs {
+        let j = (i + 1) % segs
+        face(mut m, [ob[i], ob[j], ot[j], ot[i]], so, true)
+        face(mut m, [ib[j], ib[i], it[i], it[j]], si, false)
+        face(mut m, [ot[i], ot[j], it[j], it[i]], st, true)
+        face(mut m, [ob[j], ob[i], ib[i], ib[j]], sb, true)
+    }
+    m
+}
+
+/// A UV sphere.
+pub fn t_sphere(r: f64, u: u64, w: u64) -> sculta.mesh.PolyMesh {
+    let m = sculta.mesh.PolyMesh.new()
+    let south = m.add_vert(v(0.0, 0.0, -r))
+    let north = m.add_vert(v(0.0, 0.0, r))
+    let rings: Vec<u32> = []
+    for k in 1..w {
+        let (sp, cp) = std.f64.sin_cos(std.f64.PI * (k.to_f64() / w.to_f64() - 0.5))
+        let ids = ring(mut m, r * cp, r * sp, u)
+        for id in ids { rings.push(id) }
+    }
+    let s = if u >= 16 && w >= 8 { surface(mut m, .Sphere, sculta.math.ZERO, sculta.math.Z, r) } else { sculta.mesh.NO_SURF }
+    let last = (w - 2) * u
+    for i in 0..u {
+        let j = (i + 1) % u
+        face(mut m, [south, rings[j], rings[i]], s, true)
+        for k in 0..w - 2 {
+            let a = k * u
+            let b = a + u
+            face(mut m, [rings[a + i], rings[a + j], rings[b + j], rings[b + i]], s, true)
+        }
+        face(mut m, [north, rings[last + i], rings[last + j]], s, true)
+    }
+    m
+}
+
+pub fn t_at(mut m: sculta.mesh.PolyMesh, x: f64, y: f64, z: f64) -> sculta.mesh.PolyMesh {
+    let out = m.clone()
+    out.translate(sculta.math.v3(x, y, z))
+    out
+}
+
+priv fn append(mut a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh) {
+    let base = a.verts.len().to_u32()
+    for p in b.verts { let _ = a.add_vert(p) }
+    for fi in 0..b.faces.len() {
+        let ids: Vec<u32> = []
+        for vi in b.loop_of(fi) { ids.push(base + vi) }
+        let _ = a.add_face(ids.view_of(), 1)
+    }
+}
+
+priv fn close(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() <= tol }
+
+test "contact kinds of two spheres" {
+    let a = t_sphere(1.0, 20, 14)
+    let dx: [f64; 4] = [1.5, 2.0, 2.005, 3.5]
+    let want: [ContactKind; 4] = [.Intersecting, .FlushContact, .NearGap, .Disjoint]
+    let acc_a = ContactAccel.build(a, a.aabb())
+    for i: u64 in 0..4 {
+        let b = t_at(mut t_sphere(1.0, 20, 14), dx[i], 0.0, 0.0)
+        let acc_b = ContactAccel.build(b, b.aabb())
+        let r = classify_contact(a, b, 0.01, .None)
+        assert r.0 == want[i]
+        let fast = classify_contact_with_accel(a, acc_a, b, acc_b, 0.01, .None, false)
+        assert fast.0 == want[i]
+        if i != 3 { assert fast.1 == r.1 }
+    }
+}
+
+test "a face piercing another reports one shared witness" {
+    let a = t_box(1.0, 0.08, 0.10)
+    let b = t_at(mut t_box(0.08, 1.0, 0.06), 0.08, 0.10, 0.005)
+    let turns: [f64; 3] = [0.0, 17.0, 82.0]
+    for rot in turns {
+        a.rotate_deg(rot, 7.0, 3.0)
+        b.rotate_deg(rot, 7.0, 3.0)
+        let h = clearance(a, b)
+        let g = clearance(b, a)
+        assert h.intersecting && g.intersecting && h.min_distance == 0.0 && g.min_distance == 0.0
+        assert h.closest_a == h.closest_b && g.closest_a == g.closest_b
+    }
+}
+
+test "coplanar touch and positive gaps" {
+    let a = t_box(1.0, 0.08, 0.10)
+    let z: [f64; 3] = [0.08, 0.081, 0.09]
+    let gap: [f64; 3] = [0.0, 0.001, 0.01]
+    for i: u64 in 0..3 {
+        let h = clearance(a, t_at(mut t_box(0.08, 1.0, 0.06), 0.08, 0.10, z[i]))
+        assert !h.intersecting && h.flush_contact == (i == 0) && close(h.min_distance, gap[i], 1e-10)
+    }
+}
+
+test "flush stacked parts report contact, penetrating ones intersect" {
+    let a = t_at(mut t_box(10.0, 10.0, 2.0), 0.0, 0.0, 1.0)
+    let b = t_at(mut t_box(10.0, 10.0, 2.0), 0.0, 0.0, 3.0)
+    let r = clearance(a, b)
+    assert !r.intersecting && r.flush_contact && r.min_distance == 0.0
+    assert r.summary("a", "b") == "clearance(a, b): CONTACT (min_dist=0.0000, aabb_gap=[-10.000,-10.000,0.000])"
+    let cyl = t_cylinder(2.0, 5.0, 32)
+    place_on_mesh(mut cyl, a, 0.0)
+    let c = clearance(a, cyl)
+    assert !c.intersecting && c.flush_contact && c.min_distance == 0.0
+    let p = clearance(a, t_at(mut t_box(10.0, 10.0, 2.0), 0.0, 0.0, 2.5))
+    assert p.intersecting && !p.flush_contact && p.summary("a", "pen").contains("INTERSECTING")
+}
+
+test "contact band scales with part size" {
+    let size: [f64; 3] = [1e-3, 1.0, 1e6]
+    let gap: [f64; 3] = [1e-6, 1e-6, 1e-3]
+    for i: u64 in 0..3 {
+        let s = size[i]
+        let a = t_box(s, s, s)
+        let h = clearance(a, t_at(mut t_box(s, s, s), s + gap[i], 0.0, 0.0))
+        assert !h.intersecting && (h.min_distance - gap[i]).abs() / gap[i] < 1e-6
+        assert clearance(a, t_at(mut t_box(s, s, s), s, 0.0, 0.0)).min_distance == 0.0
+    }
+}
+
+test "a contained island is found in either order" {
+    let outer = t_box(0.5, 0.5, 0.5)
+    let islands = t_at(mut t_box(0.05, 0.05, 0.05), 1.0, 0.0, 0.0)
+    assert !clearance(islands, outer).intersecting
+    append(mut islands, t_at(mut t_box(0.03, 0.08, 0.01), 0.1, 0.1, 0.1))
+    assert clearance(islands, outer).intersecting && clearance(outer, islands).intersecting
+}
+
+test "empty and non-finite meshes have no contact" {
+    let empty = sculta.mesh.PolyMesh.new()
+    let box = t_box(1.0, 1.0, 1.0)
+    let h = clearance(empty, box)
+    let g = clearance(box, empty)
+    assert !h.intersecting && !g.intersecting && !h.min_distance.is_finite() && !g.min_distance.is_finite()
+    assert classify_contact(empty, box, 0.001, .None).0 == .Disjoint
+    let nan = t_box(1.0, 1.0, 1.0)
+    nan.verts[0] = v(std.f64.NAN, 0.0, 0.0)
+    let _ = clearance(nan, box)
+    let _ = clearance(t_box(0.0, 0.0, 0.0), box)
+    assert section_z(empty, 0.0).loops == 0
+}
+
+test "translated boxes agree with the analytic distance" {
+    let a = t_box(0.9, 0.07, 0.11)
+    let xs: [f64; 6] = [-0.51, -0.4, 0.0, 0.07, 0.49, 0.65]
+    let ys: [f64; 3] = [-0.4, 0.09, 0.6]
+    let zs: [f64; 4] = [-0.16, -0.02, 0.01, 0.09]
+    for x in xs {
+        for y in ys {
+            for z in zs {
+                let want = v((x.abs() - 0.495).max(0.0), (y.abs() - 0.45).max(0.0), (z.abs() - 0.08).max(0.0)).len()
+                let r = clearance(a, t_at(mut t_box(0.09, 0.83, 0.05), x, y, z))
+                assert r.intersecting == (want == 0.0) && close(r.min_distance, want, 1e-8)
+            }
+        }
+    }
+}
+
+test "coaxial analytic clearance does not depend on rotation or segments" {
+    let segs_list: [u64; 4] = [16, 32, 64, 128]
+    for segs in segs_list {
+        let bore = t_pipe(20.0, 10.0, 10.0, segs)
+        for step: u64 in 0..=45 {
+            let shaft = t_cylinder(9.9965, 20.0, segs)
+            shaft.rotate_deg(0.0, 0.0, step.to_f64() * 0.25)
+            let r = clearance_analytic(bore, shaft)
+            let q = clearance_analytic(shaft, bore)
+            assert r.source == .Analytic && q.source == .Analytic
+            assert !r.intersecting && !r.flush_contact && close(r.min_distance, 0.0035, 1e-9) && close(q.min_distance, 0.0035, 1e-9)
+            assert close(r.radius_diff ?? -1.0, 0.0035, 1e-9) && close(r.axis_offset ?? -1.0, 0.0, 1e-9)
+        }
+    }
+}
+
+test "analytic clearance: eccentric, interference, shielded pair and mesh fallback" {
+    let bore = t_pipe(20.0, 10.0, 10.0, 32)
+    let e = clearance_analytic(bore, t_at(mut t_cylinder(9.9965, 20.0, 32), 0.001, 0.0, 0.0))
+    assert e.source == .Analytic && !e.intersecting && close(e.min_distance, 0.0025, 1e-9)
+    assert close(e.radius_diff ?? -1.0, 0.0035, 1e-9) && close(e.axis_offset ?? -1.0, 0.001, 1e-9)
+    let p = clearance_analytic(bore, t_cylinder(10.005, 20.0, 32))
+    assert p.source == .Analytic && p.intersecting && p.min_distance == 0.0 && close(p.radius_diff ?? -1.0, 0.005, 1e-9)
+    let n = clearance_analytic(t_pipe(24.0, 10.0, 8.0, 32), t_pipe(9.9965, 5.0, 20.0, 32))
+    assert n.source == .Analytic && !n.intersecting && close(n.min_distance, 0.0035, 1e-9)
+    let m = clearance_analytic(t_box(10.0, 10.0, 10.0), t_at(mut t_box(10.0, 10.0, 10.0), 12.5, 0.0, 0.0))
+    assert m.source == .Mesh && m.radius_diff.is_none() && m.axis_offset.is_none() && close(m.min_distance, 2.5, 1e-9)
+    assert m.summary("b1", "b2").contains("[mesh]")
+}
+
+test "sections count loops and area" {
+    let b = section_z(t_box(4.0, 2.0, 0.4), 0.0)
+    assert b.loops == 1 && close(b.area, 8.0, 1e-9) && close(b.perimeter, 12.0, 1e-9)
+    assert b.summary("p") == "section(p, z=0.000): loops=1 area=8.0000 perim=12.0000 xy=[-2.000,-1.000]..[2.000,1.000] size=[4.000,2.000]"
+    let p = section_z(t_pipe(1.0, 0.5, 2.0, 64), 0.0)
+    assert p.loops == 2 && close(p.area, std.f64.PI * 0.75, 0.01)
+    let s = section_z(t_sphere(1.0, 32, 20), 0.25)
+    assert s.loops == 1 && s.area > 2.5
+    assert section_z(t_box(1.0, 1.0, 1.0), 5.0).loops == 0
+}
+
+test "assembly connection" {
+    let parts: [(str, sculta.mesh.PolyMesh); 3] = [
+        ("a", t_box(1.0, 1.0, 1.0)),
+        ("b", t_at(mut t_box(1.0, 1.0, 1.0), 1.0, 0.0, 0.0)),
+        ("c", t_at(mut t_box(1.0, 1.0, 1.0), 5.0, 0.0, 0.0)),
+    ]
+    assert is_assembly_connected(parts, .None) == (false, 2)
+    let none: [(str, sculta.mesh.PolyMesh); 0] = []
+    assert is_assembly_connected(none, .None) == (true, 0)
+}
+
+test "align places a face of the bounds, and rejects bad input" {
+    let m = t_box(2.0, 2.0, 2.0)
+    try {
+        align_mesh(mut m, 'z', "min", 3.0)?
+    } catch { _ => assert false }
+    assert close(m.aabb().min.z, 3.0, 1e-12)
+    let msg = ""
+    try { align_mesh(mut m, 'q', "min", 0.0)? } catch { sculta.Error { msg: text } => msg.push(text) }
+    assert msg == "invalid align axis 'q' (use x, y, z)"
+    msg.clear()
+    try { align_mesh(mut m, 'x', "side", 0.0)? } catch { sculta.Error { msg: text } => msg.push(text) }
+    assert msg == "invalid align mode 'side' (use min, center, max)"
+}
+
+test "swing and slide find the collision" {
+    let arm = t_at(mut t_box(1.0, 0.2, 0.2), 1.0, 0.0, 0.0)
+    let wall = t_at(mut t_box(0.2, 0.2, 1.0), 0.0, 1.2, 0.0)
+    try {
+        let s = swing_clearance(arm, wall, sculta.math.ZERO, sculta.math.Z, 90.0, 18, 0.0)?
+        assert s.colliding && s.min_clearance < 0.0 && s.summary("swing", "arm", "wall", "deg").starts_with("swing(arm, wall): COLLIDING at ")
+        let c = slide_clearance(arm, wall, sculta.math.X, 2.0, 4, 0.0)?
+        assert !c.colliding && c.samples_tested == 5 && c.summary("slide", "arm", "wall", "").starts_with("slide(arm, wall): CLEAR min_dist=")
+    } catch { _ => assert false }
+    let msg = ""
+    try { let _ = slide_clearance(arm, wall, sculta.math.ZERO, 1.0, 4, 0.0)? } catch { sculta.Error { msg: text } => msg.push(text) }
+    assert msg == "slide_clear: dir must be a non-zero finite vector"
+}
