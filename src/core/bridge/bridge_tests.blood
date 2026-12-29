@@ -1,0 +1,81 @@
+namespace sculta.bridge
+
+/// Two 2 x 2 x 2 boxes, the second 4 higher, both with box-projected UVs.
+priv fn two_boxes() -> sculta.mesh.PolyMesh {
+    let m = sculta.deform.test_box(2.0, 2.0, 2.0)
+    let upper = sculta.deform.test_box(2.0, 2.0, 2.0)
+    for v in upper.verts { m.verts.push(v.add(sculta.math.v3(0.0, 0.0, 4.0))) }
+    for fi in 0..upper.faces.len() {
+        let l = upper.loop_of(fi)
+        let _ = m.add_face([l[0] + 8, l[1] + 8, l[2] + 8, l[3] + 8], 1)
+    }
+    try { sculta.uv.box_uv_project(mut m, 1.0)? } catch { sculta.Error { .. } => () }
+    m
+}
+
+/// The same mesh without the listed faces.
+priv fn without(m: sculta.mesh.PolyMesh, drop: [u64]) -> sculta.mesh.PolyMesh {
+    let out = m.clone()
+    out.faces.clear()
+    out.corners.clear()
+    out.uvs.clear()
+    for fi in 0..m.faces.len() {
+        if fi == drop[0] || fi == drop[drop.len() - 1] { continue }
+        let f = m.faces[fi]
+        let copy = f
+        copy.start = out.corners.len().to_u32()
+        for k in f.start.to_u64()..f.start.to_u64() + f.n.to_u64() {
+            out.corners.push(m.corners[k])
+            out.uvs.push(m.uvs[k])
+        }
+        out.faces.push(copy)
+    }
+    out
+}
+
+priv fn error_of(m: sculta.mesh.PolyMesh, a: [u32], b: [u32]) -> str {
+    try {
+        let _ = bridge_loops(m, a, b, 0, 2)?
+        ""
+    } catch { sculta.Error { msg } => msg }
+}
+
+test "bridge joins two boxes" {
+    let mesh = two_boxes()
+    let a: [u32; 4] = [4, 5, 6, 7]
+    let b: [u32; 4] = [8, 11, 10, 9]
+    let closed = bridge_loops(mesh, a, b, 0, 2)?
+    for i in 0..4 { assert closed.rails[i][0] == 4 + i.to_u32() && closed.rails[i][1] == 8 + i.to_u32() }
+    assert closed.mesh.faces.len() == 14 && closed.mesh.verts.len() == 16
+    assert (closed.mesh.signed_volume() - 24.0).abs() < 1e-9
+    let side = closed.mesh.faces[10]
+    assert side.n == 4 && !closed.mesh.uvs[side.start.to_u64()][0].is_nan()
+    assert closed.mesh.uvs.len() == closed.mesh.corners.len()
+
+    // The caps are face 0 and face 7. Two open rims bridge to the same walls.
+    let caps: [u64; 2] = [0, 7]
+    let open = without(mesh, caps)
+    let again = bridge_loops(open, a, b, 0, 2)?
+    assert again.mesh.faces.len() == 14
+    let other = again.mesh.faces[10]
+    for k in 0..4 {
+        let p = closed.mesh.uvs[side.start.to_u64() + k]
+        let q = again.mesh.uvs[other.start.to_u64() + k]
+        assert p[0] == q[0] && p[1] == q[1]
+    }
+    let one: [u64; 1] = [7]
+    assert error_of(without(mesh, one), a, b) == "bridge: the first loop is filled by a face but the second is not"
+}
+
+test "bad loops are refused" {
+    let mesh = two_boxes()
+    let a: [u32; 4] = [4, 5, 6, 7]
+    let three: [u32; 3] = [8, 11, 10]
+    let two: [u32; 2] = [8, 11]
+    let far: [u32; 4] = [8, 11, 10, 99]
+    let twice: [u32; 4] = [8, 11, 10, 4]
+    assert error_of(mesh, a, three) == "bridge: the loops have 4 and 3 vertices; they must have the same number"
+    assert error_of(mesh, two, two) == "bridge: a loop needs at least 3 vertices"
+    assert error_of(mesh, a, far) == "bridge: vertex 99 does not exist"
+    assert error_of(mesh, a, twice) == "bridge: vertex 4 occurs twice in the loops"
+}
