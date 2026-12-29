@@ -1,0 +1,793 @@
+namespace sculta.mesh
+
+pub fn PolyMesh.add_face_with_tags(mut m: PolyMesh, verts: [u32], op_id: u32, lineage: Option<u64>, tags: [str]) -> u64 {
+    let id = match lineage {
+        .Some(l) => l,
+        .None => m.alloc_lineage(),
+    }
+    let start = m.corners.len().to_u32()
+    for v in verts { m.corners.push(v) }
+    m.faces.push(Face { start, n: verts.len().to_u32(), op_id, lineage: id })
+    let fi = m.faces.len() - 1
+    for t in tags { m.add_tag(fi, t) }
+    fi
+}
+
+/// Record an author-declared lint intent.
+pub fn PolyMesh.add_intent(mut m: PolyMesh, intent: str) fails { sculta.Error } {
+    let norm: str = std.text.ascii_lower_str(intent.trim())
+    if !(norm == "seated" || norm == "reveal" || norm == "display" || norm == "sheet") {
+        fail sculta.Error { msg: "intent: unknown intent '$intent' (accepted: seated, reveal, display, sheet)" }
+    }
+    if m.intents.contains(norm) { return }
+    m.intents.push(norm)
+    m.intents.sort()
+}
+
+/// A range long enough to divide by: finite and above the rounding noise of its coordinates.
+pub fn has_extent(lo: f64, hi: f64) -> bool {
+    let e = hi - lo
+    e.is_finite() && e > 1e-12 * lo.abs().max(hi.abs())
+}
+
+@cold priv fn err(move msg: str) -> sculta.Error { sculta.Error { msg } }
+
+priv fn check_finite_verts(m: PolyMesh, what: str) fails { sculta.Error } {
+    for i in 0..m.verts.len() {
+        if !m.verts[i].is_finite() { fail err("$what: vertex $i has a non-finite position") }
+    }
+}
+
+priv fn check_input(m: PolyMesh, caller: str, name: str, points: [sculta.math.Vec3]) fails { sculta.Error } {
+    if m.verts.len() == 0 { fail err("$caller: empty mesh") }
+    for p in points {
+        if !p.is_finite() { fail err("$caller: $name must be finite") }
+    }
+    check_finite_verts(m, caller)?
+}
+
+/// Below this fraction of the squared perimeter a Newell vector is only rounding noise.
+const NO_AREA_RATIO: f64 = 1e-12
+
+/// Twice the area times the unit normal of a face, or `.None` when it has no area.
+priv fn area_vector(m: PolyMesh, fi: u64) -> Option<sculta.math.Vec3> {
+    let l = m.loop_of(fi)
+    let sum = m.newell_of(l)
+    let perimeter = 0.0
+    for i in 0..l.len() {
+        perimeter += m.verts[l[(i + 1) % l.len()].to_u64()].sub(m.verts[l[i].to_u64()]).len()
+    }
+    if sum.is_finite() && sum.len() > NO_AREA_RATIO * perimeter * perimeter { .Some(sum) } else { .None }
+}
+
+/// Unit normal of every vertex, averaging the faces around it in proportion to their area.
+pub fn PolyMesh.area_weighted_vertex_normals(m: PolyMesh) -> Vec<sculta.math.Vec3> fails { sculta.Error } {
+    let what = "area_weighted_vertex_normals"
+    if m.verts.len() == 0 || m.faces.len() == 0 { fail err("$what: empty mesh") }
+    check_finite_verts(m, what)?
+    let sums: Vec<sculta.math.Vec3> = Vec.filled(m.verts.len(), sculta.math.ZERO)
+    let totals: Vec<f64> = Vec.filled(m.verts.len(), 0.0)
+    for fi in 0..m.faces.len() {
+        let l = m.loop_of(fi)
+        for v in l {
+            if v.to_u64() >= m.verts.len() { fail err("$what: face $fi refers to missing vertex $v") }
+        }
+        let .Some(weighted) = area_vector(m, fi) else { continue }
+        let weight = weighted.len()
+        for i in 0..l.len() {
+            let v = l[i].to_u64()
+            if !ring_has(l[0..i], l[i]) {
+                sums[v] = sums[v].add(weighted)
+                totals[v] += weight
+            }
+        }
+    }
+    for v in 0..sums.len() {
+        let len = sums[v].len()
+        if !(len.is_finite() && len > 1e-12 * totals[v]) { fail err("$what: the faces at vertex $v give no direction") }
+        sums[v] = sums[v].div(len)
+    }
+    sums
+}
+
+/// Unit normal of every vertex as if it lay on an ellipsoid about `center` with the proportions
+/// of the bounding box.
+pub fn PolyMesh.radial_vertex_normals(m: PolyMesh, center: sculta.math.Vec3) -> Vec<sculta.math.Vec3> fails { sculta.Error } {
+    check_input(m, "radial_vertex_normals", "centre", [center])?
+    let b = m.aabb()
+    let ext = b.size()
+    let longest = ext.x.max(ext.y).max(ext.z)
+    let shortest = ext.x.min(ext.y).min(ext.z)
+    if !has_extent(b.min.x, b.max.x) || !has_extent(b.min.y, b.max.y) || !has_extent(b.min.z, b.max.z) || shortest <= 1e-12 * longest {
+        fail err("radial_vertex_normals: the bounding box is flat")
+    }
+    let out: Vec<sculta.math.Vec3> = Vec.with_capacity(m.verts.len())
+    for v in 0..m.verts.len() {
+        let d = m.verts[v].sub(center)
+        let unit = sculta.math.v3(d.x / ext.x, d.y / ext.y, d.z / ext.z)
+        // Scaling by the shortest extent keeps the gradient near unit size.
+        let g = sculta.math.v3(unit.x * (shortest / ext.x), unit.y * (shortest / ext.y), unit.z * (shortest / ext.z))
+        let len = g.len()
+        if !(unit.len() > 1e-12 && len > 0.0 && len.is_finite()) { fail err("radial_vertex_normals: vertex $v is at the centre") }
+        out.push(g.div(len))
+    }
+    out
+}
+
+/// Evenly spaced stations along a mesh edge, for sweeping a tube of `radius` over it.
+pub fn PolyMesh.skin_link_path(m: PolyMesh, edge: [u64; 2], radius: f64) -> Vec<sculta.math.Vec3> fails { sculta.Error } {
+    let from = edge[0]
+    let to = edge[1]
+    let r = display(radius)
+    if !radius.is_finite() || radius <= 0.0 { fail err("skin_link_path: radius must be finite and positive (got $r)") }
+    if from >= m.verts.len() || to >= m.verts.len() { fail err("skin_link_path: edge [$from, $to] is out of range") }
+    let start = m.verts[from]
+    let end = m.verts[to]
+    let side = false
+    if from != to {
+        for fi in 0..m.faces.len() {
+            let l = m.loop_of(fi)
+            for i in 0..l.len() {
+                let a = l[i].to_u64()
+                let b = l[(i + 1) % l.len()].to_u64()
+                if (a == from && b == to) || (a == to && b == from) { side = true }
+            }
+            if side { break }
+        }
+    }
+    if !side { fail err("skin_link_path: [$from, $to] is not a side of any face") }
+    let span = end.sub(start)
+    let length = span.len()
+    if !length.is_finite() || length <= 0.0 { fail err("skin_link_path: edge [$from, $to] has no usable length") }
+    // A quotient within one part in 1e9 of a whole number is that number.
+    let diameters = length / (2.0 * radius)
+    let nearest = std.f64.round(diameters)
+    let interior = if (diameters - nearest).abs() <= 1e-9 * nearest { nearest } else { std.f64.floor(diameters) }
+    if interior > 100000.0 || !interior.is_finite() { fail err("skin_link_path: radius $r needs more than 100000 stations") }
+    let gaps = interior.to_u64() + 1
+    let out: Vec<sculta.math.Vec3> = Vec.with_capacity(gaps + 1)
+    out.push(start)
+    for i in 1..gaps { out.push(start.add_scaled(span, i.to_f64() / gaps.to_f64())) }
+    out.push(end)
+    out
+}
+
+/// X scale, rotation about Z in degrees and translation that lay the mesh's X range along the
+/// horizontal segment from `a` to `b`.
+pub fn PolyMesh.x_segment_transform(m: PolyMesh, a: sculta.math.Vec3, b: sculta.math.Vec3) -> (f64, f64, sculta.math.Vec3) fails { sculta.Error } {
+    check_input(m, "x_segment_transform", "segment ends", [a, b])?
+    let along = b.sub(a)
+    let length = std.f64.hypot(along.x, along.y)
+    let rise = along.z.abs()
+    let reach = a.x.abs().max(a.y.abs()).max(b.x.abs()).max(b.y.abs())
+    if length.max(rise) <= 1e-12 * reach || along == sculta.math.ZERO { fail err("x_segment_transform: the segment has no length") }
+    if !length.is_finite() || rise > 1e-9 * length { fail err("x_segment_transform: the segment is not horizontal") }
+    let bb = m.aabb()
+    if !has_extent(bb.min.x, bb.max.x) { fail err("x_segment_transform: the mesh has no extent in X") }
+    let scale = length / (bb.max.x - bb.min.x)
+    let start = scale * bb.min.x
+    let shift = sculta.math.v3(a.x - start * (along.x / length), a.y - start * (along.y / length), a.z)
+    if !scale.is_finite() || scale <= 0.0 || !shift.is_finite() {
+        fail err("x_segment_transform: the segment is out of range for this mesh")
+    }
+    (scale, sculta.math.to_degrees(std.f64.atan2(along.y, along.x)), shift)
+}
+
+/// Vertex positions resized about a bounds-relative `anchor` by `scale` and shifted by `shift`
+/// multiples of the original extents.
+pub fn PolyMesh.bounds_positions(m: PolyMesh, anchor: sculta.math.Vec3, scale: sculta.math.Vec3, shift: sculta.math.Vec3) -> Vec<sculta.math.Vec3> fails { sculta.Error } {
+    if m.verts.len() == 0 { fail err("bounds_positions: empty mesh") }
+    if !anchor.is_finite() || !scale.is_finite() || !shift.is_finite() { fail err("bounds_positions: anchor, scale, and shift must be finite") }
+    if scale.x <= 0.0 || scale.y <= 0.0 || scale.z <= 0.0 { fail err("bounds_positions: scale components must be positive") }
+    let bb = m.aabb()
+    let ext = bb.size()
+    let c = bb.center()
+    let pivot = sculta.math.v3(c.x + anchor.x * ext.x, c.y + anchor.y * ext.y, c.z + anchor.z * ext.z)
+    let delta = sculta.math.v3(shift.x * ext.x, shift.y * ext.y, shift.z * ext.z)
+    [sculta.math.v3(
+        pivot.x + (p.x - pivot.x) * scale.x + delta.x,
+        pivot.y + (p.y - pivot.y) * scale.y + delta.y,
+        pivot.z + (p.z - pivot.z) * scale.z + delta.z,
+    ) for p in m.verts]
+}
+
+/// One uniform Laplacian step for the `selected` vertices, in selection order.
+pub fn PolyMesh.smoothed_positions(m: PolyMesh, selected: [u64], factor: f64) -> Vec<sculta.math.Vec3> fails { sculta.Error } {
+    if !factor.is_finite() { fail err("smoothed_positions: factor must be finite") }
+    let nv = m.verts.len()
+    let slot: Vec<u64> = Vec.filled(nv, std.u64.MAX)
+    for i in 0..selected.len() {
+        let v = selected[i]
+        if v >= nv { fail err("smoothed_positions: vertex index $v out of range (verts=$nv)") }
+        if slot[v] != std.u64.MAX { fail err("smoothed_positions: duplicate vertex index $v in selection") }
+        slot[v] = i
+    }
+    for v in 0..nv {
+        if !m.verts[v].is_finite() { fail err("smoothed_positions: vertex $v has non-finite position") }
+    }
+    // (selection slot, neighbour) pairs, sorted to count each neighbour once.
+    let pairs: Vec<u64> = []
+    for fi in 0..m.faces.len() {
+        let l = m.loop_of(fi)
+        for i in 0..l.len() {
+            let u = l[i].to_u64()
+            let v = l[(i + 1) % l.len()].to_u64()
+            if u == v || u >= nv || v >= nv { continue }
+            if slot[u] != std.u64.MAX { pairs.push((slot[u] << 32) | v) }
+            if slot[v] != std.u64.MAX { pairs.push((slot[v] << 32) | u) }
+        }
+    }
+    pairs.sort()
+    let out: Vec<sculta.math.Vec3> = Vec.with_capacity(selected.len())
+    let k: u64 = 0
+    for i in 0..selected.len() {
+        let sum = sculta.math.ZERO
+        let count: u64 = 0
+        while k < pairs.len() && pairs[k] >> 32 == i {
+            if count == 0 || pairs[k] != pairs[k - 1] {
+                sum = sum.add(m.verts[pairs[k] & 0xFFFF_FFFF])
+                count += 1
+            }
+            k += 1
+        }
+        let p = m.verts[selected[i]]
+        out.push(if count == 0 { p } else { p.lerp(sum.div(count.to_f64()), factor) })
+    }
+    out
+}
+
+/// Drop unused gaps so that faces own consecutive corner ranges in face order.
+priv fn compact_corners(mut m: PolyMesh) {
+    let corners: Vec<u32> = Vec.with_capacity(m.corners.len())
+    let uvs: Vec<[f32; 2]> = []
+    let colors: Vec<[f32; 4]> = []
+    for fi in 0..m.faces.len() {
+        let s = m.faces[fi].start.to_u64()
+        m.faces[fi].start = corners.len().to_u32()
+        for c in s..s + m.faces[fi].n.to_u64() {
+            corners.push(m.corners[c])
+            if m.uvs.len() > 0 { uvs.push(m.uvs[c]) }
+            if m.colors.len() > 0 { colors.push(m.colors[c]) }
+        }
+    }
+    m.corners = corners
+    m.uvs = uvs
+    m.colors = colors
+}
+
+/// Append face `fi` of `src` to `out` with vertices renumbered through `map`. Surfaces, tag sets
+/// and materials of `out` must be copies of those of `src`.
+priv fn copy_face(src: PolyMesh, mut out: PolyMesh, fi: u64, map: [u32]) {
+    let f = src.faces[fi]
+    let s = f.start.to_u64()
+    f.start = out.corners.len().to_u32()
+    for c in s..s + f.n.to_u64() {
+        out.corners.push(map[src.corners[c].to_u64()])
+        if src.uvs.len() > 0 { out.uvs.push(src.uvs[c]) }
+        if src.colors.len() > 0 { out.colors.push(src.colors[c]) }
+    }
+    out.faces.push(f)
+}
+
+/// The vertex-connected components picked by `mask` as `(mesh, source vertices, source faces)`.
+pub fn PolyMesh.masked_shells(m: PolyMesh, mask: [bool]) -> (PolyMesh, Vec<u64>, Vec<u64>) fails { sculta.Error } {
+    let nv = m.verts.len()
+    if mask.len() != nv { let n = mask.len(); fail err("masked_shells: mask length ($n) does not match vertex count ($nv)") }
+    if nv == 0 || m.faces.len() == 0 { fail err("masked_shells: empty mesh") }
+    let count: u64 = 0
+    for b in mask { if b { count += 1 } }
+    if count == 0 || count == nv { fail err("masked_shells: mask must select a nonempty proper subset of vertices") }
+    let used: Vec<bool> = Vec.filled(nv, false)
+    let kept: Vec<u64> = []
+    for fi in 0..m.faces.len() {
+        let any = false
+        let other = false
+        for v in m.loop_of(fi) {
+            let i = v.to_u64()
+            if i >= nv { fail err("masked_shells: face $fi references out-of-range vertex $v") }
+            used[i] = true
+            if mask[i] { any = true } else { other = true }
+        }
+        if any && other { fail err("masked_shells: face $fi mixes selected and unselected vertices") }
+        if any { kept.push(fi) }
+    }
+    if kept.len() == 0 || kept.len() == m.faces.len() { fail err("masked_shells: mask must select a nonempty proper subset of faces") }
+    let verts: Vec<u64> = Vec.with_capacity(count)
+    let map: Vec<u32> = Vec.filled(nv, 0)
+    let out = PolyMesh.new()
+    for v in 0..nv {
+        if !mask[v] { continue }
+        if !used[v] { fail err("masked_shells: selected vertex $v is isolated (not referenced by any face)") }
+        map[v] = verts.len().to_u32()
+        verts.push(v)
+        out.verts.push(m.verts[v])
+    }
+    out.tagsets = m.tagsets.clone()
+    out.materials = m.materials.clone()
+    out.surfaces = m.surfaces.clone()
+    out.pivot = m.pivot
+    out.next_lineage = m.next_lineage
+    let spans: Vec<SmoothSpan> = []
+    for fi in kept {
+        copy_face(m, mut out, fi, map)
+        let (angle, weighted) = m.face_smooth_policy(fi)
+        push_span(mut spans, SmoothSpan { face_end: out.faces.len(), smooth_angle_deg: angle, weighted_normals: weighted })
+    }
+    out.smooth_angle_deg = spans[0].smooth_angle_deg
+    out.weighted_normals = spans[0].weighted_normals
+    if spans.len() > 1 { out.smooth_spans = spans }
+    (out, verts, kept)
+}
+
+/// Weld only the `selected` vertices within `tol`; returns the mesh and the old-to-new vertex map.
+pub fn PolyMesh.weld_selected(m: PolyMesh, selected: [u64], tol: f64) -> (PolyMesh, Vec<u64>) fails { sculta.Error } {
+    let t = display(tol)
+    if !tol.is_finite() || tol < 0.0 { fail err("weld_selected: tolerance must be finite and non-negative (got $t)") }
+    let nv = m.verts.len()
+    for v in 0..nv {
+        if !m.verts[v].is_finite() { fail err("weld_selected: vertex $v has non-finite position") }
+    }
+    let flag: Vec<bool> = Vec.filled(nv, false)
+    for v in selected {
+        if v >= nv { fail err("weld_selected: vertex index $v out of range (verts=$nv)") }
+        flag[v] = true
+    }
+    let index: Vec<u64> = []
+    let pos: Vec<sculta.math.Vec3> = []
+    for v in 0..nv {
+        if flag[v] {
+            index.push(v)
+            pos.push(m.verts[v])
+        }
+    }
+    // The lowest original index of a cluster represents it.
+    let target: Vec<u64> = [v for v in 0..nv]
+    let w = weld_remap(pos, tol)
+    let lowest: Vec<u64> = Vec.filled(w.verts.len(), std.u64.MAX)
+    for i in 0..index.len() {
+        let c = w.remap[i].to_u64()
+        lowest[c] = std.num.min(lowest[c], index[i])
+    }
+    for i in 0..index.len() {
+        let v = index[i]
+        let rep = lowest[w.remap[i].to_u64()]
+        if m.verts[v].sub(m.verts[rep]).len_sq() > tol * tol + 1e-24 {
+            fail err("weld_selected: vertex $v exceeds tolerance $t from cluster representative $rep")
+        }
+        target[v] = rep
+    }
+    let out = m.clone()
+    out.verts.clear()
+    let fresh: Vec<u64> = Vec.filled(nv, 0)
+    for v in 0..nv {
+        if target[v] == v {
+            fresh[v] = out.verts.len()
+            out.verts.push(m.verts[v])
+        }
+    }
+    let map: Vec<u64> = [fresh[target[v]] for v in 0..nv]
+    for fi in 0..out.faces.len() {
+        let s = out.faces[fi].start.to_u64()
+        let n = out.faces[fi].n.to_u64()
+        let moved = false
+        for c in s..s + n {
+            let old = out.corners[c].to_u64()
+            let new = map[old]
+            if out.verts[new] != m.verts[old] { moved = true }
+            out.corners[c] = new.to_u32()
+        }
+        if n < 3 { fail err("weld_selected: face $fi collapsed below 3 corners") }
+        let l = out.loop_of(fi)
+        for i in 0..l.len() {
+            if ring_has(l[i + 1..], l[i]) {
+                let v = l[i]
+                fail err("weld_selected: face $fi collapsed with repeated vertex $v")
+            }
+        }
+        if moved { out.faces[fi].surf = NO_SURF }
+    }
+    out.clear_certs()
+    (out, map)
+}
+
+/// Positions that make the `selected` vertices exact mirror pairs across the plane through the
+/// origin perpendicular to `axis`, in selection order.
+pub fn PolyMesh.symmetric_positions(m: PolyMesh, selected: [u64], axis: u32, threshold: f64, factor: f64) -> Vec<sculta.math.Vec3> fails { sculta.Error } {
+    let what = "symmetric_positions"
+    let slot: u64 = if axis == 'x' || axis == 'X' { 0 } else if axis == 'y' || axis == 'Y' { 1 } else if axis == 'z' || axis == 'Z' { 2 } else {
+        let c = ""
+        if std.text.Char.check(axis) is .Some(letter) { std.text.push_char(mut c, letter) }
+        fail err("$what: axis must be x, y or z (got '$c')")
+    }
+    if !threshold.is_finite() || threshold < 0.0 {
+        let t = display(threshold)
+        fail err("$what: threshold must be finite and not negative (got $t)")
+    }
+    if !factor.is_finite() { fail err("$what: factor must be finite") }
+    check_finite_verts(m, what)?
+    let nv = m.verts.len()
+    let chosen: Vec<bool> = Vec.filled(nv, false)
+    for v in selected {
+        if v >= nv { fail err("$what: vertex $v is out of range") }
+        if chosen[v] { fail err("$what: vertex $v is listed twice") }
+        chosen[v] = true
+    }
+    let vs: [sculta.math.Vec3] = m.verts
+    // Vertices by height, so that each partner search only visits a slab of the mesh.
+    let by_height: Vec<(f64, u64)> = [(vs[i].at(slot), i) for i in 0..nv]
+    by_height.sort_by { a, b => if a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) { std.Ordering.Less } else { std.Ordering.Greater } }
+    let out: Vec<sculta.math.Vec3> = Vec.with_capacity(selected.len())
+    for v in selected {
+        let p = vs[v]
+        let target = mirrored(p, slot)
+        let height = target.at(slot)
+        // The slab is a little wider than the threshold; the distance test decides.
+        let reach = threshold + 1e-12 * (threshold + height.abs())
+        let lo: u64 = 0
+        let hi = nv
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if by_height[mid].0 < height - reach { lo = mid + 1 } else { hi = mid }
+        }
+        let partner: u64 = std.u64.MAX
+        let k = lo
+        while k < nv && by_height[k].0 <= height + reach {
+            let i = by_height[k].1
+            if i != v && vs[i].sub(target).len() <= threshold {
+                if partner != std.u64.MAX { fail err("$what: vertex $v could pair with $partner or $i") }
+                partner = i
+            }
+            k += 1
+        }
+        if partner == std.u64.MAX { fail err("$what: vertex $v has no mirror partner") }
+        if !chosen[partner] { fail err("$what: vertex $v pairs with $partner, which is not selected") }
+        let q = vs[partner]
+        let positive = p.at(slot) > 0.0
+        let opposite = if positive { q.at(slot) < 0.0 } else { p.at(slot) < 0.0 && q.at(slot) > 0.0 }
+        if !opposite { fail err("$what: vertices $v and $partner are not on opposite sides") }
+        let low = if positive { mirrored(q, slot) } else { target }
+        let high = if positive { p } else { q }
+        // Equal inputs and both end factors come back exactly.
+        let shared = if factor == 1.0 { high } else { low.add_scaled(high.sub(low), factor) }
+        out.push(if positive { shared } else { mirrored(shared, slot) })
+    }
+    out
+}
+
+priv fn mirrored(p: sculta.math.Vec3, slot: u64) -> sculta.math.Vec3 {
+    let q = p
+    if slot == 0 { q.x = -q.x } else if slot == 1 { q.y = -q.y } else { q.z = -q.z }
+    q
+}
+
+/// Corners of a warped face moved toward its best plane, in the face's corner order.
+pub fn PolyMesh.planar_face_positions(m: PolyMesh, face_idx: u64, factor: f64) -> Vec<sculta.math.Vec3> fails { sculta.Error } {
+    let what = "planar_face_positions"
+    if face_idx >= m.faces.len() { fail err("$what: face $face_idx is out of range") }
+    if !factor.is_finite() { fail err("$what: factor must be finite") }
+    let l = m.loop_of(face_idx)
+    if l.len() < 4 { fail err("$what: face $face_idx has fewer than four corners") }
+    let corners: Vec<sculta.math.Vec3> = []
+    for v in l {
+        if v.to_u64() >= m.verts.len() || !m.verts[v.to_u64()].is_finite() {
+            fail err("$what: face $face_idx has a missing or non-finite corner")
+        }
+        corners.push(m.verts[v.to_u64()])
+    }
+    let .Some(area) = area_vector(m, face_idx) else { fail err("$what: face $face_idx has no defined normal") }
+    let normal = area.normalized()
+    let base = corners[0]
+    let mean = sculta.math.ZERO
+    for p in corners { mean = mean.add(p.sub(base)) }
+    mean = mean.div(corners.len().to_f64())
+    [p.sub(normal.mul(p.sub(base).sub(mean).dot(normal) * factor)) for p in corners]
+}
+
+/// UVs for a quad `wall_face` unfolded from the cap chart across their shared edge.
+pub fn PolyMesh.extrusion_wall_uvs(m: PolyMesh, cap_face: u64, wall_face: u64, cap_uvs: [[f32; 2]]) -> [[f32; 2]; 4] fails { sculta.Error } {
+    let what = "extrusion_wall_uvs"
+    if cap_face >= m.faces.len() { fail err("$what: cap face $cap_face out of range") }
+    if wall_face >= m.faces.len() { fail err("$what: wall face $wall_face out of range") }
+    if cap_face == wall_face { fail err("$what: cap and wall must be distinct faces") }
+    let cap = m.loop_of(cap_face)
+    let wall = m.loop_of(wall_face)
+    let nc = cap.len()
+    if nc < 3 { fail err("$what: cap face has fewer than 3 corners") }
+    if wall.len() != 4 {
+        let n = wall.len()
+        fail err("$what: wall face must be a quad (got $n corners)")
+    }
+    if cap_uvs.len() != nc {
+        let n = cap_uvs.len()
+        fail err("$what: expected $nc cap UVs, got $n")
+    }
+    for i in 0..nc {
+        if !cap_uvs[i][0].is_finite() || !cap_uvs[i][1].is_finite() { fail err("$what: non-finite cap UV at corner $i") }
+    }
+    let area2 = 0.0
+    for i in 0..nc {
+        let a = cap_uvs[i]
+        let b = cap_uvs[(i + 1) % nc]
+        area2 += a[0].to_f64() * b[1].to_f64() - a[1].to_f64() * b[0].to_f64()
+    }
+    if !area2.is_finite() || area2.abs() <= 1e-10 { fail err("$what: cap UV chart is degenerate or collinear") }
+    let normal = m.face_normal(cap_face)
+    let nl = normal.len()
+    if !nl.is_finite() || nl <= 1e-12 { fail err("$what: cap face has degenerate normal") }
+    let unit = normal.div(nl)
+    let center = m.face_centroid(cap_face)
+    let plane_tol = 1e-4 * m.aabb().size().len().max(1.0)
+    for i in 0..nc {
+        let p0 = m.verts[cap[i].to_u64()]
+        let p1 = m.verts[cap[(i + 1) % nc].to_u64()]
+        let p2 = m.verts[cap[(i + 2) % nc].to_u64()]
+        if p0.sub(center).dot(unit).abs() > plane_tol { fail err("$what: cap face is not planar") }
+        if p1.sub(p0).cross(p2.sub(p1)).dot(unit) <= -1e-9 { fail err("$what: cap face is not convex") }
+    }
+    // The unique shared edge: the cap runs a -> b, the wall b -> a.
+    let ci: u64 = 0
+    let wi: u64 = 0
+    let shared: u64 = 0
+    for c in 0..nc {
+        for w in 0..4u64 {
+            if wall[w] == cap[(c + 1) % nc] && wall[(w + 1) % 4] == cap[c] {
+                ci = c
+                wi = w
+                shared += 1
+            }
+        }
+    }
+    if shared > 1 { fail err("$what: cap and wall share multiple opposite edges") }
+    if shared == 0 { fail err("$what: wall face does not share an opposite edge with cap face") }
+    let next = (ci + 1) % nc
+    let va = cap[ci]
+    let vb = cap[next]
+    let vc = wall[(wi + 2) % 4]
+    let vd = wall[(wi + 3) % 4]
+    if vc == va || vc == vb || vd == va || vd == vb || vc == vd { fail err("$what: wall quad has repeated vertices") }
+    let pa = m.verts[va.to_u64()]
+    let pb = m.verts[vb.to_u64()]
+    let edge = pb.sub(pa)
+    let len3 = edge.len()
+    if !len3.is_finite() || len3 <= 1e-12 { fail err("$what: shared edge has zero 3D length") }
+    let dir = edge.div(len3)
+    let ua = cap_uvs[ci]
+    let ub = cap_uvs[next]
+    let du = ub[0].to_f64() - ua[0].to_f64()
+    let dv = ub[1].to_f64() - ua[1].to_f64()
+    let len2 = std.f64.hypot(du, dv)
+    if !len2.is_finite() || len2 <= 1e-12 { fail err("$what: shared edge has zero UV length") }
+    let scale = len2 / len3
+    let tu = du / len2
+    let tv = dv / len2
+    // Outward in UV space is right of a -> b for a counter-clockwise chart, else left.
+    let ou = if area2 > 0.0 { tv } else { -tv }
+    let ov = if area2 > 0.0 { -tu } else { tu }
+    let dc = m.verts[vc.to_u64()].sub(pa)
+    let along_c = dc.dot(dir)
+    let perp_c = dc.sub(dir.mul(along_c))
+    let hc = perp_c.len()
+    let dd = m.verts[vd.to_u64()].sub(pb)
+    let along_d = dd.dot(dir)
+    let perp_d = dd.sub(dir.mul(along_d))
+    let hd = perp_d.len()
+    if hc <= 1e-12 || hd <= 1e-12 || perp_c.dot(perp_d) <= 0.0 { fail err("$what: degenerate or folded wall quad") }
+    let uc: [f32; 2] = [
+        (ua[0].to_f64() + tu * (along_c * scale) + ou * (hc * scale)).to_f32(),
+        (ua[1].to_f64() + tv * (along_c * scale) + ov * (hc * scale)).to_f32(),
+    ]
+    let ud: [f32; 2] = [
+        (ub[0].to_f64() + tu * (along_d * scale) + ou * (hd * scale)).to_f32(),
+        (ub[1].to_f64() + tv * (along_d * scale) + ov * (hd * scale)).to_f32(),
+    ]
+    let out: [[f32; 2]; 4] = [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]]
+    out[wi] = ub
+    out[(wi + 1) % 4] = ua
+    out[(wi + 2) % 4] = uc
+    out[(wi + 3) % 4] = ud
+    out
+}
+
+priv fn check_closed_solid(m: PolyMesh, what: str) fails { sculta.Error } {
+    let r = m.build_adjacency().surface_report()
+    if m.faces.len() == 0 || !r.is_closed() { fail err("$what: input must be a closed oriented solid") }
+}
+
+priv fn span_end(m: PolyMesh, adj: EdgeAdjacency, rm: u64, keep: u64, f1: u64, f2: u64, threshold: f64) -> Option<(u64, f64)> {
+    let count: u64 = 0
+    let nbrs: Vec<u64> = []
+    for fi in 0..m.faces.len() {
+        let l = m.loop_of(fi)
+        for i in 0..l.len() {
+            if l[i].to_u64() != rm { continue }
+            count += 1
+            nbrs.push(l[(i + l.len() - 1) % l.len()].to_u64())
+            nbrs.push(l[(i + 1) % l.len()].to_u64())
+            break
+        }
+    }
+    if count != 2 { return .None }
+    nbrs.sort()
+    let distinct: Vec<u64> = []
+    for n in nbrs {
+        if !distinct.contains(n) { distinct.push(n) }
+    }
+    if distinct.len() != 2 || !distinct.contains(keep) { return .None }
+    let other = if distinct[0] == keep { distinct[1] } else { distinct[0] }
+    let .Some(e) = adj.find(rm, other) else { return .None }
+    let inc = adj.faces_of(e)
+    if inc.len() != 2 || !((inc[0].to_u64() == f1 && inc[1].to_u64() == f2) || (inc[0].to_u64() == f2 && inc[1].to_u64() == f1)) { return .None }
+    let a = m.verts[keep]
+    let p = m.verts[rm]
+    let b = m.verts[other]
+    let span = b.sub(a)
+    let len = span.len()
+    if len <= 1e-12 { return .None }
+    let t = p.sub(a).dot(span) / (len * len)
+    if t <= 1e-9 || t >= 1.0 - 1e-9 { return .None }
+    if p.sub(a.add_scaled(span, t)).len() > 1e-6 * len.max(1.0) { return .None }
+    if b.sub(p).len() <= threshold { return .None }
+    .Some((other, t))
+}
+
+/// Dissolve one short collinear edge of a closed solid; returns the mesh and old-to-new map.
+pub fn PolyMesh.dissolve_short_edge(m: PolyMesh, edge: [u64; 2], threshold: f64) -> (PolyMesh, Vec<u64>) fails { sculta.Error } {
+    let what = "dissolve_short_edge"
+    let th = display(threshold)
+    if !threshold.is_finite() || threshold <= 0.0 { fail err("$what: threshold must be finite and positive (got $th)") }
+    let nv = m.verts.len()
+    let u = edge[0]
+    let v = edge[1]
+    if u == v || u >= nv || v >= nv { fail err("$what: invalid edge [$u, $v]") }
+    check_closed_solid(m, what)?
+    let short = m.verts[u].sub(m.verts[v]).len()
+    if !short.is_finite() || short >= threshold {
+        let s = display(short)
+        fail err("$what: edge length ($s) is not below threshold ($th)")
+    }
+    let adj = m.build_adjacency()
+    let .Some(e) = adj.find(u, v) else { fail err("$what: edge [$u, $v] does not exist on mesh") }
+    let inc = adj.faces_of(e)
+    if inc.len() != 2 { fail err("$what: edge must have exactly 2 incident faces") }
+    let f1 = inc[0].to_u64()
+    let f2 = inc[1].to_u64()
+    if m.faces[f1].n < 4 || m.faces[f2].n < 4 { fail err("$what: both incident polygons must have at least 4 corners") }
+    let cu = span_end(m, adj, u, v, f1, f2, threshold)
+    let cv = span_end(m, adj, v, u, f1, f2, threshold)
+    if cu.is_some() && cv.is_some() { fail err("$what: both endpoints lie inside collinear spans (ambiguous)") }
+    let rm = if cu.is_some() { u } else { v }
+    let keep = if cu.is_some() { v } else { u }
+    let .Some(found) = (if cu.is_some() { cu } else { cv }) else {
+        fail err("$what: neither endpoint lies strictly inside a valid collinear span above threshold")
+    }
+    let other = found.0
+    let t = found.1
+    // Corner layers at the removed corner must interpolate the span.
+    let at: Vec<u64> = []
+    for fi in [f1, f2] {
+        let l = m.loop_of(fi)
+        let n = l.len()
+        let pos = n
+        for i in 0..n {
+            if l[i].to_u64() == rm {
+                pos = i
+                break
+            }
+        }
+        if pos == n { fail err("$what: missing vertex $rm on face $fi") }
+        let prev = (pos + n - 1) % n
+        let next = (pos + 1) % n
+        let ik = prev
+        let io = next
+        if l[next].to_u64() == keep && l[prev].to_u64() == other {
+            ik = next
+            io = prev
+        } else if !(l[prev].to_u64() == keep && l[next].to_u64() == other) {
+            fail err("$what: non-adjacent span neighbors on face $fi")
+        }
+        let s = m.faces[fi].start.to_u64()
+        at.push(s + pos)
+        if m.uvs.len() > 0 {
+            for ch in 0..2u64 {
+                let want = m.uvs[s + ik][ch].to_f64() * (1.0 - t) + m.uvs[s + io][ch].to_f64() * t
+                if (m.uvs[s + pos][ch].to_f64() - want).abs() > 1e-4 {
+                    fail err("$what: UV at removed corner on face $fi deviates from span interpolation")
+                }
+            }
+        }
+        if m.colors.len() > 0 {
+            for ch in 0..4u64 {
+                let want = m.colors[s + ik][ch].to_f64() * (1.0 - t) + m.colors[s + io][ch].to_f64() * t
+                if (m.colors[s + pos][ch].to_f64() - want).abs() > 1e-4 {
+                    fail err("$what: color at removed corner on face $fi deviates from span interpolation")
+                }
+            }
+        }
+    }
+    let out = m.clone()
+    out.verts.clear()
+    let map: Vec<u64> = Vec.filled(nv, 0)
+    for i in 0..nv {
+        if i == rm { continue }
+        map[i] = out.verts.len()
+        out.verts.push(m.verts[i])
+    }
+    map[rm] = map[keep]
+    let both: [u64; 2] = [f1, f2]
+    for k in 0..2u64 {
+        let f = out.faces[both[k]]
+        let end = f.start.to_u64() + f.n.to_u64()
+        for c in at[k]..end - 1 {
+            out.corners[c] = out.corners[c + 1]
+            if out.uvs.len() > 0 { out.uvs[c] = out.uvs[c + 1] }
+            if out.colors.len() > 0 { out.colors[c] = out.colors[c + 1] }
+        }
+        out.faces[both[k]].n -= 1
+    }
+    compact_corners(mut out)
+    for c in 0..out.corners.len() { out.corners[c] = map[out.corners[c].to_u64()].to_u32() }
+    out.clear_certs()
+    (out, map)
+}
+
+/// Insert one shared midpoint on each selected edge of a closed solid.
+pub fn PolyMesh.bisect_edges(m: PolyMesh, edges: [[u64; 2]]) -> PolyMesh fails { sculta.Error } {
+    let what = "bisect_edges"
+    let nv = m.verts.len()
+    check_closed_solid(m, what)?
+    let adj = m.build_adjacency()
+    let tol = 1e-4 * m.aabb().size().len().max(1.0)
+    let out = m.clone()
+    // Midpoint vertex per adjacency edge, or `NO_SURF`.
+    let mid: Vec<u32> = Vec.filled(adj.len(), NO_SURF)
+    for pair in edges {
+        let a = pair[0]
+        let b = pair[1]
+        if a == b || a >= nv || b >= nv { fail err("$what: invalid edge [$a, $b]") }
+        let .Some(e) = adj.find(a, b) else { fail err("$what: [$a, $b] is not a mesh edge") }
+        if mid[e] != NO_SURF { fail err("$what: duplicate edge [$a, $b]") }
+        let p = m.verts[a].add(m.verts[b]).mul(0.5)
+        for fi in adj.faces_of(e) {
+            let s = m.faces[fi.to_u64()].surf
+            if s != NO_SURF && s.to_u64() < m.surfaces.len()
+                && sculta.analytic.Surface.signed_distance(m.surfaces[s.to_u64()], p).abs() > tol {
+                fail err("$what: midpoint of [$a, $b] leaves analytic surface on face $fi")
+            }
+        }
+        mid[e] = out.add_vert(p)
+    }
+    out.corners.clear()
+    out.uvs.clear()
+    out.colors.clear()
+    for fi in 0..m.faces.len() {
+        let s = m.faces[fi].start.to_u64()
+        let n = m.faces[fi].n.to_u64()
+        out.faces[fi].start = out.corners.len().to_u32()
+        for i in 0..n {
+            let c = s + i
+            let d = s + (i + 1) % n
+            out.corners.push(m.corners[c])
+            if m.uvs.len() > 0 { out.uvs.push(m.uvs[c]) }
+            if m.colors.len() > 0 { out.colors.push(m.colors[c]) }
+            let .Some(e) = adj.find(m.corners[c].to_u64(), m.corners[d].to_u64()) else { continue }
+            if mid[e] == NO_SURF { continue }
+            out.corners.push(mid[e])
+            if m.uvs.len() > 0 {
+                let a = m.uvs[c]
+                let b = m.uvs[d]
+                out.uvs.push([((a[0].to_f64() + b[0].to_f64()) * 0.5).to_f32(), ((a[1].to_f64() + b[1].to_f64()) * 0.5).to_f32()])
+            }
+            if m.colors.len() > 0 {
+                let a = m.colors[c]
+                let b = m.colors[d]
+                out.colors.push([
+                    ((a[0].to_f64() + b[0].to_f64()) * 0.5).to_f32(), ((a[1].to_f64() + b[1].to_f64()) * 0.5).to_f32(),
+                    ((a[2].to_f64() + b[2].to_f64()) * 0.5).to_f32(), ((a[3].to_f64() + b[3].to_f64()) * 0.5).to_f32(),
+                ])
+            }
+        }
+        out.faces[fi].n = out.corners.len().to_u32() - out.faces[fi].start
+    }
+    out.clear_certs()
+    out
+}
