@@ -1,0 +1,111 @@
+namespace sculta.ops
+
+/// Bevel the selected edges with `segments` flat strips.
+pub fn bevel_edges(m: sculta.mesh.PolyMesh, sel: sculta.selector.EdgeSelector, width: f64, segments: u64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let (out, warning) = bevel_edges_with_shape(m, sel, width, segments, 0.5, op_id)?
+    out
+}
+
+/// Also returns what the bevel had to change about the request.
+pub fn bevel_edges_with_warning(m: sculta.mesh.PolyMesh, sel: sculta.selector.EdgeSelector, width: f64, segments: u64, op_id: u32) -> (sculta.mesh.PolyMesh, Option<str>) fails { sculta.Error } {
+    bevel_edges_with_shape(m, sel, width, segments, 0.5, op_id)?
+}
+
+/// `shape` between 0 and 1 is the bulge of the profile: 0.5 is a circular arc, 0.25 a flat
+/// chamfer, above 0.5 a squircle.
+pub fn bevel_edges_with_shape(m: sculta.mesh.PolyMesh, sel: sculta.selector.EdgeSelector, width: f64, segments: u64, shape: f64, op_id: u32) -> (sculta.mesh.PolyMesh, Option<str>) fails { sculta.Error } {
+    let w = fmt_num(width)
+    if !width.is_finite() || width <= 0.0 { fail refuse("bevel: width must be finite and greater than 0 (got $w)") }
+    if !shape.is_finite() || shape <= 0.0 || shape >= 1.0 {
+        fail refuse("bevel: shape must be strictly between 0 and 1 (got ${fmt_num(shape)}; 0.5 is circular)")
+    }
+    let notes: Vec<str> = []
+    let (out, squeezed) = bevel_unchecked(m, sel, width, segments, shape, op_id, mut notes)?
+    check_bevel(m, out, w, squeezed)?
+    (out, if notes.len() == 0 { .None } else { .Some(std.text.join(notes, "; ")) })
+}
+
+/// Never trade a closed solid for an open, non-manifold or folded one.
+priv fn check_bevel(m: sculta.mesh.PolyMesh, out: sculta.mesh.PolyMesh, w: str, squeezed: bool) fails { sculta.Error } {
+    if !m.manifold_certified() {
+        let (closed, open, bad) = sculta.invariants.MeshInvariants.check_manifold_closure(m)
+        if !closed || bad > 0 { return }
+    }
+    if !out.manifold_certified() {
+        let (closed, open, bad) = sculta.invariants.MeshInvariants.check_manifold_closure(out)
+        if !closed || bad > 0 {
+            let room = if squeezed { " (there is almost no room between these edges)" } else { "" }
+            fail refuse("bevel: width=$w would leave an open surface ($open boundary, $bad non-manifold edges)$room; use a smaller width, select fewer edges, or bevel before adding fine detail")
+        }
+    }
+    // A width squeezed by neighbouring edges can fold faces through each other.
+    if !squeezed { return }
+    let budget = sculta.boolean.SELF_INTERSECTION_BUDGET
+    let (found, at) = sculta.boolean.check_self_intersections_with_witness(out, budget)
+    if found != .Overlap || sculta.boolean.check_self_intersections(m, budget) != .Clear { return }
+    let near: str = ""
+    if at is .Some(p) {
+        if p.is_finite() { near = " near (${fixed(p.x, 3)}, ${fixed(p.y, 3)}, ${fixed(p.z, 3)})" }
+    }
+    fail refuse("bevel: width=$w folds faces through each other$near (there is almost no room between these edges); use a smaller width, select fewer edges, or bevel before adding fine detail")
+}
+
+/// The number with `places` decimals, as in Rust.
+pub fn fixed(x: f64, places: u64) -> str { if x.is_finite() { std.text.fmt_f64_fixed_ties_even(x, places) } else { fmt_num(x) } }
+
+/// Returns whether the width had to be reduced. Remarks go to `notes`.
+priv fn bevel_unchecked(m: sculta.mesh.PolyMesh, sel: sculta.selector.EdgeSelector, width: f64, segments: u64, shape: f64, op_id: u32, mut notes: Vec<str>) -> (sculta.mesh.PolyMesh, bool) fails { sculta.Error } {
+    if width <= 1e-7 { return (m.clone(), false) }
+    let custom = (shape - 0.5).abs() > 1e-12
+    let top = sel is .TopRim || sel is .OuterRim
+    let bottom = sel is .BottomRim || sel is .OuterRim
+    let upright = sel is .Vertical
+    let most: u64 = if top || bottom || upright || custom { 32 } else { 8 }
+    let segs = std.num.clamp(segments, 1, most)
+    if segs != segments { notes.push("bevel: segs=$segments clamped to $segs (supported range 1..=$most)") }
+    let picked = sel.select(m)
+    if picked.len() == 0 { fail refuse("bevel: edge selector matched 0 edges") }
+
+    let exact: Option<Bevelled> = if upright { bevel_upright(m, width, segs, shape, op_id) } else if top || bottom { bevel_rims(m, width, segs, shape, top, bottom, op_id) } else { .None }
+    if exact is .Some(b) {
+        note_width(mut notes, width, b.clamped)
+        if b.skipped > 0 {
+            let name = if top && bottom { "outer_rim" } else if top { "top_rim" } else { "bottom_rim" }
+            let hint = if top && bottom { "between(top, sides) and between(bottom, sides)" } else if top { "between(top, sides)" } else { "between(bottom, sides)" }
+            let rims = if b.skipped == 1 { "rim" } else { "rims" }
+            notes.push("bevel: $name skipped ${b.skipped} hole $rims; use $hint to bevel hole rims too")
+        }
+        let out = b.mesh.clone()
+        if !upright {
+            // Cutting the original keeps its faces and the borders between its materials.
+            let mat = m.faces[0].mat_id
+            let mixed = false
+            for f in m.faces { mixed = mixed || f.mat_id != mat }
+            if mixed {
+                out = sculta.boolean.boolean_op(m, out, .Intersect, .None, op_id)?
+            } else {
+                for i in 0..out.faces.len() { out.faces[i].mat_id = mat }
+            }
+        }
+        return (out, b.clamped.is_some())
+    }
+
+    if custom {
+        if (try sculta.bevel_pro.bevel_edge_pairs_profiled(m, picked, width, .Offset, segs, shape, .Some(1e-4), op_id)) is .Ok(r) {
+            let (out, sizes) = r
+            let squeezed = sizes.applied < width - 1e-9
+            if squeezed { note_width(mut notes, width, .Some(sizes.applied)) }
+            return (out, squeezed)
+        }
+    }
+
+    let edges: Vec<u64> = [pack(e.0.to_u32(), e.1.to_u32()) for e in picked]
+    let (out, clamped, fell_back) = bevel_general(m, edges, width, segs, op_id)?
+    if fell_back { notes.push("bevel: multi-segment fillet pinched on tight junction; fell back to 1-segment chamfer") }
+    note_width(mut notes, width, clamped)
+    (out, clamped.is_some())
+}
+
+priv fn note_width(mut notes: Vec<str>, width: f64, used: Option<f64>) {
+    if used is .Some(w) { notes.push("bevel: width=${fmt_num(width)} clamped to ${fixed(w, 4)} to fit edge geometry") }
+}

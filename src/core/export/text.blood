@@ -1,0 +1,65 @@
+namespace sculta.export
+
+fn is_negative(v: f64) -> bool { v < 0.0 || (v == 0.0 && 1.0 / v < 0.0) }
+
+/// `v` with six decimals, exactly as `{:.6}` prints it. Most values take an integer path.
+pub fn push_fixed6(mut out: std.bytes.Bytes, v: f64) {
+    let a = if v < 0.0 { -v } else { v }
+    if a < 1e9 {
+        let scaled = a * 1e6
+        let whole = scaled.floor()
+        let frac = scaled - whole
+        // Away from a tie the rounding direction is certain.
+        if frac < 0.499 || frac > 0.501 {
+            let n = whole.to_u64() + if frac > 0.5 { 1 } else { 0 }
+            if is_negative(v) { out.push_byte('-') }
+            out.push_u64(n / 1000000)
+            out.push_byte('.')
+            let rest = n % 1000000
+            let d: u64 = 100000
+            while d > 0 {
+                out.push_byte(((rest / d) % 10).to_u8() + '0')
+                d /= 10
+            }
+            return
+        }
+    }
+    out.push_str(std.text.fmt_f64_fixed_ties_even(v, 6))
+}
+
+/// Three numbers with six decimals, separated by spaces.
+pub fn push_fixed6_xyz(mut out: std.bytes.Bytes, p: sculta.math.Vec3) {
+    push_fixed6(mut out, p.x)
+    out.push_byte(' ')
+    push_fixed6(mut out, p.y)
+    out.push_byte(' ')
+    push_fixed6(mut out, p.z)
+}
+
+pub fn push_fixed2_str(mut out: str, v: f64) { out.push(std.text.fmt_f64_fixed_ties_even(v, 2)) }
+pub fn push_fixed8_str(mut out: str, v: f64) { out.push(std.text.fmt_f64_fixed_ties_even(v, 8)) }
+pub fn push_fixed10_str(mut out: str, v: f64) { out.push(std.text.fmt_f64_fixed_ties_even(v, 10)) }
+pub fn push_usize_str(mut out: str, n: u64) { std.text.push_u64(mut out, n) }
+
+/// The coordinate format of ASCII STL, PLY and OFF: more digits for very small and large values.
+pub fn fmt_coord(v: f64) -> str {
+    if v == 0.0 { return "0.000000" }
+    let a = if v < 0.0 { -v } else { v }
+    std.text.fmt_f64_fixed_ties_even(v, if a < 1e-2 || a >= 1e7 { 9 } else { 6 })
+}
+
+/// The extension of the file name in `path`, without the dot ("" when there is none).
+pub fn path_extension(path: str) -> str {
+    let name_start: u64 = 0
+    let dot: u64 = 0
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == '/' || c == '\\' {
+            name_start = i + 1
+            dot = 0
+        } else if c == '.' {
+            dot = i
+        }
+    }
+    if dot > name_start { path[dot + 1..path.len()].clone() } else { "" }
+}

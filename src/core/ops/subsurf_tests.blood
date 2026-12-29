@@ -1,0 +1,86 @@
+namespace sculta.ops
+
+test "subdivided box matches the reference" {
+    let b = sculta.primitives.make_box(2.0, 2.0, 1.0, 1)
+    let s = subsurf_catmull_clark(b, 1, 2)
+    assert counts(s) == "V=26 E=48 F=24 T=48 g=0"
+    assert near(s.signed_volume(), 1.667, 5e-4)
+    let t = subsurf_catmull_clark(b, 9, 2)
+    assert t.faces.len() == 6 * 256
+    assert subsurf_catmull_clark(b, 0, 2).faces.len() == 6
+    let ball = subsurf_catmull_clark(sculta.primitives.make_sphere(1.0, 16, 12, 1), 2, 2)
+    assert sculta.invariants.MeshInvariants.compute(ball).is_valid_solid()
+    assert ball.signed_volume() > 3.5
+}
+
+test "creases keep the size and the tags" {
+    let b = sculta.primitives.make_box(2.0, 2.0, 1.0, 1)
+    let s = subsurf_catmull_clark_creased(b, 1, .Some(55.0), 5)
+    assert near(s.signed_volume(), 4.0, 1e-12)
+    let t = subsurf_catmull_clark_creased(b, 2, .Some(55.0), 5)
+    assert tags(t) == "back(16) bottom(16) front(16) left(16) right(16) top(16)"
+    let cyl = sculta.primitives.make_cylinder(1.0, 2.0, 24, 1)
+    let c = subsurf_catmull_clark_creased(cyl, 2, .Some(55.0), 3)
+    assert sculta.invariants.MeshInvariants.compute(c).is_valid_solid()
+    assert near(c.aabb().size().z, 2.0, 1e-12)
+}
+
+test "seam creases hold a shallow step between surfaces" {
+    // Two halves of a roof meet at 30 degrees.
+    let m = sculta.primitives.make_extrude_2d([(-1.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.2679491924311228), (-1.0, 1.0)], 0.0, 1.0, 1)?
+    let ridge = sculta.math.v3(0.0, 1.2679491924311228, 0.5)
+    let (soft, hard): (bool, bool) = (false, false)
+    for p in subsurf_catmull_clark_creased(m, 1, .Some(55.0), 2).verts { soft = soft || p.sub(ridge).len() < 1e-9 }
+    for p in subsurf_catmull_clark_with_seam_creases(m, 1, .Some(55.0), true, 2).verts { hard = hard || p.sub(ridge).len() < 1e-9 }
+    assert !soft && hard
+}
+
+test "open sheets and empty meshes subdivide" {
+    let m = sculta.mesh.PolyMesh.new()
+    assert subsurf_catmull_clark(m, 2, 1).faces.len() == 0
+    for p in [sculta.math.ZERO, sculta.math.X, sculta.math.v3(1.0, 1.0, 0.0), sculta.math.Y] { m.add_vert(p) }
+    m.add_face([0, 1, 2, 3], 1)
+    let s = subsurf_catmull_clark(m, 1, 1)
+    assert s.faces.len() == 4 && s.verts.len() == 9
+    assert near(s.face_area(0), 0.1875, 1e-12)
+}
+
+test "sharp edges are counted by side" {
+    assert count_sharp_dihedral_edges(sculta.primitives.make_box(1.0, 1.0, 1.0, 1), 30.0) == (12, 0)
+    let l = sculta.primitives.make_extrude_2d([(-1.0, -1.0), (1.0, -1.0), (1.0, 0.0), (0.0, 0.0), (0.0, 1.0), (-1.0, 1.0)], 0.0, 1.0, 1)?
+    assert count_sharp_dihedral_edges(l, 30.0) == (17, 1)
+    assert count_sharp_dihedral_edges(l, 95.0) == (0, 0)
+}
+
+test "mirror and arrays" {
+    let b = sculta.primitives.make_box(1.0, 1.0, 1.0, 1)
+    b.translate(sculta.math.v3(2.0, 0.0, 0.0))
+    let r = mirror_mesh(b, 'X', false, 2)?
+    assert near(r.aabb().max.x, -1.5, 1e-15)
+    assert near(r.signed_volume(), 1.0, 1e-12)
+    assert refusal(try mirror_mesh(b, 'w', false, 2)) == "invalid mirror axis 'w' (use x, y, z)"
+
+    let a = array_linear(b, 4, sculta.math.v3(2.0, 0.0, 0.0), true, 2)?
+    assert a.faces.len() == 24 && a.placement_count == 1
+    assert near(a.signed_volume(), 4.0, 1e-9)
+    assert array_linear(b, 4, sculta.math.ZERO, false, 2)?.placement_count == 4
+    assert refusal(try array_linear(b, 0, sculta.math.X, true, 2)) == "array count must be >= 1"
+    assert refusal(try array_linear(b, 257, sculta.math.X, true, 2)) == "array count 257 exceeds limit (256). Split into batches of 256 or use inst(proto, at=[...])"
+    assert refusal(try array_linear_bounded(b, 4, sculta.math.v3(2.0, 0.0, 0.0), true, 10, 2)) == "array exceeded face limit (12 > 10); reduce count or simplify input"
+
+    let c = array_radial(b, 6, true, 2)?
+    assert c.faces.len() == 36
+    assert near(c.signed_volume(), 6.0, 1e-9)
+    assert near(c.verts[8].sub(b.verts[0].rotate_euler_xyz_deg(0.0, 0.0, 60.0)).len(), 0.0, 1e-12)
+    assert array_radial_ex(b, 3, 5.0, 'X', false, 2)?.placement_count == 3
+    assert refusal(try array_radial_ex(b, 3, 5.0, 'q', false, 2)) == "invalid radial array axis 'q' (use x, y, or z)"
+    assert refusal(try array_radial_with_radius(b, 3, std.f64.NAN, false, 2)) == "radial array radius must be finite"
+    assert refusal(try array_radial(b, 0, false, 2)) == "radial array count must be >= 1"
+}
+
+test "subdivided cylinder matches the reference" {
+    let s = subsurf_catmull_clark(sculta.primitives.make_cylinder(1.0, 2.0, 32, 1), 1, 2)
+    assert s.verts.len() == 194 && s.faces.len() == 192
+    assert near(s.signed_volume(), 4.076, 5e-4)
+    assert tags(s) == "bottom(32) side(128) top(32)"
+}

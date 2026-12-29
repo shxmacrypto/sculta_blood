@@ -1,0 +1,51 @@
+namespace sculta.bevel_pro
+
+/// How a bevel amount is measured.
+@derive(Copy, Eq, Show)
+pub enum BevelMeasure {
+    /// Distance along each face, square to the edge; for a vertex, along each edge.
+    Offset
+    /// Width across the bevel.
+    Width
+    /// Distance from the old edge or vertex to the cut.
+    Depth
+    /// Percentage of the length of the edges that the cut slides along.
+    Percent
+}
+
+@derive(Copy, Eq, Show)
+pub struct BevelAmounts {
+    pub requested: f64
+    /// The amount at which bevels would touch, if they can.
+    pub contact: Option<f64>
+    /// Used for the whole selection.
+    pub applied: f64
+}
+
+/// The faces that replace one bevelled vertex: from `first_face` on, one per donor. Each takes its
+/// material, colour and UVs from its donor, a face of the source mesh.
+@derive(Eq, Show)
+pub struct VertexBevelPatch { pub first_face: u64, pub donors: Vec<u64> }
+
+pub struct VertexBevelResult {
+    pub mesh: sculta.mesh.PolyMesh
+    pub amounts: BevelAmounts
+    /// One per requested vertex, in the same order.
+    pub patches: Vec<VertexBevelPatch>
+}
+
+/// Source face, UVs and colours of one polygon. A layer the mesh lacks is empty.
+@derive(Eq)
+pub struct StripSample { pub face: u64, pub uvs: Vec<[f32; 2]>, pub colors: Vec<[f32; 4]> }
+
+/// The same for a polygon of a corner patch.
+@derive(Eq)
+pub struct JunctionSample { pub face: u64, pub uvs: Vec<[f32; 2]>, pub colors: Vec<[f32; 4]> }
+
+/// One corner of a welded vertex: the vertex and face of the source mesh it came from, and its UV.
+@derive(Copy, Eq, Show)
+pub struct BevelUvCorner { pub out_vert: u64, pub src_vert: u64, pub src_face: u64, pub uv: [f32; 2] }
+
+/// Per selected edge: whether it is a UV seam, and whether its connected selection touches one.
+@derive(Eq, Show)
+pub struct StripLayerMask { pub seams: Vec<bool>, pub independent_samples: Vec<bool> }

@@ -1,0 +1,362 @@
+namespace sculta.remesh
+
+// Quadric error decimation with the link condition. A mesh that does not intersect itself is
+// never decimated into one that does.
+
+/// A working triangle: vertices, material and tag set.
+@derive(Copy)
+priv struct Tri { v: [u32; 3], mat_id: u16, tags: u32 }
+
+/// Heap order: lowest cost first, then the larger vertex pair.
+@derive(Copy, Eq, Ord)
+priv struct Item { key: u64, u: u32, v: u32, ver_u: u32, ver_v: u32, slot: u64 }
+
+priv struct Queue { heap: std.BinaryHeap<Item>, points: Vec<sculta.math.Vec3> }
+
+priv struct Work {
+    verts: Vec<sculta.math.Vec3>
+    tris: Vec<Tri>
+    alive_tri: Vec<bool>
+    alive_vert: Vec<bool>
+    version: Vec<u32>
+    /// Ten upper-triangle entries of the 4x4 quadric of each vertex.
+    quadrics: Vec<[f64; 10]>
+    around: Vec<Vec<u64>>
+}
+
+priv fn quadric_at(q: [f64; 10], p: sculta.math.Vec3) -> f64 {
+    let x = p.x
+    let y = p.y
+    let z = p.z
+    std.f64.max(x * (q[0] * x + 2.0 * (q[1] * y + q[2] * z + q[3])) + y * (q[4] * y + 2.0 * (q[5] * z + q[6])) + z * (q[7] * z + 2.0 * q[8]) + q[9], 0.0)
+}
+
+priv fn quadric_sum(a: [f64; 10], b: [f64; 10]) -> [f64; 10] {
+    let out = a
+    for i in 0..10 { out[i] = a[i] + b[i] }
+    out
+}
+
+priv fn queue_edge(w: Work, mut q: Queue, a: u32, b: u32) {
+    let sum = quadric_sum(w.quadrics[a.to_u64()], w.quadrics[b.to_u64()])
+    let pu = w.verts[a.to_u64()]
+    let pv = w.verts[b.to_u64()]
+    let best_p = pu.add(pv).mul(0.5)
+    let best = quadric_at(sum, best_p)
+    let eu = quadric_at(sum, pu)
+    if eu < best {
+        best = eu
+        best_p = pu
+    }
+    let ev = quadric_at(sum, pv)
+    if ev < best {
+        best = ev
+        best_p = pv
+    }
+    // The optimal point solves A x = -b (Garland and Heckbert).
+    let a00 = sum[0]
+    let a01 = sum[1]
+    let a02 = sum[2]
+    let a11 = sum[4]
+    let a12 = sum[5]
+    let a22 = sum[7]
+    let b0 = -sum[3]
+    let b1 = -sum[6]
+    let b2 = -sum[8]
+    let c00 = a11 * a22 - a12 * a12
+    let c01 = a02 * a12 - a01 * a22
+    let c02 = a01 * a12 - a02 * a11
+    let det = a00 * c00 + a01 * c01 + a02 * c02
+    let len_sq = pu.sub(pv).len_sq()
+    if det.abs() > 1e-8 {
+        let inv = 1.0 / det
+        let c11 = a00 * a22 - a02 * a02
+        let c12 = a01 * a02 - a00 * a12
+        let c22 = a00 * a11 - a01 * a01
+        let opt = sculta.math.v3((c00 * b0 + c01 * b1 + c02 * b2) * inv, (c01 * b0 + c11 * b1 + c12 * b2) * inv, (c02 * b0 + c12 * b1 + c22 * b2) * inv)
+        let pad = len_sq.sqrt() * 0.25
+        let lo = pu.min(pv).sub(sculta.math.Vec3.splat(pad))
+        let hi = pu.max(pv).add(sculta.math.Vec3.splat(pad))
+        if opt.is_finite() && opt.x >= lo.x && opt.x <= hi.x && opt.y >= lo.y && opt.y <= hi.y && opt.z >= lo.z && opt.z <= hi.z {
+            let eo = quadric_at(sum, opt)
+            if eo < best {
+                best = eo
+                best_p = opt
+            }
+        }
+    }
+    let cost = best + len_sq * 1e-10
+    let item = Item { key: std.u64.MAX - std.f64.to_bits(cost), u: a, v: b, ver_u: w.version[a.to_u64()], ver_v: w.version[b.to_u64()], slot: q.points.len() }
+    q.points.push(best_p)
+    q.heap.push(item)
+}
+
+@inline priv fn has(t: [u32; 3], v: u32) -> bool { t[0] == v || t[1] == v || t[2] == v }
+
+/// Whether triangle `t` keeps its orientation when the edge `u`-`v` collapses to `p`.
+priv fn keeps_normal(t: [u32; 3], verts: [sculta.math.Vec3], u: u32, v: u32, p: sculta.math.Vec3) -> bool {
+    if has(t, u) && has(t, v) { return true }
+    let a = verts[t[0].to_u64()]
+    let b = verts[t[1].to_u64()]
+    let c = verts[t[2].to_u64()]
+    let before = b.sub(a).cross(c.sub(a))
+    let before_len = before.len()
+    if before_len < 1e-12 { return true }
+    let na = if t[0] == u || t[0] == v { p } else { a }
+    let nb = if t[1] == u || t[1] == v { p } else { b }
+    let nc = if t[2] == u || t[2] == v { p } else { c }
+    let after = nb.sub(na).cross(nc.sub(na))
+    let after_len = after.len()
+    after_len >= 1e-12 && before.dot(after) >= 0.25 * before_len * after_len
+}
+
+priv fn push_unique(mut list: Vec<u32>, v: u32) {
+    if !list.contains(v) { list.push(v) }
+}
+
+priv fn triangles_of(mesh: sculta.mesh.PolyMesh) -> Vec<Tri> {
+    let out: Vec<Tri> = Vec.with_capacity(mesh.faces.len() * 2)
+    for fi in 0..mesh.faces.len() {
+        let f = mesh.faces[fi]
+        for t in mesh.triangulate_face(fi) {
+            if t[0] != t[1] && t[1] != t[2] && t[2] != t[0] { out.push(Tri { v: t, mat_id: f.mat_id, tags: f.tags }) }
+        }
+    }
+    out
+}
+
+/// Collapse edges by quadric error until at most `goal` triangles are left or none qualifies.
+/// With `guarded`, collapses that would make the surface cross itself are refused.
+priv fn to_goal(mesh: sculta.mesh.PolyMesh, goal: u64, guarded: bool, op_id: u32) -> sculta.mesh.PolyMesh {
+    let w = Work {
+        verts: mesh.verts.clone(),
+        tris: triangles_of(mesh),
+        alive_tri: [],
+        alive_vert: Vec.filled(mesh.verts.len(), true),
+        version: Vec.filled(mesh.verts.len(), 0),
+        quadrics: Vec.with_capacity(mesh.verts.len()),
+        around: Vec.with_capacity(mesh.verts.len()),
+    }
+    w.alive_tri = Vec.filled(w.tris.len(), true)
+    let zero: [f64; 10] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for _i in 0..w.verts.len() {
+        w.quadrics.push(zero)
+        w.around.push([])
+    }
+    let index: Option<sculta.boolean.CollapseIndex> = .None
+    if guarded {
+        let corners: Vec<[u32; 3]> = Vec.with_capacity(w.tris.len())
+        for i in 0..w.tris.len() { corners.push(w.tris[i].v) }
+        index = sculta.boolean.CollapseIndex.new(mesh.aabb(), w.verts, corners)
+    }
+    for ti in 0..w.tris.len() {
+        let t = w.tris[ti].v
+        let p0 = w.verts[t[0].to_u64()]
+        let cr = w.verts[t[1].to_u64()].sub(p0).cross(w.verts[t[2].to_u64()].sub(p0))
+        let area2 = cr.len()
+        if area2 > 1e-12 {
+            let n = cr.mul(std.f64.max((area2 * 0.5).sqrt(), 1e-4) / area2)
+            let d = -n.dot(p0)
+            let plane: [f64; 10] = [n.x * n.x, n.x * n.y, n.x * n.z, n.x * d, n.y * n.y, n.y * n.z, n.y * d, n.z * n.z, n.z * d, d * d]
+            for k in 0..3 { w.quadrics[t[k].to_u64()] = quadric_sum(w.quadrics[t[k].to_u64()], plane) }
+        }
+        for k in 0..3 { w.around[t[k].to_u64()].push(ti) }
+    }
+
+    let q = Queue { heap: std.BinaryHeap.new(), points: [] }
+    let seen: Set<u64> = Set.new()
+    for ti in 0..w.tris.len() {
+        let t = w.tris[ti].v
+        for k in 0..3 {
+            let key = sculta.deform.edge_key(t[k], t[(k + 1) % 3])
+            if seen.insert(key) { queue_edge(w, mut q, (key >> 32).to_u32(), key.to_u32()) }
+        }
+    }
+
+    let live = w.tris.len()
+    let nbrs_u: Vec<u32> = []
+    let nbrs_v: Vec<u32> = []
+    let ids: Vec<u64> = []
+    let incident: Vec<[u32; 3]> = []
+    while live > goal {
+        let item = q.heap.pop() ?? Item { key: 0, u: 0, v: 0, ver_u: 0, ver_v: 0, slot: std.u64.MAX }
+        if item.slot == std.u64.MAX { break }
+        let u = item.u
+        let v = item.v
+        let ui = u.to_u64()
+        let vi = v.to_u64()
+        if !w.alive_vert[ui] || !w.alive_vert[vi] || w.version[ui] != item.ver_u || w.version[vi] != item.ver_v { continue }
+
+        nbrs_u.clear()
+        nbrs_v.clear()
+        ids.clear()
+        incident.clear()
+        let shared: u64 = 0
+        for i in 0..w.around[ui].len() {
+            let ti = w.around[ui][i]
+            if !w.alive_tri[ti] { continue }
+            let t = w.tris[ti].v
+            ids.push(ti)
+            incident.push(t)
+            if has(t, v) { shared += 1 }
+            for k in 0..3 {
+                if t[k] != u { push_unique(mut nbrs_u, t[k]) }
+            }
+        }
+        // Boundary and non-manifold edges stay.
+        if shared != 2 { continue }
+        let of_u = ids.len()
+        for i in 0..w.around[vi].len() {
+            let ti = w.around[vi][i]
+            if !w.alive_tri[ti] { continue }
+            let t = w.tris[ti].v
+            ids.push(ti)
+            incident.push(t)
+            for k in 0..3 {
+                if t[k] != v { push_unique(mut nbrs_v, t[k]) }
+            }
+        }
+        // Link condition: the common neighbours are exactly the two opposite vertices, and they
+        // do not form triangles with both ends (a collapsing tetrahedron).
+        let common: Vec<u32> = []
+        for x in nbrs_u {
+            if x != v && nbrs_v.contains(x) { common.push(x) }
+        }
+        if common.len() != 2 { continue }
+        let on_u = false
+        let on_v = false
+        for i in 0..incident.len() {
+            if has(incident[i], common[0]) && has(incident[i], common[1]) {
+                if i < of_u { on_u = true } else { on_v = true }
+            }
+        }
+        if on_u && on_v { continue }
+
+        // The quadric optimum first; guarded runs may fall back to either end.
+        let best = q.points[item.slot]
+        let choices: [sculta.math.Vec3; 3] = [best, w.verts[ui], w.verts[vi]]
+        let accepted: Option<sculta.math.Vec3> = .None
+        for c in 0..3 {
+            let p = choices[c]
+            if c > 0 && (!guarded || p == best) { continue }
+            if !p.is_finite() { continue }
+            let ok = true
+            for i in 0..incident.len() {
+                if !keeps_normal(incident[i], w.verts, u, v, p) {
+                    ok = false
+                    break
+                }
+            }
+            if ok {
+                if index is .Some(_) { ok = collapse_clear(mut index, u, v, p, w.verts, ids, incident) }
+            }
+            if ok {
+                accepted = .Some(p)
+                break
+            }
+        }
+        let .Some(new_p) = accepted else { continue }
+
+        w.verts[ui] = new_p
+        w.quadrics[ui] = quadric_sum(w.quadrics[ui], w.quadrics[vi])
+        w.alive_vert[vi] = false
+        w.version[ui] += 1
+        let next: Vec<u64> = []
+        for i in 0..w.around[vi].len() {
+            let ti = w.around[vi][i]
+            if !w.alive_tri[ti] { continue }
+            if has(w.tris[ti].v, u) {
+                w.alive_tri[ti] = false
+                live -= 1
+            } else {
+                for k in 0..3 {
+                    if w.tris[ti].v[k] == v { w.tris[ti].v[k] = u }
+                }
+                next.push(ti)
+            }
+        }
+        w.around[vi] = []
+        for i in 0..w.around[ui].len() {
+            let ti = w.around[ui][i]
+            if w.alive_tri[ti] { next.push(ti) }
+        }
+        // Re-score the edges of the kept vertex.
+        nbrs_u.clear()
+        for ti in next {
+            let t = w.tris[ti].v
+            for k in 0..3 {
+                if t[k] != u && w.alive_vert[t[k].to_u64()] { push_unique(mut nbrs_u, t[k]) }
+            }
+        }
+        w.around[ui] = next
+        for x in nbrs_u { queue_edge(w, mut q, std.num.min(u, x), std.num.max(u, x)) }
+    }
+
+    let out = sculta.deform.empty_like(mesh)
+    out.surfaces = mesh.surfaces.clone()
+    let remap: Vec<u32> = Vec.filled(w.verts.len(), 0xFFFF_FFFF)
+    for ti in 0..w.tris.len() {
+        if !w.alive_tri[ti] { continue }
+        let t = w.tris[ti]
+        let nv: [u32; 3] = [0, 0, 0]
+        for k in 0..3 {
+            let i = t.v[k].to_u64()
+            if remap[i] == 0xFFFF_FFFF { remap[i] = out.add_vert(w.verts[i]) }
+            nv[k] = remap[i]
+        }
+        sculta.deform.push_tri(mut out, nv[0], nv[1], nv[2], t.tags, t.mat_id, op_id)
+    }
+    if mesh.colors.len() > 0 {
+        if sculta.spatial.CornerColorField.of(mesh) is .Some(field) { field.paint(mut out) }
+    }
+    out.ensure_outward_winding()
+    out
+}
+
+priv fn collapse_clear(mut index: Option<sculta.boolean.CollapseIndex>, u: u32, v: u32, p: sculta.math.Vec3, verts: [sculta.math.Vec3], ids: [u64], incident: [[u32; 3]]) -> bool {
+    match move index {
+        .Some(i) => {
+            let idx = i
+            let ok = idx.try_collapse(u, v, p, verts, ids, incident)
+            index = .Some(idx)
+            ok
+        },
+        .None => {
+            index = .None
+            true
+        },
+    }
+}
+
+priv fn is_clear(m: sculta.mesh.PolyMesh) -> bool {
+    sculta.boolean.check_self_intersections(m, sculta.boolean.SELF_INTERSECTION_BUDGET) == .Clear
+}
+
+/// Keep `target_ratio` of the triangles (at least 5%), or aim at `target_faces`.
+pub fn decimate_mesh(mesh: sculta.mesh.PolyMesh, target_ratio: f64, target_faces: Option<u64>, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if mesh.faces.len() == 0 || mesh.verts.len() == 0 { fail sculta.Error { msg: "decimate: empty mesh" } }
+    if !(target_ratio > 0.0 && target_ratio <= 1.0) {
+        fail sculta.Error { msg: "decimate: ratio must be greater than 0 and at most 1 (got ${sculta.deform.num(target_ratio)}); use faces= for an absolute triangle target" }
+    }
+    let total = triangles_of(mesh).len()
+    let goal = match target_faces {
+        .Some(tf) => std.num.max(tf, 4),
+        .None => std.f64.max((total.to_f64() * std.f64.max(target_ratio, 0.05)).round(), 4.0).to_u64(),
+    }
+    if total <= goal { return mesh.clone() }
+    if !is_clear(mesh) { return to_goal(mesh, goal, false, op_id) }
+    // The guard works in the input's frame; confirm in the output's and retry with fewer
+    // collapses when that disagrees.
+    let out = to_goal(mesh, goal, true, op_id)
+    while !is_clear(out) {
+        // Every collapse removes two triangles. Allow half as many next time.
+        let collapses = (if total > out.faces.len() { total - out.faces.len() } else { 0 }) / 4
+        if collapses <= 1 {
+            out = mesh.clone()
+            break
+        }
+        out = to_goal(mesh, total - 2 * collapses, true, op_id)
+    }
+    out.add_certificates(true, false)
+    out
+}

@@ -1,0 +1,373 @@
+namespace sculta.boolean
+
+// The arrangement of two closed meshes.
+//
+// Every point where the surfaces meet is found once, as a contact between one feature of `a` (a
+// vertex, an edge or a flat region) and one feature of `b`, and gets one point number. All faces
+// around an edge share that edge's points, so the pieces fit together without any later welding.
+
+/// A flat polygon: a source face, or one triangle of a bent one.
+@derive(Copy)
+pub struct Prim { face: u32, c0: u32, n: u32, facet: u32, next: u32 }
+
+/// Coplanar neighbouring prims with equal attributes, handled as one polygon with holes.
+@derive(Copy)
+pub struct Facet {
+    n: sculta.math.Vec3
+    d: f64
+    side: u32
+    /// Dropped axis of the 2D projection, and whether to swap its axes to keep the outside in front.
+    axis: u64
+    swap: bool
+    /// The plane is known. Slivers have none.
+    solid: bool
+    convex: bool
+    /// Boundary half-edges.
+    h0: u32
+    h1: u32
+    /// First prim, and the largest one, whose face gives the attributes.
+    prim: u32
+    rep: u32
+    /// Seam segments crossing the facet, and coplanar facets of the other operand.
+    seams: u32
+    coplanar: u32
+    /// Pieces after cutting, or one node when it is not touched.
+    s0: u32
+    s1: u32
+}
+
+@derive(Copy)
+pub struct HalfEdge { org: u32, dst: u32, edge: u32, facet: u32, next_e: u32, next_v: u32 }
+
+/// Undirected edge from `a` to `b`. `p0..p1` are the points between its ends, in order.
+@derive(Copy)
+pub struct Edge { a: u32, b: u32, h: u32, contact: u32, p0: u32, p1: u32 }
+
+@derive(Copy, Eq)
+pub enum Host { Vert, Edge, Facet }
+
+@derive(Copy)
+pub struct Contact { p: u32, ka: Host, a: u32, kb: Host, b: u32, next_a: u32, next_b: u32 }
+
+@derive(Copy)
+pub struct Link { v: u32, w: u32, next: u32 }
+
+/// A piece of a cut facet. `adj` is the piece across each side, `cut` marks seam sides.
+@derive(Copy)
+pub struct Piece { v: [u32; 3], adj: [u32; 3], cut: [bool; 3], facet: u32 }
+
+pub struct Arr {
+    eps: f64
+    /// Points: vertices of `a`, vertices of `b`, then new ones.
+    pos: Vec<sculta.math.Vec3>
+    /// Point standing for each vertex.
+    weld: Vec<u32>
+    nb0: u32
+    corners: Vec<u32>
+    prims: Vec<Prim>
+    facets: Vec<Facet>
+    half: Vec<HalfEdge>
+    edges: Vec<Edge>
+    /// First element of `b` in the arrays above.
+    prim_b: u32
+    facet_b: u32
+    edge_b: u32
+    v_half: Vec<u32>
+    v_contact: Vec<u32>
+    contacts: Vec<Contact>
+    pairs: KeyMap
+    pair_points: Vec<u32>
+    seams: KeyMap
+    links: Vec<Link>
+    chain: Vec<u32>
+    pieces: Vec<Piece>
+}
+
+@inline priv fn flat(axis: u64, swap: bool, p: sculta.math.Vec3) -> [f64; 2] {
+    let u = if axis == 0 { p.y } else if axis == 1 { p.z } else { p.x }
+    let v = if axis == 0 { p.z } else if axis == 1 { p.x } else { p.y }
+    if swap { [v, u] } else { [u, v] }
+}
+
+@inline pub fn Arr.point(k: Arr, i: u32) -> sculta.math.Vec3 { k.pos[i.to_u64()] }
+@inline pub fn Arr.flat_of(k: Arr, f: Facet, i: u32) -> [f64; 2] { flat(f.axis, f.swap, k.pos[i.to_u64()]) }
+
+priv fn dominant_axis(n: sculta.math.Vec3) -> u64 {
+    let x = n.x.abs()
+    let y = n.y.abs()
+    let z = n.z.abs()
+    if z >= x && z >= y { 2 } else if x >= y { 0 } else { 1 }
+}
+
+/// Distance vector from `p` to the segment `a`-`b`, squared.
+@inline priv fn seg_dist_sq(p: sculta.math.Vec3, a: sculta.math.Vec3, b: sculta.math.Vec3) -> f64 {
+    let d = b.sub(a)
+    let l = d.len_sq()
+    let t = if l > 0.0 { (p.sub(a).dot(d) / l).max(0.0).min(1.0) } else { 0.0 }
+    p.sub(a.add_scaled(d, t)).len_sq()
+}
+
+/// Newell normal of a loop, relative to its first point, and the length of its longest side.
+priv fn loop_normal(pos: [sculta.math.Vec3], l: [u32]) -> (sculta.math.Vec3, f64) {
+    let o = pos[l[0].to_u64()]
+    let n = sculta.math.ZERO
+    let longest: f64 = 0.0
+    let a = pos[l[l.len() - 1].to_u64()].sub(o)
+    for vi in l {
+        let b = pos[vi.to_u64()].sub(o)
+        n = n.add(a.cross(b))
+        longest = longest.max(b.sub(a).len_sq())
+        a = b
+    }
+    (n, longest.sqrt())
+}
+
+/// Split a loop into triangles, given by their corner positions in the loop. Uses the fan of the
+/// first corner when that is valid, else cuts ears.
+priv fn split_loop(pos: [sculta.math.Vec3], l: [u32], mut out: Vec<[u32; 3]>) {
+    out.clear()
+    let n = l.len()
+    if n < 3 { return }
+    let (nrm, _) = loop_normal(pos, l)
+    let axis = dominant_axis(nrm)
+    let swap = nrm.at(axis) < 0.0
+    let q = Vec.with_capacity<[f64; 2]>(n)
+    for i in l { q.push(flat(axis, swap, pos[i.to_u64()])) }
+    let fan = true
+    for i in 1..n - 1 { if !(sculta.cdt.orient2d(q[0], q[i], q[i + 1]) > 0.0) { fan = false } }
+    if fan || n == 3 {
+        for i in 1..n - 1 { out.push([0, i.to_u32(), i.to_u32() + 1]) }
+        return
+    }
+    let left: Vec<u32> = []
+    for i in 0..n { left.push(i.to_u32()) }
+    let i: u64 = 0
+    let misses: u64 = 0
+    while left.len() > 3 {
+        let m = left.len()
+        let ia = left[(i + m - 1) % m]
+        let ib = left[i % m]
+        let ic = left[(i + 1) % m]
+        let a = q[ia.to_u64()]
+        let b = q[ib.to_u64()]
+        let c = q[ic.to_u64()]
+        let ear = sculta.cdt.orient2d(a, b, c) > 0.0
+        if ear {
+            for w in left {
+                let p = q[w.to_u64()]
+                if w != ia && w != ib && w != ic && p != a && p != b && p != c && sculta.cdt.orient2d(a, b, p) >= 0.0
+                    && sculta.cdt.orient2d(b, c, p) >= 0.0 && sculta.cdt.orient2d(c, a, p) >= 0.0 {
+                    ear = false
+                    break
+                }
+            }
+        }
+        if ear || misses > m {
+            out.push([ia, ib, ic])
+            let _ = left.try_remove(i % m)
+            misses = 0
+            if i >= left.len() { i = 0 }
+        } else {
+            misses += 1
+            i = (i + 1) % m
+        }
+    }
+    out.push([left[0], left[1], left[2]])
+}
+
+@inline priv fn same_attributes(a: sculta.mesh.Face, b: sculta.mesh.Face) -> bool {
+    a.lineage == b.lineage && a.tags == b.tags && a.op_id == b.op_id && a.mat_id == b.mat_id && a.surf == b.surf && a.same_sense == b.same_sense
+}
+
+/// Add the faces of `m` listed in `active` as facets with their edges.
+pub fn Arr.add_mesh(mut k: Arr, m: sculta.mesh.PolyMesh, side: u32, base: u32, active: [u32], merge: bool) {
+    let prim0 = k.prims.len()
+    let edge0 = k.edges.len()
+    let half0 = k.half.len()
+    let loop_ids: Vec<u32> = []
+    let tris: Vec<[u32; 3]> = []
+    let normals: Vec<(sculta.math.Vec3, f64)> = []
+    for fi in active {
+        loop_ids.clear()
+        for c in m.loop_of(fi.to_u64()) {
+            let v = c + base
+            if loop_ids.len() == 0 || loop_ids[loop_ids.len() - 1] != v { loop_ids.push(v) }
+        }
+        while loop_ids.len() > 1 && loop_ids[0] == loop_ids[loop_ids.len() - 1] { loop_ids.truncate(loop_ids.len() - 1) }
+        let n = loop_ids.len()
+        if n < 3 { continue }
+        let bent = false
+        if n > 3 {
+            let (raw, _) = loop_normal(k.pos, loop_ids)
+            let nrm = raw.normalized()
+            let o = k.point(loop_ids[0])
+            let lo: f64 = 0.0
+            let hi: f64 = 0.0
+            for v in loop_ids {
+                let h = k.point(v).sub(o).dot(nrm)
+                lo = lo.min(h)
+                hi = hi.max(h)
+            }
+            bent = hi - lo > k.eps
+        }
+        if bent {
+            split_loop(k.pos, loop_ids, mut tris)
+            for t in tris {
+                let c0 = k.corners.len().to_u32()
+                for i in 0..3 { k.corners.push(loop_ids[t[i].to_u64()]) }
+                k.prims.push(Prim { face: fi, c0, n: 3, facet: 0, next: NONE })
+            }
+        } else {
+            let c0 = k.corners.len().to_u32()
+            for v in loop_ids { k.corners.push(v) }
+            k.prims.push(Prim { face: fi, c0, n: n.to_u32(), facet: 0, next: NONE })
+        }
+    }
+    let np = k.prims.len()
+    // Edges, and the half-edges on each. A half-edge names its prim until facets exist.
+    let count: u64 = 0
+    for p in prim0..np { count += k.prims[p].n.to_u64() }
+    let ids = KeyMap.new(count / 2 + 8)
+    k.half.reserve(count)
+    k.edges.reserve(count / 2 + 8)
+    for p in prim0..np {
+        let pr = k.prims[p]
+        normals.push(loop_normal(k.pos, k.corners[pr.c0.to_u64()..(pr.c0 + pr.n).to_u64()]))
+        for i in 0..pr.n {
+            let u = k.corners[(pr.c0 + i).to_u64()]
+            let v = k.corners[(pr.c0 + (if i + 1 == pr.n { 0 } else { i + 1 })).to_u64()]
+            let e = ids.add(edge_key(u, v)).to_u64() + edge0
+            if e == k.edges.len() { k.edges.push(Edge { a: if u < v { u } else { v }, b: if u < v { v } else { u }, h: NONE, contact: NONE, p0: 0, p1: 0 }) }
+            let h = k.half.len().to_u32()
+            k.half.push(HalfEdge { org: u, dst: v, edge: e.to_u32(), facet: p.to_u32(), next_e: k.edges[e].h, next_v: NONE })
+            k.edges[e].h = h
+        }
+    }
+    // Merge flat neighbours.
+    let group: Vec<u32> = []
+    for p in 0..np - prim0 { group.push(p.to_u32()) }
+    if merge {
+        for e in edge0..k.edges.len() {
+            let h = k.edges[e].h
+            let g = k.half[h.to_u64()].next_e
+            if g == NONE || k.half[g.to_u64()].next_e != NONE || k.half[h.to_u64()].org == k.half[g.to_u64()].org { continue }
+            let p = k.half[h.to_u64()].facet
+            let q = k.half[g.to_u64()].facet
+            if p == q || !same_attributes(m.faces[k.prims[p.to_u64()].face.to_u64()], m.faces[k.prims[q.to_u64()].face.to_u64()]) { continue }
+            let np_ = normals[p.to_u64() - prim0].0
+            let nq = normals[q.to_u64() - prim0].0
+            let big = if np_.len_sq() >= nq.len_sq() { p } else { q }
+            let small = if big == p { q } else { p }
+            if np_.dot(nq) >= 0.0 && k.on_plane(small, normals[big.to_u64() - prim0].0, k.point(k.corners[k.prims[big.to_u64()].c0.to_u64()])) {
+                join_sets(mut group, p - prim0.to_u32(), q - prim0.to_u32())
+            }
+        }
+    }
+    // The largest prim of a group gives its plane. A group that strays from it is taken apart.
+    let rep = group.clone()
+    for p in 0..group.len() {
+        let r = find_root(mut group, p.to_u32()).to_u64()
+        if normals[p].0.len_sq() > normals[rep[r].to_u64()].0.len_sq() { rep[r] = p.to_u32() }
+    }
+    let bad = Vec.filled<bool>(group.len(), false)
+    for p in 0..group.len() {
+        let r = find_root(mut group, p.to_u32()).to_u64()
+        let b = rep[r].to_u64()
+        if b != p && !bad[r] && !k.on_plane((p + prim0).to_u32(), normals[b].0, k.point(k.corners[k.prims[b + prim0].c0.to_u64()])) { bad[r] = true }
+    }
+    let facet_of = Vec.filled<u32>(group.len(), NONE)
+    for p in 0..group.len() {
+        let r = find_root(mut group, p.to_u32()).to_u64()
+        let apart = bad[r]
+        let at = if apart { p } else { r }
+        let pi = (p + prim0).to_u32()
+        if facet_of[at] == NONE || apart {
+            facet_of[at] = k.facets.len().to_u32()
+            let b = if apart { p } else { rep[r].to_u64() }
+            let (raw, longest) = normals[b]
+            let n = raw.normalized()
+            let bp = k.prims[b + prim0]
+            let c = sculta.math.ZERO
+            for i in 0..bp.n { c = c.add(k.point(k.corners[(bp.c0 + i).to_u64()])) }
+            let axis = dominant_axis(n)
+            k.facets.push(Facet {
+                n, d: c.div(bp.n.to_f64()).dot(n), side, axis, swap: n.at(axis) < 0.0, solid: raw.len() > k.eps * longest && longest > k.eps,
+                convex: bp.n == 3, h0: 0, h1: 0, prim: pi, rep: (b + prim0).to_u32(), seams: NONE, coplanar: NONE, s0: 0, s1: 0,
+            })
+        } else {
+            // Keep the members in order behind the first one.
+            let f = facet_of[at].to_u64()
+            k.prims[p + prim0].next = k.prims[k.facets[f].prim.to_u64()].next
+            k.prims[k.facets[f].prim.to_u64()].next = pi
+            k.facets[f].convex = false
+        }
+        k.prims[p + prim0].facet = facet_of[at]
+    }
+    // Drop the edges inside facets and store the rest facet by facet.
+    let inner = Vec.with_capacity<bool>(k.edges.len() - edge0)
+    for e in edge0..k.edges.len() {
+        let h = k.edges[e].h.to_u64()
+        let g = k.half[h].next_e
+        inner.push(g != NONE && k.half[g.to_u64()].next_e == NONE && k.half[g.to_u64()].org != k.half[h].org
+            && k.prims[k.half[g.to_u64()].facet.to_u64()].facet == k.prims[k.half[h].facet.to_u64()].facet)
+        k.edges[e].h = NONE
+    }
+    let kept = Vec.with_capacity<HalfEdge>(k.half.len() - half0)
+    let first_facet = if side == 0 { 0 } else { k.facet_b.to_u64() }
+    for f in first_facet..k.facets.len() {
+        k.facets[f].h0 = (half0 + kept.len()).to_u32()
+        let p = k.facets[f].prim
+        if k.prims[p.to_u64()].next == NONE && !k.facets[f].convex { k.facets[f].convex = k.is_convex(k.facets[f], k.prims[p.to_u64()]) }
+        while p != NONE {
+            let pr = k.prims[p.to_u64()]
+            let start = half0 + (pr.c0 - k.prims[prim0].c0).to_u64()
+            for i in start..start + pr.n.to_u64() {
+                let h = k.half[i]
+                if !inner[h.edge.to_u64() - edge0] {
+                    h.facet = f.to_u32()
+                    kept.push(h)
+                }
+            }
+            p = pr.next
+        }
+        k.facets[f].h1 = (half0 + kept.len()).to_u32()
+    }
+    k.half.truncate(half0)
+    for h0 in kept {
+        let h = h0
+        let hi = k.half.len().to_u32()
+        h.next_e = k.edges[h.edge.to_u64()].h
+        h.next_v = k.v_half[h.org.to_u64()]
+        k.edges[h.edge.to_u64()].h = hi
+        k.v_half[h.org.to_u64()] = hi
+        k.half.push(h)
+    }
+}
+
+/// All corners of prim `p` lie on the plane through `o` with normal `n` (not normalized).
+pub fn Arr.on_plane(k: Arr, p: u32, n: sculta.math.Vec3, o: sculta.math.Vec3) -> bool {
+    let pr = k.prims[p.to_u64()]
+    let limit = k.eps * n.len()
+    for i in pr.c0..pr.c0 + pr.n { if !(k.point(k.corners[i.to_u64()]).sub(o).dot(n).abs() <= limit) { return false } }
+    true
+}
+
+pub fn Arr.is_convex(k: Arr, f: Facet, pr: Prim) -> bool {
+    let l = k.corners[pr.c0.to_u64()..(pr.c0 + pr.n).to_u64()]
+    let n = l.len()
+    if n > 64 { return false }
+    // Turning left everywhere, once around: the first direction's side changes at most twice.
+    let changes: u64 = 0
+    let a0 = k.flat_of(f, l[n - 1])
+    let up = a0[1] < k.flat_of(f, l[0])[1]
+    for i in 0..n {
+        let a = k.flat_of(f, l[i])
+        let b = k.flat_of(f, l[(i + 1) % n])
+        if sculta.cdt.orient2d(a, b, k.flat_of(f, l[(i + 2) % n])) < 0.0 { return false }
+        if a[1] != b[1] && (a[1] < b[1]) != up {
+            changes += 1
+            up = !up
+        }
+    }
+    changes <= 3
+}

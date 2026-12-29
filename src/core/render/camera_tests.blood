@@ -1,0 +1,173 @@
+namespace sculta.render
+
+fn test_camera() -> Camera {
+    Camera { eye: [0.0, -5.0, 0.0], target: [0.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], width: 200, height: 100, ortho_height: .Some(4.0) }
+}
+
+test "an opaque wall hides edges even with a box at the eye" {
+    let c = Camera { eye: [0.0, 0.0, 0.0], target: [0.0, 10.0, 0.0], up: [0.0, 0.0, 1.0], width: 320, height: 180, fov_y_degrees: .Some(42.0) }
+    let wall = sculta.mesh.PolyMesh.new()
+    test_add(mut wall, test_box([8.0, 0.2, 5.0], [0.0, 5.0, 0.0]), test_color(0.7, 0.7, 0.7, 1.0))
+    // Outside the image, but stretches the range of reciprocal depths.
+    test_add(mut wall, test_box([0.4, 0.4, 0.4], [30.0, 0.0, 0.0]), test_color(0.7, 0.7, 0.7, 1.0))
+    let control = render_camera_png_bytes(wall, c)?
+    for pair in [(7.0f64, true), (5.2, false)] {
+        let scene = wall.clone()
+        test_add(mut scene, test_box([1.9, 0.6, 1.4], [0.0, pair.0, 0.0]), test_color(0.7, 0.7, 0.7, 1.0))
+        assert (render_camera_png_bytes(scene, c)? == control) == pair.1
+    }
+}
+
+test "a camera has a vertical span or a vertical field of view" {
+    let m = test_box([0.5, 0.5, 0.5], [1.0, 0.0, 0.0])
+    let c = test_camera()
+    let a = camera_fb(m, c)?
+    assert a.w == 200 && a.h == 100
+    assert a.z[50 * 200 + 125] < 2.0 && a.z[50 * 200 + 100] == 2.0
+    c.ortho_height = .None
+    c.fov_y_degrees = .Some(90.0)
+    let b = camera_fb(m, c)?
+    assert b.z[50 * 200 + 110] < 2.0 && b.z[50 * 200 + 100] == 2.0
+    c.ortho_height = .Some(4.0)
+    assert (try render_camera_png_bytes(m, c)).is_err()
+    c.ortho_height = .None
+    c.fov_y_degrees = .None
+    assert (try render_camera_png_bytes(m, c)).is_err()
+}
+
+test "coplanar translucent faces blend in one order across their overlap" {
+    // Two boxes overlap by half: their top faces share the plane z = 0.5.
+    let m = sculta.mesh.PolyMesh.new()
+    test_add(mut m, test_box([1.0, 1.0, 1.0], [0.0, 0.0, 0.0]), test_color(0.3, 0.5, 0.8, 0.55))
+    test_add(mut m, test_box([1.0, 1.0, 1.0], [0.5, 0.0, 0.0]), test_color(0.93, 0.6, 0.2, 0.55))
+    let split = m.clone()
+    split.faces = []
+    split.corners = []
+    for fi in 0..m.faces.len() {
+        let l = m.loop_of(fi)
+        let a: [u32; 3] = [l[0], l[1], l[2]]
+        let b: [u32; 3] = [l[0], l[2], l[3]]
+        for t in [a, b] { split.faces[split.add_face(t, 0)].mat_id = m.faces[fi].mat_id }
+    }
+    let c = Camera { eye: [3.5, -5.0, 3.5], target: [0.25, 0.0, 0.0], up: [0.0, 0.0, 1.0], width: 400, height: 300, ortho_height: .Some(2.6) }
+    for mesh in [m, split] {
+        let fb = camera_fb(mesh, c)?
+        let f = Frame.new(c, mesh)?
+        let lo: [i64; 3] = [255, 255, 255]
+        let hi: [i64; 3] = [0, 0, 0]
+        for i in 1..8 { for j in 1..8 {
+            let p = f.project(sculta.math.v3(0.05 + 0.4 * i.to_f64() / 8.0, -0.45 + 0.9 * j.to_f64() / 8.0, 0.5))
+            let px = fb.px[p.y.to_u64() * 400 + p.x.to_u64()]
+            let ch: [i64; 3] = [red(px), green(px), blue(px)]
+            for k: u64 in 0..3 {
+                lo[k] = std.num.min(lo[k], ch[k])
+                hi[k] = std.num.max(hi[k], ch[k])
+            }
+        } }
+        for k: u64 in 0..3 { assert hi[k] - lo[k] <= 8 }
+    }
+}
+
+test "perspective keeps the nearer rail in front of a wall" {
+    let m = sculta.mesh.PolyMesh.new()
+    test_add(mut m, test_box([0.14, 10.0, 2.7], [1.24, 4.0, 1.47]), test_color(1.0, 0.0, 0.0, 1.0))
+    test_add(mut m, test_box([0.12, 7.5, 0.54], [1.1, 4.25, 1.5]), test_color(0.0, 1.0, 0.0, 1.0))
+    for distance in [5.0f64, 1.0, 4.0, 6.0] {
+        let c = Camera { eye: [0.0, 2.5, 1.5], target: [0.0, 2.5 + distance, 1.5], up: [0.0, 0.0, 1.0], width: 640, height: 360, fov_y_degrees: .Some(54.0) }
+        let fb = camera_fb(m, c)?
+        // These rays hit the green face at x = 1.04 before the red wall at x = 1.17.
+        for y in 165..195 { for x in 495..545 {
+            let p = fb.px[y * 640 + x]
+            assert green(p) > red(p)
+        } }
+    }
+}
+
+test "a free camera clips geometry behind the eye" {
+    let m = test_box([2.0, 2.0, 2.0], [0.0, 0.0, 0.0])
+    let c = Camera { eye: [0.0, 0.0, 0.0], target: [0.0, 1.0, 0.0], up: [0.0, 0.0, 1.0], width: 200, height: 100, fov_y_degrees: .Some(60.0) }
+    let f = Frame.new(c, m)?
+    let .Some(cut) = f.clip(m) else { assert false }
+    assert cut.faces.len() > 0
+    for p in cut.verts { assert f.distance(p) >= f.near - 1e-12 }
+    c.eye = [0.0, 4.0, 0.0]
+    c.target = [0.0, 5.0, 0.0]
+    assert drawn(camera_fb(m, c)?) == 0
+}
+
+test "the paint midpoint stays on the surface in perspective" {
+    // At x = 1, the ray 40 pixels right of centre hits y = 120 / 40 = 3, halfway between
+    // y = 1 and 5. Both diagonals and both paint passes.
+    let c = Camera { eye: [0.0, 0.0, 0.0], target: [0.0, 1.0, 0.0], up: [0.0, 0.0, 1.0], width: 361, height: 240, fov_y_degrees: .Some(90.0) }
+    for alpha in [1.0f32, 0.5] {
+        for diagonal: u32 in 0..2 {
+            let m = sculta.mesh.PolyMesh.new()
+            for p in [[1.0f64, 1.0, -1.0], [1.0, 1.0, 1.0], [1.0, 5.0, 1.0], [1.0, 5.0, -1.0]] { let _ = m.add_vert(sculta.math.v3(p[0], p[1], p[2])) }
+            let tris: [[u32; 3]; 2] = [[0, 1, 2], [0, 2, 3]]
+            for t in tris {
+                let l: [u32; 3] = [(t[0] + diagonal) % 4, (t[1] + diagonal) % 4, (t[2] + diagonal) % 4]
+                let _ = m.add_face(l, 0)
+                for i in l { m.colors.push(if i < 2 { [0.0, 0.0, 1.0, alpha] } else { [1.0, 0.0, 0.0, alpha] }) }
+            }
+            let fb = camera_fb(m, c)?
+            for y in 105..135 {
+                let on = fb.px[y * 361 + 220]
+                let off = fb.px[y * 361 + 10]
+                let r = red(on).to_f32() - (1.0 - alpha) * red(off).to_f32()
+                let b = blue(on).to_f32() - (1.0 - alpha) * blue(off).to_f32()
+                assert r + b > 30.0 && (r - b).abs() <= 2.0
+            }
+        }
+    }
+}
+
+test "clipping keeps the colors of each face on a shared edge" {
+    let m = sculta.mesh.PolyMesh.new()
+    let a = m.add_vert(sculta.math.v3(-1.0, 0.0, 0.0))
+    let b = m.add_vert(sculta.math.v3(1.0, 2.0, 0.0))
+    let c = m.add_vert(sculta.math.v3(-1.0, 2.0, 1.0))
+    let d = m.add_vert(sculta.math.v3(1.0, 0.0, -1.0))
+    let red: [f32; 4] = [1.0, 0.0, 0.0, 0.0]
+    let blue: [f32; 4] = [0.0, 0.0, 1.0, 1.0]
+    let green: [f32; 4] = [0.0, 1.0, 0.0, 1.0]
+    let first: [u32; 3] = [a, b, c]
+    let second: [u32; 3] = [b, a, d]
+    let _ = m.add_face(first, 3)
+    let _ = m.add_face(second, 4)
+    m.faces[1].mat_id = 1
+    m.colors = [red, blue, green, green, green, green]
+    // The near plane at y = 1 bisects both crossing edges of each triangle.
+    let cam = Camera { eye: [0.0, 0.0, 0.0], target: [0.0, 10000.0, 0.0], up: [0.0, 0.0, 1.0], width: 128, height: 128, fov_y_degrees: .Some(90.0) }
+    let .Some(cut) = Frame.new(cam, m)?.clip(m) else { assert false }
+    assert cut.faces.len() == 2 && cut.faces[0].n == 4 && cut.faces[1].n == 3
+    assert cut.loop_of(0)[0] == cut.loop_of(1)[1]
+    let quad: [[f32; 4]; 4] = [[0.5, 0.0, 0.5, 0.5], blue, green, [0.5, 0.5, 0.0, 0.5]]
+    for i: u64 in 0..4 { assert cut.colors[i] == quad[i] }
+    for i: u64 in 4..7 { assert cut.colors[i] == green }
+    assert cut.faces[1].op_id == 4 && cut.faces[1].mat_id == 1
+}
+
+test "a camera reads from JSON and refuses what it does not know" {
+    let c = Camera.from_json("{\"eye\":[1,2,3],\"target\":[0,0,0],\"up\":[0,0,1],\"width\":640,\"height\":360,\"fov_y_degrees\":45}")?
+    assert c.eye == [1.0, 2.0, 3.0] && c.width == 640 && c.fov_y_degrees == .Some(45.0) && c.ortho_height.is_none()
+    for bad in ["", "[]", "{}", "{\"eye\":[1,2],\"target\":[0,0,0],\"up\":[0,0,1],\"width\":64,\"height\":36}",
+        "{\"eye\":[1,2,3],\"target\":[0,0,0],\"up\":[0,0,1],\"width\":640,\"height\":360,\"roll\":4}"] {
+        assert (try Camera.from_json(bad)).is_err()
+    }
+}
+
+test "impossible cameras are refused" {
+    let m = test_box([1.0, 1.0, 1.0], [0.0, 0.0, 0.0])
+    let same = test_camera()
+    same.target = same.eye
+    let along = test_camera()
+    along.up = [0.0, 1.0, 0.0]
+    let none = test_camera()
+    none.width = 0
+    let nan = test_camera()
+    nan.eye = [std.f64.NAN, 0.0, 0.0]
+    let flat = test_camera()
+    flat.ortho_height = .Some(0.0)
+    let wide = Camera { fov_y_degrees: .Some(180.0), ortho_height: .None, ..test_camera() }
+    for c in [same, along, none, nan, flat, wide] { assert (try render_camera_png_bytes(m, c)).is_err() }
+}

@@ -1,0 +1,684 @@
+namespace sculta.import
+
+// glTF mesh primitives: positions, colours, UVs, materials, indices, surfaces and quads.
+
+/// Rows of a 2D affine UV transform: `u' = r[0]*u + r[1]*v + r[2]`.
+@derive(Copy)
+priv struct UvXf { u: [f64; 3], v: [f64; 3] }
+
+/// An accessor resolved to bytes.
+priv struct View {
+    buffer: u64
+    off: u64
+    stride: u64
+}
+
+priv struct Image {
+    index: u64
+    mime: str
+    data: Vec<u8>
+    usable: bool
+}
+
+/// State of the part being built.
+priv struct Part {
+    mesh: sculta.mesh.PolyMesh
+    tags: u32
+    weld: sculta.formats.Weld
+    quant: f64 = 0.0
+    /// (file material index, slot, UV transform)
+    materials: Vec<(u64, u16, UvXf)>
+}
+
+priv struct Images {
+    seen: Vec<Image>
+    budget: u64
+}
+
+priv fn new_part(want: u64) -> Part {
+    let mesh = sculta.mesh.PolyMesh.new()
+    let tags = sculta.formats.imported_tags(mut mesh)
+    Part { mesh: mesh, tags: tags, weld: sculta.formats.Weld.new(want), materials: [] }
+}
+
+/// The weld grid follows the size of the first primitive of a part: fine enough for micrometres.
+priv fn weld_quant(b: sculta.math.Aabb) -> f64 {
+    if !b.is_valid() { return 1.0e5 }
+    let extent = b.size().len()
+    if !extent.is_finite() || extent <= 0.0 { return 1.0e5 }
+    (1.0e5 / extent.max(1.0e-12).min(1.0)).min(1.0e12)
+}
+
+@inline priv fn grid(v: f64, quant: f64) -> u64 { ((v * quant).round() + 0.0).to_bits() }
+
+priv fn is_helper_node(name: str) -> bool {
+    let low = name.lower()
+    if low.starts_with("ucx_") { return true }
+    let parts = low.split("_")
+    let last = parts[parts.len() - 1].clone()
+    if !last.starts_with("lod") { return false }
+    let level = sculta.formats.parse_u64(std.bytes.of_str(last[3..])) ?? return false
+    level > 0 && level <= 4294967295
+}
+
+priv fn build_parts(
+    doc: Doc,
+    src: Source,
+    o: GltfOptions,
+    convert: bool,
+    externals: [(str, Vec<u8>)],
+    image_budget: u64,
+    ancestors: [(str, u64)],
+    instances: [Instance],
+    mut out: GlbImport,
+) fails { sculta.Error } {
+    let part = new_part(64)
+    let images = Images { seen: [], budget: image_budget }
+    let names: Set<str> = Set.new()
+    let faces: u64 = 0
+    let vertices: u64 = 0
+    let path_budget = o.limits.max_bytes
+    for k in 0..instances.len() {
+        if o.separate_parts {
+            if instances[k].name is .Some(n) {
+                if is_helper_node(n) { continue }
+            }
+        }
+        let mi = instances[k].mesh
+        if mi >= doc.meshes.len() { continue }
+        let mobj = doc.meshes[mi]
+        let prims = jarr(jget(mobj, "primitives")) ?? continue
+        let world = instances[k].world
+        let flip = sculta.formats.mat4_det3(world) < 0.0
+        let surfs = mesh_surfaces(mobj, world, convert)
+        let surf_ids: Vec<u32> = Vec.filled(surfs.len(), sculta.mesh.NO_SURF)
+        for prim in prims {
+            add_primitive(
+                doc, src, o, convert, externals, prim, world, flip, surfs,
+                mut surf_ids, mut part, mut images, mut faces, mut vertices, mut out.lost,
+            )?
+        }
+        if o.separate_parts {
+            if part.mesh.faces.len() > 0 {
+                let base: str = "part_${out.parts.len() + 1}"
+                if instances[k].name is .Some(n) {
+                    if !n.is_empty() { base = n.clone() }
+                }
+                let unique = base.clone()
+                let suffix: u64 = 2
+                while !names.insert(unique.clone()) {
+                    unique = "${base}_$suffix"
+                    suffix += 1
+                }
+                finish_mesh(mut part.mesh)
+                let segments: Vec<str> = []
+                let parent = instances[k].group
+                while parent != NONE {
+                    let segment = ancestors[parent].0.clone()
+                    if segment.len() + 1 > path_budget { fail sculta.Error { msg: "GLB group paths exceed the import size budget" } }
+                    path_budget -= segment.len() + 1
+                    segments.push(segment)
+                    parent = ancestors[parent].1
+                }
+                segments.reverse()
+                let mesh = std.mem.replace(mut part.mesh, sculta.mesh.PolyMesh.new())
+                out.parts.push(GlbPart { name: unique, group: std.text.join(segments, "/"), mesh: mesh })
+            }
+            part = new_part(64)
+        }
+    }
+    if !o.separate_parts && part.mesh.faces.len() > 0 {
+        finish_mesh(mut part.mesh)
+        let mesh = std.mem.replace(mut part.mesh, sculta.mesh.PolyMesh.new())
+        out.parts.push(GlbPart { name: "", group: "", mesh: mesh })
+    }
+    if out.parts.len() == 0 {
+        fail sculta.Error { msg: if o.separate_parts { "GLB contained no visual triangle meshes" } else { "GLB contained no triangle meshes" } }
+    }
+}
+
+priv fn finish_mesh(mut m: sculta.mesh.PolyMesh) {
+    sculta.formats.seal_corners(mut m)
+    sculta.formats.drop_unused_default_slot(mut m)
+    sculta.formats.ensure_outward(mut m)
+}
+
+/// The bytes of accessor `acc`, whose elements are `elem` bytes. `.None` when they do not fit the buffer.
+priv fn accessor_view(src: Source, acc: J, bv: J, elem: u64) -> View fails { sculta.Error } {
+    let buffer = view_buffer(src, bv)?
+    let bv_off = ju64(jget(bv, "byteOffset")) ?? 0
+    let acc_off = ju64(jget(acc, "byteOffset")) ?? 0
+    let off = add_off(bv_off, acc_off, "GLB accessor offset overflow")?
+    View { buffer: buffer, off: off, stride: ju64(jget(bv, "byteStride")) ?? elem }
+}
+
+priv fn view_fits(src: Source, v: View, count: u64, elem: u64) -> bool {
+    v.stride >= elem && fits(v.off, count, v.stride, elem, buffer_of(src, v.buffer).len())
+}
+
+priv fn attribute(prim: J, name: str) -> Option<u64> { ju64(jsub(jget(prim, "attributes"), name)) }
+
+priv fn component(bin: [u8], at: u64, ctype: u64, normalized: bool) -> f64 {
+    if ctype == 5126 { return sculta.formats.f32_at(bin, at) }
+    let v: f64 = 0.0
+    let max: f64 = 1.0
+    if ctype == 5120 {
+        v = sculta.formats.signed(bin[at].to_u64(), 8).to_f64()
+        max = 127.0
+    } else if ctype == 5121 {
+        v = bin[at].to_f64()
+        max = 255.0
+    } else if ctype == 5122 {
+        v = sculta.formats.signed(sculta.formats.uint_at(bin, at, 2, true), 16).to_f64()
+        max = 32767.0
+    } else {
+        v = sculta.formats.uint_at(bin, at, 2, true).to_f64()
+        max = 65535.0
+    }
+    if normalized { (v / max).max(-1.0) } else { v }
+}
+
+priv fn component_size(ctype: u64) -> u64 {
+    if ctype == 5126 || ctype == 5125 { 4 } else if ctype == 5122 || ctype == 5123 { 2 } else if ctype == 5120 || ctype == 5121 { 1 } else { 0 }
+}
+
+/// World positions of the POSITION accessor.
+priv fn read_positions(doc: Doc, src: Source, o: GltfOptions, convert: bool, ai: u64, world: [[f64; 4]; 4], mut vertices: u64) -> Vec<sculta.math.Vec3> fails { sculta.Error } {
+    if ai >= doc.accessors.len() { fail sculta.Error { msg: "GLB POSITION accessor OOB" } }
+    let acc = doc.accessors[ai]
+    let vi = ju64(jget(acc, "bufferView")) ?? fail sculta.Error { msg: "GLB POSITION missing bufferView" }
+    if vi >= doc.views.len() { fail sculta.Error { msg: "GLB POSITION bufferView OOB" } }
+    let count = ju64(jget(acc, "count")) ?? 0
+    // KHR_mesh_quantization stores positions as (normalized) 8- or 16-bit integers.
+    let ctype = ju64(jget(acc, "componentType")) ?? 5126
+    let normalized = jbool(jget(acc, "normalized")) ?? false
+    let size = component_size(ctype)
+    if size == 0 || ctype == 5125 { fail sculta.Error { msg: "GLB unsupported POSITION componentType $ctype" } }
+    let v = accessor_view(src, acc, doc.views[vi], 3 * size)?
+    if !view_fits(src, v, count, 3 * size) { fail sculta.Error { msg: "GLB POSITION buffer slice out of bounds" } }
+    let max_faces = o.limits.max_faces
+    let max_verts = if max_faces > std.u64.MAX / 3 { std.u64.MAX } else { max_faces * 3 }
+    if count > max_verts {
+        fail sculta.Error { msg: "GLB POSITION vertex count ($count) exceeds vertex budget ($max_verts, derived from max face budget $max_faces; raise with --max-faces or SCULTA_MAX_FACES)" }
+    }
+    if o.separate_parts {
+        vertices += count
+        if vertices > max_verts {
+            fail sculta.Error { msg: "GLB scene exceeds total position budget ($max_verts vertices from max face budget $max_faces; raise with --max-faces or SCULTA_MAX_FACES)" }
+        }
+    }
+    let bin = buffer_of(src, v.buffer)
+    let out: Vec<sculta.math.Vec3> = Vec.with_capacity(count)
+    for i in 0..count {
+        let at = v.off + i * v.stride
+        let x = component(bin, at, ctype, normalized)
+        let y = component(bin, at + size, ctype, normalized)
+        let z = component(bin, at + 2 * size, ctype, normalized)
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() { fail sculta.Error { msg: "GLB contains non-finite vertex" } }
+        let p = sculta.formats.mat4_apply(world, sculta.math.v3(x, y, z))
+        out.push(if convert { sculta.formats.yup_to_zup(p) } else { p })
+    }
+    out
+}
+
+/// Optional per vertex `COLOR_0` (linear in the file), empty when unusable.
+priv fn read_colors(doc: Doc, src: Source, prim: J, positions: u64) -> Vec<[f32; 4]> fails { sculta.Error } {
+    let out: Vec<[f32; 4]> = []
+    let ai = attribute(prim, "COLOR_0") ?? return out
+    if ai >= doc.accessors.len() { fail sculta.Error { msg: "GLB COLOR_0 accessor OOB" } }
+    let acc = doc.accessors[ai]
+    let vi = ju64(jget(acc, "bufferView")) ?? fail sculta.Error { msg: "GLB COLOR_0 missing bufferView" }
+    if vi >= doc.views.len() { fail sculta.Error { msg: "GLB COLOR_0 bufferView OOB" } }
+    let count = ju64(jget(acc, "count")) ?? 0
+    let ctype = ju64(jget(acc, "componentType")) ?? 5126
+    let lanes: u64 = if jis(jget(acc, "type"), "VEC3") { 3 } else if jis(jget(acc, "type"), "VEC4") { 4 } else { 0 }
+    let size: u64 = if ctype == 5121 || ctype == 5123 || ctype == 5126 { component_size(ctype) } else { 0 }
+    if count != positions || lanes == 0 || size == 0 {
+        let _ = view_buffer(src, doc.views[vi])?
+        return out
+    }
+    let v = accessor_view(src, acc, doc.views[vi], lanes * size)?
+    if !view_fits(src, v, count, lanes * size) { return out }
+    let bin = buffer_of(src, v.buffer)
+    out.reserve(count)
+    for i in 0..count {
+        let lin: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+        for k in 0..lanes {
+            let c = component(bin, v.off + i * v.stride + k * size, ctype, true)
+            lin[k] = if c.is_finite() { c.max(0.0).min(1.0).to_f32() } else { 1.0 }
+        }
+        out.push(sculta.export.linear_rgba_to_srgb(lin))
+    }
+    out
+}
+
+/// Optional per vertex `TEXCOORD_0`, moved by the texture transform and flipped to V-up.
+priv fn read_texcoords(doc: Doc, src: Source, prim: J, positions: u64, xf: UvXf) -> Vec<[f32; 2]> fails { sculta.Error } {
+    let out: Vec<[f32; 2]> = []
+    let ai = attribute(prim, "TEXCOORD_0") ?? return out
+    if ai >= doc.accessors.len() { fail sculta.Error { msg: "GLB TEXCOORD_0 accessor OOB" } }
+    let acc = doc.accessors[ai]
+    let vi = ju64(jget(acc, "bufferView")) ?? return out
+    if vi >= doc.views.len() { fail sculta.Error { msg: "GLB TEXCOORD_0 bufferView OOB" } }
+    let count = ju64(jget(acc, "count")) ?? 0
+    let normalized = jbool(jget(acc, "normalized")) ?? false
+    let ctype = ju64(jget(acc, "componentType")) ?? 0
+    let size: u64 = 0
+    if ctype == 5126 {
+        size = 4
+    } else if ctype == 5121 && normalized {
+        size = 1
+    } else if ctype == 5123 && normalized {
+        size = 2
+    }
+    if size == 0 || count != positions || !jis(jget(acc, "type"), "VEC2") {
+        let _ = view_buffer(src, doc.views[vi])?
+        return out
+    }
+    let v = accessor_view(src, acc, doc.views[vi], 2 * size)?
+    if !view_fits(src, v, count, 2 * size) { return out }
+    let bin = buffer_of(src, v.buffer)
+    out.reserve(count)
+    for i in 0..count {
+        let at = v.off + i * v.stride
+        let a = component(bin, at, ctype, true)
+        let b = component(bin, at + size, ctype, true)
+        let x = if a.is_finite() { a } else { 0.0 }
+        let y = if b.is_finite() { b } else { 0.0 }
+        out.push([finite32(xf.u[0] * x + xf.u[1] * y + xf.u[2]), 1.0f32 - finite32(xf.v[0] * x + xf.v[1] * y + xf.v[2])])
+    }
+    out
+}
+
+@inline priv fn finite32(v: f64) -> f32 {
+    let f = v.to_f32()
+    if f.is_finite() { f } else { 0.0f32 }
+}
+
+/// Corner to position indices of a primitive.
+priv fn read_indices(doc: Doc, src: Source, o: GltfOptions, prim: J, positions: u64) -> Vec<u32> fails { sculta.Error } {
+    let out: Vec<u32> = []
+    let ai = ju64(jget(prim, "indices")) ?? {
+        out.reserve(positions)
+        for i in 0..positions { out.push(i.to_u32()) }
+        return out
+    }
+    if ai >= doc.accessors.len() { fail sculta.Error { msg: "GLB indices accessor OOB" } }
+    let acc = doc.accessors[ai]
+    let vi = ju64(jget(acc, "bufferView")) ?? fail sculta.Error { msg: "GLB indices missing bufferView" }
+    if vi >= doc.views.len() { fail sculta.Error { msg: "GLB indices bufferView OOB" } }
+    let count = ju64(jget(acc, "count")) ?? 0
+    let ctype = ju64(jget(acc, "componentType")) ?? 5123
+    let size: u64 = if ctype == 5121 || ctype == 5123 || ctype == 5125 { component_size(ctype) } else { 0 }
+    if size == 0 { fail sculta.Error { msg: "GLB unsupported index componentType $ctype" } }
+    let v = accessor_view(src, acc, doc.views[vi], size)?
+    let bin = buffer_of(src, v.buffer)
+    if v.off > bin.len() || count > (bin.len() - v.off) / size { fail sculta.Error { msg: "GLB indices buffer out of bounds" } }
+    let max = o.limits.max_faces
+    if max < std.u64.MAX / 4 && count > max * 3 + 3 { fail sculta.Error { msg: "GLB exceeds max face budget ($max)" } }
+    out.reserve(count)
+    for i in 0..count {
+        let ix = sculta.formats.uint_at(bin, v.off + i * size, size, true)
+        if ix >= positions { fail sculta.Error { msg: "GLB index exceeds POSITION count" } }
+        out.push(ix.to_u32())
+    }
+    out
+}
+
+// ---- materials ----
+
+priv fn texture_uv_set(info: J) -> u64 {
+    let ext = jsub(jget(info, "extensions"), "KHR_texture_transform")
+    let v = jsub(ext, "texCoord")
+    ju64(if v.is_some() { v } else { jget(info, "texCoord") }) ?? 0
+}
+
+/// `KHR_texture_transform` as `offset * rotation * scale`; identity without it.
+priv fn texture_transform(info: Option<J>) -> UvXf {
+    let ext = jsub(jsub(info, "extensions"), "KHR_texture_transform")
+    let offset: [f64; 2] = [0.0, 0.0]
+    let scale: [f64; 2] = [1.0, 1.0]
+    let off = jlist(jsub(ext, "offset"))
+    let sc = jlist(jsub(ext, "scale"))
+    for i in 0..2 {
+        if i < off.len() { offset[i] = jf64(.Some(off[i])) ?? 0.0 }
+        if i < sc.len() { scale[i] = jf64(.Some(sc[i])) ?? 1.0 }
+    }
+    let (s, c) = std.f64.sin_cos(jf64(jsub(ext, "rotation")) ?? 0.0)
+    UvXf { u: [c * scale[0], s * scale[1], offset[0]], v: [-s * scale[0], c * scale[1], offset[1]] }
+}
+
+priv fn xf_equal(a: UvXf, b: UvXf) -> bool {
+    for i in 0..3 {
+        if a.u[i] != b.u[i] || a.v[i] != b.v[i] { return false }
+    }
+    true
+}
+
+priv fn sniff_image(b: [u8]) -> Option<str> {
+    if b.len() >= 8 && b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G' && b[4] == 13 && b[5] == 10 && b[6] == 26 && b[7] == 10 {
+        return .Some("image/png")
+    }
+    if b.len() >= 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF { return .Some("image/jpeg") }
+    .None
+}
+
+/// Copy image `source` out of the file, once, within the shared byte budget.
+priv fn load_image(doc: Doc, src: Source, o: GltfOptions, externals: [(str, Vec<u8>)], img: J, source: u64, mut images: Images) -> u64 {
+    for i in 0..images.seen.len() {
+        if images.seen[i].index == source { return i }
+    }
+    let data: Vec<u8> = []
+    if ju64(jget(img, "bufferView")) is .Some(vi) {
+        if vi < doc.views.len() {
+            let bv = doc.views[vi]
+            let bi = ju64(jget(bv, "buffer")) ?? 0
+            if bi < buffer_count(src) {
+                let bin = buffer_of(src, bi)
+                let off = ju64(jget(bv, "byteOffset")) ?? 0
+                let len = ju64(jget(bv, "byteLength")) ?? 0
+                if off <= bin.len() && len <= bin.len() - off && len <= images.budget { data = bin[off..off + len].to_vec() }
+            }
+        }
+    } else if jstr(jget(img, "uri")) is .Some(uri) {
+        data = try { resolve_uri(uri, o.has_dir, externals, images.budget)? } catch { sculta.Error => [] }
+    }
+    let entry = Image { index: source, mime: "", data: [], usable: false }
+    if sniff_image(data) is .Some(mime) {
+        if data.len() <= images.budget {
+            images.budget -= data.len()
+            entry = Image { index: source, mime: mime, data: move data, usable: true }
+        }
+    }
+    images.seen.push(entry)
+    images.seen.len() - 1
+}
+
+/// Resolve a `textureInfo` to its image and sampler. Anything that cannot be kept gives `.None`.
+priv fn read_texture(doc: Doc, src: Source, o: GltfOptions, externals: [(str, Vec<u8>)], info: Option<J>, mut images: Images) -> Option<sculta.mesh.Texture> {
+    let i = info ?? return .None
+    if texture_uv_set(i) != 0 { return .None }
+    let textures = jlist(jget(doc.root, "textures"))
+    let ti = ju64(jget(i, "index")) ?? return .None
+    if ti >= textures.len() { return .None }
+    let tex = textures[ti]
+    let list = jlist(jget(doc.root, "images"))
+    let source = ju64(jget(tex, "source")) ?? return .None
+    if source >= list.len() { return .None }
+    let img = list[source]
+    let at = load_image(doc, src, o, externals, img, source, mut images)
+    if !images.seen[at].usable { return .None }
+    let sampler: [u16; 4] = [0, 0, 0, 0]
+    let samplers = jlist(jget(doc.root, "samplers"))
+    if ju64(jget(tex, "sampler")) is .Some(si) {
+        if si < samplers.len() {
+            let keys = ["magFilter", "minFilter", "wrapS", "wrapT"]
+            for k in 0..4 {
+                let v = ju64(jget(samplers[si], keys[k])) ?? 0
+                sampler[k] = if v <= 65535 { v.to_u16() } else { 0 }
+            }
+        }
+    }
+    .Some(sculta.mesh.Texture { name: jstr(jget(img, "name")) ?? "", mime: images.seen[at].mime.clone(), data: images.seen[at].data.clone(), sampler: sampler })
+}
+
+priv fn factor(c: Option<J>, other: f64) -> f32 { (jf64(c) ?? other).to_f32() }
+
+priv fn record_dropped(mut lost: Vec<str>, info: J, kind: str) {
+    record(mut lost, if texture_uv_set(info) != 0 { "textures sampled from TEXCOORD_1+" } else { kind })
+}
+
+/// Add file material `mi` to the part. Slot 0 stays the default material for primitives without one.
+priv fn add_gltf_material(doc: Doc, src: Source, o: GltfOptions, externals: [(str, Vec<u8>)], mi: u64, mut part: Part, mut images: Images, mut lost: Vec<str>) -> (u16, UvXf) {
+    for i in 0..part.materials.len() {
+        if part.materials[i].0 == mi { return (part.materials[i].1, part.materials[i].2) }
+    }
+    let identity = texture_transform(.None)
+    if mi >= doc.materials.len() || part.mesh.materials.len() >= 65535 { return (0, identity) }
+    let v = doc.materials[mi]
+    let pbr = jget(v, "pbrMetallicRoughness")
+    // Alpha is ignored unless alphaMode is BLEND or MASK.
+    let uses_alpha = jis(jget(v, "alphaMode"), "BLEND") || jis(jget(v, "alphaMode"), "MASK")
+    let m = sculta.mesh.Material.default()
+    let base = jlist(jsub(pbr, "baseColorFactor"))
+    if base.len() >= 3 {
+        let a: f32 = 1.0
+        if uses_alpha && base.len() > 3 { a = factor(.Some(base[3]), 1.0) }
+        m.color = sculta.export.linear_rgba_to_srgb([factor(.Some(base[0]), 0.7), factor(.Some(base[1]), 0.7), factor(.Some(base[2]), 0.7), a])
+    } else {
+        m.color = [1.0, 1.0, 1.0, 1.0]
+    }
+    m.metallic = factor(jsub(pbr, "metallicFactor"), 1.0)
+    m.roughness = factor(jsub(pbr, "roughnessFactor"), 1.0)
+    let e = jlist(jget(v, "emissiveFactor"))
+    m.emissive = [0.0, 0.0, 0.0]
+    if e.len() >= 3 {
+        for k in 0..3 { m.emissive[k] = sculta.export.linear_to_srgb(factor(.Some(e[k]), 0.0)) }
+    }
+    let exts = jget(v, "extensions")
+    m.emissive_strength = factor(jsub(jsub(exts, "KHR_materials_emissive_strength"), "emissiveStrength"), 1.0)
+    m.transmission = factor(jsub(jsub(exts, "KHR_materials_transmission"), "transmissionFactor"), 0.0)
+    m.ior = factor(jsub(jsub(exts, "KHR_materials_ior"), "ior"), 1.5)
+    m.double_sided = jbool(jget(v, "doubleSided")) ?? false
+    m.name = jstr(jget(v, "name")) ?? "imported_mat"
+    if part.mesh.materials.len() == 0 { part.mesh.materials.push(sculta.mesh.Material.default()) }
+    if jget(v, "normalTexture").is_some() { record(mut lost, "normal maps") }
+    if jget(v, "occlusionTexture").is_some() { record(mut lost, "occlusion maps") }
+    if jsub(pbr, "metallicRoughnessTexture").is_some() { record(mut lost, "metallic-roughness maps") }
+    let base_info = jsub(pbr, "baseColorTexture")
+    let emissive_info = jget(v, "emissiveTexture")
+    let base_tex = read_texture(doc, src, o, externals, base_info, mut images)
+    // Faces hold one UV set: it takes the transform of the first image kept; an emissive
+    // image that needs another one is dropped.
+    let has_base = base_tex.is_some()
+    let base_xf = texture_transform(base_info)
+    let emissive_xf = texture_transform(emissive_info)
+    let emissive_tex: Option<sculta.mesh.Texture> = .None
+    if !has_base || xf_equal(base_xf, emissive_xf) {
+        emissive_tex = read_texture(doc, src, o, externals, emissive_info, mut images)
+    }
+    if base_info is .Some(info) {
+        if !has_base { record_dropped(mut lost, info, "base-color images") }
+    }
+    if emissive_info is .Some(info) {
+        if emissive_tex.is_none() { record_dropped(mut lost, info, "emissive images") }
+    }
+    let uv = if has_base { base_xf } else if emissive_tex.is_some() { emissive_xf } else { identity }
+    m.base_color_tex = move base_tex
+    m.emissive_tex = move emissive_tex
+    let slot = part.mesh.materials.len().to_u16()
+    part.mesh.materials.push(m)
+    part.materials.push((mi, slot, uv))
+    (slot, uv)
+}
+
+// ---- extras ----
+
+/// `extras.sculta_tri_surfaces`: run length pairs `[run, code]`; |code|-1 is the surface, its sign the sense.
+priv fn triangle_surfaces(
+    prim: J,
+    tris: u64,
+    surfs: [Option<sculta.analytic.Surface>],
+    mut surf_ids: Vec<u32>,
+    mut m: sculta.mesh.PolyMesh,
+) -> (Vec<u32>, Vec<bool>) {
+    let ids: Vec<u32> = []
+    let sense: Vec<bool> = []
+    for pair in jlist(jsub(jget(prim, "extras"), "sculta_tri_surfaces")) {
+        if ids.len() >= tris { break }
+        let a = jlist(.Some(pair))
+        if a.len() < 2 { continue }
+        let run = std.num.min(ju64(.Some(a[0])) ?? 0, tris - ids.len())
+        let code = ji64(.Some(a[1])) ?? 0
+        let id = sculta.mesh.NO_SURF
+        if code != 0 && code != std.i64.MIN {
+            let idx = (if code > 0 { code } else { -code }).to_u64() - 1
+            if idx < surfs.len() {
+                if surf_ids[idx] != sculta.mesh.NO_SURF {
+                    id = surf_ids[idx]
+                } else if surfs[idx] is .Some(s) {
+                    id = m.add_surface(s)
+                    surf_ids[idx] = id
+                }
+            }
+        }
+        for _ in 0..run {
+            ids.push(id)
+            sense.push(code > 0 || id == sculta.mesh.NO_SURF)
+        }
+    }
+    (ids, sense)
+}
+
+/// The partner triangle of each triangle from `extras.quad_tris` / `quad_pairs`; empty without either.
+priv fn quad_partners(prim: J, tris: u64) -> Vec<u64> {
+    let partner: Vec<u64> = []
+    let extras = jget(prim, "extras")
+    let runs = jarr(jsub(extras, "quad_tris"))
+    if runs is .Some(list) {
+        partner = Vec.filled(tris, NONE)
+        for run in list {
+            let a = jlist(.Some(run))
+            if a.len() < 2 { continue }
+            let start = ju64(.Some(a[0])) ?? continue
+            let count = ju64(.Some(a[1])) ?? continue
+            if start >= tris { continue }
+            for q in 0..std.num.min(count, (tris - start) / 2) {
+                let t0 = start + q * 2
+                pair_up(mut partner, t0, t0 + 1)
+            }
+        }
+    }
+    if jarr(jsub(extras, "quad_pairs")) is .Some(list) {
+        if partner.len() == 0 { partner = Vec.filled(tris, NONE) }
+        for pair in list {
+            let a = jlist(.Some(pair))
+            if a.len() < 2 { continue }
+            let t0 = ju64(.Some(a[0])) ?? continue
+            let t1 = ju64(.Some(a[1])) ?? continue
+            pair_up(mut partner, t0, t1)
+        }
+    }
+    partner
+}
+
+priv fn pair_up(mut partner: Vec<u64>, a: u64, b: u64) {
+    if a < partner.len() && b < partner.len() && a != b && partner[a] == NONE && partner[b] == NONE {
+        partner[a] = b
+        partner[b] = a
+    }
+}
+
+/// One triangle as welded vertices and source corners; false when it is degenerate.
+priv fn triangle(local: [u32], ids: [u32], at: u64, flip: bool, mut tri: [u32; 3], mut from: [u32; 3]) -> bool {
+    let a = local[at]
+    let b = local[at + if flip { 2 } else { 1 }]
+    let c = local[at + if flip { 1 } else { 2 }]
+    tri = [ids[a.to_u64()], ids[b.to_u64()], ids[c.to_u64()]]
+    from = [a, b, c]
+    tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0]
+}
+
+priv fn emit(mut part: Part, ring: [u32], from: [u32], slot: u16, surf: u32, same: bool, cols: [[f32; 4]], uvs: [[f32; 2]]) {
+    let fi = sculta.formats.push_face(mut part.mesh, ring, part.tags)
+    part.mesh.faces[fi].mat_id = slot
+    part.mesh.faces[fi].surf = surf
+    part.mesh.faces[fi].same_sense = same
+    if cols.len() > 0 { sculta.formats.set_colors(mut part.mesh, fi, cols, from) }
+    if uvs.len() > 0 { sculta.formats.set_uvs(mut part.mesh, fi, uvs, from) }
+}
+
+priv fn add_primitive(
+    doc: Doc,
+    src: Source,
+    o: GltfOptions,
+    convert: bool,
+    externals: [(str, Vec<u8>)],
+    prim: J,
+    world: [[f64; 4]; 4],
+    flip: bool,
+    surfs: [Option<sculta.analytic.Surface>],
+    mut surf_ids: Vec<u32>,
+    mut part: Part,
+    mut images: Images,
+    mut faces: u64,
+    mut vertices: u64,
+    mut lost: Vec<str>,
+) fails { sculta.Error } {
+    // Triangles (the default) or a triangle strip.
+    let mode = ju64(jget(prim, "mode")) ?? 4
+    if mode != 4 && mode != 5 { return }
+    let pi = attribute(prim, "POSITION") ?? return
+    let points = read_positions(doc, src, o, convert, pi, world, mut vertices)?
+    let positions = points.len()
+    if part.quant == 0.0 {
+        let bb = sculta.math.Aabb.empty()
+        for p in points { bb.include(p) }
+        part.quant = weld_quant(bb)
+    }
+    let ids: Vec<u32> = Vec.with_capacity(positions)
+    for p in points {
+        let next = part.mesh.verts.len().to_u32()
+        let id = part.weld.find((grid(p.x, part.quant), grid(p.y, part.quant), grid(p.z, part.quant)), next)
+        if id == next { part.mesh.verts.push(p) }
+        ids.push(id)
+    }
+    let cols = read_colors(doc, src, prim, positions)?
+    let slot: u16 = 0
+    let xf = texture_transform(.None)
+    if ju64(jget(prim, "material")) is .Some(mi) {
+        let (s, u) = add_gltf_material(doc, src, o, externals, mi, mut part, mut images, mut lost)
+        slot = s
+        xf = u
+    }
+    for field in jfields(jget(prim, "attributes")) {
+        let key = field.key.clone()
+        if key.starts_with("TEXCOORD_") && key != "TEXCOORD_0" { record(mut lost, "extra UV sets TEXCOORD_1+") }
+    }
+    let uvs = read_texcoords(doc, src, prim, positions, xf)?
+    let local = read_indices(doc, src, o, prim, positions)?
+    let step: u64 = if mode == 5 { 1 } else { 3 }
+    let tris = if mode == 5 { if local.len() < 2 { 0 } else { local.len() - 2 } } else { local.len() / 3 }
+    // Repeated primitives could otherwise multiply degenerate triangles without bound.
+    if tris > o.limits.max_faces + 1 && mode == 5 { fail sculta.Error { msg: "GLB exceeds max face budget (${o.limits.max_faces})" } }
+    part.mesh.faces.reserve(tris)
+    let tri_surf: Vec<u32> = []
+    let tri_same: Vec<bool> = []
+    if mode == 4 && surfs.len() > 0 {
+        let (a, b) = triangle_surfaces(prim, tris, surfs, mut surf_ids, mut part.mesh)
+        tri_surf = a
+        tri_same = b
+    }
+    let partner: Vec<u64> = []
+    if o.restore_quads && mode == 4 { partner = quad_partners(prim, tris) }
+    let used: Vec<bool> = Vec.filled(if partner.len() > 0 { tris } else { 0 }, false)
+    let tri: [u32; 3] = [0, 0, 0]
+    let from: [u32; 3] = [0, 0, 0]
+    let other: [u32; 3] = [0, 0, 0]
+    let other_from: [u32; 3] = [0, 0, 0]
+    for t in 0..tris {
+        if used.len() > 0 && used[t] { continue }
+        // Strip parity advances even across degenerate connector triangles.
+        if !triangle(local, ids, t * step, flip != (mode == 5 && t % 2 != 0), mut tri, mut from) { continue }
+        if faces >= o.limits.max_faces { fail sculta.Error { msg: "GLB exceeds max face budget (${o.limits.max_faces})" } }
+        faces += 1
+        let surf = if t < tri_surf.len() { tri_surf[t] } else { sculta.mesh.NO_SURF }
+        let same = if t < tri_same.len() { tri_same[t] } else { true }
+        if partner.len() > 0 {
+            let p = partner[t]
+            if p != NONE && p > t && !used[p] {
+                let surf2 = if p < tri_surf.len() { tri_surf[p] } else { sculta.mesh.NO_SURF }
+                let same2 = if p < tri_same.len() { tri_same[p] } else { true }
+                if surf == surf2 && same == same2 && triangle(local, ids, p * step, flip, mut other, mut other_from) {
+                    if merge_glb_quad_tris(part.mesh.verts, uvs, tri, from, other, other_from) is .Some(q) {
+                        used[p] = true
+                        let (qv, qc) = q
+                        emit(mut part, [qv[0], qv[1], qv[2], qv[3]], [qc[0], qc[1], qc[2], qc[3]], slot, surf, same, cols, uvs)
+                        continue
+                    }
+                }
+            }
+        }
+        emit(mut part, [tri[0], tri[1], tri[2]], [from[0], from[1], from[2]], slot, surf, same, cols, uvs)
+    }
+}

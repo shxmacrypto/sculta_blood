@@ -1,0 +1,137 @@
+namespace sculta.step_brep
+
+/// Mesh from a text case: `v x y z`, `s kind origin axis ref r0 r1`, `f surface vertices`.
+/// Surface -1 means none; 1000 is added when the surface points into the solid.
+/// The cases are meshes of the Rust version, tagged with the surfaces of its STEP files.
+priv fn read_case(text: str) -> sculta.mesh.PolyMesh fails { std.Malformed } {
+    let m = sculta.mesh.PolyMesh.new()
+    for line in text.lines() {
+        let w = line.split(" ")
+        let x: Vec<f64> = []
+        for i in 1..w.len() { x.push(std.num.parse_f64(w[i])?) }
+        if w[0] == "v" { let _ = m.add_vert(sculta.math.v3(x[0], x[1], x[2])) }
+        if w[0] == "s" {
+            let kind: sculta.analytic.Kind = match x[0].to_u64() { 0 => .Plane, 1 => .Cylinder, 2 => .Cone, 3 => .Sphere, _ => .Torus }
+            m.surfaces.push(sculta.analytic.Surface { kind, origin: sculta.math.v3(x[1], x[2], x[3]), axis: sculta.math.v3(x[4], x[5], x[6]), ref_dir: sculta.math.v3(x[7], x[8], x[9]), r0: x[10], r1: x[11] })
+        }
+        if w[0] == "f" {
+            let fi = m.add_face([x[i].to_u32() for i in 1..x.len()], 1)
+            if x[0] >= 0.0 {
+                m.faces[fi].surf = x[0].to_u32() % 1000
+                m.faces[fi].same_sense = x[0] < 1000.0
+            }
+        }
+    }
+    m
+}
+
+priv fn case_file(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("src/core/step_brep/cases/$name")?.replace("\r\n", "\n")
+}
+
+priv fn face_on(mut m: sculta.mesh.PolyMesh, l: [u32], surf: u64, same_sense: bool) {
+    let fi = m.add_face(l, 1)
+    m.faces[fi].surf = surf.to_u32()
+    m.faces[fi].same_sense = same_sense
+}
+
+/// Same vertices, faces and surfaces as `make_box` in Rust.
+priv fn a_box(size: sculta.math.Vec3, at: sculta.math.Vec3) -> sculta.mesh.PolyMesh {
+    let m = sculta.mesh.PolyMesh.new()
+    let h = size.mul(0.5)
+    for z in [-1.0f64, 1.0] { for c in [(-1.0f64, -1.0f64), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] { let _ = m.add_vert(at.add(sculta.math.v3(c.0 * h.x, c.1 * h.y, z * h.z))) } }
+    let x = sculta.math.v3(h.x, 0.0, 0.0)
+    let y = sculta.math.v3(0.0, h.y, 0.0)
+    let z = sculta.math.v3(0.0, 0.0, h.z)
+    let sides = [z, z.neg(), y.neg(), y, x.neg(), x]
+    let loops: [[u32; 4]; 6] = [[4, 5, 6, 7], [0, 3, 2, 1], [0, 1, 5, 4], [2, 3, 7, 6], [3, 0, 4, 7], [1, 2, 6, 5]]
+    for i in 0..6 {
+        m.surfaces.push(sculta.analytic.Surface.plane(at.add(sides[i]), sides[i]))
+        face_on(mut m, loops[i], i, true)
+    }
+    m
+}
+
+/// Turn a profile of `(radius, height)` around Z. Step `i` goes from point `i` to the next one and
+/// lies on `surfs[i]`. Points on the axis become one vertex. `ring` closes the profile.
+priv fn lathe(profile: [(f64, f64)], surfs: [(sculta.analytic.Surface, bool)], segs: u32, ring: bool) -> sculta.mesh.PolyMesh {
+    let m = sculta.mesh.PolyMesh.new()
+    let first: Vec<u32> = []
+    for p in profile {
+        first.push(m.verts.len().to_u32())
+        let n = if p.0 == 0.0 { 1 } else { segs }
+        for k in 0..n {
+            let (s, c) = std.f64.sin_cos(std.f64.TAU * k.to_f64() / segs.to_f64())
+            let _ = m.add_vert(sculta.math.v3(p.0 * c, p.0 * s, p.1))
+        }
+    }
+    for i in 0..if ring { profile.len() } else { profile.len() - 1 } {
+        let j = (i + 1) % profile.len()
+        m.surfaces.push(surfs[i].0)
+        let low = profile[i].0 == 0.0
+        let high = profile[j].0 == 0.0
+        // A flat cap is one polygon.
+        if (low || high) && surfs[i].0.kind == .Plane {
+            face_on(mut m, if low { [first[j] + segs - 1 - k for k in 0..segs] } else { [first[i] + k for k in 0..segs] }, i, surfs[i].1)
+            continue
+        }
+        for k in 0..segs {
+            let n = (k + 1) % segs
+            if low { face_on(mut m, [first[i], first[j] + n, first[j] + k], i, surfs[i].1) }
+            else if high { face_on(mut m, [first[i] + k, first[i] + n, first[j]], i, surfs[i].1) }
+            else { face_on(mut m, [first[i] + k, first[i] + n, first[j] + n, first[j] + k], i, surfs[i].1) }
+        }
+    }
+    m
+}
+
+/// Lathe surfaces for straight steps: planes, cylinders and cones, with their sense.
+priv fn straight(profile: [(f64, f64)], ring: bool) -> Vec<(sculta.analytic.Surface, bool)> {
+    let out: Vec<(sculta.analytic.Surface, bool)> = []
+    for i in 0..if ring { profile.len() } else { profile.len() - 1 } {
+        let a = profile[i]
+        let b = profile[(i + 1) % profile.len()]
+        let up = b.1 > a.1
+        let z = if up { sculta.math.Z } else { sculta.math.Z.neg() }
+        if a.1 == b.1 { out.push((sculta.analytic.Surface.plane(sculta.math.v3(0.0, 0.0, a.1), if b.0 > a.0 { sculta.math.Z.neg() } else { sculta.math.Z }), true)) }
+        else if a.0 == b.0 { out.push((sculta.analytic.Surface.cylinder(sculta.math.ZERO, sculta.math.Z, a.0), up)) }
+        else if b.0 > a.0 { out.push((sculta.analytic.Surface.cone(sculta.math.v3(0.0, 0.0, a.1), z, a.0, std.f64.atan((b.0 - a.0) / (b.1 - a.1).abs())), up)) }
+        else { out.push((sculta.analytic.Surface.cone(sculta.math.v3(0.0, 0.0, b.1), z.neg(), b.0, std.f64.atan((a.0 - b.0) / (b.1 - a.1).abs())), up)) }
+    }
+    out
+}
+
+priv fn turned(profile: [(f64, f64)], ring: bool) -> sculta.mesh.PolyMesh { lathe(profile, straight(profile, ring), 32, ring) }
+priv fn a_cylinder(r: f64, h: f64) -> sculta.mesh.PolyMesh { turned([(0.0, -0.5 * h), (r, -0.5 * h), (r, 0.5 * h), (0.0, 0.5 * h)], false) }
+
+priv fn a_sphere(r: f64, segs: u32, rings: u64) -> sculta.mesh.PolyMesh {
+    let p: Vec<(f64, f64)> = []
+    for i in 0..=rings {
+        let (s, c) = std.f64.sin_cos(std.f64.PI * i.to_f64() / rings.to_f64())
+        p.push((if i == 0 || i == rings { 0.0 } else { r * s }, -r * c))
+    }
+    lathe(p, Vec.filled(rings, (sculta.analytic.Surface.sphere(sculta.math.ZERO, r), true)), segs, false)
+}
+
+priv fn a_torus(major: f64, minor: f64, segs: u32, around: u64) -> sculta.mesh.PolyMesh {
+    let p: Vec<(f64, f64)> = []
+    for i in 0..around {
+        let (s, c) = std.f64.sin_cos(std.f64.TAU * i.to_f64() / around.to_f64())
+        p.push((major + minor * c, minor * s))
+    }
+    lathe(p, Vec.filled(around, (sculta.analytic.Surface.torus(sculta.math.ZERO, sculta.math.Z, major, minor), true)), segs, true)
+}
+
+/// Both meshes in one, `b` behind `a` and turned inside out when `flip`.
+priv fn joined(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, flip: bool) -> sculta.mesh.PolyMesh {
+    let m = a.clone()
+    let nv = a.verts.len().to_u32()
+    for p in b.verts { m.verts.push(p) }
+    for s in b.surfaces { m.surfaces.push(s) }
+    for fi in 0..b.faces.len() {
+        let l: Vec<u32> = [v + nv for v in b.loop_of(fi)]
+        if flip { l.reverse() }
+        face_on(mut m, l, b.faces[fi].surf.to_u64() + a.surfaces.len(), b.faces[fi].same_sense != flip)
+    }
+    m
+}

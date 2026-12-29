@@ -1,0 +1,204 @@
+namespace sculta.step_brep
+
+/// Appends numbered STEP entities to one byte buffer.
+priv struct Writer {
+    out: std.bytes.Bytes
+    next_id: u64
+}
+
+/// Decimal text with `digits` (at most 10) places, rounded half to even on the exact value.
+priv fn push_fixed(mut out: std.bytes.Bytes, v: f64, digits: u64) {
+    let a = v.abs()
+    if !(a < 9e18) {
+        let s = ""
+        s.push_f64_ties_even(v, digits.to_u8())
+        out.push_str(s)
+        return
+    }
+    let unit: u64 = 1
+    for _ in 0..digits { unit *= 10 }
+    let scale = unit.to_f64()
+    let whole = a.to_u64()
+    let part = a - whole.to_f64()
+    let scaled = part * scale
+    let n = scaled.to_u64()
+    // The product is rounded: its exact error decides ties.
+    let over = (scaled - n.to_f64()) - 0.5
+    let err = std.f64.fma(part, scale, -scaled)
+    if over > 0.0 || (over == 0.0 && (err > 0.0 || (err == 0.0 && (n & 1) == 1))) { n += 1 }
+    if n >= unit {
+        n -= unit
+        whole += 1
+    }
+    let buf: [u8; 32] = [0; 32]
+    let pos: u64 = 32
+    for _ in 0..digits {
+        pos -= 1
+        buf[pos] = (n % 10).to_u8() + '0'
+        n /= 10
+    }
+    pos -= 1
+    buf[pos] = '.'
+    if whole == 0 {
+        pos -= 1
+        buf[pos] = '0'
+    }
+    while whole > 0 {
+        pos -= 1
+        buf[pos] = (whole % 10).to_u8() + '0'
+        whole /= 10
+    }
+    if v.to_bits() >> 63 == 1 { out.push_byte('-') }
+    out.push_bytes(buf[pos..32])
+}
+
+/// Quotes and control characters are not allowed in a STEP string.
+priv fn push_name(mut out: std.bytes.Bytes, name: str) {
+    let after_c2 = false
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        // U+0080 to U+009F are control characters too: C2 80 to C2 9F in UTF-8.
+        if after_c2 {
+            if c < 0xA0 { out.push_byte('_') } else {
+                out.push_byte(0xC2)
+                out.push_byte(c)
+            }
+            after_c2 = false
+        } else if c == 0xC2 {
+            after_c2 = true
+        } else {
+            out.push_byte(if c == '\'' || c < 0x20 || c == 0x7F { '_' } else { c })
+        }
+    }
+}
+
+/// Text of `fmt`, where each `@` is the next entity of `refs`, `&` a list of all of them but the
+/// ones needed later, `%` the next number, and `~` the name.
+priv fn text(mut w: Writer, fmt: str, refs: [u64], nums: [f64], name: str) {
+    let r: u64 = 0
+    let f: u64 = 0
+    let from: u64 = 0
+    for i in 0..fmt.len() {
+        let c = fmt.byte(i)
+        if c != '@' && c != '&' && c != '%' && c != '~' { continue }
+        w.out.push_str_range(fmt, from, i - from)
+        from = i + 1
+        if c == '%' {
+            push_fixed(mut w.out, nums[f], 10)
+            f += 1
+        } else if c == '~' {
+            push_name(mut w.out, name)
+        } else {
+            let end = r + 1
+            if c == '&' {
+                end = refs.len()
+                for k in from..fmt.len() {
+                    if fmt.byte(k) == '@' { end -= 1 }
+                }
+            }
+            for k in r..end {
+                if k > r { w.out.push_byte(',') }
+                w.out.push_byte('#')
+                w.out.push_u64(refs[k])
+            }
+            r = end
+        }
+    }
+    w.out.push_str_range(fmt, from, fmt.len() - from)
+}
+
+/// Write one entity and return its number.
+priv fn put(mut w: Writer, fmt: str, refs: [u64], nums: [f64], name: str) -> u64 {
+    let id = w.next_id
+    w.next_id += 1
+    w.out.push_byte('#')
+    w.out.push_u64(id)
+    w.out.push_byte('=')
+    text(mut w, fmt, refs, nums, name)
+    w.out.push_str(";\n")
+    id
+}
+
+priv fn ent(mut w: Writer, fmt: str, refs: [u64]) -> u64 { put(mut w, fmt, refs, [], "") }
+
+priv fn triple(mut w: Writer, keyword: str, p: sculta.math.Vec3) -> u64 {
+    let id = w.next_id
+    w.next_id += 1
+    w.out.push_byte('#')
+    w.out.push_u64(id)
+    w.out.push_str(keyword)
+    for i in 0..3 {
+        let x = p.at(i)
+        if i > 0 { w.out.push_byte(',') }
+        push_fixed(mut w.out, if x.abs() < 1e-13 { 0.0 } else { x }, 8)
+    }
+    w.out.push_str("));\n")
+    id
+}
+
+priv fn point(mut w: Writer, p: sculta.math.Vec3) -> u64 { triple(mut w, "=CARTESIAN_POINT('',(", p) }
+
+priv fn direction(mut w: Writer, d: sculta.math.Vec3) -> u64 {
+    triple(mut w, "=DIRECTION('',(", if d.len_sq() > 1e-24 { d.normalized() } else { sculta.math.X })
+}
+
+priv fn axis2(mut w: Writer, origin: sculta.math.Vec3, axis: sculta.math.Vec3, ref_dir: sculta.math.Vec3) -> u64 {
+    let a = if axis.len_sq() > 1e-24 { axis.normalized() } else { sculta.math.Z }
+    let p = point(mut w, origin)
+    let z = direction(mut w, a)
+    let x = direction(mut w, sculta.analytic.ortho_ref_dir(a, .Some(ref_dir)))
+    ent(mut w, "AXIS2_PLACEMENT_3D('',@,@,@)", [p, z, x])
+}
+
+/// Returns the point's number; its `VERTEX_POINT` is the next one.
+priv fn vertex(mut w: Writer, p: sculta.math.Vec3) -> u64 {
+    let cp = point(mut w, p)
+    let _ = ent(mut w, "VERTEX_POINT('',@)", [cp])
+    cp
+}
+
+priv fn surface_ent(mut w: Writer, s: sculta.analytic.Surface) -> u64 {
+    let ax = axis2(mut w, s.origin, s.axis, s.ref_dir)
+    let fmt = match s.kind {
+        .Plane => "PLANE('',@)",
+        .Cylinder => "CYLINDRICAL_SURFACE('',@,%)",
+        .Cone => "CONICAL_SURFACE('',@,%,%)",
+        .Sphere => "SPHERICAL_SURFACE('',@,%)",
+        .Torus => "TOROIDAL_SURFACE('',@,%,%)",
+    }
+    put(mut w, fmt, [ax], [s.r0, s.r1], "")
+}
+
+/// A line from the point numbered `cp`.
+priv fn line(mut w: Writer, cp: u64, from: sculta.math.Vec3, to: sculta.math.Vec3) -> u64 {
+    let d = direction(mut w, to.sub(from))
+    let v = ent(mut w, "VECTOR('',@,1.0)", [d])
+    ent(mut w, "LINE('',@,@)", [cp, v])
+}
+
+priv fn circle(mut w: Writer, center: sculta.math.Vec3, axis: sculta.math.Vec3, ref_dir: sculta.math.Vec3, r: f64) -> u64 {
+    let ax = axis2(mut w, center, axis, ref_dir)
+    put(mut w, "CIRCLE('',@,%)", [ax], [r], "")
+}
+
+priv fn edge_curve(mut w: Writer, v0: u64, v1: u64, curve: u64) -> u64 { ent(mut w, "EDGE_CURVE('',@,@,@,.T.)", [v0, v1, curve]) }
+
+priv fn oriented_edge(mut w: Writer, edge: u64, same_sense: bool) -> u64 {
+    ent(mut w, if same_sense { "ORIENTED_EDGE('',*,*,@,.T.)" } else { "ORIENTED_EDGE('',*,*,@,.F.)" }, [edge])
+}
+
+/// A loop of oriented edges and the face bound around it.
+priv fn bound(mut w: Writer, oriented: [u64], outer: bool) -> u64 {
+    let l = ent(mut w, "EDGE_LOOP('',(&))", oriented)
+    ent(mut w, if outer { "FACE_OUTER_BOUND('',@,.T.)" } else { "FACE_BOUND('',@,.T.)" }, [l])
+}
+
+/// `bounds_and_surface` ends with the surface.
+priv fn face(mut w: Writer, bounds_and_surface: [u64], same_sense: bool) -> u64 {
+    ent(mut w, if same_sense { "ADVANCED_FACE('',(&),@,.T.)" } else { "ADVANCED_FACE('',(&),@,.F.)" }, bounds_and_surface)
+}
+
+priv fn solid(mut w: Writer, faces: [u64], name: str) -> u64 {
+    let shell = ent(mut w, "CLOSED_SHELL('',(&))", faces)
+    put(mut w, "MANIFOLD_SOLID_BREP('~',@)", [shell], [], name)
+}
