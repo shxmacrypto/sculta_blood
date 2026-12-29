@@ -143,7 +143,13 @@ priv fn fail_convert<T>(msg: str, as_json: bool) -> T needs { std.sys.Stdio } fa
 }
 
 priv fn load_input(a: ConvertArgs, input: str, is_script: bool, from: Option<sculta.convert.Format>) -> sculta.convert.LoadedConversion needs { std.sys.Host } fails { sculta.Error, Exit } {
-    if !is_script { return sculta.convert.load_scene_from_file(input, from, a.opts)? }
+    if !is_script {
+        // The converter words a missing file differently from the system.
+        let _ = try { std.sys.Fs.stat(input)? } catch {
+            std.sys.IoError { kind, .. } => fail sculta.Error { msg: "I/O error on '$input': ${os_reason(kind)}" },
+        }
+        return sculta.convert.load_scene_from_file(input, from, a.opts)?
+    }
     let src = try { read_text(input)? } catch {
         sculta.Error { msg } => fail sculta.Error { msg: "I/O error on '$input': $msg" }
     }
