@@ -17,7 +17,37 @@ pub fn eval_script_with_unit(mut sc: sculta.scene.Scene, dialect: Dialect, src: 
 pub fn eval_script_with_unit_typed(mut sc: sculta.scene.Scene, dialect: Dialect, src: str, unit: Option<sculta.units.Unit>) -> sculta.scene.Observation needs { std.sys.Fs, std.sys.Clock } fails { LangError } {
     // Some editors put a byte order mark at the start of a file.
     let body: str = if src.starts_with("\u{FEFF}") { src[3..].clone() } else { src.clone() }
-    run_script(mut sc, dialect, body, unit)?
+    match try run_script(mut sc, dialect, body, unit) {
+        .Ok(seen) => seen
+        .Err(e) => {
+            if e is .Message(msg) && dialect is .Pipe { fail .Message(repaired(mut sc, body, msg, unit)) }
+            fail e
+        }
+    }
+}
+
+/// Time in nanoseconds after which no more fixes are tried.
+const REPAIR_BUDGET: u64 = 400000000
+
+/// The error text with the fixes that work. Each trial is undone, and none can read a file the
+/// script never reached.
+@cold
+fn repaired(mut sc: sculta.scene.Scene, src: str, msg: str, unit: Option<sculta.units.Unit>) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let files = sc.allow_fs_import
+    sc.allow_fs_import = false
+    let started = std.sys.Clock.now()
+    let out = annotate(src, msg, { body =>
+        if std.sys.Clock.now() - started > REPAIR_BUDGET { return "repair budget spent" }
+        let tx = sc.begin_transaction()
+        let result = match try run_in(mut sc, .Pipe, body, unit) {
+            .Ok(_) => ""
+            .Err(e) => e.text()
+        }
+        sc.abort_transaction(tx)
+        result
+    })
+    sc.allow_fs_import = files
+    out
 }
 
 /// Runs a script as one transaction.
@@ -37,7 +67,18 @@ fn run_in(mut sc: sculta.scene.Scene, dialect: Dialect, src: str, unit: Option<s
     let _ = sc.take_notes()
     let _ = sc.take_warnings()
     sc.subsurf_seam_warnings.clear()
-    let shifts = if dialect is .Pipe { eval_pipe_inner(mut sc, src)? } else { fail .Message("the compact dialect is not ported yet") }
+    let shifts: Vec<sculta.boolean.ToolNudge> = []
+    if dialect is .Pipe {
+        shifts = eval_pipe_inner(mut sc, src)?
+    } else {
+        match try eval_compact_inner(mut sc, src) {
+            .Ok(s) => { shifts = move s }
+            .Err(e) => {
+                if is_invariant_violation_err(e.msg) { fail .Invariant { context: "", part: "", reason: e.msg.clone() } }
+                fail .Message(e.msg.clone())
+            }
+        }
+    }
     if shifts.is_empty() { return }
     sc.accept_boolean_nudges("eval: nested Boolean", "scene", shifts) catch { e => { fail LangError.from_scene("eval", e) } }
 }
