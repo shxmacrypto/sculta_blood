@@ -40,9 +40,9 @@ priv fn Scene.resolve_import_path(s: Scene, path: str) -> str needs { std.sys.Fs
         fail err("filesystem import disabled in sandboxed mode; upload '$path' in request assets")
     }
     if s.fs_import_root.is_none() && s.import_roots.is_empty() { return path.clone() }
-    let there = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
-    if !there { fail err("cannot resolve import path '$path': file not found") }
+    let _ = std.path.resolve(path) catch { std.sys.IoError { kind, .. } => fail err("cannot resolve import path '$path': ${sculta.fs_roots.io_text(path, kind)}") }
     let real = sculta.fs_roots.canonical_path(path) catch { sculta.Error { msg } => fail err("cannot resolve import path '$path': $msg") }
+    if !((try std.sys.Fs.exists(real)).ok() ?? false) { fail err("cannot resolve import path '$path': ${sculta.fs_roots.io_text(real, .NotFound)}") }
     if s.fs_import_root is .Some(root) {
         if !sculta.fs_roots.is_dir(root) { fail err("invalid filesystem import root '$root': not a folder") }
         if (try sculta.fs_roots.check_inside_roots([sculta.fs_roots.canonical_path(root)?], real, "")).is_ok() { return real }
@@ -60,11 +60,17 @@ priv fn Scene.resolve_import_path(s: Scene, path: str) -> str needs { std.sys.Fs
     fail err("filesystem import path '$path' is outside the allowed --root folder(s): $list")
 }
 
-priv fn read_bounded(path: str, max: u64) -> Vec<u8> needs { std.sys.Fs } fails { sculta.Error } {
-    let real = std.path.resolve(path) catch { std.sys.IoError { kind, .. } => fail err("read $path: $kind") }
-    let st = std.sys.Fs.stat(real) catch { std.sys.IoError { kind, .. } => fail err("read $path: $kind") }
-    if st.len > max { fail err("file '$path' exceeds max size ($max bytes)") }
-    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail err("read $path: $kind") }
+/// The bytes of a file. `what` starts the message about one that cannot be read.
+priv fn read_bounded(path: str, max: u64, what: str) -> Vec<u8> needs { std.sys.Fs } fails { sculta.Error } {
+    let bytes = try {
+        let st = std.sys.Fs.stat(std.path.resolve(path)?)?
+        if st.kind == .Dir { fail std.sys.IoError { kind: .IsDir, path: path.clone() } }
+        if st.len > max { fail err("file '$path' exceeds max size ($max bytes)") }
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail err("$what: ${sculta.fs_roots.io_text(path, kind)}"),
+        _ => ?,
+    }
     if bytes.len() > max { fail err("file '$path' exceeds max size ($max bytes)") }
     bytes
 }
@@ -76,7 +82,8 @@ pub fn Scene.read_sandboxed_asset_bytes(s: Scene, path_or_key: str) -> Vec<u8> n
         if s.assets[i].1.len() > max { fail err("asset '$path_or_key' exceeds max size ($max bytes)") }
         return s.assets[i].1.clone()
     }
-    read_bounded(s.resolve_import_path(path_or_key)?, max)?
+    let path = s.resolve_import_path(path_or_key)?
+    read_bounded(path, max, "cannot read '$path'")?
 }
 
 priv fn include_asset(bytes: [u8], key: str, path: str) -> (str, str, Option<str>) fails { sculta.Error } {
@@ -98,13 +105,13 @@ pub fn Scene.load_include_text(s: Scene, path_or_key: str, base_dir: Option<str>
         if find(s.assets, key) is .Some(i) { return include_asset(s.assets[i].1, key, path_or_key)? }
     }
     let real = s.resolve_import_path(path)?
-    let bytes = read_bounded(real, MAX_INCLUDE_BYTES) catch {
+    let bytes = read_bounded(real, MAX_INCLUDE_BYTES, "cannot read include '$path_or_key'") catch {
         sculta.Error { msg } => {
             if msg.contains("exceeds max size") { fail err("include '$path_or_key' exceeds maximum size ($MAX_INCLUDE_BYTES bytes)") }
-            fail err("cannot read include '$path_or_key': $msg")
+            fail err(msg.clone())
         },
     }
-    let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail err("cannot read include '$path_or_key': not valid UTF-8") }
+    let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail err("cannot read include '$path_or_key': stream did not contain valid UTF-8") }
     let key = sculta.fs_roots.canonical_path(real)?
     let next = parent_of(key)
     (text, key, next)
@@ -128,7 +135,7 @@ pub fn Scene.load_asset_mesh_with_warnings(s: Scene, path_or_key: str, yup: Opti
     let bytes = if asset is .Some(i) { s.assets[i].1.clone() } else {
         let real = s.resolve_import_path(path_or_key)?
         from = parent_of(real)
-        read_bounded(real, std.num.max(sculta.import.max_import_bytes() * 2, 1))?
+        read_bounded(real, std.num.max(sculta.import.max_import_bytes() * 2, 1), "read $real")?
     }
     if ext.is_empty() && asset.is_some() { ext = "glb" }
     let unit: Option<sculta.units.Unit> = .Some(.Meter)
@@ -178,7 +185,10 @@ pub fn Scene.load_glb_parts_with_groups(s: Scene, path_or_key: str, yup: Option<
 /// Parts of a GLB as `(name, group, mesh)`. The frames of its groups are read only when wanted, since
 /// that refuses files whose parent nodes have no name or are not rigid.
 priv fn Scene.read_scene_parts(s: Scene, path: str, yup: Option<bool>, want_frames: bool, mut frames: Vec<(str, sculta.instancing.Trs)>, mut warnings: sculta.import.GlbImportWarnings) -> Vec<(str, str, sculta.mesh.PolyMesh)> needs { std.sys.Fs } fails { sculta.Error } {
-    let bytes = s.read_sandboxed_asset_bytes(path)?
+    let bytes = if find(s.assets, path) is .Some(i) { s.assets[i].1.clone() } else {
+        let real = s.resolve_import_path(path)?
+        read_bounded(real, sculta.import.max_import_bytes(), "read $real")?
+    }
     let parts = if want_frames {
         sculta.import.read_glb_geometry(bytes, yup, true, mut frames, mut warnings)?
     } else {

@@ -45,7 +45,7 @@ priv fn make_parent(path: str) needs { std.sys.Fs } fails { sculta.Error } {
     let dir = std.path.parent(path) catch { NotFound { .. } => return }
     if dir.is_empty() { return }
     std.sys.Fs.make_dir_all(dir) catch {
-        std.sys.IoError { .. } => fail invalid("create output dir $dir: cannot create directory"),
+        std.sys.IoError { kind, .. } => fail invalid("create output dir $dir: ${sculta.fs_roots.io_text(dir, kind)}"),
     }
 }
 

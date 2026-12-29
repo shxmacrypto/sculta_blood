@@ -3,7 +3,7 @@ namespace sculta.primitives
 /// Watertight triaxial ellipsoid with semi-axes (rx, ry, rz).
 pub fn make_ellipsoid(rx: f64, ry: f64, rz: f64, segs: u64, rings: u64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
     if !rx.is_finite() || rx <= 1e-9 || !ry.is_finite() || ry <= 1e-9 || !rz.is_finite() || rz <= 1e-9 {
-        fail sculta.Error { msg: "ellipsoid: semi-axes must be finite and > 0 (got rx=$rx, ry=$ry, rz=$rz)" }
+        fail sculta.Error { msg: "ellipsoid: semi-axes must be finite and > 0 (got rx=${sculta.mesh.display(rx)}, ry=${sculta.mesh.display(ry)}, rz=${sculta.mesh.display(rz)})" }
     }
     let stretched = (rx - ry).abs() > 1e-12 || (rx - rz).abs() > 1e-12
     let m = make_sphere(if stretched { 1.0 } else { rx }, segs, rings, op_id)
@@ -23,8 +23,8 @@ pub fn make_ellipsoid(rx: f64, ry: f64, rz: f64, segs: u64, rings: u64, op_id: u
 /// Capsule: a cylinder of radius `r` and body length `h` with hemispheres at both ends
 /// (`h == 0` is a sphere). `axis` is x, y or z.
 pub fn make_capsule(r: f64, h: f64, segs_in: u64, axis: str, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
-    if !r.is_finite() || r <= 1e-9 { fail sculta.Error { msg: "capsule: radius must be finite and > 0 (got $r)" } }
-    if !h.is_finite() || h < 0.0 { fail sculta.Error { msg: "capsule: cylindrical height h must be finite and >= 0 (got $h)" } }
+    if !r.is_finite() || r <= 1e-9 { fail sculta.Error { msg: "capsule: radius must be finite and > 0 (got ${sculta.mesh.display(r)})" } }
+    if !h.is_finite() || h < 0.0 { fail sculta.Error { msg: "capsule: cylindrical height h must be finite and >= 0 (got ${sculta.mesh.display(h)})" } }
     let segs = clamp_count(segs_in, 6, 128)
     let hemi = clamp_count(segs / 4, 4, 24)
     let m = sculta.mesh.PolyMesh.new()

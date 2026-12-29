@@ -17,13 +17,6 @@ priv fn turn(normal: sculta.math.Vec3, a: sculta.math.Vec3, b: sculta.math.Vec3)
     .Some(rodrigues(normal, axis.div(sin_a), angle).normalized())
 }
 
-priv fn pt(p: sculta.math.Vec3) -> str {
-    let x = p.x
-    let y = p.y
-    let z = p.z
-    "($x, $y, $z)"
-}
-
 /// Append the cross-section rings of a polyline sweep with miter joints and return where they
 /// start: ring `i` is the vertices `starts[i]..starts[i + 1]`.
 ///
@@ -50,9 +43,9 @@ pub fn add_sweep_rings(mut m: sculta.mesh.PolyMesh, path: [sculta.math.Vec3], cl
         for k in 0..segs {
             let side = dirs[k].cross(up_dir)
             if side.len() <= 1e-6 {
-                let a = pt(path[k])
-                let b = pt(path[(k + 1) % n])
-                let u = pt(raw_up)
+                let a = sculta.mesh.display_point(path[k])
+                let b = sculta.mesh.display_point(path[(k + 1) % n])
+                let u = sculta.mesh.display_point(raw_up)
                 fail sculta.Error { msg: "$what: path segment from $a to $b is parallel to up=$u" }
             }
             let normal = side.normalized()
@@ -93,7 +86,7 @@ pub fn add_sweep_rings(mut m: sculta.mesh.PolyMesh, path: [sculta.math.Vec3], cl
             let d_in = dirs[k_in]
             let bisector = d_in.add(dirs[k])
             if 0.5 * bisector.len() < MIN_MITER_COS {
-                let at = pt(origin)
+                let at = sculta.mesh.display_point(origin)
                 fail sculta.Error { msg: "$what: path turns back on itself at $at: a 180-degree turn has no miter joint (widen the U-turn with an extra point)" }
             }
             if d_in.cross(dirs[k]).len() > 1e-9 {
@@ -104,8 +97,8 @@ pub fn add_sweep_rings(mut m: sculta.mesh.PolyMesh, path: [sculta.math.Vec3], cl
         let sec = section(i)
         if upright && miter {
             let side = plane.cross(up_dir)
-            let u = pt(raw_up)
-            let at = pt(origin)
+            let u = sculta.mesh.display_point(raw_up)
+            let at = sculta.mesh.display_point(origin)
             if side.len() <= 1e-6 { fail sculta.Error { msg: "$what: miter tangent at $at is parallel to up=$u" } }
             let nb = side.normalized()
             let bb = nb.cross(plane).normalized()
@@ -145,8 +138,8 @@ pub fn add_sweep_rings(mut m: sculta.mesh.PolyMesh, path: [sculta.math.Vec3], cl
         let nb = at[next + 1] - at[next]
         for j in 0..(if na > nb { na } else { nb }) {
             if ring_pts[at[next] + j % nb].sub(ring_pts[at[k] + j % na]).dot(dirs[k]) <= min_run {
-                let from = pt(a)
-                let to = pt(b)
+                let from = sculta.mesh.display_point(a)
+                let to = sculta.mesh.display_point(b)
                 fail sculta.Error { msg: "$what: the segment from $from to $to is too short for the miter joints at its ends, so the sweep self-intersects (lengthen it, soften the turn or shrink the cross-section)" }
             }
         }
@@ -197,7 +190,7 @@ pub fn make_tube(points: [sculta.math.Vec3], radius: f64, ring_segs: u64, closed
     let caps: (u64, u64) = if closed { (0, 0) } else { end_caps(mut m, first, n, sides, op_id) }
     let _ = m.ensure_outward_winding()
     if sculta.boolean.has_self_intersections(m) {
-        fail sculta.Error { msg: "tube: the surface self-intersects at radius $radius; use a smaller radius or a gentler path" }
+        fail sculta.Error { msg: "tube: the surface self-intersects at radius ${sculta.mesh.display(radius)}; use a smaller radius or a gentler path" }
     }
     // Each straight segment is a cylinder, even across mitered elbows.
     if sides >= 12 {
@@ -218,9 +211,9 @@ pub fn make_tube(points: [sculta.math.Vec3], radius: f64, ring_segs: u64, closed
 
 /// Elliptical arc tube in the XZ plane (handles, arches, hooks).
 pub fn make_arc_tube(center: sculta.math.Vec3, rx: f64, rz: f64, start_deg: f64, end_deg: f64, tube_r: f64, arc_segs: u64, ring_segs: u64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
-    if !tube_r.is_finite() || tube_r <= 1e-9 { fail sculta.Error { msg: "arc_tube requires r > 0 (got $tube_r)" } }
+    if !tube_r.is_finite() || tube_r <= 1e-9 { fail sculta.Error { msg: "arc_tube requires r > 0 (got ${sculta.mesh.display(tube_r)})" } }
     if !rx.is_finite() || !rz.is_finite() || (rx.abs() <= 1e-9 && rz.abs() <= 1e-9) {
-        fail sculta.Error { msg: "arc_tube requires non-zero rx or rz (got rx=$rx, rz=$rz)" }
+        fail sculta.Error { msg: "arc_tube requires non-zero rx or rz (got rx=${sculta.mesh.display(rx)}, rz=${sculta.mesh.display(rz)})" }
     }
     let span = end_deg - start_deg
     if !span.is_finite() || span.abs() <= 1e-6 { fail sculta.Error { msg: "arc_tube requires non-zero angular span" } }

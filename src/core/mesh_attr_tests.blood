@@ -1,0 +1,10 @@
+namespace sculta.mesh
+
+test "mesh: numbers in messages have no exponent and no trailing zero" {
+    let xs: Vec<f64> = [3.0, 0.25, -0.0, 1e-7, 1e21, 6.02e23, std.f64.NAN, std.f64.INFINITY, -std.f64.INFINITY]
+    let out: Vec<str> = [display(x) for x in xs]
+    assert std.text.join(out, " ") == "3 0.25 -0 0.0000001 1000000000000000000000 602000000000000000000000 NaN inf -inf"
+    let tenth: f32 = 0.1
+    assert display32(tenth) == "0.1" && display32(2.0) == "2"
+    assert display_point(sculta.math.Vec3 { x: 1.0, y: -2.5, z: 0.0 }) == "(1, -2.5, 0)"
+}

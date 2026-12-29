@@ -164,8 +164,8 @@ pub fn load_gltf_externals(bytes: [u8], dir: str, limits: Limits) -> Vec<(str, V
         let data = try {
             let raw = std.sys.Fs.read_regular_bounded(full, budget + 1)?
             std.bytes.Bytes.into_vec(move raw)
-        } catch { as_io => {
-            if is_buffer { fail sculta.Error { msg: "read glTF buffer '$full': ${as_io}" } }
+        } catch { std.sys.IoError { kind, .. } => {
+            if is_buffer { fail sculta.Error { msg: "read glTF buffer '$full': ${sculta.fs_roots.io_text(full, kind)}" } }
             continue
         } }
         budget -= std.num.min(budget, data.len())
@@ -235,7 +235,7 @@ pub fn import_mesh_bytes(bytes: [u8], ext: str) -> sculta.mesh.PolyMesh fails { 
 /// Import a file by its extension.
 pub fn import_mesh_with_opts(path: str, yup: Option<bool>) -> sculta.mesh.PolyMesh needs { std.sys.Fs } fails { sculta.Error } {
     let ext = file_extension(path)
-    let bytes = try { std.sys.Fs.read(path)? } catch { as_io => fail sculta.Error { msg: "read $path: ${as_io}" } }
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, .. } => fail sculta.Error { msg: "read $path: ${sculta.fs_roots.io_text(path, kind)}" } }
     if ext.lower() == "gltf" {
         let r = read_gltf_file_bytes(bytes, parent_dir(path), GltfOptions { yup: yup })?
         let w = GlbImportWarnings {}

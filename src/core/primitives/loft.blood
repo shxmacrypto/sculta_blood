@@ -276,7 +276,7 @@ pub fn make_loft_ext(sections: [(f64, Vec<(f64, f64)>)], segs: u64, thickness: f
 /// Loft with smooth axial interpolation, `steps` subdivisions per span.
 pub fn make_loft_interp(sections: [(f64, Vec<(f64, f64)>)], segs_in: u64, thickness: f64, align: bool, interp: LoftInterp, steps: u64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
     if sections.len() < 2 { fail sculta.Error { msg: "loft requires at least 2 (z, profile) sections" } }
-    if !thickness.is_finite() || thickness < 0.0 { fail sculta.Error { msg: "loft thickness must be finite and >= 0 (got $thickness)" } }
+    if !thickness.is_finite() || thickness < 0.0 { fail sculta.Error { msg: "loft thickness must be finite and >= 0 (got ${sculta.mesh.display(thickness)})" } }
     for s in sections { if !s.0.is_finite() { fail sculta.Error { msg: "loft section z elevation must be finite" } } }
     let order: Vec<u64> = [i for i in 0..sections.len()]
     order.sort_by { a, b =>
@@ -286,7 +286,7 @@ pub fn make_loft_interp(sections: [(f64, Vec<(f64, f64)>)], segs_in: u64, thickn
     }
     for i in 1..order.len() {
         let z = sections[order[i - 1]].0
-        if z == sections[order[i]].0 { fail sculta.Error { msg: "loft requires distinct section elevations (z=$z is repeated)" } }
+        if z == sections[order[i]].0 { fail sculta.Error { msg: "loft requires distinct section elevations (z=${sculta.mesh.display(z)} is repeated)" } }
     }
     let k0 = sections[order[0]].1.len()
     let same = k0 >= 3
