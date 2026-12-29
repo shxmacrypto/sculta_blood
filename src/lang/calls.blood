@@ -365,24 +365,20 @@ fn Run.query(mut r: Run, mut sc: sculta.scene.Scene, key: str, a: Args) -> Val f
         "swing_clear" | "slide_clear" => {
             let m = mesh_id(a.need("moving", "missing moving part")?)?
             let o = mesh_id(a.need("obstacle", "missing obstacle part")?)?
-            let mn = "moving"
-            if a.pos.len() > 0 && r.arg_name(a, "moving") is .Some(w) { mn = w.clone() }
-            let on = "obstacle"
-            if a.pos.len() > 1 && r.arg_name(a, "obstacle") is .Some(w) { on = w.clone() }
             if key == "swing_clear" {
                 let origin = a.vec3("origin", sculta.math.ZERO)?
                 let axis = if a.at("axis") is .Some(v) { direction(v)? } else { sculta.math.v3(0.0, 0.0, 1.0) }
                 let deg = a.num("deg")?
                 let steps = a.count("steps")?
                 let rep = sculta.spatial.swing_clearance(r.pool.slots[m].mesh, r.pool.slots[o].mesh, origin, axis, deg, steps, a.num("tol")?)?
-                sc.push_note(rep.summary("swing_clear", mn, on, "deg"))
+                sc.push_note(rep.summary("swing_clear", "moving", "obstacle", "deg"))
                 return .Num(rep.min_clearance)
             }
             let dir = if a.at("dir") is .Some(v) { direction(v)? } else { sculta.math.v3(1.0, 0.0, 0.0) }
             let dist = a.num("dist")?
             let steps = a.count("steps")?
             let rep = sculta.spatial.slide_clearance(r.pool.slots[m].mesh, r.pool.slots[o].mesh, dir, dist, steps, a.num("tol")?)?
-            sc.push_note(rep.summary("slide_clear", mn, on, ""))
+            sc.push_note(rep.summary("slide_clear", "moving", "obstacle", ""))
             return .Num(rep.min_clearance)
         }
         "connected" if !a.has("part") => {
@@ -639,7 +635,7 @@ fn Run.include(mut r: Run, mut sc: sculta.scene.Scene, a: Args) -> Val needs { s
     r.code.pos = back
     r.dir = outer
     r.target = target
-    let _ = r.includes.pop() catch { _ => "" }
+    r.includes.truncate(r.includes.len() - 1)
     .Bool(true)
 }
 
@@ -722,7 +718,7 @@ fn load_csv(sc: sculta.scene.Scene, a: Args) -> Val needs { std.sys.Fs } fails {
 /// The number a word spells, or NaN.
 fn number_word(s: str) -> f64 {
     let t: view str = if s.starts_with("+") && !s.starts_with("+-") { s[1..] } else { s[0..] }
-    std.num.parse_f64(t) catch { _ => std.f64.INFINITY - std.f64.INFINITY }
+    std.num.parse_f64(t) catch { std.Malformed { .. } => std.f64.INFINITY - std.f64.INFINITY }
 }
 
 fn load_json(sc: sculta.scene.Scene, a: Args) -> Val needs { std.sys.Fs } fails { sculta.Error } {

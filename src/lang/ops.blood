@@ -5,6 +5,9 @@ namespace sculta.lang
 fn Run.mesh_op(mut r: Run, mut sc: sculta.scene.Scene, move m: sculta.mesh.PolyMesh, name: str, move a: Args, line: u32, head: str) -> sculta.mesh.PolyMesh needs { std.sys.Fs } fails { sculta.Error } {
     r.pool.keep_nudges(mut m)
     let node = a.node
+    let key: Option<sculta.op_cache.OpKey> = if sc.has_op_cache() { r.cache_key(sc, m, name, a) } else { .None }
+    if key is .Some(k) && sc.cached_op(k) is .Some(hit) { return std.mem.replace(mut hit.mesh, sculta.mesh.PolyMesh.new()) }
+    let mark = sc.op_mark()
     let out = match try r.run_op(mut sc, move m, name, move a, line) {
         .Ok(made) => made
         .Err(e) => { fail with_usage(name, at(line, "| $name()", e)) }
@@ -16,8 +19,60 @@ fn Run.mesh_op(mut r: Run, mut sc: sculta.scene.Scene, move m: sculta.mesh.PolyM
         let pair = "$left $name ${r.operand_label(node)}"
         let ctx = "line $line: | $name()"
         sc.accept_boolean_nudges_with_operands(ctx, part, .Some(pair), shifts) catch { e => { fail r.scene_error(ctx, e) } }
+        return out
+    }
+    if key is .Some(k) {
+        let made = sculta.op_cache.OpResult { mesh: move out, checks: sculta.scene.Checks {} }
+        sc.store_op(move k, mark, made)
+        return std.mem.replace(mut made.mesh, sculta.mesh.PolyMesh.new())
     }
     out
+}
+
+/// Identifies a costly operation by everything it reads, for the operation cache.
+fn Run.cache_key(r: Run, sc: sculta.scene.Scene, m: sculta.mesh.PolyMesh, name: str, a: Args) -> Option<sculta.op_cache.OpKey> {
+    let costly = "bevel bisect decimate deform extrude imprint inset lod remesh repair shell solidify subdiv subsurf unwrap uv"
+    if !has_name(costly, name) && !is_boolean(name) && !is_smooth_boolean(name) { return .None }
+    let k = sculta.op_cache.OpKeyBuilder.new()
+    k.text(name)
+    // The report of a repair names the part.
+    if name == "repair" { k.text(r.target) }
+    k.mesh(m)
+    k.word(a.pos.len())
+    for v in a.pos { r.pool.describe(v, mut k) }
+    for w in a.kw {
+        k.text(w.name)
+        r.pool.describe(w.val, mut k)
+    }
+    sc.op_key(move k)
+}
+
+fn Pool.describe(p: Pool, v: Val, mut k: sculta.op_cache.OpKeyBuilder) {
+    match v {
+        .Num(n) => {
+            k.word(1)
+            k.float(n)
+        }
+        .Bool(b) => k.word(if b { 258 } else { 2 })
+        .Str(s) => {
+            k.word(3)
+            k.text(s)
+        }
+        .Axis(s) => {
+            k.word(4)
+            k.text(s)
+        }
+        .List(xs) => {
+            k.word(5 | xs.len() << 8)
+            for x in xs { p.describe(x, mut k) }
+        }
+        .Mesh(i) => {
+            k.word(6)
+            k.mesh(p.slots[i.to_u64()].mesh)
+        }
+        // A function can read variables that the key would miss.
+        .Fn(_) => k.reject()
+    }
 }
 
 /// How the first argument of a call is written, shortened.
@@ -156,8 +211,14 @@ fn Run.boolean(mut r: Run, move m: sculta.mesh.PolyMesh, kind: sculta.boolean.Bo
         }
         tools = move all
     }
-    if tools.len() == 1 { return sculta.boolean.boolean_op_owned_certified(move m, .None, tools[0], kind, .None, op)?.0 }
-    sculta.boolean.boolean_batch_owned_certified(move m, .None, tools, kind, .None, op)?.0
+    let (out, proven) = if tools.len() == 1 {
+        sculta.boolean.boolean_op_owned_certified(move m, .None, tools[0], kind, .None, op)?
+    } else {
+        sculta.boolean.boolean_batch_owned_certified(move m, .None, tools, kind, .None, op)?
+    }
+    // What the boolean proved spares the next operation and the scene the same checks.
+    out.add_certificates(proven.0, proven.1)
+    out
 }
 
 fn Run.smooth_boolean(mut r: Run, mut sc: sculta.scene.Scene, m: sculta.mesh.PolyMesh, kind: sculta.sdf_blend.SmoothBoolOp, a: Args, op: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
@@ -167,11 +228,29 @@ fn Run.smooth_boolean(mut r: Run, mut sc: sculta.scene.Scene, m: sculta.mesh.Pol
     sculta.sdf_blend.smooth_boolean(m, other, kind, radius, a.num_or("voxel_size", 0.0)?, op)?
 }
 
+/// Whether a turn keeps enough digits that what was proven about the surface still holds. Far from
+/// the origin rounding could close a tiny gap.
+fn keeps_shape(box: sculta.math.Aabb) -> bool {
+    if !box.is_valid() { return false }
+    let size = box.size()
+    let extent = std.f64.max(size.x, std.f64.max(size.y, size.z))
+    let far: f64 = 0.0
+    for v in [box.min.x, box.min.y, box.min.z, box.max.x, box.max.y, box.max.z] { far = std.f64.max(far, std.f64.abs(v)) }
+    extent > 0.0 && std.f64.is_finite(extent) && far <= 1024.0 * extent
+}
+
 /// Moves, turns and scales.
 fn Run.placed(mut r: Run, move m: sculta.mesh.PolyMesh, key: str, a: Args) -> sculta.mesh.PolyMesh fails { sculta.Error } {
     match key {
         "move" => m.translate(if a.pos.len() == 1 { vec3(a.pos[0])? } else { sculta.math.v3(a.nth(0, 0.0)?, a.nth(1, 0.0)?, a.nth(2, 0.0)?) })
-        "rot" => m.rotate_deg(a.nth(0, 0.0)?, a.nth(1, 0.0)?, a.nth(2, 0.0)?)
+        "rot" => {
+            let x = a.nth(0, 0.0)?
+            let y = a.nth(1, 0.0)?
+            let z = a.nth(2, 0.0)?
+            let proven = if keeps_shape(m.aabb()) { m.certificates() } else { (false, false) }
+            m.rotate_deg(x, y, z)
+            m.add_certificates(proven.0, proven.1)
+        }
         "scale" => {
             if a.pos.is_empty() { fail bad("missing scale") }
             let x = num(a.pos[0])?
@@ -180,7 +259,9 @@ fn Run.placed(mut r: Run, move m: sculta.mesh.PolyMesh, key: str, a: Args) -> sc
             if !(std.f64.is_finite(x + y + z) && std.f64.abs(x) > 1e-9 && std.f64.abs(y) > 1e-9 && std.f64.abs(z) > 1e-9) {
                 fail bad("scale requires non-zero finite axes (sx=${num_text(x)}, sy=${num_text(y)}, sz=${num_text(z)})")
             }
+            let proven = if x > 0.0 && x == y && y == z { m.certificates() } else { (false, false) }
             m.scale(sculta.math.v3(x, y, z))
+            m.add_certificates(proven.0, proven.1)
         }
         "align_z0" => {
             let z = a.nth(0, 0.0)?

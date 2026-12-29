@@ -86,6 +86,8 @@ pub struct Code {
     depth: u64
     deepest: u64
     pending: Vec<u32>
+    /// A finished statement that has more text after it than it may have.
+    whole: Option<Stmt> = .None
 }
 
 pub fn Code.new(move src: Source) -> Code {
@@ -167,6 +169,7 @@ pub fn Code.statement(mut c: Code) -> Stmt fails { sculta.Error } {
     let line = c.line()
     c.depth = 0
     c.pending.clear()
+    c.whole = .None
     let assigned = c.src.kind(first + 1) is .Eq
     let kind: S = if assigned && c.peek() is .Ident { .Set } else if assigned { .Expr } else if c.at_word("def") { .Def } else if c.at_word("assert") { .Assert } else { .Expr }
     let st = Stmt { k: kind, tok: first.to_u32(), end: 0 }
@@ -199,6 +202,7 @@ pub fn Code.statement(mut c: Code) -> Stmt fails { sculta.Error } {
     }
     st.end = c.pos.to_u32()
     if !(c.peek() is .Newline | .Eof) {
+        if !(kind is .Def) { c.whole = .Some(st) }
         fail bad("line ${c.line()}: unexpected ${c.src.describe(c.pos)} after end of statement (one statement per line, or separate with ';')")
     }
     st
@@ -324,7 +328,15 @@ pub fn is_compare(t: T) -> bool { t is .EqEq | .BangEq | .Lt | .Le | .Gt | .Ge }
 
 /// A whole expression, with `a if cond else b`.
 pub fn Code.expr(mut c: Code) -> u32 fails { sculta.Error } {
-    let then = c.or_expr()?
+    let start = c.pos
+    let mark = c.nodes.len()
+    let then = c.or_expr() catch { e => {
+        // A conditional without its `else` is noticed before anything inside it.
+        let line = c.lost_else(start)
+        if line == 0 { fail e }
+        c.nodes.truncate(mark)
+        fail no_else(line)
+    } }
     if !c.at_word("if") { return then }
     let tok = c.pos.to_u32()
     c.enter()?
@@ -332,7 +344,8 @@ pub fn Code.expr(mut c: Code) -> u32 fails { sculta.Error } {
     let cond = c.or_expr()?
     if !c.at_word("else") {
         if c.else_follows() { fail bad("line ${c.line()}: expected 'else' after conditional expression") }
-        fail bad("line ${c.src.line(tok.to_u64())}: conditional expression 'a if cond else b' is missing 'else'")
+        c.nodes.truncate(mark)
+        fail no_else(c.src.line(tok.to_u64()))
     }
     let line = c.line()
     c.advance()
@@ -342,6 +355,78 @@ pub fn Code.expr(mut c: Code) -> u32 fails { sculta.Error } {
     let other = c.expr()?
     c.depth -= 1
     c.add(Node { k: .If, tok, a: then, b: cond, c: other })
+}
+
+@cold
+fn no_else(line: u32) -> sculta.Error { bad("line $line: conditional expression 'a if cond else b' is missing 'else'") }
+
+/// The line of an `if` inside the expression at `start` that no `else` follows, or 0.
+@cold
+priv fn Code.lost_else(c: Code, start: u64) -> u32 {
+    let depth: u64 = 0
+    let found: u32 = 0
+    for i in start..c.src.toks.len() {
+        match c.src.kind(i) {
+            .LParen | .LBracket => { depth += 1 }
+            .RParen | .RBracket => {
+                if depth == 0 { return found }
+                depth -= 1
+            }
+            .Comma | .Colon | .Newline | .Eof => { if depth == 0 { return found } }
+            .Ident => {
+                if depth > 0 { continue }
+                if c.src.is_word(i, "for") { return found }
+                if c.src.is_word(i, "else") { return 0 }
+                if c.src.is_word(i, "if") && found == 0 {
+                    if i == start { return 0 }
+                    found = c.src.line(i)
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// The finished expressions from node `mark` on that no other one contains, in the order of the text.
+@cold
+pub fn Code.finished(c: Code, mark: u64) -> Vec<u32> {
+    let inside = Vec.filled<bool>(c.nodes.len(), false)
+    for i in mark..c.nodes.len() {
+        let n = c.nodes[i]
+        let first = n.a
+        let kids: u32 = 0
+        let step: u32 = 1
+        match n.k {
+            .List => { kids = n.b }
+            .Call | .Range => {
+                first += 1
+                kids = n.b
+                step = 2
+            }
+            .Pipe | .Compare | .Slice => {
+                inside[n.a.to_u64()] = true
+                first = if n.k is .Compare { n.b + 1 } else { n.b }
+                kids = if n.k is .Slice { 3 } else { n.c }
+                step = if n.k is .Compare { 2 } else { 1 }
+            }
+            .Join | .Product | .Power | .And | .Or | .Index | .If => {
+                inside[n.a.to_u64()] = true
+                inside[n.b.to_u64()] = true
+                if n.k is .If { inside[n.c.to_u64()] = true }
+            }
+            .Neg | .Not => { inside[n.a.to_u64()] = true }
+            _ => {}
+        }
+        for k in 0..kids {
+            let kid = c.kids[(first + k * step).to_u64()]
+            if kid != NONE { inside[kid.to_u64()] = true }
+        }
+    }
+    let out: Vec<u32> = []
+    for i in mark..c.nodes.len() { if !inside[i] { out.push(i.to_u32()) } }
+    out.sort_by { a, b => c.nodes[a.to_u64()].tok.cmp(c.nodes[b.to_u64()].tok) }
+    out
 }
 
 @cold
@@ -401,6 +486,14 @@ priv fn Code.not_expr(mut c: Code) -> u32 fails { sculta.Error } {
     n
 }
 
+/// Keeps the stages before a mistake as one expression.
+@cold
+priv fn Code.close_pipe(mut c: Code, tok: u32, head: u32, mark: u64) {
+    let stages = c.pending.len() - mark
+    let b = c.take_pending(mark)
+    if stages > 0 { let _ = c.add(Node { k: .Pipe, tok, a: head, b, c: stages.to_u32() }) }
+}
+
 /// `sum | op(..) | op(..)`, and with `compare` also the comparisons that may follow.
 priv fn Code.pipe(mut c: Code, compare: bool) -> u32 fails { sculta.Error } {
     c.enter()?
@@ -412,9 +505,15 @@ priv fn Code.pipe(mut c: Code, compare: bool) -> u32 fails { sculta.Error } {
         let at = c.pos
         c.advance()
         if !(c.src.kind(at) is .Ident) {
+            c.close_pipe(tok, cur, mark)
             fail bad("line ${c.src.line(at)}: expected op name after '|', got ${c.src.describe(at)}")
         }
-        let call = c.call(at, .Call)?
+        let stages = c.pending.len()
+        let call = c.call(at, .Call) catch { e => {
+            c.pending.truncate(stages)
+            c.close_pipe(tok, cur, mark)
+            fail e
+        } }
         c.pending.push(call)
     }
     let stages = c.pending.len() - mark

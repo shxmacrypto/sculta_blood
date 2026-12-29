@@ -50,7 +50,7 @@ fn eval_compact_inner(mut sc: sculta.scene.Scene, src: str) -> Vec<sculta.boolea
     let count: u64 = 0
     for raw in src.split("\n") {
         line += 1
-        let hash = raw.find("#") catch { _ => raw.len() }
+        let hash = raw.find("#") catch { std.NotFound { .. } => raw.len() }
         let code: str = raw[..hash].clone()
         let words = split_words(code.replace("\t", " ").replace(" ,", ",").replace(", ", " , "))
         if words.is_empty() { continue }
@@ -92,7 +92,7 @@ fn plain_number(s: str) -> Option<f64> {
 fn number(s: str) -> f64 fails { sculta.Error } {
     if plain_number(s) is .Some(v) { return finite_word(v, s)? }
     for sign in ["/", "*"] {
-        let at = s.find(sign) catch { _ => { continue } }
+        let at = s.find(sign) catch { std.NotFound { .. } => { continue } }
         if plain_number(s[..at]) is .Some(x) && plain_number(s[at + 1..]) is .Some(y) {
             let a = finite_word(x, s)?
             let b = finite_word(y, s)?
@@ -103,7 +103,7 @@ fn number(s: str) -> f64 fails { sculta.Error } {
 }
 
 fn pair_word(s: str) -> (f64, f64) fails { sculta.Error } {
-    let at = s.find(",") catch { _ => { fail bad("expected 'r,z' pair, got '$s'") } }
+    let at = s.find(",") catch { std.NotFound { .. } => { fail bad("expected 'r,z' pair, got '$s'") } }
     (number(s[..at])?, number(s[at + 1..])?)
 }
 

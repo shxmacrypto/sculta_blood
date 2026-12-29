@@ -139,7 +139,11 @@ fn Run.statement(mut r: Run, mut sc: sculta.scene.Scene) needs { std.sys.Fs } fa
     if r.code.src.is_word(first, "if") && !(r.code.src.kind(first + 1) is .Eq) && !r.vars.contains("if") && !sc.has_part("if") {
         fail bad(statement_if_error(line))
     }
-    let st = r.code.statement()?
+    let mark = r.code.nodes.len()
+    let st = r.code.statement() catch { e => {
+        r.before_syntax_error(mut sc, first, mark)?
+        fail e
+    } }
     match st.k {
         .Def => {
             let name: str = r.code.src.word(first + 1).clone()
@@ -149,6 +153,24 @@ fn Run.statement(mut r: Run, mut sc: sculta.scene.Scene) needs { std.sys.Fs } fa
         .Set => r.assign(mut sc, st, line)?
         .Expr => r.bare(mut sc, st, line)?
     }
+}
+
+/// A mistake in the text before a syntax error is the one to report: `new p = box(1,1,1)` is about `new`.
+/// Fails with that mistake, or does nothing.
+@cold
+fn Run.before_syntax_error(mut r: Run, mut sc: sculta.scene.Scene, first: u64, mark: u64) needs { std.sys.Fs } fails { sculta.Error } {
+    if r.code.whole is .Some(st) {
+        if st.k is .Assert {
+            r.assertion(mut sc, st, r.code.src.line(first))?
+        } else {
+            let _ = r.eval(mut sc, st.a)?
+        }
+        return
+    }
+    // The names of a loop, a macro or an inline function have no value here.
+    if r.code.src.is_word(first, "def") { return }
+    for k in first..r.code.pos { if r.code.src.kind(k) is .Arrow || r.code.src.is_word(k, "for") { return } }
+    for i in r.code.finished(mark) { let _ = r.eval(mut sc, i)? }
 }
 
 fn Run.assertion(mut r: Run, mut sc: sculta.scene.Scene, st: Stmt, line: u32) needs { std.sys.Fs } fails { sculta.Error } {
@@ -570,14 +592,10 @@ fn Run.comprehension(mut r: Run, mut sc: sculta.scene.Scene, n: Node, clause_at:
                 r.locals.push((w, values[k].clone()))
             }
         }
-        let keep = true
-        for k in 0..conds {
+        let keep = for k in 0..conds {
             let cond = r.code.kids[first_cond + k]
-            if !truthy(r.eval(mut sc, cond)?) {
-                keep = false
-                break
-            }
-        }
+            if !truthy(r.eval(mut sc, cond)?) { break false }
+        } else { true }
         if !keep { continue }
         if left > 1 {
             r.comprehension(mut sc, n, first_cond + conds, left - 1, mut out)?
