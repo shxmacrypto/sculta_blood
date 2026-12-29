@@ -164,7 +164,7 @@ priv fn arrange(segs: [((f64, f64), (f64, f64))], rule: Rule) -> Vec<Vec<(f64, f
             }
         }
     }
-    keys.sort()
+    sculta.sort.by(mut keys, { a, b => a.cmp(b) })
 
     let verts = w.verts.clone()
     let edges: Vec<(u64, u64)> = []

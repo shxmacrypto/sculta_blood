@@ -581,7 +581,7 @@ pub fn write_glb_plan(nodes: [sculta.instancing.SceneExportNode], unit: sculta.u
             let g = group_of(nodes[instances[i].node])
             if !names.contains(g) { names.push(g) }
         }
-        names.sort()
+        sculta.sort.by(mut names, { a, b => a.cmp(b) })
         for group in names {
             let members: Vec<u64> = []
             for i in clusters[inst.proto] { if group_of(nodes[instances[i].node]) == group { members.push(i) } }

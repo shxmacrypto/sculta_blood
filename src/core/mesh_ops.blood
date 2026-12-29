@@ -21,7 +21,7 @@ pub fn PolyMesh.add_intent(mut m: PolyMesh, intent: str) fails { sculta.Error } 
     }
     if m.intents.contains(norm) { return }
     m.intents.push(norm)
-    m.intents.sort()
+    sculta.sort.by(mut m.intents, { a, b => a.cmp(b) })
 }
 
 /// A range long enough to divide by: finite and above the rounding noise of its coordinates.

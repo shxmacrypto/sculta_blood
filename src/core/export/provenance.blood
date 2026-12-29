@@ -15,7 +15,7 @@ priv fn merge_object(v: Option<view std.json.Value>, set: [(str, str)]) -> str {
     for i in 0..set.len() { members.insert(set[i].0.clone(), set[i].1.clone()) }
     let names: Vec<str> = Vec.with_capacity(members.len())
     for k in members.keys_view() { names.push(k.clone()) }
-    names.sort()
+    sculta.sort.by(mut names, { a, b => a.cmp(b) })
     let out = std.bytes.Bytes.new()
     sculta.out.byte(mut out, '{')
     for i in 0..names.len() {
