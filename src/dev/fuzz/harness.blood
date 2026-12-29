@@ -1,0 +1,268 @@
+/// Seeded random tests of the kernel. One seed is one case: its inputs, what it found wrong and a
+/// hash of what it produced, so two runs can be compared.
+namespace sculta.fuzz
+
+pub struct Case {
+    pub state: u64
+    /// The inputs, for the report.
+    pub notes: str = ""
+    pub bugs: Vec<str>
+    pub hash: u64 = 0xcbf29ce484222325
+    /// Every input of this case is finite, positive and moderate.
+    pub sane: bool = true
+}
+
+pub fn Case.new(seed: u64) -> Case {
+    Case { state: scramble(seed), bugs: [] }
+}
+
+@overflow(wrap)
+priv fn scramble(x: u64) -> u64 {
+    let z = x + 0x9E3779B97F4A7C15
+    z = (z ^ z >> 30) * 0xBF58476D1CE4E5B9
+    z = (z ^ z >> 27) * 0x94D049BB133111EB
+    z ^ z >> 31
+}
+
+@overflow(wrap)
+pub fn Case.next(mut c: Case) -> u64 {
+    c.state += 0x9E3779B97F4A7C15
+    scramble(c.state)
+}
+
+/// A number below `n`.
+pub fn Case.below(mut c: Case, n: u64) -> u64 { c.next() % n }
+pub fn Case.chance(mut c: Case, percent: u64) -> bool { c.below(100) < percent }
+pub fn Case.between(mut c: Case, lo: f64, hi: f64) -> f64 {
+    lo + (hi - lo) * ((c.next() >> 11).to_f64() / 9007199254740992.0)
+}
+
+/// A number in `lo..hi`, or, in a wild case, sometimes a hostile one.
+pub fn Case.size(mut c: Case, lo: f64, hi: f64) -> f64 {
+    let x = c.between(lo, hi)
+    if c.sane || c.chance(70) { return x }
+    let odd: [f64; 12] = [0.0, -0.0, -1.0, 0.0f64 / 0.0, std.f64.INFINITY, -std.f64.INFINITY, 1e-300, 1e-12, 1e-9, 1e9, 1e154, 1e300]
+    odd[c.below(12)]
+}
+
+/// A count in `lo..=hi`, or, in a wild case, sometimes a small or largish one.
+pub fn Case.count(mut c: Case, lo: u64, hi: u64) -> u64 {
+    let x = lo + c.below(hi - lo + 1)
+    if c.sane || c.chance(75) { return x }
+    let odd: [u64; 6] = [0, 1, 2, 3, 257, 1000]
+    odd[c.below(6)]
+}
+
+pub fn Case.note(mut c: Case, text: str) {
+    if c.notes.len() < 600 {
+        c.notes.push(text)
+        c.notes.push("; ")
+    }
+}
+
+pub fn Case.bug(mut c: Case, what: str) {
+    if c.bugs.len() < 4 { c.bugs.push(what.clone()) }
+}
+
+@overflow(wrap)
+pub fn Case.feed(mut c: Case, x: u64) { c.hash = (c.hash ^ x) * 0x100000001b3 }
+pub fn Case.feed_f(mut c: Case, x: f64) { c.feed(x.to_bits()) }
+pub fn Case.feed_str(mut c: Case, s: str) {
+    c.feed(s.len())
+    for i in 0..s.len() { c.feed(s.byte(i).to_u64()) }
+}
+
+pub fn Case.feed_mesh(mut c: Case, m: sculta.mesh.PolyMesh) {
+    c.feed(m.verts.len())
+    for v in m.verts {
+        c.feed_f(v.x)
+        c.feed_f(v.y)
+        c.feed_f(v.z)
+    }
+    for i in m.corners { c.feed(i.to_u64()) }
+    for f in m.faces {
+        c.feed(f.start.to_u64())
+        c.feed(f.n.to_u64())
+        c.feed(f.tags.to_u64())
+        c.feed(f.surf.to_u64())
+    }
+    for t in m.tagsets {
+        for n in t.names { c.feed_str(n) }
+    }
+}
+
+pub fn Case.feed_loop(mut c: Case, pts: [(f64, f64)]) {
+    c.feed(pts.len())
+    for p in pts {
+        c.feed_f(p.0)
+        c.feed_f(p.1)
+    }
+}
+
+// ---- checks of our own --------------------------------------------------------------------
+
+/// Indices in range, finite vertices, faces of 3 or more corners.
+pub fn valid_fault(m: sculta.mesh.PolyMesh) -> str {
+    for v in m.verts {
+        if !v.is_finite() { return "non-finite vertex" }
+    }
+    for f in m.faces {
+        if f.n < 3 { return "face with fewer than 3 corners" }
+        let start = f.start.to_u64()
+        let n = f.n.to_u64()
+        if start + n > m.corners.len() { return "face outside the corner array" }
+        if f.tags.to_u64() >= m.tagsets.len() { return "tag set out of range" }
+        if f.surf != sculta.mesh.NO_SURF && f.surf.to_u64() >= m.surfaces.len() { return "surface out of range" }
+        for k in 0..n {
+            if m.corners[start + k].to_u64() >= m.verts.len() { return "corner index out of range" }
+        }
+    }
+    if m.uvs.len() != 0 && m.uvs.len() != m.corners.len() { return "uv array length differs from corners" }
+    if m.colors.len() != 0 && m.colors.len() != m.corners.len() { return "colour array length differs from corners" }
+    ""
+}
+
+/// Empty when every edge is used once in each direction.
+pub fn closed_fault(m: sculta.mesh.PolyMesh) -> str {
+    let v = valid_fault(m)
+    if v.len() > 0 { return v }
+    let edges: Vec<u64> = []
+    for f in m.faces {
+        let start = f.start.to_u64()
+        let n = f.n.to_u64()
+        for k in 0..n {
+            let a = m.corners[start + k].to_u64()
+            let b = m.corners[start + (k + 1) % n].to_u64()
+            if a == b { return "face repeats a vertex on an edge" }
+            edges.push(a << 32 | b)
+        }
+    }
+    edges.sort()
+    let open: u64 = 0
+    let repeated: u64 = 0
+    for i in 0..edges.len() {
+        if i > 0 && edges[i] == edges[i - 1] { repeated += 1 }
+        let back = (edges[i] & 0xFFFF_FFFF) << 32 | edges[i] >> 32
+        let lo: u64 = 0
+        let hi = edges.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if edges[mid] < back { lo = mid + 1 } else { hi = mid }
+        }
+        if lo >= edges.len() || edges[lo] != back { open += 1 }
+    }
+    if open > 0 || repeated > 0 { return "not closed: $open unmatched edges, $repeated repeated directed edges" }
+    ""
+}
+
+/// What a function that promises a solid must give for sane inputs: a closed, outward mesh.
+pub fn Case.expect_solid(mut c: Case, what: str, m: sculta.mesh.PolyMesh) {
+    c.feed_mesh(m)
+    let bad = valid_fault(m)
+    if bad.len() > 0 {
+        c.bug("$what: $bad")
+        return
+    }
+    if m.faces.len() == 0 {
+        if c.sane { c.bug("$what: empty mesh for sane input") }
+        return
+    }
+    let open = closed_fault(m)
+    if open.len() > 0 { c.bug("$what: $open") }
+    let volume = m.signed_volume()
+    if c.sane && open.len() == 0 && !(volume > 0.0) { c.bug("$what: signed volume $volume") }
+}
+
+/// A function that can refuse: a message is fine, but it must be the same on every run.
+pub fn Case.expect_result(mut c: Case, what: str, r: Result<sculta.mesh.PolyMesh, sculta.Error>) {
+    match r {
+        .Ok(m) => c.expect_solid(what, m),
+        .Err(e) => c.feed_str(e.msg),
+    }
+}
+
+// ---- random shapes ------------------------------------------------------------------------
+
+/// A simple polygon, counterclockwise, star shaped about `(cx, cy)`.
+pub fn Case.star(mut c: Case, cx: f64, cy: f64, r: f64, lo: u64, hi: u64) -> Vec<(f64, f64)> {
+    let n = lo + c.below(hi - lo + 1)
+    let out: Vec<(f64, f64)> = []
+    for i in 0..n {
+        let angle = (i.to_f64() + c.between(0.05, 0.6)) / n.to_f64() * std.f64.TAU
+        let len = r * c.between(0.35, 1.0)
+        out.push((cx + len * std.f64.cos(angle), cy + len * std.f64.sin(angle)))
+    }
+    out
+}
+
+/// Any points, likely crossing, sometimes repeated, on a coarse lattice so edges coincide.
+pub fn Case.scribble(mut c: Case, hi: u64) -> Vec<(f64, f64)> {
+    let n = c.below(hi + 1)
+    let out: Vec<(f64, f64)> = []
+    for _ in 0..n {
+        if out.len() > 0 && c.chance(10) {
+            out.push(out[c.below(out.len())])
+        } else if c.sane || c.chance(90) {
+            out.push((c.below(6).to_f64(), c.below(6).to_f64()))
+        } else {
+            out.push((c.size(-5.0, 5.0), c.size(-5.0, 5.0)))
+        }
+    }
+    out
+}
+
+pub fn Case.point(mut c: Case, r: f64) -> sculta.math.Vec3 {
+    sculta.math.v3(c.size(-r, r), c.size(-r, r), c.size(-r, r))
+}
+
+/// A path that moves at least a unit each step.
+pub fn Case.path(mut c: Case, lo: u64, hi: u64) -> Vec<sculta.math.Vec3> {
+    let n = lo + c.below(hi - lo + 1)
+    let out: Vec<sculta.math.Vec3> = []
+    let at = sculta.math.ZERO
+    for i in 0..n {
+        if c.sane || c.chance(85) {
+            out.push(at)
+        } else {
+            out.push(c.point(5.0))
+        }
+        at = at.add(sculta.math.v3(c.between(-0.6, 0.6), c.between(-0.6, 0.6), c.between(1.0, 2.0)))
+    }
+    out
+}
+
+pub const AREAS: u64 = 9
+
+pub fn area_name(area: u64) -> str {
+    let names = ["primitives", "shapes", "curves", "sketch", "repair", "mesh", "scene", "ops", "import"]
+    names[area].clone()
+}
+
+priv fn once(area: u64, seed: u64) -> Case {
+    let c = Case.new(seed * 16 + area)
+    c.sane = c.chance(65)
+    if area == 0 { fuzz_primitives(mut c) }
+    else if area == 1 { fuzz_shapes(mut c) }
+    else if area == 2 { fuzz_curves(mut c) }
+    else if area == 3 { fuzz_sketch(mut c) }
+    else if area == 4 { fuzz_repair(mut c) }
+    else if area == 5 { fuzz_mesh(mut c) }
+    else if area == 6 { fuzz_chain(mut c) }
+    else if area == 7 {
+        let tally = Tally {}
+        episode(mut c, mut tally)
+    }
+    else { fuzz_import(mut c) }
+    c
+}
+
+/// Run one seed twice and report what is wrong with it.
+pub fn run_case(area: u64, seed: u64) -> (Vec<str>, u64) {
+    let a = once(area, seed)
+    let b = once(area, seed)
+    let found: Vec<str> = []
+    let mode = if a.sane { "sane" } else { "wild" }
+    for bug in a.bugs { found.push("${area_name(area)} seed=$seed ($mode): $bug | ${a.notes}") }
+    if a.hash != b.hash { found.push("${area_name(area)} seed=$seed: two runs differ | ${a.notes}") }
+    (found, a.hash)
+}
