@@ -1,0 +1,197 @@
+namespace sculta.formats
+
+/// Open-addressed table from three words to a vertex id. It grows, and stays fast on hostile keys.
+pub struct Weld {
+    slots: Vec<u32>
+    keys: Vec<(u64, u64, u64)>
+    ids: Vec<u32>
+    seed: u64
+}
+
+pub fn Weld.new(expected: u64) -> Weld {
+    let cap: u64 = 64
+    while cap < expected * 2 && cap < 2097152 { cap *= 2 }
+    Weld { slots: Vec.filled(cap, 0), keys: Vec.with_capacity(std.num.min(expected, 1048576)), ids: Vec.with_capacity(std.num.min(expected, 1048576)), seed: 0x9E3779B97F4A7C15 }
+}
+
+pub fn Weld.clear(mut w: Weld) {
+    if w.keys.len() == 0 { return }
+    for i in 0..w.slots.len() { w.slots[i] = 0 }
+    w.keys.clear()
+    w.ids.clear()
+}
+
+@overflow(wrap)
+@inline priv fn mix(k: (u64, u64, u64), seed: u64) -> u64 {
+    let h = (k.0 ^ seed) * 0x9E3779B97F4A7C15
+    h ^= k.1 * 0xBF58476D1CE4E5B9
+    h = (h ^ h >> 30) * 0x94D049BB133111EB
+    h ^= k.2 * 0xD6E8FEB86659FD93
+    h ^ h >> 31
+}
+
+/// The id stored for `key`; when the key is new, `next` is stored and returned.
+pub fn Weld.find(mut w: Weld, key: (u64, u64, u64), next: u32) -> u32 {
+    if w.keys.len() * 10 >= w.slots.len() * 7 { w.grow() }
+    let mask = w.slots.len() - 1
+    let i = mix(key, w.seed) & mask
+    loop {
+        let slot = w.slots[i]
+        if slot == 0 {
+            w.keys.push(key)
+            w.ids.push(next)
+            w.slots[i] = w.keys.len().to_u32()
+            return next
+        }
+        let e = slot.to_u64() - 1
+        let have = w.keys[e]
+        if have.0 == key.0 && have.1 == key.1 && have.2 == key.2 { return w.ids[e] }
+        i = i + 1 & mask
+        continue()
+    }
+}
+
+@cold priv fn Weld.grow(mut w: Weld) {
+    let cap = w.slots.len() * 2
+    w.slots = Vec.filled(cap, 0)
+    let mask = cap - 1
+    for e in 0..w.keys.len() {
+        let i = mix(w.keys[e], w.seed) & mask
+        while w.slots[i] != 0 { i = i + 1 & mask }
+        w.slots[i] = (e + 1).to_u32()
+    }
+}
+
+/// Key of a position by its exact bits; `-0.0` and `0.0` are the same.
+@inline pub fn exact_key(v: sculta.math.Vec3) -> (u64, u64, u64) {
+    ((v.x + 0.0).to_bits(), (v.y + 0.0).to_bits(), (v.z + 0.0).to_bits())
+}
+
+/// The vertex of `m` at position `p`, added when missing. One `Weld` per mesh.
+pub fn Weld.vertex(mut w: Weld, mut m: sculta.mesh.PolyMesh, p: sculta.math.Vec3) -> u32 {
+    let next = m.verts.len().to_u32()
+    let id = w.find(exact_key(p), next)
+    if id == next { m.verts.push(p) }
+    id
+}
+
+/// Append `v` unless it repeats the previous corner.
+@inline pub fn ring_push(mut ring: Vec<u32>, v: u32) {
+    let n = ring.len()
+    if n == 0 || ring[n - 1] != v { ring.push(v) }
+}
+
+/// Drop a closing corner that repeats the first one.
+pub fn ring_close(mut ring: Vec<u32>) {
+    if ring.len() >= 3 && ring[0] == ring[ring.len() - 1] { ring.truncate(ring.len() - 1) }
+}
+
+/// The tag set of imported faces.
+pub fn imported_tags(mut m: sculta.mesh.PolyMesh) -> u32 { m.intern_tags(["imported"]) }
+
+pub fn push_face(mut m: sculta.mesh.PolyMesh, ring: [u32], tags: u32) -> u64 {
+    let fi = m.add_face(ring, 0)
+    m.faces[fi].tags = tags
+    fi
+}
+
+/// Give the corners of face `fi` the colours `cols[pick[k]]`.
+pub fn set_colors(mut m: sculta.mesh.PolyMesh, fi: u64, cols: [[f32; 4]], pick: [u32]) {
+    let start = m.faces[fi].start.to_u64()
+    let nan = std.f32.from_bits(0x7FC00000)
+    while m.colors.len() < start { m.colors.push([nan, nan, nan, nan]) }
+    for k in pick { m.colors.push(cols[k.to_u64()]) }
+}
+
+pub fn set_uvs(mut m: sculta.mesh.PolyMesh, fi: u64, uvs: [[f32; 2]], pick: [u32]) {
+    let start = m.faces[fi].start.to_u64()
+    let nan = std.f32.from_bits(0x7FC00000)
+    while m.uvs.len() < start { m.uvs.push([nan, nan]) }
+    for k in pick { m.uvs.push(uvs[k.to_u64()]) }
+}
+
+/// Make the optional corner arrays cover every corner.
+pub fn seal_corners(mut m: sculta.mesh.PolyMesh) {
+    let nan = std.f32.from_bits(0x7FC00000)
+    if m.colors.len() > 0 {
+        while m.colors.len() < m.corners.len() { m.colors.push([nan, nan, nan, nan]) }
+    }
+    if m.uvs.len() > 0 {
+        while m.uvs.len() < m.corners.len() { m.uvs.push([nan, nan]) }
+    }
+}
+
+pub fn add_material(mut m: sculta.mesh.PolyMesh, name: str, color: [f32; 4]) {
+    let mat = sculta.mesh.Material.default()
+    mat.name = name.clone()
+    mat.color = color
+    m.materials.push(mat)
+}
+
+/// Every edge between two different corners is shared by at least two faces.
+pub fn has_no_boundary(m: sculta.mesh.PolyMesh) -> bool {
+    let edges: Vec<u64> = Vec.with_capacity(m.corners.len())
+    let nv = m.verts.len()
+    for fi in 0..m.faces.len() {
+        let l = m.loop_of(fi)
+        let n = l.len()
+        if n == 0 { continue }
+        let u = l[n - 1].to_u64()
+        for c in l {
+            let v = c.to_u64()
+            if u != v && u < nv && v < nv { edges.push(std.num.min(u, v) << 32 | std.num.max(u, v)) }
+            u = v
+        }
+    }
+    edges.sort()
+    let i: u64 = 0
+    while i < edges.len() {
+        let j = i + 1
+        while j < edges.len() && edges[j] == edges[i] { j += 1 }
+        if j - i == 1 { return false }
+        i = j
+    }
+    true
+}
+
+/// Flip a closed mesh that is inside out. Open meshes are left alone.
+pub fn ensure_outward(mut m: sculta.mesh.PolyMesh) {
+    if m.verts.len() == 0 || m.faces.len() == 0 { return }
+    let bb = m.aabb()
+    let o = bb.center()
+    let origin = if o.is_finite() { o } else { sculta.math.ZERO }
+    let vol6 = 0.0
+    let verts: [sculta.math.Vec3] = m.verts
+    for fi in 0..m.faces.len() {
+        let l = m.loop_of(fi)
+        if l.len() < 3 { continue }
+        let a = verts[l[0].to_u64()].sub(origin)
+        for k in 1..l.len() - 1 {
+            let b = verts[l[k].to_u64()].sub(origin)
+            let c = verts[l[k + 1].to_u64()].sub(origin)
+            vol6 += a.dot(b.cross(c))
+        }
+    }
+    if vol6 < 0.0 && has_no_boundary(m) { m.flip_winding() }
+}
+
+/// Drop the reserved default material slot when every face has a real material.
+pub fn drop_unused_default_slot(mut m: sculta.mesh.PolyMesh) {
+    if m.materials.len() == 0 { return }
+    for f in m.faces {
+        if f.mat_id == 0 { return }
+    }
+    let _ = m.materials.remove(0) catch { std.NotFound => return }
+    for i in 0..m.faces.len() { m.faces[i].mat_id = m.faces[i].mat_id - 1 }
+}
+
+/// Merge all parts, in order, into the first one.
+pub fn merge_parts(move parts: Vec<(str, sculta.mesh.PolyMesh)>, what: str) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    parts.reverse()
+    let (_, merged) = parts.pop() catch { std.NotFound => fail sculta.Error { msg: what.clone() } }
+    while parts.len() > 0 {
+        let (_, next) = parts.pop() catch { std.NotFound => break }
+        merged.append_mesh(next)
+    }
+    merged
+}
