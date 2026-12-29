@@ -1,0 +1,457 @@
+/// Solver for dimensioned 2D sketches of points, circles and rectangles.
+namespace sculta.cad
+
+/// An entity and, on a rectangle, the edge, corner or `center` meant. Without an anchor: the centre.
+@derive(Eq, Show)
+pub struct EntityRef { pub entity: str, pub anchor: Option<str> = .None }
+
+@derive(Copy, Eq, Show)
+pub enum SketchShape { Point, Circle, Rect }
+
+@derive(Eq, Show)
+pub struct SketchEntity {
+    pub shape: SketchShape
+    pub id: str
+    /// Point: x, y. Circle: x, y, r. Rectangle: cx, cy, w, h.
+    pub at: [f64; 4]
+    /// The point or centre stays where it is.
+    pub fixed_center: bool = false
+    /// The radius, or width and height, stay as they are.
+    pub fixed_size: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum SketchRule {
+    FixX, FixY, Horizontal, Vertical, Coincident, Distance, DistanceX, DistanceY, SymmetricX, SymmetricY, EqualRadius, Radius, TangentCircles
+}
+
+@derive(Eq, Show)
+pub struct SketchConstraint {
+    pub rule: SketchRule
+    pub name: str
+    /// The target, the circle, or the first of two entities.
+    pub a: EntityRef
+    /// Unused by `FixX`, `FixY` and `Radius`.
+    pub b: EntityRef = EntityRef { entity: "" }
+    /// Dimension, or position of a symmetry axis.
+    pub value: f64 = 0.0
+    /// `DistanceX` and `DistanceY`: `b - a` keeps its sign.
+    pub signed: bool = true
+    /// `TangentCircles`: one circle inside the other.
+    pub internal: bool = false
+    /// Only measured when false.
+    pub driving: bool = true
+}
+
+@derive(Eq, Show)
+pub struct SketchSpec { pub entities: Vec<SketchEntity>, pub constraints: Vec<SketchConstraint> }
+
+@derive(Copy, Eq, Show)
+pub enum SketchStatus { FullyConstrained, UnderConstrained, Conflicting }
+
+@derive(Eq, Show)
+pub struct SketchSolveResult {
+    pub status: SketchStatus
+    pub converged: bool
+    pub degrees_of_freedom: u64
+    pub free_variables: u64
+    pub jacobian_rank: u64
+    pub max_residual: f64
+    pub iterations: u64
+    /// Unchanged when the constraints conflict.
+    pub entities: Vec<SketchEntity>
+    /// Measured values of the constraints that do not drive, sorted by name.
+    pub reference_dimensions: Vec<(str, f64)>
+    pub conflicting_constraints: Vec<str>
+}
+
+/// Entity `i` has its values at `4 * i` in the array of all values.
+priv struct Spot { ent: u64, dx: f64, dy: f64 }
+
+/// A constraint with its names looked up. `rows` equations start at `row`.
+priv struct Rule { of: u64, a: Spot, b: Spot, row: u64, rows: u64 }
+
+/// Where the anchor lies, in widths and heights from the centre.
+const ANCHORS: [(str, f64, f64); 9] = [
+    ("center", 0.0, 0.0), ("left", -0.5, 0.0), ("right", 0.5, 0.0), ("bottom", 0.0, -0.5), ("top", 0.0, 0.5),
+    ("bottom_left", -0.5, -0.5), ("bottom_right", 0.5, -0.5), ("top_left", -0.5, 0.5), ("top_right", 0.5, 0.5),
+]
+
+@cold
+priv fn sketch_err(what: str) -> Error { Error.new(.InvalidOption, what) }
+
+/// Entities sorted by id, for lookup.
+priv struct Names { sorted: Vec<(str, u64)> }
+
+priv fn Names.new(es: [SketchEntity]) -> Names fails { Error } {
+    let sorted: Vec<(str, u64)> = Vec.with_capacity(es.len())
+    for i in 0..es.len() { sorted.push((es[i].id.clone(), i)) }
+    sorted.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    // The repetition that comes first in the sketch.
+    let twice = es.len()
+    for i in 1..sorted.len() { if sorted[i].0 == sorted[i - 1].0 { twice = std.num.min(twice, sorted[i].1) } }
+    if twice < es.len() { fail sketch_err("duplicate sketch entity id '${es[twice].id}'") }
+    Names { sorted }
+}
+
+priv fn Names.find(n: Names, id: str) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = n.sorted.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        match std.text.cmp(n.sorted[mid].0, id) {
+            .Less => { lo = mid + 1 }
+            .Greater => { hi = mid }
+            .Equal => { return .Some(n.sorted[mid].1) }
+        }
+    }
+    .None
+}
+
+priv fn Names.spot(n: Names, es: [SketchEntity], r: EntityRef) -> Spot fails { Error } {
+    let .Some(ent) = n.find(r.entity) else { fail sketch_err("unknown sketch entity '${r.entity}'") }
+    if es[ent].shape != .Rect { return Spot { ent, dx: 0.0, dy: 0.0 } }
+    let .Some(name) = r.anchor else { return Spot { ent, dx: 0.0, dy: 0.0 } }
+    for a in ANCHORS { if a.0 == name { return Spot { ent, dx: a.1, dy: a.2 } } }
+    fail sketch_err("unknown anchor '$name' on rect '${r.entity}' (expected center, left, right, bottom, top)")
+}
+
+priv fn Names.circle(n: Names, es: [SketchEntity], id: str) -> Spot fails { Error } {
+    let .Some(ent) = n.find(id) else { fail sketch_err("unknown circle entity '$id'") }
+    if es[ent].shape != .Circle { fail sketch_err("entity '$id' is not a circle") }
+    Spot { ent, dx: 0.0, dy: 0.0 }
+}
+
+priv fn Names.rule(n: Names, es: [SketchEntity], c: SketchConstraint, of: u64, row: u64) -> Rule fails { Error } {
+    let rows: u64 = match c.rule { .Coincident | .SymmetricX | .SymmetricY => 2, _ => 1 }
+    match c.rule {
+        .FixX | .FixY => {
+            let a = n.spot(es, c.a)?
+            Rule { of, b: Spot { ..a }, a, row, rows }
+        }
+        .Radius => {
+            let a = n.circle(es, c.a.entity)?
+            Rule { of, b: Spot { ..a }, a, row, rows }
+        }
+        .EqualRadius | .TangentCircles => {
+            if c.rule == .TangentCircles {
+                let _ = n.spot(es, EntityRef { entity: c.a.entity.clone() })?
+                let _ = n.spot(es, EntityRef { entity: c.b.entity.clone() })?
+            }
+            Rule { of, a: n.circle(es, c.a.entity)?, b: n.circle(es, c.b.entity)?, row, rows }
+        }
+        _ => Rule { of, a: n.spot(es, c.a)?, b: n.spot(es, c.b)?, row, rows }
+    }
+}
+
+@inline
+priv fn Spot.xy(s: Spot, v: [f64]) -> (f64, f64) {
+    let i = 4 * s.ent
+    let x = if s.dx == 0.0 { v[i] } else { v[i] + s.dx * v[i + 2] }
+    let y = if s.dy == 0.0 { v[i + 1] } else { v[i + 1] + s.dy * v[i + 3] }
+    (x, y)
+}
+
+/// What the constraint measures: one or two numbers that are zero when it holds.
+priv fn residual(c: SketchConstraint, r: Rule, v: [f64]) -> (f64, f64) {
+    let (xa, ya) = r.a.xy(v)
+    let (xb, yb) = r.b.xy(v)
+    let ra = v[4 * r.a.ent + 2]
+    let rb = v[4 * r.b.ent + 2]
+    match c.rule {
+        .FixX => (xa - c.value, 0.0),
+        .FixY => (ya - c.value, 0.0),
+        .Horizontal => (ya - yb, 0.0),
+        .Vertical => (xa - xb, 0.0),
+        .Coincident => (xa - xb, ya - yb),
+        .Distance => (std.f64.hypot(xb - xa, yb - ya) - c.value, 0.0),
+        .DistanceX => ((if c.signed { xb - xa } else { (xb - xa).abs() }) - c.value, 0.0),
+        .DistanceY => ((if c.signed { yb - ya } else { (yb - ya).abs() }) - c.value, 0.0),
+        .SymmetricX => (0.5 * (xa + xb) - c.value, ya - yb),
+        .SymmetricY => (0.5 * (ya + yb) - c.value, xa - xb),
+        .EqualRadius => (ra - rb, 0.0),
+        .Radius => (ra - c.value, 0.0),
+        .TangentCircles => (std.f64.hypot(xb - xa, yb - ya) - (if c.internal { (ra - rb).abs() } else { ra + rb }), 0.0),
+    }
+}
+
+/// The dimension itself for those that have one, else how far the constraint is off.
+priv fn measure(c: SketchConstraint, r: Rule, v: [f64]) -> f64 {
+    let e = residual(c, r, v)
+    match c.rule {
+        .FixX => r.a.xy(v).0,
+        .FixY => r.a.xy(v).1,
+        .Radius => v[4 * r.a.ent + 2],
+        .Distance => {
+            let (xa, ya) = r.a.xy(v)
+            let (xb, yb) = r.b.xy(v)
+            std.f64.hypot(xb - xa, yb - ya)
+        }
+        .DistanceX => {
+            let d = r.b.xy(v).0 - r.a.xy(v).0
+            if c.signed { d } else { d.abs() }
+        }
+        .DistanceY => {
+            let d = r.b.xy(v).1 - r.a.xy(v).1
+            if c.signed { d } else { d.abs() }
+        }
+        _ => (0.0f64).max(e.0.abs()).max(e.1.abs()),
+    }
+}
+
+priv struct System {
+    rules: Vec<Rule>
+    m: u64 = 0
+    /// Position in the values of each free variable.
+    free: Vec<u64>
+    /// Rules that touch free variable `j`: `uses[from[j]..from[j + 1]]`.
+    from: Vec<u64>
+    uses: Vec<u64>
+}
+
+priv fn System.eval(s: System, cs: [SketchConstraint], v: [f64], mut out: Vec<f64>) {
+    out.clear()
+    for r in s.rules {
+        let e = residual(cs[r.of], r, v)
+        out.push(e.0)
+        if r.rows == 2 { out.push(e.1) }
+    }
+}
+
+/// Central differences, row by row.
+priv fn System.jacobian(s: System, cs: [SketchConstraint], mut v: Vec<f64>) -> Vec<f64> {
+    let n = s.free.len()
+    let jac: Vec<f64> = Vec.filled(s.m * n, 0.0)
+    for j in 0..n {
+        let at = s.free[j]
+        let x = v[at]
+        let h = 1e-6 * (1.0 + x.abs())
+        for k in s.from[j]..s.from[j + 1] {
+            let r = s.uses[k]
+            v[at] = x + h
+            let hi = residual(cs[s.rules[r].of], s.rules[r], v)
+            v[at] = x - h
+            let lo = residual(cs[s.rules[r].of], s.rules[r], v)
+            let row = s.rules[r].row
+            jac[row * n + j] = (hi.0 - lo.0) / (2.0 * h)
+            if s.rules[r].rows == 2 { jac[(row + 1) * n + j] = (hi.1 - lo.1) / (2.0 * h) }
+        }
+        v[at] = x
+    }
+    jac
+}
+
+/// Gaussian elimination with row swaps; `None` for a singular system.
+priv fn solve_dense(mut a: Vec<f64>, mut b: Vec<f64>) -> Option<Vec<f64>> {
+    let n = b.len()
+    for col in 0..n {
+        let piv = col
+        for row in col + 1..n { if a[row * n + col].abs() > a[piv * n + col].abs() { piv = row } }
+        if !(a[piv * n + col].abs() >= 1e-14) { return .None }
+        if piv != col {
+            for k in 0..n { swap(mut a, piv * n + k, col * n + k) }
+            swap(mut b, piv, col)
+        }
+        for row in col + 1..n {
+            let f = a[row * n + col] / a[col * n + col]
+            if f == 0.0 { continue }
+            for k in col..n { a[row * n + k] -= f * a[col * n + k] }
+            b[row] -= f * b[col]
+        }
+    }
+    let row = n
+    while row > 0 {
+        row -= 1
+        for k in row + 1..n { b[row] -= a[row * n + k] * b[k] }
+        b[row] = b[row] / a[row * n + row]
+    }
+    .Some(b.clone())
+}
+
+priv fn swap(mut a: Vec<f64>, i: u64, j: u64) {
+    let t = a[i]
+    a[i] = a[j]
+    a[j] = t
+}
+
+priv fn rank_of(move a: Vec<f64>, n: u64, tol: f64) -> u64 {
+    if n == 0 { return 0 }
+    let m = a.len() / n
+    let rank: u64 = 0
+    for col in 0..n {
+        if rank >= m { break }
+        let piv = rank
+        for r in rank + 1..m { if a[r * n + col].abs() > a[piv * n + col].abs() { piv = r } }
+        if a[piv * n + col].abs() <= tol { continue }
+        if piv != rank { for k in 0..n { swap(mut a, piv * n + k, rank * n + k) } }
+        for r in rank + 1..m {
+            let f = a[r * n + col] / a[rank * n + col]
+            if f == 0.0 { continue }
+            for k in col..n { a[r * n + k] -= f * a[rank * n + k] }
+        }
+        rank += 1
+    }
+    rank
+}
+
+priv fn largest(xs: [f64]) -> f64 {
+    let m = 0.0
+    for x in xs { m = m.max(x.abs()) }
+    m
+}
+
+priv fn sum_sq(xs: [f64]) -> f64 {
+    let s = 0.0
+    for x in xs { s += x * x }
+    s
+}
+
+/// Which values are free, and which rules touch each of them.
+priv fn System.new(es: [SketchEntity], move rules: Vec<Rule>, m: u64) -> System {
+    let s = System { rules, m, free: [], from: [], uses: [] }
+    let by_ent: Vec<Vec<u64>> = [[] for _ in 0..es.len()]
+    for r in 0..s.rules.len() {
+        by_ent[s.rules[r].a.ent].push(r)
+        if s.rules[r].b.ent != s.rules[r].a.ent { by_ent[s.rules[r].b.ent].push(r) }
+    }
+    for i in 0..es.len() {
+        let count: u64 = match es[i].shape { .Point => 2, .Circle => 3, .Rect => 4 }
+        for k in 0..count {
+            if if k < 2 { es[i].fixed_center } else { es[i].fixed_size } { continue }
+            s.free.push(4 * i + k)
+            s.from.push(s.uses.len())
+            for r in by_ent[i] { s.uses.push(r) }
+        }
+    }
+    s.from.push(s.uses.len())
+    s
+}
+
+/// Levenberg-Marquardt on the driving constraints. Conflicts leave the entities as they were.
+pub fn solve_sketch(spec: SketchSpec) -> SketchSolveResult fails { Error } {
+    let es: [SketchEntity] = spec.entities
+    let cs: [SketchConstraint] = spec.constraints
+    let names = Names.new(es)?
+    let vals: Vec<f64> = Vec.with_capacity(4 * es.len())
+    for e in es { for x in e.at { vals.push(x) } }
+    let rules: Vec<Rule> = []
+    let m: u64 = 0
+    for i in 0..cs.len() {
+        if !cs[i].driving { continue }
+        rules.push(names.rule(es, cs[i], i, m)?)
+        m += rules[rules.len() - 1].rows
+    }
+    let sys = System.new(es, move rules, m)
+    let n = sys.free.len()
+    let res: Vec<f64> = []
+    sys.eval(cs, vals, mut res)
+    let lambda = 1e-6
+    let iterations: u64 = 0
+    let trial_res: Vec<f64> = []
+    while n > 0 && m > 0 && iterations < 80 {
+        iterations += 1
+        if largest(res) < 1e-7 { break }
+        let jac = sys.jacobian(cs, mut vals)
+        // (JtJ + lambda * (1 + diagonal)) dx = -Jt r
+        let normal: Vec<f64> = Vec.filled(n * n, 0.0)
+        let rhs: Vec<f64> = Vec.filled(n, 0.0)
+        for i in 0..m {
+            for j in 0..n {
+                let d = jac[i * n + j]
+                if d == 0.0 { continue }
+                rhs[j] -= d * res[i]
+                for k in j..n { normal[j * n + k] += d * jac[i * n + k] }
+            }
+        }
+        for j in 0..n {
+            for k in 0..j { normal[j * n + k] = normal[k * n + j] }
+            normal[j * n + j] += lambda * (1.0 + normal[j * n + j])
+        }
+        let .Some(dx) = solve_dense(mut normal, mut rhs) else {
+            lambda = (lambda * 10.0).min(1e6)
+            continue
+        }
+        let trial = vals.clone()
+        for j in 0..n { trial[sys.free[j]] += dx[j] }
+        sys.eval(cs, trial, mut trial_res)
+        if sum_sq(trial_res) < sum_sq(res) {
+            vals = trial
+            res = trial_res.clone()
+            lambda = (lambda * 0.3).max(1e-12)
+            if sum_sq(dx).sqrt() < 1e-11 { break }
+        } else { lambda = (lambda * 5.0).min(1e6) }
+    }
+    let max_residual = largest(res)
+    let converged = max_residual <= 1e-5
+    let rank = rank_of(sys.jacobian(cs, mut vals), n, 1e-6)
+    let out = SketchSolveResult {
+        status: if !converged { .Conflicting } else if rank == n { .FullyConstrained } else { .UnderConstrained },
+        converged, max_residual, iterations,
+        degrees_of_freedom: n - rank,
+        free_variables: n,
+        jacobian_rank: rank,
+        entities: spec.entities.clone(),
+        reference_dimensions: [],
+        conflicting_constraints: [],
+    }
+    if converged {
+        for i in 0..es.len() { for k in 0..4 { out.entities[i].at[k] = vals[4 * i + k] } }
+    } else {
+        for r in sys.rules {
+            if !(res[r.row].abs() > 1e-5 || (r.rows == 2 && res[r.row + 1].abs() > 1e-5)) { continue }
+            if !out.conflicting_constraints.contains(cs[r.of].name) { out.conflicting_constraints.push(cs[r.of].name.clone()) }
+        }
+    }
+    let measured: Vec<(str, f64)> = []
+    for i in 0..cs.len() {
+        if cs[i].driving { continue }
+        measured.push((cs[i].name.clone(), measure(cs[i], names.rule(es, cs[i], i, 0)?, vals)))
+    }
+    out.reference_dimensions = by_name(measured)
+    out
+}
+
+const SHAPES: [str; 3] = ["point", "circle", "rect"]
+/// Names of `SketchEntity.at` and the two flags.
+const SHAPE_FIELDS: [[str; 6]; 3] = [
+    ["x", "y", "", "", "fixed", ""], ["x", "y", "r", "", "fixed_center", "fixed_radius"], ["cx", "cy", "w", "h", "fixed_center", "fixed_size"],
+]
+
+priv fn shape_index(s: SketchShape) -> u64 { match s { .Point => 0, .Circle => 1, .Rect => 2 } }
+
+pub fn SketchSolveResult.to_json(r: SketchSolveResult) -> str {
+    let j = Js {}
+    j.open("{")
+    j.put("status", match r.status { .FullyConstrained => "fully_constrained", .UnderConstrained => "under_constrained", .Conflicting => "conflicting" })
+    j.put_flag("converged", r.converged)
+    j.put_int("degrees_of_freedom", r.degrees_of_freedom)
+    j.put_int("free_variables", r.free_variables)
+    j.put_int("jacobian_rank", r.jacobian_rank)
+    j.put_num("max_residual", r.max_residual)
+    j.put_int("iterations", r.iterations)
+    j.key("entities")
+    j.open("[")
+    for e in r.entities {
+        let s = shape_index(e.shape)
+        j.open("{")
+        j.put("kind", SHAPES[s])
+        j.put("id", e.id)
+        for k in 0..4 { if !SHAPE_FIELDS[s][k].is_empty() { j.put_num(SHAPE_FIELDS[s][k], e.at[k]) } }
+        j.put_flag(SHAPE_FIELDS[s][4], e.fixed_center)
+        if s > 0 { j.put_flag(SHAPE_FIELDS[s][5], e.fixed_size) }
+        j.close("}")
+    }
+    j.close("]")
+    j.key("reference_dimensions")
+    j.open("{")
+    for d in r.reference_dimensions {
+        j.item()
+        sculta.scene.push_json_str(mut j.s, d.0)
+        j.s.push(":")
+        sculta.scene.push_json_f64(mut j.s, d.1)
+    }
+    j.close("}")
+    j.put_texts("conflicting_constraints", r.conflicting_constraints)
+    j.close("}")
+    j.s
+}

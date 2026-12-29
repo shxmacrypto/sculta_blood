@@ -1,0 +1,274 @@
+/// Local frames on flat faces, and references to a face that are looked up again after a rebuild.
+namespace sculta.cad
+
+@derive(Eq, Show)
+pub struct Workplane {
+    pub name: str
+    pub source_part: str
+    pub origin: sculta.math.Vec3
+    pub normal: sculta.math.Vec3
+    pub x_axis: sculta.math.Vec3
+    pub y_axis: sculta.math.Vec3
+    pub face_indices: Vec<u64>
+    pub area: f64
+}
+
+/// `(u, v, w)`, with `w` along the outward normal, in world coordinates.
+pub fn Workplane.local_to_world(p: Workplane, u: f64, v: f64, w: f64) -> sculta.math.Vec3 {
+    p.origin.add_scaled(p.x_axis, u).add_scaled(p.y_axis, v).add_scaled(p.normal, w)
+}
+
+pub fn Workplane.world_to_local(p: Workplane, at: sculta.math.Vec3) -> sculta.math.Vec3 {
+    let d = at.sub(p.origin)
+    sculta.math.v3(d.dot(p.x_axis), d.dot(p.y_axis), d.dot(p.normal))
+}
+
+/// A mesh modeled over the XY plane, laid on this plane with its exact surfaces.
+pub fn Workplane.place_mesh_on_plane(p: Workplane, mesh: sculta.mesh.PolyMesh) -> sculta.mesh.PolyMesh {
+    moved_between(mesh, sculta.math.ZERO, [sculta.math.X, sculta.math.Y, sculta.math.Z], p.origin, [p.x_axis, p.y_axis, p.normal])
+}
+
+/// How to find a flat face again: its part, and what is known of the face.
+@derive(Eq, Show)
+pub struct FaceReference {
+    pub id: str
+    pub part: str
+    pub face_tag: Option<str> = .None
+    pub expected_normal: Option<sculta.math.Vec3> = .None
+    pub normal_tol_deg: f64 = 30.0
+    pub anchor_hint: Option<sculta.math.Vec3> = .None
+    /// Direction that local X follows as closely as the plane allows.
+    pub edge_axis_hint: Option<sculta.math.Vec3> = .None
+    pub dependent_features: Vec<str>
+}
+
+/// `Split`: the plane now has several separate patches. `Ambiguous`: several faces fit equally well.
+@derive(Copy, Eq, Show)
+pub enum ReferenceKind { Resolved, Split, Ambiguous, Missing }
+
+/// One plane when resolved, the pieces or candidates otherwise.
+@derive(Eq, Show)
+pub struct ReferenceStatus {
+    pub kind: ReferenceKind
+    pub planes: Vec<Workplane>
+    pub affected_features: Vec<str>
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct ReferenceResolution { pub reference_id: str, pub result: ReferenceStatus }
+
+/// Flat faces joined by edges.
+priv struct Patch {
+    faces: Vec<u64>
+    normal: sculta.math.Vec3
+    plane_d: f64
+    centroid: sculta.math.Vec3
+    area: f64
+}
+
+priv struct Flat { normal: sculta.math.Vec3, d: f64, centroid: sculta.math.Vec3, area: f64 }
+
+priv fn flat_facts(m: sculta.mesh.PolyMesh, fi: u64) -> Option<Flat> {
+    let f = m.faces[fi]
+    let l = m.loop_of(fi)
+    if l.len() < 3 { return .None }
+    if f.surf.to_u64() < m.surfaces.len() && m.surfaces[f.surf.to_u64()].kind != .Plane { return .None }
+    let n = m.face_normal(fi)
+    let len = n.len()
+    if !(len >= 1e-12) { return .None }
+    let normal = n.div(len)
+    let o = m.verts[l[0].to_u64()]
+    let area = 0.0
+    let c = sculta.math.ZERO
+    for k in 2..l.len() {
+        let p = m.verts[l[k - 1].to_u64()]
+        let q = m.verts[l[k].to_u64()]
+        let t = 0.5 * p.sub(o).cross(q.sub(o)).len()
+        area += t
+        c = c.add_scaled(o.add(p).add(q), t / 3.0)
+    }
+    if !(area > 1e-12) { return .None }
+    .Some(Flat { normal, d: normal.dot(o), centroid: c.div(area), area })
+}
+
+/// Separate patches of one plane stay separate.
+priv fn flat_patches(m: sculta.mesh.PolyMesh) -> Vec<Patch> {
+    let n = m.faces.len()
+    let flats: Vec<Flat> = Vec.with_capacity(n)
+    let none = Flat { normal: sculta.math.ZERO, d: 0.0, centroid: sculta.math.ZERO, area: 0.0 }
+    for fi in 0..n { flats.push(flat_facts(m, fi) ?? Flat { ..none }) }
+    let edges = m.build_adjacency()
+    // Neighbours in the plane of each face, in the order of the edges.
+    let links: Vec<(u32, u32)> = []
+    for e in 0..edges.edges.len() {
+        for i in edges.start[e]..edges.start[e + 1] {
+            for j in i + 1..edges.start[e + 1] {
+                let a = edges.faces[i.to_u64()]
+                let b = edges.faces[j.to_u64()]
+                let (fa, fb) = (a.to_u64(), b.to_u64())
+                if flats[fa].area == 0.0 || flats[fb].area == 0.0 { continue }
+                if flats[fa].normal.dot(flats[fb].normal) > 0.999 && (flats[fa].d - flats[fb].d).abs() < 1e-3 { links.push((a, b)) }
+            }
+        }
+    }
+    let from: Vec<u32> = Vec.filled(n + 2, 0)
+    for l in links {
+        from[l.0.to_u64() + 2] += 1
+        from[l.1.to_u64() + 2] += 1
+    }
+    for i in 2..n + 2 { from[i] += from[i - 1] }
+    let next: Vec<u32> = Vec.filled(2 * links.len(), 0)
+    for l in links {
+        for way in [(l.0, l.1), (l.1, l.0)] {
+            let at = way.0.to_u64() + 1
+            next[from[at].to_u64()] = way.1
+            from[at] += 1
+        }
+    }
+    let seen = Vec.filled<bool>(n, false)
+    let out: Vec<Patch> = []
+    for first in 0..n {
+        if seen[first] || flats[first].area == 0.0 { continue }
+        seen[first] = true
+        let faces: Vec<u64> = [first]
+        let area = 0.0
+        let centre = sculta.math.ZERO
+        let normal = sculta.math.ZERO
+        let at: u64 = 0
+        while at < faces.len() {
+            let u = faces[at]
+            at += 1
+            area += flats[u].area
+            centre = centre.add_scaled(flats[u].centroid, flats[u].area)
+            normal = normal.add_scaled(flats[u].normal, flats[u].area)
+            for k in from[u]..from[u + 1] {
+                let v = next[k.to_u64()].to_u64()
+                if seen[v] { continue }
+                seen[v] = true
+                faces.push(v)
+            }
+        }
+        if !(normal.len_sq() > 1e-18) { continue }
+        let unit = normal.normalized()
+        let c = centre.div(area)
+        out.push(Patch { faces, normal: unit, plane_d: unit.dot(c), centroid: c, area })
+    }
+    out
+}
+
+priv fn plane_of(name: str, r: FaceReference, p: Patch) -> Workplane {
+    let n = p.normal.normalized()
+    let x = sculta.analytic.ortho_ref_dir(n, r.edge_axis_hint)
+    Workplane {
+        name: name.clone(),
+        source_part: r.part.clone(),
+        origin: p.centroid,
+        normal: n,
+        x_axis: x,
+        y_axis: n.cross(x).normalized(),
+        face_indices: p.faces.clone(),
+        area: p.area,
+    }
+}
+
+priv fn unresolved(r: FaceReference, kind: ReferenceKind, move planes: Vec<Workplane>, message: str) -> ReferenceStatus {
+    ReferenceStatus { kind, planes, affected_features: r.dependent_features.clone(), message: message.clone() }
+}
+
+/// Find the face again, or say why it cannot be found.
+pub fn resolve_face_reference(scene: sculta.scene.Scene, r: FaceReference) -> ReferenceStatus {
+    let who = "reference '${r.id}'"
+    let mesh = scene.get_part(r.part) catch { _ => return unresolved(r, .Missing, [], "$who: part '${r.part}' not found in scene") }
+    let patches = flat_patches(mesh)
+    if patches.is_empty() { return unresolved(r, .Missing, [], "$who: part '${r.part}' has no planar faces") }
+    // Patches that fit, the best first: two points per degree of tilt and one per unit of distance.
+    let fit: Vec<(f64, u64)> = []
+    for i in 0..patches.len() {
+        if r.face_tag is .Some(tag) {
+            let tagged = false
+            for f in patches[i].faces { tagged = tagged || mesh.has_tag(f, tag) }
+            if !tagged { continue }
+        }
+        let score = 0.0
+        if r.expected_normal is .Some(n) {
+            let deg = tilt(patches[i].normal, n.normalized())
+            if deg > r.normal_tol_deg { continue }
+            score = deg * 2.0
+        }
+        if r.anchor_hint is .Some(h) { score += patches[i].centroid.sub(h).len() }
+        fit.push((score, i))
+    }
+    if fit.is_empty() {
+        let tag = if r.face_tag is .Some(t) { "Some(${debug_text(t)})" } else { "None" }
+        return unresolved(r, .Missing, [], "$who: no planar face matched on part '${r.part}' (tag=$tag, normal_tol=${fixed(r.normal_tol_deg, 1)}°)")
+    }
+    fit.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let best = fit[0].1
+    let pieces: Vec<Workplane> = []
+    for f in fit {
+        let i = f.1
+        if patches[i].normal.dot(patches[best].normal) > 0.995 && (patches[i].plane_d - patches[best].plane_d).abs() < 5e-2 {
+            pieces.push(plane_of("${r.id}_patch_${pieces.len()}", r, patches[i]))
+        }
+    }
+    if pieces.len() > 1 {
+        let features: Vec<str> = [debug_text(f) for f in r.dependent_features]
+        let message = "$who on '${r.part}' was split into ${pieces.len()} disconnected coplanar patches; affected features: [${std.text.join(features, ", ")}]"
+        return unresolved(r, .Split, move pieces, message)
+    }
+    if fit.len() > 1 && (fit[1].0 - fit[0].0).abs() < 1e-2 {
+        let two: Vec<Workplane> = [plane_of("${r.id}_cand_$i", r, patches[fit[i].1]) for i in 0u64..2]
+        return unresolved(r, .Ambiguous, move two, "$who on '${r.part}' is ambiguous between ${fit.len()} faces")
+    }
+    ReferenceStatus { kind: .Resolved, planes: [plane_of(r.id, r, patches[best])], affected_features: [], message: "" }
+}
+
+pub fn verify_workplane_references(scene: sculta.scene.Scene, refs: [FaceReference]) -> Vec<ReferenceResolution> {
+    let out: Vec<ReferenceResolution> = []
+    for r in refs { out.push(ReferenceResolution { reference_id: r.id.clone(), result: resolve_face_reference(scene, r) }) }
+    out
+}
+
+priv fn Js.plane(mut j: Js, w: Workplane) {
+    j.open("{")
+    j.put("name", w.name)
+    j.put("source_part", w.source_part)
+    j.put_xyz("origin", w.origin)
+    j.put_xyz("normal", w.normal)
+    j.put_xyz("x_axis", w.x_axis)
+    j.put_xyz("y_axis", w.y_axis)
+    j.key("face_indices")
+    j.open("[")
+    for f in w.face_indices { j.raw("$f") }
+    j.close("]")
+    j.put_num("area", w.area)
+    j.close("}")
+}
+
+fn Js.resolution(mut j: Js, r: ReferenceResolution) {
+    j.open("{")
+    j.put("reference_id", r.reference_id)
+    j.key("result")
+    j.open("{")
+    j.put("status", match r.result.kind { .Resolved => "resolved", .Split => "split", .Ambiguous => "ambiguous", .Missing => "missing" })
+    match r.result.kind {
+        .Resolved => {
+            j.key("workplane")
+            j.plane(r.result.planes[0])
+        }
+        .Missing => {}
+        _ => {
+            j.key(if r.result.kind == .Split { "patches" } else { "candidates" })
+            j.open("[")
+            for p in r.result.planes { j.plane(p) }
+            j.close("]")
+        }
+    }
+    if r.result.kind != .Resolved {
+        j.put_texts("affected_features", r.result.affected_features)
+        j.put("message", r.result.message)
+    }
+    j.close("}")
+    j.close("}")
+}

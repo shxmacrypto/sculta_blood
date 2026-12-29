@@ -1,0 +1,229 @@
+/// Which exact surface lies nearest to a point, and named spots checked again after a rebuild.
+namespace sculta.cad
+
+/// `Freeform` is a face without an exact surface; only its normal is known.
+@derive(Eq, Show)
+pub enum ProbedSurfaceKind {
+    Exact { surface: sculta.analytic.Surface, same_sense: bool }
+    Freeform { normal: sculta.math.Vec3 }
+}
+
+@derive(Eq, Show)
+pub struct SurfaceProbeResult {
+    pub part: str
+    pub face_index: u64
+    pub face_tag: Option<str>
+    pub query_point: sculta.math.Vec3
+    pub closest_point: sculta.math.Vec3
+    pub distance: f64
+    pub normal: sculta.math.Vec3
+    pub surface: ProbedSurfaceKind
+}
+
+/// A named spot on a feature.
+@derive(Eq, Show)
+pub struct NamedAnchor {
+    pub name: str
+    pub part: Option<str> = .None
+    pub point: sculta.math.Vec3
+    pub expected_normal: Option<sculta.math.Vec3> = .None
+}
+
+/// `Drifted`: the surface moved or tilted too much. `Detached`: it is gone or far away.
+@derive(Copy, Eq, Show)
+pub enum AnchorStatus { OnSurface, Drifted, Detached }
+
+pub struct AnchorCheckResult {
+    pub name: str
+    pub status: AnchorStatus
+    pub part: Option<str>
+    pub displacement: f64
+    pub normal_angle_deg: Option<f64> = .None
+    pub closest_point: Option<sculta.math.Vec3> = .None
+    pub surface: Option<ProbedSurfaceKind> = .None
+    pub message: str
+}
+
+/// The nearest surface of the scene, or of the part named by `part_filter`.
+pub fn probe_scene_surface(scene: sculta.scene.Scene, query_point: sculta.math.Vec3, part_filter: Option<str>) -> SurfaceProbeResult fails { Error } {
+    let best: Option<SurfaceProbeResult> = .None
+    for name in scene.part_names() {
+        if part_filter is .Some(want) && want != name { continue }
+        let r = try probe_part(scene, name, query_point)
+        let .Ok(hit) = move r else { continue }
+        let closer = if best is .Some(b) { hit.distance < b.distance } else { true }
+        if closer { best = .Some(hit) }
+    }
+    let .Some(hit) = best else {
+        fail Error.new(.InvalidGeometry, if part_filter is .Some(p) { "part '$p' not found or has no faces" } else { "scene has no faces to probe" })
+    }
+    hit
+}
+
+priv fn probe_part(scene: sculta.scene.Scene, name: str, p: sculta.math.Vec3) -> SurfaceProbeResult fails { Error } {
+    let mesh = scene.get_part(name) catch { e => fail Error.new(.Scene, e.text()) }
+    probe_mesh_surface(name, mesh, p)?
+}
+
+pub fn probe_mesh_surface(part_name: str, mesh: sculta.mesh.PolyMesh, query_point: sculta.math.Vec3) -> SurfaceProbeResult fails { Error } {
+    if mesh.faces.len() == 0 { fail Error.new(.InvalidGeometry, "part '$part_name' has no faces") }
+    let best = std.f64.INFINITY
+    let face: u64 = 0
+    let near = sculta.math.ZERO
+    let vs: [sculta.math.Vec3] = mesh.verts
+    for fi in 0..mesh.faces.len() {
+        let l = mesh.loop_of(fi)
+        for k in 2..l.len() {
+            let c = sculta.spatial.closest_pt_on_tri(query_point, vs[l[0].to_u64()], vs[l[k - 1].to_u64()], vs[l[k].to_u64()])
+            let d2 = query_point.sub(c).len_sq()
+            if d2 < best {
+                best = d2
+                face = fi
+                near = c
+            }
+        }
+    }
+    if !best.is_finite() { fail Error.new(.InvalidGeometry, "part '$part_name' contains only degenerate faces") }
+    let n = mesh.face_normal(face)
+    let normal = if n.len_sq() > 1e-24 { n.normalized() } else { sculta.math.Z }
+    let f = mesh.faces[face]
+    let tags: [str] = mesh.tagsets[f.tags.to_u64()].names
+    let kind: ProbedSurfaceKind = .Freeform { normal }
+    if f.surf.to_u64() < mesh.surfaces.len() { kind = .Exact { surface: mesh.surfaces[f.surf.to_u64()], same_sense: f.same_sense } }
+    SurfaceProbeResult {
+        part: part_name.clone(),
+        face_index: face,
+        face_tag: if tags.len() > 0 { .Some(tags[0].clone()) } else { .None },
+        query_point,
+        closest_point: near,
+        distance: best.sqrt(),
+        normal,
+        surface: kind,
+    }
+}
+
+/// Angle between two directions in degrees.
+priv fn tilt(a: sculta.math.Vec3, b: sculta.math.Vec3) -> f64 { sculta.math.to_degrees(std.f64.acos(clamp_f(a.dot(b), -1.0, 1.0))) }
+
+/// Check spots against a rebuilt scene. A spot is on its surface within `pos_tol` and
+/// `normal_tol_deg`, and detached beyond `detach_tol`.
+pub fn verify_anchors(scene: sculta.scene.Scene, anchors: [NamedAnchor], pos_tol: f64, detach_tol: f64, normal_tol_deg: f64) -> Vec<AnchorCheckResult> {
+    let out: Vec<AnchorCheckResult> = []
+    for a in anchors {
+        let name = a.name.clone()
+        match move (try probe_scene_surface(scene, a.point, a.part)) {
+            .Err(e) => out.push(AnchorCheckResult { name, status: .Detached, part: a.part.clone(), displacement: std.f64.INFINITY, message: "anchor '${a.name}' detached: ${e.msg}" })
+            .Ok(hit) => {
+                let angle: Option<f64> = .None
+                if a.expected_normal is .Some(n) { angle = .Some(tilt(n.normalized(), hit.normal.normalized())) }
+                let straight = if angle is .Some(d) { d <= normal_tol_deg } else { true }
+                let status: AnchorStatus = .OnSurface
+                let message = "anchor '$name' remains attached to '${hit.part}'"
+                if hit.distance > detach_tol {
+                    status = .Detached
+                    message = "anchor '$name' is ${fixed(hit.distance, 2)} units away from nearest surface on '${hit.part}'"
+                } else if hit.distance > pos_tol || !straight {
+                    status = .Drifted
+                    let tilted = if angle is .Some(d) { " (normal tilt ${fixed(d, 1)}°)" } else { "" }
+                    message = "anchor '$name' drifted ${fixed(hit.distance, 2)} units$tilted on '${hit.part}'"
+                }
+                out.push(AnchorCheckResult {
+                    name, status, message,
+                    part: .Some(hit.part.clone()),
+                    displacement: hit.distance,
+                    normal_angle_deg: angle,
+                    closest_point: .Some(hit.closest_point),
+                    surface: .Some(hit.surface),
+                })
+            }
+        }
+    }
+    out
+}
+
+fn cone_apex(s: sculta.analytic.Surface) -> sculta.math.Vec3 {
+    let slope = std.f64.tan(s.r1)
+    if slope.abs() > 1e-12 { s.origin.sub(s.axis.mul(s.r0 / slope)) } else { s.origin }
+}
+
+fn Js.surface(mut j: Js, k: ProbedSurfaceKind) {
+    j.open("{")
+    match k {
+        .Freeform { normal } => {
+            j.put("kind", "freeform")
+            j.put_xyz("normal", normal)
+        }
+        .Exact { surface: s, same_sense } => match s.kind {
+            .Plane => {
+                j.put("kind", "plane")
+                j.put_xyz("normal", if same_sense { s.axis } else { s.axis.neg() })
+            }
+            .Cylinder => {
+                j.put("kind", "cylinder")
+                j.put_num("diameter", s.r0 * 2.0)
+                j.put_num("radius", s.r0)
+                j.put_xyz("axis", s.axis)
+                j.put_xyz("origin", s.origin)
+                j.put_flag("concave_bore", !same_sense)
+            }
+            .Cone => {
+                j.put("kind", "cone")
+                j.put_xyz("apex", cone_apex(s))
+                j.put_xyz("axis", s.axis)
+                j.put_num("half_angle_deg", sculta.math.to_degrees(s.r1))
+                j.put_flag("concave", !same_sense)
+            }
+            .Sphere => {
+                j.put("kind", "sphere")
+                j.put_xyz("center", s.origin)
+                j.put_num("diameter", s.r0 * 2.0)
+                j.put_num("radius", s.r0)
+                j.put_flag("concave", !same_sense)
+            }
+            .Torus => {
+                j.put("kind", "torus")
+                j.put_xyz("center", s.origin)
+                j.put_xyz("axis", s.axis)
+                j.put_num("major_diameter", s.r0 * 2.0)
+                j.put_num("minor_diameter", s.r1 * 2.0)
+                j.put_flag("concave", !same_sense)
+            }
+        }
+    }
+    j.close("}")
+}
+
+pub fn SurfaceProbeResult.to_json(r: SurfaceProbeResult) -> str {
+    let j = Js {}
+    j.open("{")
+    j.put("part", r.part)
+    j.put_int("face_index", r.face_index)
+    if r.face_tag is .Some(t) { j.put("face_tag", t) }
+    j.put_xyz("query_point", r.query_point)
+    j.put_xyz("closest_point", r.closest_point)
+    j.put_num("distance", r.distance)
+    j.put_xyz("normal", r.normal)
+    j.key("surface")
+    j.surface(r.surface)
+    j.close("}")
+    j.s
+}
+
+fn Js.anchor(mut j: Js, r: AnchorCheckResult) {
+    j.open("{")
+    j.put("name", r.name)
+    j.put("status", match r.status { .OnSurface => "on_surface", .Drifted => "drifted", .Detached => "detached" })
+    if r.part is .Some(p) { j.put("part", p) } else {
+        j.key("part")
+        j.raw("null")
+    }
+    j.put_num("displacement", r.displacement)
+    if r.normal_angle_deg is .Some(a) { j.put_num("normal_angle_deg", a) }
+    if r.closest_point is .Some(p) { j.put_xyz("closest_point", p) }
+    if r.surface is .Some(s) {
+        j.key("surface")
+        j.surface(s)
+    }
+    j.put("message", r.message)
+    j.close("}")
+}

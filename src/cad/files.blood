@@ -1,13 +1,8 @@
+/// Loading, converting and saving files by their extension.
 namespace sculta.cad
 
 @cold
-fn io_err(e: std.sys.IoError) -> Error {
-    Error.new(.Io, match e.kind {
-        .NotFound => "The system cannot find the file specified. (os error 2)",
-        .Denied => "Access is denied. (os error 5)",
-        k => "$k",
-    })
-}
+fn io_err(e: std.sys.IoError) -> Error { Error.new(.Io, sculta.cli.os_reason(e.kind)) }
 
 /// A whole file of at most `max` bytes. `too_large` is the message for a larger one.
 priv fn read_file(path: str, max: u64, too_large: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
@@ -16,4 +11,181 @@ priv fn read_file(path: str, max: u64, too_large: str) -> Vec<u8> needs { std.sy
     let bytes = std.sys.Fs.read(path) catch { e => fail io_err(e) }
     if bytes.len() > max { fail step_err(too_large) }
     bytes
+}
+
+/// One mesh, or a scene with named parts.
+pub enum LoadedCadInput { Mesh { mesh: sculta.mesh.PolyMesh }, Scene { scene: sculta.scene.Scene } }
+
+/// The same as a scene; a bare mesh becomes the part `part`.
+pub fn LoadedCadInput.into_scene(move l: LoadedCadInput) -> sculta.scene.Scene fails { Error } {
+    match move l {
+        .Scene(s) => s
+        .Mesh(m) => {
+            let s = sculta.scene.Scene.new()
+            s.strict_manifold = false
+            s.set_part("part", move m) catch { e => fail scene_err(e) }
+            s
+        }
+    }
+}
+
+@cold
+fn scene_err(e: sculta.scene.SceneError) -> Error { Error.new(.Scene, e.text()) }
+
+const MESH_EXTENSIONS: str = " glb gltf obj stl 3mf ply off usda usdz dae amf x3d wrl fbx vox dxf svg "
+const EXPORT_EXTENSIONS: str = " png svg glb gltf step stp 3mf stl obj ply off usda usdz dae amf x3d wrl vox dxf blend "
+
+priv fn listed(all: str, ext: str) -> bool { !ext.is_empty() && !ext.contains(" ") && all.contains(" $ext ") }
+
+fn is_step(ext: str) -> bool { ext == "step" || ext == "stp" }
+
+/// `path` must lie below one of `roots`; without roots everything is allowed.
+fn check_root(roots: [str], path: str, what: str) needs { std.sys.Fs } fails { Error } {
+    sculta.fs_roots.check_inside_roots(roots, path, what) catch { sculta.Error { msg } => fail Error.new(.Io, msg) }
+}
+
+/// A script, STEP file or mesh from disk.
+pub fn load_cad_path(path: str) -> LoadedCadInput needs { std.sys.Fs, std.sys.Clock } fails { Error } { load_cad_path_with_roots(path, [])? }
+
+/// The same, where the file and every `load()` in a script must lie below `roots` (empty: anywhere).
+pub fn load_cad_path_with_roots(path: str, roots: [str]) -> LoadedCadInput needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    check_root(roots, path, "input path")?
+    let ext = sculta.cli.extension(path)
+    let bytes = if is_step(ext) { read_step_file_bounded(path)? } else { std.sys.Fs.read(path) catch { e => fail io_err(e) } }
+    load_cad_bytes_with_roots(bytes, ext, roots)?
+}
+
+/// A file already in memory, by its extension. `sculta` or nothing means a script.
+pub fn load_cad_bytes(bytes: [u8], ext: str) -> LoadedCadInput needs { std.sys.Fs, std.sys.Clock } fails { Error } { load_cad_bytes_with_roots(bytes, ext, [])? }
+
+pub fn load_cad_bytes_with_roots(bytes: [u8], ext: str, roots: [str]) -> LoadedCadInput needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let e = plain_ext(ext)
+    if is_step(e) {
+        if !is_utf8(bytes) { fail step_err("non-UTF8 STEP file: ${utf8_problem(bytes)}") }
+        return .Scene(import_step_bytes(bytes)?.scene)
+    }
+    if e == "sculta" || e.is_empty() {
+        if !is_utf8(bytes) { fail Error.new(.Lang, "non-UTF8 Sculta script: ${utf8_problem(bytes)}") }
+        return .Scene(eval_sculta_scene(std.text.from_utf8_lossy(bytes), roots, false)?)
+    }
+    if listed(MESH_EXTENSIONS, e) {
+        return .Mesh(sculta.import.import_mesh_bytes(bytes, e) catch { sculta.Error { msg } => fail Error.new(.InvalidGeometry, msg) })
+    }
+    fail Error.new(.InvalidOption, "unsupported input extension '.$e' (supported: .sculta, .step, .stp, .glb, .gltf, .obj, .stl, .3mf, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .fbx, .vox, .dxf, .svg)")
+}
+
+/// Lower case, without spaces or dots in front.
+priv fn plain_ext(ext: str) -> str {
+    let e = std.text.ascii_lower_str(ext.trim())
+    let from: u64 = 0
+    while from < e.len() && e.byte(from) == '.' { from += 1 }
+    e[from..].clone()
+}
+
+priv fn is_utf8(b: [u8]) -> bool { (try std.bytes.validate_utf8(b)).is_ok() }
+
+/// Where the text breaks, in the words of Rust.
+@cold
+priv fn utf8_problem(b: [u8]) -> str {
+    // The longest valid start is at least as long as any shorter valid one plus three bytes.
+    let lo: u64 = 0
+    let hi = b.len()
+    while lo + 4 < hi {
+        let mid = (lo + hi) / 2
+        let cut = mid
+        while cut > lo && b[cut] & 0xC0 == 0x80 { cut -= 1 }
+        if cut <= lo || !is_utf8(b[lo..cut]) { hi = mid } else { lo = cut }
+    }
+    let good = lo
+    for end in lo..std.num.min(hi + 4, b.len()) + 1 { if is_utf8(b[lo..end]) { good = end } }
+    if good + 4 > b.len() && b[good] >= 0xC2 && all_tails(b[good + 1..]) { return "incomplete utf-8 byte sequence from index $good" }
+    let bad: u64 = 1
+    let first = b[good]
+    let want: u64 = if first >= 0xF0 && first < 0xF5 { 3 } else if first >= 0xE0 && first < 0xF0 { 2 } else if first >= 0xC2 && first < 0xE0 { 1 } else { 0 }
+    while bad <= want && good + bad < b.len() && b[good + bad] & 0xC0 == 0x80 { bad += 1 }
+    "invalid utf-8 sequence of $bad bytes from index $good"
+}
+
+priv fn all_tails(b: [u8]) -> bool {
+    for c in b { if c & 0xC0 != 0x80 { return false } }
+    true
+}
+
+/// A file on disk, STEP text, or a script given as text.
+pub fn load_cad_path_or_inline(input: str) -> LoadedCadInput needs { std.sys.Fs, std.sys.Clock } fails { Error } { load_cad_path_or_inline_with_roots(input, [])? }
+
+pub fn load_cad_path_or_inline_with_roots(input: str, roots: [str]) -> LoadedCadInput needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let text = input.trim()
+    if text.is_empty() { fail Error.new(.InvalidGeometry, "empty input") }
+    if is_file(text) { return load_cad_path_with_roots(text, roots)? }
+    if text.starts_with("ISO-10303-21;") { return .Scene(import_step_bytes(std.bytes.of_str(text))?.scene) }
+    .Scene(eval_sculta_scene(text, roots, false)?)
+}
+
+/// One line that names an existing file.
+fn is_file(text: str) -> bool needs { std.sys.Fs } {
+    if text.is_empty() || text.contains("\n") { return false }
+    let st = std.sys.Fs.stat(text) catch { _ => return false }
+    st.kind == .File
+}
+
+/// The parts a script builds.
+fn eval_sculta_scene(script: str, roots: [str], strict_manifold: bool) -> sculta.scene.Scene needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let s = sculta.scene.Scene.new()
+    s.strict_manifold = strict_manifold
+    s.set_fs_import_roots(roots)
+    eval_into(mut s, .Pipe, script)?
+    if s.part_names().is_empty() { fail Error.new(.InvalidGeometry, "Sculta-Pipe script produced no parts") }
+    s
+}
+
+priv fn eval_into(mut s: sculta.scene.Scene, dialect: sculta.lang.Dialect, script: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let _ = sculta.lang.eval_script(mut s, dialect, script) catch { sculta.Error { msg } => fail Error.new(.Lang, msg) }
+}
+
+/// Any file the converter reads, plus STEP and scripts. `from` overrides the extension.
+pub fn load_cad_conversion(input: str, from: Option<str>, dialect: sculta.lang.Dialect, opts: sculta.convert.ConvertOptions) -> sculta.convert.LoadedConversion needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
+    let ext = if from is .Some(f) { plain_ext(f) } else { sculta.cli.extension(input) }
+    try {
+        if is_step(ext) {
+            let scene = import_step_bytes(read_step_file_bounded(input)?)?.scene
+            return sculta.convert.LoadedConversion.from_scene(scene, "step", opts)?
+        }
+        if ext == "sculta" {
+            let src = sculta.cli.read_text(input) catch { sculta.Error { msg } => fail Error.new(.Io, msg) }
+            let scene = sculta.scene.Scene.new()
+            scene.strict_manifold = false
+            if opts.from_unit is .Some(u) { scene.set_unit(u) }
+            eval_into(mut scene, dialect, src)?
+            return sculta.convert.LoadedConversion.from_scene(scene, "sculta", opts)?
+        }
+        let format: Option<sculta.convert.Format> = .None
+        if from is .Some(f) { format = .Some(sculta.convert.Format.from_extension(f) catch { sculta.Error { msg } => fail Error.new(.InvalidOption, msg) }) }
+        sculta.convert.load_scene_from_file(input, format, opts)?
+    } catch {
+        sculta.Error { msg } => fail Error.new(.InvalidGeometry, msg)
+        Error { kind, msg } => fail Error { kind, msg }
+    }
+}
+
+/// Read one file and write another, formats by extension.
+pub fn convert_cad_file(input: str, output: str, opts: sculta.convert.ConvertOptions) -> sculta.convert.ConvertReport needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
+    let loaded = load_cad_conversion(input, .None, .Pipe, opts)?
+    sculta.convert.export_loaded_to_file(loaded, output, .None, opts) catch { sculta.Error { msg } => fail Error.new(.Export, msg) }
+}
+
+/// Save every part as a mesh, CAD file, blueprint or picture. Returns the bytes written.
+pub fn export_scene_to_path(mut scene: sculta.scene.Scene, out: str, view: str, size: u64) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let ext = sculta.cli.extension(out)
+    if !listed(EXPORT_EXTENSIONS, ext) {
+        fail Error.new(.Export, "unsupported export extension '.$ext' (supported: .glb, .gltf, .step, .stp, .3mf, .stl, .obj, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .vox, .dxf, .svg, .png, .blend)")
+    }
+    try {
+        if ext != "png" && ext != "svg" { return scene.export_scene_path(out)? }
+        if ext == "png" { scene.render_preview_scene_view(out, size, view)? } else { scene.export_blueprint_svg_scene(out)? }
+        std.sys.Fs.stat(out)?.len
+    } catch {
+        std.sys.IoError { kind, .. } => fail Error.new(.Io, sculta.cli.os_reason(kind))
+        e => fail scene_err(e)
+    }
 }

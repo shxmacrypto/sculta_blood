@@ -1,0 +1,184 @@
+/// Rays from every machined face along the six spindle directions of a three-axis mill.
+namespace sculta.cad
+
+/// A machined triangle to sample.
+priv struct Sample { t: [sculta.math.Vec3; 3], normal: sculta.math.Vec3, area: f64, face: u32 }
+
+priv struct Rays {
+    bvh: sculta.bvh4.Bvh4
+    tris: Vec<[sculta.math.Vec3; 3]>
+    face_of: Vec<u32>
+    /// Rays start this far off the surface.
+    lift: f64
+    pad: f64
+    /// Masks met so far.
+    seen: [bool; 64]
+}
+
+/// Axis of direction `i`, and whether it is the positive way.
+@inline
+priv fn dir_axis(i: u64) -> (u64, bool) { ((i / 2 + 2) % 3, i % 2 == 0) }
+
+/// Names of the directions in a mask.
+fn dir_names(mask: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..6 { if mask & (1u32 << i.to_u32()) != 0 { out.push(APPROACH_DIRS[i].clone()) } }
+    out
+}
+
+/// A face on the box around the part that looks outwards: the stock already has it.
+priv fn on_stock(m: sculta.mesh.PolyMesh, fi: u64, n: sculta.math.Vec3, bb: sculta.math.Aabb, tol: f64) -> bool {
+    for axis in 0u64..3 {
+        let c = n.at(axis)
+        if c.abs() < 0.999 { continue }
+        let side = if c > 0.0 { bb.max.at(axis) } else { bb.min.at(axis) }
+        for v in m.loop_of(fi) { if !((m.verts[v.to_u64()].at(axis) - side).abs() <= tol) { return false } }
+        return true
+    }
+    false
+}
+
+/// Does the ray from `o` along `axis` meet the triangle further than `from`?
+@inline
+priv fn axis_ray_hits(o: sculta.math.Vec3, axis: u64, positive: bool, from: f64, t: [sculta.math.Vec3; 3]) -> bool {
+    let u = (axis + 1) % 3
+    let v = (axis + 2) % 3
+    let (ou, ov) = (o.at(u), o.at(v))
+    let (au, av, bu, bv, cu, cv) = (t[0].at(u), t[0].at(v), t[1].at(u), t[1].at(v), t[2].at(u), t[2].at(v))
+    let area2 = (bu - au) * (cv - av) - (bv - av) * (cu - au)
+    if area2.abs() < 1e-18 { return false }
+    let flip = if area2 > 0.0 { 1.0 } else { -1.0 }
+    let e0 = (bu - au) * (ov - av) - (bv - av) * (ou - au)
+    let e1 = (cu - bu) * (ov - bv) - (cv - bv) * (ou - bu)
+    let e2 = (au - cu) * (ov - cv) - (av - cv) * (ou - cu)
+    let tol = -1e-9 * area2.abs()
+    if !(e0 * flip >= tol && e1 * flip >= tol && e2 * flip >= tol) { return false }
+    let at = (e1 * t[0].at(axis) + e2 * t[1].at(axis) + e0 * t[2].at(axis)) / area2
+    (if positive { at - o.at(axis) } else { o.at(axis) - at }) > from
+}
+
+/// Directions from which a tool reaches `p`. Walls parallel to the spindle count, overhangs do not.
+priv fn Rays.mask(r: Rays, p: sculta.math.Vec3, n: sculta.math.Vec3, face: u32) -> u32 {
+    let o = p.add_scaled(n, r.lift)
+    let from = 0.25 * r.lift
+    let mask: u32 = 0
+    for i in 0u64..6 {
+        let (axis, positive) = dir_axis(i)
+        let along = n.at(axis)
+        if (if positive { along } else { -along }) < -1e-3 { continue }
+        let clear = r.bvh.traverse_axis_ray(o, axis, positive, r.pad) { leaf =>
+            let open = true
+            for ti in leaf {
+                let k = ti.to_u64()
+                if r.face_of[k] != face && axis_ray_hits(o, axis, positive, from, r.tris[k]) {
+                    open = false
+                    break
+                }
+            }
+            open
+        }
+        if clear { mask |= 1u32 << i.to_u32() }
+    }
+    mask
+}
+
+/// The smallest set of directions that meets every mask. Among equals, the lowest bits win.
+fn min_setup_cover(seen: [bool; 64]) -> u32 {
+    for size in 1u32..=6 {
+        for combo in 1u32..64 {
+            let bits: u32 = 0
+            for b in 0u32..6 { bits += (combo >> b) & 1 }
+            if bits != size { continue }
+            let all = true
+            for m in 1u32..64 { if seen[m.to_u64()] && m & combo == 0 { all = false } }
+            if all { return combo }
+        }
+    }
+    1
+}
+
+/// `m` must be in millimetres.
+pub fn analyze_3axis_accessibility(m: sculta.mesh.PolyMesh) -> AccessibilityReport {
+    let bb = m.aabb()
+    let diag = bb.size().len().max(1e-6)
+    let stock_tol = clamp_f(1e-3 * diag, 1e-4, 0.05)
+    let out = AccessibilityReport { total_faces: m.faces.len(), stock_envelope_faces: 0, setup_directions: ["+Z"], face_masks: [] }
+    let tris: Vec<[sculta.math.Vec3; 3]> = Vec.with_capacity(m.faces.len())
+    let face_of: Vec<u32> = Vec.with_capacity(m.faces.len())
+    let samples: Vec<Sample> = Vec.with_capacity(m.faces.len())
+    let cut: Vec<[u32; 3]> = []
+    let machined: u64 = 0
+    let total = 0.0
+    for fi in 0..m.faces.len() {
+        if m.faces[fi].n < 3 { continue }
+        let n = m.face_normal(fi)
+        if !(n.len() > 1e-14) { continue }
+        cut.clear()
+        m.triangulate_face_into(fi, mut cut)
+        let real: u64 = tris.len()
+        let stock = on_stock(m, fi, n.normalized(), bb, stock_tol)
+        for c in cut {
+            let t = [m.verts[c[0].to_u64()], m.verts[c[1].to_u64()], m.verts[c[2].to_u64()]]
+            let x = t[1].sub(t[0]).cross(t[2].sub(t[0]))
+            let len = x.len()
+            if !(len > 1e-14) { continue }
+            tris.push(t)
+            face_of.push(fi.to_u32())
+            if stock { continue }
+            total += 0.5 * len
+            samples.push(Sample { t, normal: x.div(len), area: 0.5 * len, face: fi.to_u32() })
+        }
+        // A sliver triangle is no face to machine.
+        if cut.len() == 1 && tris.len() == real { continue }
+        if stock { out.stock_envelope_faces += 1 } else { machined += 1 }
+    }
+    if tris.is_empty() || machined == 0 { return out }
+    out.machined_faces = machined
+    out.total_machined_area_mm2 = total
+    let boxes: Vec<sculta.math.Aabb> = Vec.with_capacity(tris.len())
+    for t in tris { boxes.push(sculta.math.Aabb { min: t[0].min(t[1]).min(t[2]), max: t[0].max(t[1]).max(t[2]) }) }
+    // Small meshes have large triangles: several samples each, about 0.2 % of the area per sample.
+    let split = tris.len() <= 2000 && total > 1e-12
+    let r = Rays { bvh: sculta.bvh4.Bvh4.from_boxes(boxes), tris, face_of, lift: clamp_f(1e-4 * diag, 1e-5, 2e-3), pad: 1e-6 * diag, seen: [false; 64] }
+    let at: u64 = 0
+    while at < samples.len() {
+        let face = samples[at].face
+        let area = 0.0
+        let hidden = 0.0
+        let common: u32 = 0x3F
+        let some: u32 = 0
+        while at < samples.len() && samples[at].face == face {
+            let s = samples[at]
+            at += 1
+            area += s.area
+            let k: u64 = if split && s.area > 0.002 * total { std.num.clamp((s.area / (0.002 * total)).sqrt().ceil().to_u64(), 1, 8) } else { 1 }
+            let kf = k.to_f64()
+            for i in 0..k {
+                for j in 0..k - i {
+                    // Centres of the small triangles that point up, then of those that point down.
+                    for third in [1.0f64, 2.0] {
+                        if third == 2.0 && j + 1 >= k - i { break }
+                        let u = (i.to_f64() + third / 3.0) / kf
+                        let v = (j.to_f64() + third / 3.0) / kf
+                        let p = s.t[0].mul(1.0 - u - v).add_scaled(s.t[1], u).add_scaled(s.t[2], v)
+                        let mask = r.mask(p, s.normal, face)
+                        if mask == 0 { hidden += s.area / (kf * kf) } else {
+                            common &= mask
+                            some |= mask
+                            r.seen[mask.to_u64()] = true
+                        }
+                    }
+                }
+            }
+        }
+        let is_undercut = hidden > 1e-4 * area.max(1e-6)
+        if is_undercut { out.undercut_faces += 1 } else { out.accessible_faces += 1 }
+        out.inaccessible_area_mm2 += hidden
+        out.face_masks.push(FaceAccessibility {
+            face_index: face.to_u64(), area_mm2: area, inaccessible_area_mm2: hidden, is_undercut,
+            dir_mask: if common != 0 && some != 0 { common } else { some },
+        })
+    }
+    out.setup_directions = dir_names(min_setup_cover(r.seen))
+    out
+}
