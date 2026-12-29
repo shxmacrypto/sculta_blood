@@ -86,6 +86,8 @@ pub struct Code {
     depth: u64
     deepest: u64
     pending: Vec<u32>
+    /// The expression of a statement that has more text after it than it may have.
+    whole: u32 = NONE
 }
 
 pub fn Code.new(move src: Source) -> Code {
@@ -167,6 +169,7 @@ pub fn Code.statement(mut c: Code) -> Stmt fails { sculta.Error } {
     let line = c.line()
     c.depth = 0
     c.pending.clear()
+    c.whole = NONE
     let assigned = c.src.kind(first + 1) is .Eq
     let kind: S = if assigned && c.peek() is .Ident { .Set } else if assigned { .Expr } else if c.at_word("def") { .Def } else if c.at_word("assert") { .Assert } else { .Expr }
     let st = Stmt { k: kind, tok: first.to_u32(), end: 0 }
@@ -199,6 +202,7 @@ pub fn Code.statement(mut c: Code) -> Stmt fails { sculta.Error } {
     }
     st.end = c.pos.to_u32()
     if !(c.peek() is .Newline | .Eof) {
+        if kind is .Set | .Expr { c.whole = st.a }
         fail bad("line ${c.line()}: unexpected ${c.src.describe(c.pos)} after end of statement (one statement per line, or separate with ';')")
     }
     st
