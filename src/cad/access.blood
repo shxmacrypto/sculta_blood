@@ -11,6 +11,8 @@ priv struct Rays {
     /// Rays start this far off the surface.
     lift: f64
     pad: f64
+    /// The triangle that blocked each direction last: it often blocks the next ray too.
+    last: [u32; 6]
     /// Masks met so far.
     seen: [bool; 64]
 }
@@ -58,7 +60,7 @@ priv fn axis_ray_hits(o: sculta.math.Vec3, axis: u64, positive: bool, from: f64,
 }
 
 /// Directions from which a tool reaches `p`. Walls parallel to the spindle count, overhangs do not.
-priv fn Rays.mask(r: Rays, p: sculta.math.Vec3, n: sculta.math.Vec3, face: u32) -> u32 {
+priv fn Rays.mask(mut r: Rays, p: sculta.math.Vec3, n: sculta.math.Vec3, face: u32) -> u32 {
     let o = p.add_scaled(n, r.lift)
     let from = 0.25 * r.lift
     let mask: u32 = 0
@@ -66,18 +68,22 @@ priv fn Rays.mask(r: Rays, p: sculta.math.Vec3, n: sculta.math.Vec3, face: u32) 
         let (axis, positive) = dir_axis(i)
         let along = n.at(axis)
         if (if positive { along } else { -along }) < -1e-3 { continue }
+        let old = r.last[i].to_u64()
+        if r.face_of[old] != face && axis_ray_hits(o, axis, positive, from, r.tris[old]) { continue }
+        let blocker = r.last[i]
         let clear = r.bvh.traverse_axis_ray(o, axis, positive, r.pad) { leaf =>
             let open = true
             for ti in leaf {
                 let k = ti.to_u64()
                 if r.face_of[k] != face && axis_ray_hits(o, axis, positive, from, r.tris[k]) {
                     open = false
+                    blocker = ti
                     break
                 }
             }
             open
         }
-        if clear { mask |= 1u32 << i.to_u32() }
+        if clear { mask |= 1u32 << i.to_u32() } else { r.last[i] = blocker }
     }
     mask
 }
@@ -139,7 +145,7 @@ pub fn analyze_3axis_accessibility(m: sculta.mesh.PolyMesh) -> AccessibilityRepo
     for t in tris { boxes.push(sculta.math.Aabb { min: t[0].min(t[1]).min(t[2]), max: t[0].max(t[1]).max(t[2]) }) }
     // Small meshes have large triangles: several samples each, about 0.2 % of the area per sample.
     let split = tris.len() <= 2000 && total > 1e-12
-    let r = Rays { bvh: sculta.bvh4.Bvh4.from_boxes(boxes), tris, face_of, lift: clamp_f(1e-4 * diag, 1e-5, 2e-3), pad: 1e-6 * diag, seen: [false; 64] }
+    let r = Rays { bvh: sculta.bvh4.Bvh4.from_boxes(boxes), tris, face_of, lift: clamp_f(1e-4 * diag, 1e-5, 2e-3), pad: 1e-6 * diag, last: [0; 6], seen: [false; 64] }
     let at: u64 = 0
     while at < samples.len() {
         let face = samples[at].face

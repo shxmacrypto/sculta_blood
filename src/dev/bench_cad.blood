@@ -1,0 +1,26 @@
+/// Times the CNC reachability of the meshes named on the command line.
+namespace sculta.dev.bench_cad
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        for path in std.os.args() {
+            let line: str = try {
+                let s = sculta.cad.load_cad_path(path)?.into_scene()?
+                let m = s.get_part("part")?.to_owned()
+                let best = std.f64.INFINITY
+                let count: u64 = 0
+                for _ in 0..12 {
+                    let t0 = std.sys.Clock.now()
+                    count += sculta.cad.analyze_3axis_accessibility(m).machined_faces
+                    best = best.min((std.sys.Clock.now() - t0).to_f64() / 1e6)
+                }
+                "$path: ${m.faces.len()} faces, ${count / 12} machined, best $best ms"
+            } catch {
+                sculta.cad.Error { msg, .. } => msg.clone()
+                e => "no part"
+            }
+            std.sys.Stdio.eprintln(line)
+        }
+        0
+    }
+}
