@@ -59,6 +59,10 @@ priv fn run_pass(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, mut solid_a: 
     let list_b: Vec<u32> = []
     near_faces(a, box_b, 4.0 * eps, mut near_a, mut list_a)
     near_faces(b, box_a, 4.0 * eps, mut near_b, mut list_b)
+    let clean_a = a.uvs.len() == 0 && a.colors.len() == 0
+    let clean_b = b.uvs.len() == 0 && b.colors.len() == 0
+    if op != .Intersect && clean_a { divide.widen(0, mut near_a, mut list_a) }
+    if op == .Union && clean_b { divide.widen(1, mut near_b, mut list_b) }
     let nv = a.verts.len() + b.verts.len()
     let pos = Vec.with_capacity<sculta.math.Vec3>(nv + nv / 4 + 64)
     pos.append_copy(a.verts)
@@ -73,11 +77,11 @@ priv fn run_pass(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, mut solid_a: 
         v_half: Vec.filled<u32>(nv, NONE), v_contact: Vec.filled<u32>(nv, NONE), contacts: [], pairs: KeyMap.new(64), pair_points: [],
         seams: KeyMap.new(64), links: [], chain: [], pieces: [],
     }
-    k.add_mesh(a, 0, 0, list_a, a.uvs.len() == 0 && a.colors.len() == 0)
+    k.add_mesh(a, 0, 0, list_a, clean_a)
     k.prim_b = k.prims.len().to_u32()
     k.facet_b = k.facets.len().to_u32()
     k.edge_b = k.edges.len().to_u32()
-    k.add_mesh(b, 1, k.nb0, list_b, b.uvs.len() == 0 && b.colors.len() == 0)
+    k.add_mesh(b, 1, k.nb0, list_b, clean_b)
     let verts_a: Vec<u32> = []
     let verts_b: Vec<u32> = []
     for v in 0..nv {

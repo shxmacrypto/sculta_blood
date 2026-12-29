@@ -58,6 +58,20 @@ priv fn Bend.add(mut v: Bend, p: u32) {
 
 @inline priv fn is_kept(ok: [bool], pc: Piece, s: u64) -> bool { pc.adj[s] != NONE && ok[pc.adj[s].to_u64()] }
 
+const SMALL: u64 = 24
+
+/// The facet joins several faces around points that no outline needs.
+priv fn Arr.has_spare_points(k: Arr, f: Facet) -> bool {
+    let p = f.prim
+    if k.prims[p.to_u64()].next == NONE { return false }
+    while p != NONE {
+        let pr = k.prims[p.to_u64()]
+        for i in pr.c0..pr.c0 + pr.n { if k.v_half[k.corners[i.to_u64()].to_u64()] == NONE { return true } }
+        p = pr.next
+    }
+    false
+}
+
 /// Collect the faces to keep. With `simplify`, points and seams no longer needed disappear.
 /// Returns `false` when a simplified region cannot be filled.
 pub fn Arr.collect(k: Arr, a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op: BoolOp, place: [Place], divide: Divide, simplify: bool, pinned: [bool], mut r: Region, mut out: Built) -> bool {
@@ -69,14 +83,42 @@ pub fn Arr.collect(k: Arr, a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op:
     let state = Vec.filled<u8>(nf, DROPPED)
     let bends = Vec.filled<Bend>(if simplify { k.pos.len() } else { 0 }, Bend { n: 0, a: NONE, b: NONE })
     let rim = KeyMap.new(if simplify { 4 * k.pieces.len() } else { 0 })
+    let clean_a = simplify && a.uvs.len() == 0 && a.colors.len() == 0
+    let clean_b = simplify && b.uvs.len() == 0 && b.colors.len() == 0
+    // Faces kept as they are lose their spare points only in results of more than `SMALL` triangles.
+    let count: u64 = 0
+    for i in 0..ok.len() { if ok[i] { count += 1 } }
+    for pr in k.prims {
+        if count > SMALL { break }
+        let f = k.facets[pr.facet.to_u64()]
+        if f.s0 == f.s1 && !f.folded && keeps(op, f.side, place[pr.facet.to_u64()]) { count += pr.n.to_u64() - 2 }
+    }
+    if count <= SMALL {
+        clean_a = false
+        clean_b = false
+    }
     for fi in 0..nf {
         let f = k.facets[fi]
         if f.folded { continue }
         if f.s0 == f.s1 {
             if keeps(op, f.side, place[fi]) {
                 state[fi] = WHOLE
-                // The outline of a face kept as it is cannot lose points.
-                if simplify { for h in f.h0..f.h1 { bends[k.weld[k.half[h.to_u64()].org.to_u64()].to_u64()].n = 9 } }
+                if !simplify { continue }
+                let clean = (if f.side == 0 { clean_a } else { clean_b }) && divide.cleans(f.side, k.prims[f.rep.to_u64()].face)
+                for h in f.h0..f.h1 {
+                    let a = k.weld[k.half[h.to_u64()].org.to_u64()]
+                    if !clean {
+                        bends[a.to_u64()].n = 9
+                        continue
+                    }
+                    let b = k.weld[k.half[h.to_u64()].dst.to_u64()]
+                    let n = rim.keys.len()
+                    if rim.add(edge_key(a, b)).to_u64() == n {
+                        bends[a.to_u64()].add(b)
+                        bends[b.to_u64()].add(a)
+                    }
+                }
+                if clean && k.has_spare_points(f) { state[fi] = REFILL }
             }
         } else {
             for i in f.s0.to_u64()..f.s1.to_u64() {
@@ -121,6 +163,10 @@ pub fn Arr.collect(k: Arr, a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op:
         }
         for fi in 0..nf {
             let f = k.facets[fi]
+            if f.s0 == f.s1 {
+                if state[fi] == WHOLE { for h in f.h0..f.h1 { if gone[k.weld[k.half[h.to_u64()].org.to_u64()].to_u64()] { state[fi] = REFILL } } }
+                continue
+            }
             if state[fi] < PIECES { continue }
             let full = true
             for i in f.s0.to_u64()..f.s1.to_u64() {
@@ -133,7 +179,7 @@ pub fn Arr.collect(k: Arr, a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op:
             }
             // Back to the original outline: keep the original faces.
             if full {
-                let same = true
+                let same = !((if f.side == 0 { clean_a } else { clean_b }) && k.has_spare_points(f))
                 for h in f.h0..f.h1 {
                     let he = k.half[h.to_u64()]
                     if gone[k.weld[he.org.to_u64()].to_u64()] { same = false }
@@ -197,6 +243,13 @@ pub fn Arr.collect(k: Arr, a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op:
                 if is_kept(ok, pc, s) { continue }
                 let a = pc.v[s]
                 let b = pc.v[if s == 2 { 0 } else { s + 1 }]
+                if gone[a.to_u64()] { next[a.to_u64()] = b } else { r.outline.push((a, b)) }
+            }
+        }
+        if f.s0 == f.s1 {
+            for h in f.h0..f.h1 {
+                let a = k.weld[k.half[h.to_u64()].org.to_u64()]
+                let b = k.weld[k.half[h.to_u64()].dst.to_u64()]
                 if gone[a.to_u64()] { next[a.to_u64()] = b } else { r.outline.push((a, b)) }
             }
         }

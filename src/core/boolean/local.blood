@@ -6,13 +6,31 @@ namespace sculta.boolean
 /// `quads`: except flat quads of the part without colours.
 pub struct Divide { all_a: bool, a: Vec<bool>, b: bool, quads: bool = false }
 
-
 /// Triangles for face `fi` of `m` on side `side` as corner numbers. Empty: keep it whole.
 pub fn Divide.cuts(d: Divide, side: u32, m: sculta.mesh.PolyMesh, fi: u64, mut tris: Vec<[u32; 3]>) {
     tris.clear()
     if m.faces[fi].n <= 3 || !(if side == 1 { d.b } else { d.all_a || (d.a.len() > 0 && d.a[fi]) }) { return }
     if d.quads && side == 0 && m.faces[fi].n == 4 && m.colors.len() == 0 && is_flat_quad(m, fi) { return }
     m.triangulate_face_corners_into(fi, mut tris)
+}
+
+/// Points on straight edges of face `fi` disappear when nothing needs them.
+@inline pub fn Divide.cleans(d: Divide, side: u32, fi: u32) -> bool {
+    !d.quads && (if side == 1 { d.b } else { d.all_a || (d.a.len() > 0 && d.a[fi.to_u64()]) })
+}
+
+/// Add the faces to clean to the `near` ones.
+pub fn Divide.widen(d: Divide, side: u32, mut near: Vec<bool>, mut list: Vec<u32>) {
+    let count = list.len()
+    for fi in 0..near.len() {
+        if !near[fi] && d.cleans(side, fi.to_u32()) {
+            near[fi] = true
+            count += 1
+        }
+    }
+    if count == list.len() { return }
+    list.clear()
+    for fi in 0..near.len() { if near[fi] { list.push(fi.to_u32()) } }
 }
 
 priv fn is_flat_quad(m: sculta.mesh.PolyMesh, fi: u64) -> bool {

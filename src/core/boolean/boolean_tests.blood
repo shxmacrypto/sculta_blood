@@ -52,3 +52,14 @@ test "overlapping cubes give exact volumes" {
     assert (i.signed_volume() - 1.0).abs() < 1e-12
     assert u.nudges.len() == 0 && d.nudges.len() == 0
 }
+
+test "points on an axis plane take its exact coordinate" {
+    let plate = sculta.primitives.make_box(4.0, 3.0, 2.0)
+    for i in 0..plate.verts.len() { plate.verts[i] = plate.verts[i].add(sculta.math.v3(0.0, 0.0, 1.0)) }
+    let r = boolean_op(plate, sculta.primitives.make_cylinder(1.0, 9.0, 32), .Difference, .None, 1)
+    for p in r.verts {
+        assert p.z == 0.0 || p.z == 2.0
+        // A negative zero would print as -0.00.
+        assert p.z.to_bits() != (-0.0).to_bits()
+    }
+}
