@@ -65,7 +65,8 @@ pub fn fuzz_primitives(mut c: Case) {
         let r = c.size(0.1, 10.0)
         let tol = c.size(0.001, 1.0)
         let want = c.count(3, 64)
-        let most = c.count(3, 500)
+        // A cap under 3 breaks the contract (Rust panics in `clamp`), so none is drawn.
+        let most = std.num.max(c.count(3, 500), 3)
         c.note("segs_for_chord_tol($r, $tol, $want, $most)")
         let (n, capped) = sculta.primitives.segs_for_chord_tol(r, tol, want, most)
         c.feed(n)
@@ -104,6 +105,10 @@ pub fn fuzz_shapes(mut c: Case) {
                 z += c.size(0.2, 2.0)
             }
         }
+        // Every point on the axis sweeps no solid; an empty mesh is then the answer.
+        let off_axis = false
+        for p in profile { if p.0 > 0.0 { off_axis = true } }
+        if !off_axis { c.sane = false }
         let segs = c.count(3, 32)
         c.note("make_revolve(${show_loop(profile)}, $segs)")
         match try sculta.primitives.make_revolve(profile, segs, 1) {
@@ -199,6 +204,7 @@ pub fn fuzz_shapes(mut c: Case) {
             c.expect_result("make_gear_helical", try sculta.primitives.make_gear_helical(teeth, module, h, pa, bore, helix, .None, 1))
         } else {
             let rim = c.size(1.0, 4.0)
+            c.note("rim=$rim")
             c.expect_result("make_gear_internal", try sculta.primitives.make_gear_internal(teeth, module, h, pa, rim, 1))
         }
     } else if which == 9 {

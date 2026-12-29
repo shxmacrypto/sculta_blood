@@ -9,7 +9,7 @@ priv fn number(args: [str], i: u64, otherwise: u64) -> u64 {
     (try std.num.parse_u64(args[i])).ok() ?? otherwise
 }
 
-/// `fuzz <area 0..5> <first seed> <count> [-v]`. With `-v` every seed is announced before it runs,
+/// `fuzz <area 0..8> <first seed> <count> [-v]`. With `-v` every seed is announced before it runs,
 /// so a trap can be pinned on the last one printed. The last line is a hash of all results.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     let args = std.os.args()

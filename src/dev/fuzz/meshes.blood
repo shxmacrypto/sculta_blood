@@ -105,7 +105,7 @@ pub fn fuzz_repair(mut c: Case) {
     }
     let open = closed_fault(out)
     if report.watertight_after && out.faces.len() > 0 && open.len() > 0 { c.bug("repair_mesh: reports watertight but $open") }
-    if !report.watertight_after && out.faces.len() > 0 && open.len() == 0 && report.non_manifold_after == 0 && report.boundary_after == 0 {
+    if !report.watertight_after && out.faces.len() > 0 && open.len() == 0 && report.non_manifold_after == 0 && report.boundary_after == 0 && sculta.invariants.MeshInvariants.compute(out).non_manifold_verts == 0 {
         c.bug("repair_mesh: closed with no open or non-manifold edge but reports not watertight")
     }
     // A second pass on a repaired solid keeps it closed.

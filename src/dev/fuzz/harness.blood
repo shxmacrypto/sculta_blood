@@ -231,22 +231,28 @@ pub fn Case.path(mut c: Case, lo: u64, hi: u64) -> Vec<sculta.math.Vec3> {
     out
 }
 
-pub const AREAS: u64 = 6
+pub const AREAS: u64 = 9
 
 pub fn area_name(area: u64) -> str {
-    let names = ["primitives", "shapes", "curves", "sketch", "repair", "mesh"]
+    let names = ["primitives", "shapes", "curves", "sketch", "repair", "mesh", "scene", "ops", "import"]
     names[area].clone()
 }
 
 priv fn once(area: u64, seed: u64) -> Case {
-    let c = Case.new(seed * 8 + area)
+    let c = Case.new(seed * 16 + area)
     c.sane = c.chance(65)
     if area == 0 { fuzz_primitives(mut c) }
     else if area == 1 { fuzz_shapes(mut c) }
     else if area == 2 { fuzz_curves(mut c) }
     else if area == 3 { fuzz_sketch(mut c) }
     else if area == 4 { fuzz_repair(mut c) }
-    else { fuzz_mesh(mut c) }
+    else if area == 5 { fuzz_mesh(mut c) }
+    else if area == 6 { fuzz_chain(mut c) }
+    else if area == 7 {
+        let tally = Tally {}
+        episode(mut c, mut tally)
+    }
+    else { fuzz_import(mut c) }
     c
 }
 

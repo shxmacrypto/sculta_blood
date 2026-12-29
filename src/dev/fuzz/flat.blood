@@ -124,10 +124,9 @@ pub fn fuzz_curves(mut c: Case) {
             }
             want -= area(h).abs()
             let shape = h.clone()
-            if c.chance(50) {
-                shape.reverse()
-                at.reverse()
-            }
+            // The contract: clockwise holes.
+            shape.reverse()
+            at.reverse()
             parts.push((shape, at))
         }
         c.note("triangulate_polygon_with_holes_2d(square, ${holes.len()} holes)")

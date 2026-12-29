@@ -1,0 +1,153 @@
+namespace sculta.fuzz
+
+priv fn findings(area: u64, first: u64, count: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for seed in first..first + count {
+        let (bugs, _) = run_case(area, seed)
+        for bug in bugs { out.push(bug.clone()) }
+    }
+    out
+}
+
+test "fuzz: primitives and shapes over 300 seeds each" {
+    assert findings(0, 0, 300) == []
+    assert findings(1, 0, 300) == []
+}
+
+test "fuzz: sketch, mesh operations and importers" {
+    assert findings(3, 0, 300) == []
+    assert findings(5, 0, 300) == []
+    assert findings(8, 0, 500) == []
+}
+
+test "fuzz: curves over sane inputs and repair" {
+    assert findings(2, 0, 300) == []
+    assert findings(4, 0, 250) == []
+}
+
+test "fuzz: strict modelling chains with hostile arguments, seeds 1 to 30" { assert findings(6, 1, 30) == [] }
+test "fuzz: strict modelling chains with hostile arguments, seeds 31 to 60" { assert findings(6, 31, 30) == [] }
+test "fuzz: strict modelling chains with hostile arguments, seeds 61 to 90" { assert findings(6, 61, 30) == [] }
+test "fuzz: strict modelling chains with hostile arguments, seeds 91 to 120" { assert findings(6, 91, 30) == [] }
+test "fuzz: strict modelling chains with hostile arguments, seeds 121 to 150" { assert findings(6, 121, 30) == [] }
+test "fuzz: strict modelling chains with hostile arguments, seeds 151 to 180" { assert findings(6, 151, 30) == [] }
+test "fuzz: strict modelling chains with hostile arguments, seeds 181 to 210" { assert findings(6, 181, 30) == [] }
+test "fuzz: strict modelling chains with hostile arguments, seeds 211 to 240" { assert findings(6, 211, 30) == [] }
+test "fuzz: strict modelling chains with hostile arguments, seeds 241 to 270" { assert findings(6, 241, 30) == [] }
+test "fuzz: strict modelling chains with hostile arguments, seeds 271 to 300" { assert findings(6, 271, 30) == [] }
+
+priv fn episodes(first: u64, count: u64) {
+    let tally = Tally {}
+    for seed in first..first + count {
+        let c = Case.new(seed * 16 + 7)
+        episode(mut c, mut tally)
+        assert c.bugs == []
+    }
+    assert tally.ops >= 10 * count
+    assert tally.booleans * 10 >= 3 * count
+    assert tally.closed.to_f64() > 0.8 * tally.checks.to_f64()
+}
+
+test "fuzz: unrestricted episodes 0 to 249 give no NaN and stay over 80% watertight" { episodes(0, 250) }
+test "fuzz: unrestricted episodes 250 to 499 give no NaN and stay over 80% watertight" { episodes(250, 250) }
+test "fuzz: unrestricted episodes 500 to 749 give no NaN and stay over 80% watertight" { episodes(500, 250) }
+test "fuzz: unrestricted episodes 750 to 999 give no NaN and stay over 80% watertight" { episodes(750, 250) }
+
+priv fn strict_cube() -> sculta.scene.Scene fails { sculta.scene.SceneError } {
+    let s = sculta.scene.Scene.new()
+    s.strict_manifold = true
+    let _ = s.add_box("p0", 2.0, 2.0, 2.0, sculta.math.ZERO)?
+    s
+}
+
+test "fuzz: a strict scene with undo on refusal stays watertight for 400 operations" {
+    let c = Case.new(0x123456789ABCDEF0)
+    let s = strict_cube()?
+    for _ in 0..400u64 {
+        s.push_undo()
+        let pick = c.below(5)
+        let refused = if pick == 0 {
+            (try s.extrude("p0", .Top, c.between(0.05, 0.3), .None)).is_err()
+        } else if pick == 1 {
+            (try s.inset("p0", .Top, c.between(0.03, 0.15), c.between(-0.05, 0.05))).is_err()
+        } else if pick == 2 {
+            (try s.bevel("p0", .Vertical, c.between(0.02, 0.1), 1)).is_err()
+        } else if pick == 3 {
+            let at = sculta.math.v3(c.between(-0.5, 0.5), c.between(-0.5, 0.5), c.between(-0.5, 0.5))
+            let _ = s.add_box("t", c.between(0.3, 1.2), c.between(0.3, 1.2), c.between(0.3, 1.2), at)?
+            let op: sculta.boolean.BoolOp = if c.below(2) == 0 { .Union } else { .Difference }
+            (try s.boolean_parts("p0", "t", op, false)).is_err()
+        } else {
+            (try s.transform("p0", sculta.math.v3(0.05, -0.05, 0.0), sculta.math.ZERO, sculta.math.v3(1.0, 1.0, 1.0))).is_err()
+        }
+        if refused { s.undo()? }
+        let inv = sculta.invariants.MeshInvariants.compute(s.get_part("p0")?)
+        assert inv.is_valid_solid()
+        if inv.faces > 500 { s = strict_cube()? }
+    }
+}
+
+priv fn enclosure() -> Vec<u8> fails { sculta.scene.SceneError, sculta.Error } {
+    let s = sculta.scene.Scene.new()
+    let _ = s.add_box("enc", 2.4, 1.6, 1.0, sculta.math.v3(0.0, 0.0, 0.5))?
+    let _ = s.bevel("enc", .Vertical, 0.15, 3)?
+    let _ = s.shell("enc", 0.15, true)?
+    let _ = s.add_cyl("hole", 0.25, 2.0, 24, sculta.math.v3(0.4, 0.0, 0.0), 'z')?
+    let _ = s.boolean_parts("enc", "hole", .Difference, false)?
+    let mesh = s.merged_mesh(.None)?
+    sculta.export.export_mesh_bytes(mesh, "glb")?
+}
+
+priv fn everything() -> Vec<(str, Vec<u8>)> fails { sculta.scene.SceneError, sculta.Error } {
+    let s = sculta.scene.Scene.new()
+    s.strict_manifold = true
+    let _ = s.add_box("housing", 3.0, 2.0, 1.2, sculta.math.v3(2.0, 0.0, 0.6))?
+    let _ = s.bevel("housing", .Vertical, 0.25, 2)?
+    let _ = s.shell("housing", 0.125, true)?
+    let _ = s.add_cyl("vent", 0.3, 6.0, 20, sculta.math.v3(2.0, 0.0, 0.7), 'y')?
+    let _ = s.boolean_parts("housing", "vent", .Difference, false)?
+    let _ = s.mirror("housing", 'x', false)?
+    let _ = s.add_box("lid", 3.0, 2.0, 0.6, sculta.math.v3(0.0, 5.0, 0.0))?
+    let _ = s.inset("lid", .Top, 0.25, -0.15)?
+    let _ = s.extrude("lid", .Bottom, 0.3, .None)?
+    let _ = s.add_box("fence", 1.5, 0.5, 2.0, sculta.math.v3(0.0, -5.0, 0.0))?
+    let _ = s.bevel("fence", .Vertical, 0.1, 3)?
+    let _ = s.extrude("fence", .Bottom, -0.4, .None)?
+    let _ = s.array_linear("fence", 4, sculta.math.v3(1.2, 0.0, 0.0), true)?
+    let _ = s.add_box("rosette", 0.8, 0.4, 0.3, sculta.math.v3(1.0, 0.0, 5.0))?
+    let _ = s.array_radial("rosette", 5, false)?
+    let _ = s.add_torus("tyre", 1.4, 0.45, 96, 48, sculta.math.v3(0.0, 0.0, -5.0))?
+    let _ = s.add_cyl("notch", 0.35, 0.8, 16, sculta.math.v3(0.11, 1.42, -4.73), 'z')?
+    let _ = s.boolean_parts("tyre", "notch", .Difference, false)?
+    let op = s.next_op()
+    let far = sculta.ops.decimate_mesh(s.get_part("tyre")?, 0.3, .None, op)?
+    let _ = s.set_part("tyre_far", far)?
+    let _ = s.add_cyl("knob", 0.6, 0.9, 10, sculta.math.v3(-5.0, 0.0, 0.0), 'x')?
+    let _ = s.subsurf("knob", 2)?
+    let files: Vec<(str, Vec<u8>)> = []
+    for part in ["housing", "lid", "fence", "rosette", "tyre", "tyre_far", "knob"] {
+        for format in ["step", "3mf", "stl", "obj", "glb"] {
+            files.push(("$part.$format", sculta.export.export_mesh_bytes(s.get_part(part)?, format)?))
+        }
+    }
+    files.push(("all.glb", s.export_scene_glb_bytes(true)?))
+    files
+}
+
+test "fuzz: a replayed scene gives the same GLB bytes" {
+    let a = enclosure()?
+    let b = enclosure()?
+    assert a.len() > 100
+    assert a == b
+}
+
+test "fuzz: every export of seven parts is byte identical on a second run" {
+    let a = everything()?
+    let b = everything()?
+    assert a.len() == 36 && b.len() == 36
+    for i in 0..a.len() {
+        assert a[i].1.len() > 84
+        assert a[i].1 == b[i].1
+        for j in 0..i { assert a[i].1 != a[j].1 }
+    }
+}
