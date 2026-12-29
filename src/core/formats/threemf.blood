@@ -354,7 +354,7 @@ priv fn primary_path(entries: [sculta.codecs.ZipEntry]) -> Option<str> {
 }
 
 priv fn relationship_target(entries: [sculta.codecs.ZipEntry], rels: [u8]) -> Option<str> {
-    let _ = std.text.from_utf8_slice(rels) catch { std.Malformed { .. } => return .None }
+    std.bytes.validate_utf8(rels) catch { std.Malformed { .. } => return .None }
     let x = Xml.new()
     // The Rust reader rejects the whole file on bad XML, so scan it all first.
     let found: Option<str> = .None

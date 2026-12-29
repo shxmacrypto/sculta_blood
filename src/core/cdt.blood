@@ -376,12 +376,19 @@ pub fn Cdt.find_edge(c: Cdt, a: u32, b: u32) -> u32 {
 /// Force the segment `a`-`b` into the triangulation. It is split at vertices lying on it. Fails when
 /// it would cross another constraint.
 pub fn Cdt.constrain(mut c: Cdt, a: u32, b: u32) -> Option<()> {
+    let via: Vec<u32> = []
+    c.constrain_via(a, b, mut via)
+}
+
+/// As `constrain`, and add the vertices that split the segment to `via`, from `a` to `b`.
+pub fn Cdt.constrain_via(mut c: Cdt, a: u32, b: u32, mut via: Vec<u32>) -> Option<()> {
     let from = a
     let guard = c.p.len() + 4
     while from != b {
         if guard == 0 { return .None }
         guard -= 1
         from = c.constrain_step(from, b)?
+        if from != b { via.push(from) }
     }
     .Some(())
 }

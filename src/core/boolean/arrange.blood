@@ -34,6 +34,8 @@ pub struct Facet {
     /// Pieces after cutting, or one node when it is not touched.
     s0: u32
     s1: u32
+    /// A sliver that folded up when its long side was split at its own corner.
+    folded: bool = false
 }
 
 @derive(Copy)
@@ -190,7 +192,7 @@ pub fn Arr.add_mesh(mut k: Arr, m: sculta.mesh.PolyMesh, side: u32, base: u32, a
     for fi in active {
         loop_ids.clear()
         for c in m.loop_of(fi.to_u64()) {
-            let v = c + base
+            let v = k.weld[(c + base).to_u64()]
             if loop_ids.len() == 0 || loop_ids[loop_ids.len() - 1] != v { loop_ids.push(v) }
         }
         while loop_ids.len() > 1 && loop_ids[0] == loop_ids[loop_ids.len() - 1] { loop_ids.truncate(loop_ids.len() - 1) }
@@ -289,9 +291,22 @@ pub fn Arr.add_mesh(mut k: Arr, m: sculta.mesh.PolyMesh, side: u32, base: u32, a
             let bp = k.prims[b + prim0]
             let c = sculta.math.ZERO
             for i in 0..bp.n { c = c.add(k.point(k.corners[(bp.c0 + i).to_u64()])) }
+            let solid = raw.len() > k.eps * longest && longest > k.eps
             let axis = dominant_axis(n)
+            if !solid {
+                // The normal means nothing: keep the sliver's length in sight.
+                let far = sculta.math.ZERO
+                for i in 1..bp.n {
+                    let d = k.point(k.corners[(bp.c0 + i).to_u64()]).sub(k.point(k.corners[bp.c0.to_u64()]))
+                    if d.len_sq() > far.len_sq() { far = d }
+                }
+                let x = far.x.abs()
+                let y = far.y.abs()
+                let z = far.z.abs()
+                axis = if z <= x && z <= y { 2 } else if x <= y { 0 } else { 1 }
+            }
             k.facets.push(Facet {
-                n, d: c.div(bp.n.to_f64()).dot(n), side, axis, swap: n.at(axis) < 0.0, solid: raw.len() > k.eps * longest && longest > k.eps,
+                n, d: c.div(bp.n.to_f64()).dot(n), side, axis, swap: n.at(axis) < 0.0, solid,
                 convex: bp.n == 3, h0: 0, h1: 0, prim: pi, rep: (b + prim0).to_u32(), seams: NONE, coplanar: NONE, s0: 0, s1: 0,
             })
         } else {
@@ -303,15 +318,24 @@ pub fn Arr.add_mesh(mut k: Arr, m: sculta.mesh.PolyMesh, side: u32, base: u32, a
         }
         k.prims[p + prim0].facet = facet_of[at]
     }
-    // Drop the edges inside facets and store the rest facet by facet.
-    let inner = Vec.with_capacity<bool>(k.edges.len() - edge0)
+    // Drop the edges inside facets and store the rest facet by facet. No contact may name a dropped
+    // edge, nor a vertex that only such edges touch.
+    let edge_of = Vec.with_capacity<u32>(k.edges.len() - edge0)
+    let left = edge0
     for e in edge0..k.edges.len() {
         let h = k.edges[e].h.to_u64()
         let g = k.half[h].next_e
-        inner.push(g != NONE && k.half[g.to_u64()].next_e == NONE && k.half[g.to_u64()].org != k.half[h].org
-            && k.prims[k.half[g.to_u64()].facet.to_u64()].facet == k.prims[k.half[h].facet.to_u64()].facet)
-        k.edges[e].h = NONE
+        if g != NONE && k.half[g.to_u64()].next_e == NONE && k.half[g.to_u64()].org != k.half[h].org
+            && k.prims[k.half[g.to_u64()].facet.to_u64()].facet == k.prims[k.half[h].facet.to_u64()].facet {
+            edge_of.push(NONE)
+        } else {
+            edge_of.push(left.to_u32())
+            k.edges[left] = k.edges[e]
+            k.edges[left].h = NONE
+            left += 1
+        }
     }
+    k.edges.truncate(left)
     let kept = Vec.with_capacity<HalfEdge>(k.half.len() - half0)
     let first_facet = if side == 0 { 0 } else { k.facet_b.to_u64() }
     for f in first_facet..k.facets.len() {
@@ -323,7 +347,8 @@ pub fn Arr.add_mesh(mut k: Arr, m: sculta.mesh.PolyMesh, side: u32, base: u32, a
             let start = half0 + (pr.c0 - k.prims[prim0].c0).to_u64()
             for i in start..start + pr.n.to_u64() {
                 let h = k.half[i]
-                if !inner[h.edge.to_u64() - edge0] {
+                h.edge = edge_of[h.edge.to_u64() - edge0]
+                if h.edge != NONE {
                     h.facet = f.to_u32()
                     kept.push(h)
                 }

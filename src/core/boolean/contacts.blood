@@ -91,19 +91,28 @@ pub fn Arr.add_contact(mut k: Arr, p: u32, ka: Host, a: u32, kb: Host, b: u32) {
     }
     k.contacts.push(c)
     // Every facet around `a` meets every facet around `b` there.
-    let ha = if ka == .Facet { NONE } else { k.first_half(ka, a) }
-    loop {
-        let fa = if ka == .Facet { a } else { k.half[ha.to_u64()].facet }
-        let hb = if kb == .Facet { NONE } else { k.first_half(kb, b) }
-        loop {
-            k.add_pair_point(fa, if kb == .Facet { b } else { k.half[hb.to_u64()].facet }, p)
-            if kb == .Facet { break }
-            hb = k.half[hb.to_u64()].next_of(kb)
-            if hb == NONE { break }
-        }
-        if ka == .Facet { break }
-        ha = k.half[ha.to_u64()].next_of(ka)
-        if ha == NONE { break }
+    if ka == .Facet {
+        k.add_pairs_around(a, kb, b, p)
+        return
+    }
+    let h = k.first_half(ka, a)
+    while h != NONE {
+        let e = k.half[h.to_u64()]
+        k.add_pairs_around(e.facet, kb, b, p)
+        h = e.next_of(ka)
+    }
+}
+
+priv fn Arr.add_pairs_around(mut k: Arr, fa: u32, kb: Host, b: u32, p: u32) {
+    if kb == .Facet {
+        k.add_pair_point(fa, b, p)
+        return
+    }
+    let h = k.first_half(kb, b)
+    while h != NONE {
+        let e = k.half[h.to_u64()]
+        k.add_pair_point(fa, e.facet, p)
+        h = e.next_of(kb)
     }
 }
 
@@ -215,8 +224,8 @@ pub fn Arr.find_contacts(mut k: Arr, verts_a: [u32], verts_b: [u32]) {
     }
     // Vertices of `b` against edges of `a`.
     for vb in verts_b {
-        if k.weld[vb.to_u64()] != vb { continue }
-        let p = k.point(vb)
+        let at = k.weld[vb.to_u64()]
+        let p = k.point(at)
         let q = sculta.math.Aabb { min: p, max: p }
         edges_a.query_aabb(q, eps, mut near)
         for ei in near {
@@ -224,7 +233,7 @@ pub fn Arr.find_contacts(mut k: Arr, verts_a: [u32], verts_b: [u32]) {
             let e = k.edges[ei.to_u64()]
             let a = k.point(e.a)
             let b = k.point(e.b)
-            if a.sub(p).len_sq() > lim && b.sub(p).len_sq() > lim && seg_dist_sq(p, a, b) <= lim { k.add_contact(vb, .Edge, ei, .Vert, vb) }
+            if a.sub(p).len_sq() > lim && b.sub(p).len_sq() > lim && seg_dist_sq(p, a, b) <= lim { k.add_contact(at, .Edge, ei, .Vert, vb) }
         }
     }
     // Edges against edges.
@@ -250,12 +259,12 @@ pub fn Arr.find_contacts(mut k: Arr, verts_a: [u32], verts_b: [u32]) {
         }
     }
     for vb in verts_b {
-        if k.weld[vb.to_u64()] != vb { continue }
-        let p = k.point(vb)
+        let at = k.weld[vb.to_u64()]
+        let p = k.point(at)
         let q = sculta.math.Aabb { min: p, max: p }
         facets_a.query_aabb(q, eps, mut near)
         for fi in near {
-            if fbox[fi.to_u64()].overlaps(q, eps) && k.rests_on(p, k.v_contact[vb.to_u64()], false, fi) { k.add_contact(vb, .Facet, fi, .Vert, vb) }
+            if fbox[fi.to_u64()].overlaps(q, eps) && k.rests_on(p, k.v_contact[vb.to_u64()], false, fi) { k.add_contact(at, .Facet, fi, .Vert, vb) }
         }
     }
     // Edges through facets.

@@ -14,6 +14,8 @@ pub fn extrude_faces(m: sculta.mesh.PolyMesh, sel: sculta.selector.FaceSelector,
         sum = sum.add(twice.normalized())
         own = own.add(twice.mul(0.5))
     }
+    // Normals that cancel out leave only rounding noise, which is no direction.
+    if sum.len() < 1e-9 * picked.len().to_f64() { sum = sculta.math.ZERO }
     let along = if dir is .Some(d) { d.normalized() } else { sum.normalized() }
     if along.len_sq() < 1e-12 { fail refuse("extrude: selected faces have zero average normal") }
     let offset = along.mul(dist)

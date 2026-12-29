@@ -1,0 +1,82 @@
+namespace sculta.dev
+
+/// 64 spheres of 1,024 faces, all different.
+priv fn shelf(cached: bool) -> sculta.scene.Scene {
+    let s = sculta.scene.Scene.new()
+    if cached { s.enable_op_cache(1 << 26) }
+    for i in 0..64 {
+        let _ = try s.add_sphere("p$i", 0.4 + 0.001 * i.to_f64(), 32, 32, sculta.math.v3(1.2 * i.to_f64(), 0.0, 0.0))
+    }
+    s
+}
+
+pub fn bench_scene_checkpoint_edit_rollback(mut b: std.perf.Bencher) -> u64 {
+    let s = shelf(false)
+    while b.step() {
+        s.checkpoint("v")
+        let _ = try s.add_box("p0", 1.0, 1.0, 1.0, sculta.math.ZERO)
+        let _ = try s.rollback("v")
+    }
+    s.revision()
+}
+
+pub fn bench_scene_observe_64_parts(mut b: std.perf.Bencher) -> u64 {
+    let s = shelf(false)
+    let acc: u64 = 0
+    while b.step() { acc += s.observe(0.0, .None).text.len() }
+    acc
+}
+
+pub fn bench_scene_set_part_8k_faces(mut b: std.perf.Bencher) -> u64 {
+    let s = sculta.scene.Scene.new()
+    s.strict_manifold = true
+    let m = sculta.primitives.make_sphere(1.0, 96, 86, 1)
+    let acc: u64 = 0
+    while b.step() { if (try s.set_part("a", m.clone())).is_ok() { acc += 1 } }
+    acc
+}
+
+pub fn bench_scene_lint_64_parts(mut b: std.perf.Bencher) -> u64 {
+    let s = shelf(false)
+    let acc: u64 = 0
+    while b.step() { acc += s.lint(sculta.invariants.LintOptions {}).contacts.len() }
+    acc
+}
+
+pub fn bench_scene_lint_64_parts_remembered(mut b: std.perf.Bencher) -> u64 {
+    let s = shelf(true)
+    let _ = s.lint_and_remember(sculta.invariants.LintOptions {})
+    let acc: u64 = 0
+    while b.step() { acc += s.lint(sculta.invariants.LintOptions {}).contacts.len() }
+    acc
+}
+
+/// One Boolean as MCP repeats it: from memory when `cached`.
+priv fn repeat_cut(mut b: std.perf.Bencher, cached: bool) -> u64 {
+    let s = sculta.scene.Scene.new()
+    if cached { s.enable_op_cache(1 << 26) }
+    let ball = sculta.primitives.make_sphere(1.0, 48, 32, 1)
+    let tool = sculta.primitives.make_cylinder(0.4, 3.0, 32, 2)
+    let acc: u64 = 0
+    while b.step() {
+        let k = sculta.op_cache.OpKeyBuilder.new()
+        k.mesh(ball)
+        k.mesh(tool)
+        let key = s.op_key(k)
+        if key is .Some(have) {
+            if s.cached_op(have) is .Some(hit) {
+                acc += hit.mesh.faces.len()
+                continue
+            }
+        }
+        let mark = s.op_mark()
+        let op = s.next_op()
+        let m = sculta.boolean.boolean_op(ball, tool, .Difference, .None, op) catch { sculta.Error { .. } => return 0 }
+        acc += m.faces.len()
+        if key is .Some(have) { s.store_op(have, mark, sculta.op_cache.OpResult { mesh: m, checks: sculta.scene.Checks {} }) }
+    }
+    acc
+}
+
+pub fn bench_scene_cut_computed(mut b: std.perf.Bencher) -> u64 { repeat_cut(mut b, false) }
+pub fn bench_scene_cut_remembered(mut b: std.perf.Bencher) -> u64 { repeat_cut(mut b, true) }

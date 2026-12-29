@@ -57,7 +57,6 @@ test "inset refuses what cannot fit" {
 
 test "inset merges a triangulated cap into one patch" {
     let plate = holed_plate(1.0, 0.3, 32)?
-    let area = 4.0 - 16.0 * 0.09 * std.f64.sin_cos(0.19634954084936207).0
     for c in [(0.05f64, -0.05f64, 3.545f64), (0.005, -0.05, 3.534), (0.05, 0.0, 3.719)] {
         let (width, depth, vol): (f64, f64, f64) = c
         let e = inset_faces(plate, .Top, width, depth, 4)?

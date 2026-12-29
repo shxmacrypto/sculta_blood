@@ -3,6 +3,7 @@ namespace sculta.formats
 // Property types: char, uchar, short, ushort, int, uint, float, double.
 const PLY_SCALAR: u64 = 8
 
+@derive(Copy)
 priv struct PlyProp {
     /// 0 x, 1 y, 2 z, 3 red, 4 green, 5 blue, 6 alpha, 7 vertex indices, 8 other.
     role: u64
@@ -56,6 +57,7 @@ priv fn ply_color(v: f64, ty: u64) -> f32 {
     x.max(0.0).min(1.0).to_f32()
 }
 
+@derive(Copy)
 priv struct PlyBody {
     at: u64
     ascii: bool
@@ -272,7 +274,7 @@ pub fn read_ply_bytes(bytes: [u8]) -> sculta.mesh.PolyMesh fails { sculta.Error 
 
     let body = PlyBody { at: body_start, ascii: format == 0, le: format == 1 }
     if body.ascii {
-        let _ = std.text.from_utf8_slice(bytes[body_start..]) catch { std.Malformed { at } => fail sculta.Error { msg: "ASCII PLY body invalid UTF-8: invalid utf-8 sequence starting at byte $at" } }
+        std.bytes.validate_utf8(bytes[body_start..]) catch { std.Malformed { at } => fail sculta.Error { msg: "ASCII PLY body invalid UTF-8: invalid utf-8 sequence starting at byte $at" } }
     }
     let raw = PlyRaw {}
     for i in 0..elements.len() { ply_element(bytes, mut body, elements[i], mut raw)? }
@@ -311,13 +313,9 @@ pub fn read_ply_bytes(bytes: [u8]) -> sculta.mesh.PolyMesh fails { sculta.Error 
 /// A colour per vertex, when the mesh has corner colours or a material other than the default colour.
 pub fn export_vertex_colors(m: sculta.mesh.PolyMesh) -> Option<Vec<[u8; 4]>> {
     let fallback = sculta.mesh.Material.default().color
-    let wanted = false
-    for i in 0..m.corners.len() {
-        if corner_color(m, i).is_some() {
-            wanted = true
-            break
-        }
-    }
+    let wanted = for i in 0..m.corners.len() {
+        if corner_color(m, i).is_some() { break true }
+    } else { false }
     for mat in m.materials {
         for k in 0..4 {
             if (mat.color[k] - fallback[k]).abs() > 0.0001 { wanted = true }
