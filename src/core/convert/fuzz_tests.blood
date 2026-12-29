@@ -1,5 +1,6 @@
 namespace sculta.convert
 
+@derive(Copy)
 priv struct Rng { state: u64 }
 
 @overflow(wrap)

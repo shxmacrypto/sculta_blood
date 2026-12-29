@@ -233,6 +233,7 @@ priv struct Own {
     pair: Vec<u32>
 }
 
+@derive(Copy)
 priv struct Child {
     kind: (u64, u64)
     name: (u64, u64)

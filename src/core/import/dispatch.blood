@@ -63,12 +63,9 @@ pub fn read_glb_geometry(
 
 priv fn part_tuples(move parts: Vec<GlbPart>) -> Vec<(str, str, sculta.mesh.PolyMesh)> {
     let out: Vec<(str, str, sculta.mesh.PolyMesh)> = Vec.with_capacity(parts.len())
-    parts.reverse()
-    loop {
-        let p = parts.pop() catch { std.NotFound => break }
+    for p in move parts {
         let mesh = std.mem.replace(mut p.mesh, sculta.mesh.PolyMesh.new())
         out.push((p.name.clone(), p.group.clone(), mesh))
-        continue()
     }
     out
 }

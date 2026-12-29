@@ -198,11 +198,9 @@ priv struct Part {
 
 priv fn named(move v: Vec<(str, sculta.mesh.PolyMesh)>) -> Vec<Part> {
     let out: Vec<Part> = Vec.with_capacity(v.len())
-    v.reverse()
-    loop {
-        let (name, mesh) = v.pop() catch { std.NotFound => break }
+    for item in move v {
+        let (name, mesh) = item
         out.push(Part { name: name, group: "", mesh: mesh })
-        continue()
     }
     out
 }
@@ -267,10 +265,8 @@ priv fn to_scene(move parts: Vec<Part>, unit: sculta.units.Unit, default_name: s
     scene.max_faces_per_part = 0
     scene.now.unit = unit
     let used: Set<str> = Set.new()
-    let count = parts.len()
-    parts.reverse()
-    for idx in 0..count {
-        let p = parts.pop() catch { std.NotFound => break }
+    let idx: u64 = 0
+    for p in move parts {
         let base = p.name.clone()
         if base.trim().is_empty() {
             base = if idx == 0 && !default_name.is_empty() { default_name.clone() } else { "part_${idx + 1}" }
@@ -286,6 +282,7 @@ priv fn to_scene(move parts: Vec<Part>, unit: sculta.units.Unit, default_name: s
         if !p.group.is_empty() {
             scene.set_part_group(name, p.group) catch { e => fail import_failed(e.text()) }
         }
+        idx += 1
     }
     scene
 }
@@ -368,12 +365,9 @@ priv fn read_parts(
             if sculta.import.glb_warning(loaded.lost) is .Some(w) { warnings.push(w) }
             unit = .Some(.Meter)
             let out: Vec<Part> = Vec.with_capacity(loaded.parts.len())
-            loaded.parts.reverse()
-            loop {
-                let p = loaded.parts.pop() catch { std.NotFound => break }
+            for p in move loaded.parts {
                 let mesh = std.mem.replace(mut p.mesh, sculta.mesh.PolyMesh.new())
                 out.push(Part { name: p.name.clone(), group: p.group.clone(), mesh: mesh })
-                continue()
             }
             out
         },
