@@ -1,0 +1,467 @@
+/// `sculta-cad`: the command line.
+namespace sculta.cad
+
+const OK: u8 = 0
+const RUNTIME: u8 = 1
+const USAGE: u8 = 2
+/// The part cannot be made, or the STEP file came in incomplete.
+const DFM_FAIL: u8 = 3
+
+/// The command stops: `msg` goes to stderr.
+struct Stop { code: u8, msg: str }
+
+/// What a command prints, and its exit status.
+struct Done { out: str = "", err: str = "", code: u8 = 0 }
+
+fn Done.line(mut d: Done, text: str) {
+    d.out.push(text)
+    d.out.push("\n")
+}
+
+@cold
+priv fn usage(msg: str) -> Stop { Stop { code: USAGE, msg: msg.clone() } }
+
+priv const ABOUT: str = "pure-Rust STEP/NURBS import, CNC DFM, ISO 286 fits, parametric schemas & spatial probing"
+
+priv const HELP: str = """
+
+    USAGE:
+    sculta-cad inspect-step <file.step> [--json]
+    sculta-cad import-step <file.step> [--out <path>] [--view <v>] [--size <px>] [--no-strict] [--json]
+    sculta-cad convert <input.(step|stp|sculta|glb|gltf|obj|stl|3mf|ply|off|usda|usdz|dae|amf|x3d|wrl|fbx|vox|dxf|svg|blend)> [<output> | -o a,b,...] [--from FMT] [--to FMT] [--dialect pipe|compact] [--from-unit UNIT] [--to-unit|--unit UNIT] [--from-up auto|y|z] [--to-up auto|y|z] [--merge] [--repair] [--ascii|--binary] [--extrude DEPTH] [--section Z] [--voxel-res N] [--pivot P] [--smooth DEG] [--size PX] [--view VIEW] [--json]
+    sculta-cad cnc-check <file.(sculta|step|glb|obj|stl)> [--machine 3axis|5axis|lathe] [--material alu6061|steel304|brass360|delrin] [--min-endmill-r <mm>] [--scale <f64>] [--json]
+    sculta-cad fit <nominal_mm> <hole_band> <shaft_band> [--json]
+    sculta-cad hardware [<M2..M12>] [--json]
+    sculta-cad params <script.sculta> [--set <name>=<val>]... [--no-bounds] [--out <path>] [--view <v>] [--size <px>] [--json]
+    sculta-cad probe <file.(sculta|step|glb|obj|stl)> --point <x,y,z> [--part <name>] [--json]
+    sculta-cad --mcp [--root DIR]... [--log FILE]  limit MCP file access / write JSONL session journal
+    sculta-cad --version
+    sculta-cad --help
+    """
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == "--mcp" { return serve(args[1..]) }
+        let d = try { command(args)? } catch { Stop { code, msg } => Done { err: "error: $msg", code } }
+        // Nobody has to read the whole answer.
+        if !d.out.is_empty() { let _ = try std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(d.out)) }
+        if !d.err.is_empty() { std.sys.Stdio.eprintln(d.err) }
+        d.code
+    }
+}
+
+priv fn serve(args: [str]) -> u8 needs { std.sys.Host } {
+    try {
+        let (log, rest) = extract_log_arg(args, std.sys.Env.var("SCULTA_MCP_LOG"))?
+        let s = Server { roots: sculta.fs_roots.parse_mcp_root_args(rest, std.sys.Env.var(sculta.fs_roots.ROOT_ENV))?, log }
+        s.run()?
+        OK
+    } catch {
+        sculta.Error { msg } => {
+            std.sys.Stdio.eprintln("error: $msg")
+            USAGE
+        }
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("error: MCP stdio I/O failed: ${sculta.cli.os_reason(kind)}")
+            RUNTIME
+        }
+    }
+}
+
+/// Run one command, without its output.
+fn command(args: [str]) -> Done needs { std.sys.Host } fails { Stop } {
+    let name = if args.len() == 0 { "help" } else { args[0].clone() }
+    let d = Done {}
+    if name == "help" || name == "-h" || name == "--help" {
+        d.line("sculta-cad ${sculta.VERSION} — $ABOUT\n\n$HELP")
+        return d
+    }
+    if name == "-V" || name == "--version" {
+        d.line("sculta-cad ${sculta.VERSION}")
+        return d
+    }
+    let rest = args[1..]
+    try {
+        match name {
+            "inspect-step" => cmd_inspect(rest)?
+            "import-step" => cmd_import(rest)?
+            "convert" => cmd_convert(rest)?
+            "cnc-check" => cmd_cnc(rest)?
+            "fit" => cmd_fit(rest)?
+            "hardware" => cmd_hardware(rest)?
+            "params" => cmd_params(rest)?
+            "probe" => cmd_probe(rest)?
+            _ => fail usage("unknown subcommand '$name' (run `sculta-cad --help`)")
+        }
+    } catch {
+        Error { kind, msg } => fail Stop { code: if kind == .InvalidOption || kind == .InvalidFit { USAGE } else { RUNTIME }, msg }
+        Stop { code, msg } => fail Stop { code, msg }
+    }
+}
+
+/// An option with a value; `missing` is the message when the value is not there.
+struct Opt { name: str, missing: str }
+
+/// The words of a command, sorted out. A repeated option keeps each of its values.
+struct Words { pos: Vec<str>, on: Vec<str>, vals: Vec<(str, str)> }
+
+fn Words.has(w: Words, flag: str) -> bool { w.on.contains(flag) }
+
+/// The last value given.
+fn Words.get(w: Words, name: str) -> Option<str> {
+    let out: Option<str> = .None
+    for v in w.vals { if v.0 == name { out = .Some(v.1.clone()) } }
+    out
+}
+
+/// `most` positional words are accepted.
+fn split_words(args: [str], opts: [Opt], flags: [str], most: u64, unknown: str) -> Words fails { Stop } {
+    let w = Words { pos: [], on: [], vals: [] }
+    let i: u64 = 0
+    while i < args.len() {
+        let a: str = args[i].clone()
+        i += 1
+        if holds(flags, a) {
+            w.on.push(a)
+            continue
+        }
+        let known = false
+        for o in opts {
+            if o.name != a { continue }
+            if i >= args.len() { fail usage(o.missing) }
+            w.vals.push((a.clone(), args[i].clone()))
+            i += 1
+            known = true
+            break
+        }
+        if known { continue }
+        if a.starts_with("-") { fail usage("unknown flag '$a'$unknown") }
+        if w.pos.len() >= most { fail usage("unexpected argument '$a'") }
+        w.pos.push(a)
+    }
+    w
+}
+
+priv fn Words.input(w: Words, missing: str) -> str fails { Stop } {
+    if w.pos.is_empty() { fail usage(missing) }
+    w.pos[0].clone()
+}
+
+priv fn Words.float(w: Words, name: str, other: f64) -> f64 fails { Stop } {
+    let .Some(s) = w.get(name) else { return other }
+    std.num.parse_f64(s) catch { _ => fail usage("invalid $name '$s'") }
+}
+
+priv fn Words.pixels(w: Words) -> u64 fails { Stop } {
+    let .Some(s) = w.get("--size") else { return 512 }
+    std.num.parse_u64(s) catch { _ => fail usage("invalid --size '$s'") }
+}
+
+priv const OUT_OPTS: [Opt; 3] = [
+    Opt { name: "--out", missing: "--out requires a path" }, Opt { name: "--view", missing: "--view requires a value" }, Opt { name: "--size", missing: "--size requires a pixel integer" },
+]
+
+/// Save the scene when `--out` is given.
+priv fn save_asked(mut scene: sculta.scene.Scene, w: Words, size: u64) -> Option<(str, u64)> needs { std.sys.Host } fails { Error } {
+    let .Some(out) = w.get("--out") else { return .None }
+    let n = export_scene_to_path(mut scene, out, w.get("--view") ?? "iso", size)?
+    .Some((out, n))
+}
+
+priv fn cmd_inspect(args: [str]) -> Done needs { std.sys.Host } fails { Error, Stop } {
+    let w = split_words(args, [], ["--json"], 1, "")?
+    let s = inspect_step_bytes(read_step_file_bounded(w.input("missing <file.step>")?)?)?
+    let d = Done {}
+    if w.has("--json") {
+        d.line(pretty(s.to_json()))
+        return d
+    }
+    d.line("STEP ${s.schema}  unit=${s.unit}  entities=${s.entity_count}  solids=${s.solids.len()}  assembly_links=${s.assembly.len()}  colors=${s.colors.len()}")
+    for p in s.solids {
+        let color = ""
+        if p.color is .Some(c) { color = " color=(${fixed(c.rgb[0], 2)},${fixed(c.rgb[1], 2)},${fixed(c.rgb[2], 2)})" }
+        d.line("  - ${p.name} (faces=${p.face_count}$color): ${std.text.join(["${k.0}=${k.1}" for k in p.surfaces], ", ")}")
+    }
+    d
+}
+
+priv fn cmd_import(args: [str]) -> Done needs { std.sys.Host } fails { Error, Stop } {
+    let w = split_words(args, OUT_OPTS, ["--json", "--strict", "--no-strict"], 1, "")?
+    let size = w.pixels()?
+    let strict = true
+    for f in w.on { if f != "--json" { strict = f == "--strict" } }
+    let path = w.input("missing <file.step>")?
+    let s = import_step_bytes(read_step_file_bounded(path)?)?
+    let missing = s.defect_summary()
+    let rejected = strict && missing.is_some()
+    let saved: Option<(str, u64)> = .None
+    if !rejected { saved = save_asked(mut s.scene, w, size)? }
+    let d = Done {}
+    if w.has("--json") { d.line(pretty(s.report(saved))) } else if !rejected {
+        let names = s.scene.part_names()
+        d.line("Imported ${names.len()} part(s) from '$path' (unit=${s.summary.unit}): ${std.text.join(names, ", ")}")
+        if saved is .Some(x) { d.line("Wrote ${x.0} (${x.1} bytes)") }
+    }
+    let .Some(what) = missing else { return d }
+    if rejected {
+        d.code = DFM_FAIL
+        let advice = if w.get("--out").is_some() { ". Nothing written (pass --no-strict to export anyway)" } else { " (pass --no-strict to accept it anyway)" }
+        d.err = "error: incomplete STEP import: $what$advice"
+    } else { d.err = "warning: incomplete STEP import: $what" }
+    d
+}
+
+priv fn cmd_cnc(args: [str]) -> Done needs { std.sys.Host } fails { Error, Stop } {
+    let w = split_words(args, [
+        Opt { name: "--machine", missing: "--machine requires a value" }, Opt { name: "--material", missing: "--material requires a value" },
+        Opt { name: "--min-endmill-r", missing: "--min-endmill-r requires mm" }, Opt { name: "--scale", missing: "--scale requires a number" },
+    ], ["--json"], 1, "")?
+    let o = CncOptions {}
+    if w.get("--machine") is .Some(m) { o.machine = CncMachine.parse(m)? }
+    if w.get("--material") is .Some(m) { o.material = CncMaterial.parse(m)? }
+    o.min_endmill_radius_mm = w.float("--min-endmill-r", o.min_endmill_radius_mm)?
+    o.scale_to_mm = w.float("--scale", o.scale_to_mm)?
+    let reports = audit_cnc_input(load_cad_path(w.input("missing <file>")?)?, o)?
+    let d = Done { code: if all_machinable(reports) { OK } else { DFM_FAIL } }
+    if w.has("--json") {
+        d.line(pretty(cnc_json(reports)))
+        return d
+    }
+    for r in reports {
+        let undercut = if r.undercut_area_mm2 > 1e-4 { "  undercut_area=${fixed(r.undercut_area_mm2, 2)} mm²" } else { "" }
+        d.line("CNC DFM [${r.part_name} | ${r.machine.label()} / ${r.material}]  overall=${r.overall}  setups=${r.estimated_setups}$undercut  size=[${fixed(r.size_mm[0], 1)} x ${fixed(r.size_mm[1], 1)} x ${fixed(r.size_mm[2], 1)} mm]")
+        if r.accessibility is .Some(a) {
+            d.line("  machined faces: ${a.machined_faces} (excluded ${a.stock_envelope_faces} stock-envelope; rule: $MACHINED_FACE_RULE)  dirs=[${std.text.join(a.setup_directions, ", ")}]")
+        }
+        for c in r.checks {
+            d.line("  [${match c.status { .Pass => "PASS", .Warn => "WARN", .Fail => "FAIL" }}] ${c.id}: ${c.summary}")
+            if c.hint is .Some(h) { d.line("         hint: $h") }
+        }
+    }
+    d
+}
+
+priv fn cmd_fit(args: [str]) -> Done fails { Error, Stop } {
+    let w = split_words(args, [], ["--json"], std.u64.MAX, "")?
+    if w.pos.len() != 3 { fail usage("usage: sculta-cad fit <nominal_mm> <hole_band> <shaft_band> [--json]") }
+    let nominal = std.num.parse_f64(w.pos[0]) catch { _ => fail usage("invalid nominal diameter '${w.pos[0]}'") }
+    let f = compute_iso_fit(nominal, w.pos[1], w.pos[2])?
+    let d = Done {}
+    if w.has("--json") {
+        d.line(pretty(f.to_json()))
+        return d
+    }
+    d.line("ISO 286 ${f.fit_designation} (${fixed(f.nominal_mm, 3)} mm): ${f.fit_class}")
+    d.line("  Hole  ${band_text(f.hole)}")
+    d.line("  Shaft ${band_text(f.shaft)}")
+    d.line("  Clearance: min ${signed(f.min_clearance_um, 1)} um .. max ${signed(f.max_clearance_um, 1)} um")
+    d
+}
+
+priv fn band_text(b: ToleranceBand) -> str { "${b.symbol}: ${signed(b.lower_um, 1)} .. ${signed(b.upper_um, 1)} um (${fixed(b.min_mm, 4)} .. ${fixed(b.max_mm, 4)} mm)" }
+
+/// `s` on the left of `width` columns.
+priv fn padded(s: str, width: u64) -> str {
+    let out: str = s.clone()
+    for _ in out.len()..std.num.max(width, out.len()) { out.push(" ") }
+    out
+}
+
+priv fn cmd_hardware(args: [str]) -> Done fails { Error, Stop } {
+    let w = split_words(args, [], ["--json"], 1, "")?
+    let d = Done {}
+    if w.pos.is_empty() {
+        if w.has("--json") {
+            d.line(pretty(fasteners_json()))
+            return d
+        }
+        for f in list_metric_fasteners() {
+            let tap = fixed(f.mm[2], 2)
+            d.line("${padded(f.size, 4)} tap=${padded("", 4 - std.num.min(tap.len(), 4))}$tap  clear=${f.clearances()}  cbore=${f.counterbore()}  nut_AF=${fixed(f.mm[9], 1)}")
+        }
+        return d
+    }
+    let f = lookup_metric_fastener(w.pos[0])?
+    if w.has("--json") {
+        let j = Js {}
+        j.fastener(f)
+        d.line(pretty(j.s))
+        return d
+    }
+    d.line("${f.size} (pitch ${fixed(f.mm[1], 2)} mm): tap=${fixed(f.mm[2], 2)} mm, clearance(close/norm/loose)=${f.clearances()} mm, SHCS cbore=${f.counterbore()} mm, hex nut AF=${fixed(f.mm[9], 1)}x${fixed(f.mm[10], 1)} mm")
+    d
+}
+
+priv fn MetricFastenerSpec.clearances(f: MetricFastenerSpec) -> str { "${fixed(f.mm[3], 1)}/${fixed(f.mm[4], 1)}/${fixed(f.mm[5], 1)}" }
+
+priv fn MetricFastenerSpec.counterbore(f: MetricFastenerSpec) -> str { "O${fixed(f.mm[7], 1)}x${fixed(f.mm[8], 1)}" }
+
+priv fn cmd_params(args: [str]) -> Done needs { std.sys.Host } fails { Error, Stop } {
+    let opts = [Opt { name: "--set", missing: "--set requires <name>=<value>" }, Opt { ..OUT_OPTS[0] }, Opt { ..OUT_OPTS[1] }, Opt { ..OUT_OPTS[2] }]
+    let w = split_words(args, opts, ["--json", "--no-bounds"], 1, "")?
+    let size = w.pixels()?
+    let set: Vec<(str, f64)> = []
+    for v in w.vals {
+        if v.0 != "--set" { continue }
+        let kv = v.1
+        let eq = kv.find("=") ?? kv.len()
+        if eq == kv.len() { fail usage("invalid --set '$kv' (use name=val)") }
+        let x = std.num.parse_f64(kv[eq + 1..]) catch { _ => fail usage("invalid number '${kv[eq + 1..]}' for '${kv[..eq]}'") }
+        set.push((kv[..eq].trim().clone(), x))
+    }
+    let path = w.input("missing <script.sculta>")?
+    let script = sculta.cli.read_text(path) catch { sculta.Error { msg } => fail Stop { code: RUNTIME, msg: "read '$path': $msg" } }
+    let base = extract_params(script)
+    let d = Done {}
+    let json = w.has("--json")
+    if set.is_empty() && w.get("--out") is .None {
+        if json {
+            let j = Js {}
+            j.schema(base)
+            d.line(pretty(j.s))
+            return d
+        }
+        for p in base.params { d.line("  ${padded(p.name, 16)} = ${padded(sculta.ops.fmt_num(p.value), 8)} [${p.min ?? 0.0}..${p.max ?? 0.0}] ${p.unit ?? ""}") }
+        return d
+    }
+    let deltas = diff_params(base, set)
+    let r = eval_with_params(script, set, !w.has("--no-bounds"), false)?
+    let saved = save_asked(mut r.scene, w, size)?
+    let names = r.scene.part_names()
+    if json {
+        d.line(pretty(sculta.cli.sorted_json(params_json(r.schema, deltas, .Some(names), saved))))
+        return d
+    }
+    d.line("Evaluated ${names.len()} part(s) with ${deltas.len()} override(s)")
+    for x in deltas { d.line("  ${x.name} : ${sculta.ops.fmt_num(x.baseline)} -> ${sculta.ops.fmt_num(x.current)} (${signed(x.delta, 3)})") }
+    if saved is .Some(x) { d.line("Wrote ${x.0} (${x.1} bytes)") }
+    d
+}
+
+priv fn cmd_probe(args: [str]) -> Done needs { std.sys.Host } fails { Error, Stop } {
+    let w = split_words(args, [Opt { name: "--part", missing: "--part requires a part name" }, Opt { name: "--point", missing: "--point requires x,y,z" }], ["--json"], 1, "")?
+    let at: Vec<f64> = []
+    if w.get("--point") is .Some(s) {
+        for c in s.split(",") { at.push(std.num.parse_f64(c.trim()) catch { _ => fail usage("invalid --point '$s' (use x,y,z)") }) }
+        if at.len() != 3 { fail usage("--point requires 3 comma-separated floats") }
+    }
+    let path = w.input("missing <file>")?
+    if at.is_empty() { fail usage("missing --point <x,y,z>") }
+    let hit = probe_input(load_cad_path(path)?, sculta.math.Vec3 { x: at[0], y: at[1], z: at[2] }, w.get("--part"))?
+    let d = Done {}
+    if w.has("--json") {
+        d.line(pretty(hit.to_json()))
+        return d
+    }
+    let p = hit.closest_point
+    d.line("part=${hit.part} face=${hit.face_index} dist=${fixed(hit.distance, 4)} pt=(${fixed(p.x, 3)},${fixed(p.y, 3)},${fixed(p.z, 3)}) surface=${hit.surface.words()}")
+    d
+}
+
+priv const CONVERT_OPTS: [Opt; 19] = [
+    Opt { name: "--from", missing: "--from requires a format" }, Opt { name: "--to", missing: "--to requires a format" },
+    Opt { name: "--dialect", missing: "--dialect requires pipe|compact" }, Opt { name: "-d", missing: "--dialect requires pipe|compact" },
+    Opt { name: "--from-unit", missing: "--from-unit requires a unit" },
+    Opt { name: "--to-unit", missing: "--to-unit requires a unit" }, Opt { name: "--unit", missing: "--to-unit requires a unit" }, Opt { name: "-u", missing: "--to-unit requires a unit" },
+    Opt { name: "--from-up", missing: "--from-up requires auto|y|z" }, Opt { name: "--to-up", missing: "--to-up requires auto|y|z" },
+    Opt { name: "--extrude", missing: "--extrude requires a non-zero finite thickness" }, Opt { name: "--section", missing: "--section requires a finite Z elevation" },
+    Opt { name: "--voxel-res", missing: "--voxel-res requires an integer in 4..=128" }, Opt { name: "--pivot", missing: "--pivot requires origin|center|base" },
+    Opt { name: "--smooth", missing: "--smooth requires an angle in degrees" }, Opt { name: "--size", missing: "--size requires pixel integer" },
+    Opt { name: "--view", missing: "--view requires quad|front|back|right|left|top|iso" },
+    Opt { name: "--out", missing: "--out requires one or more comma-separated paths" }, Opt { name: "-o", missing: "--out requires one or more comma-separated paths" },
+]
+
+priv struct ConvertJob {
+    opts: sculta.convert.ConvertOptions
+    from: Option<str> = .None
+    to: Option<sculta.convert.Format> = .None
+    dialect: sculta.lang.Dialect = .Pipe
+    outs: Vec<str>
+}
+
+priv fn ConvertJob.set(mut c: ConvertJob, name: str, v: str) fails { sculta.Error, Stop } {
+    let x = (try std.num.parse_f64(v)).ok() ?? std.f64.NAN
+    let n = (try std.num.parse_u64(v)).ok() ?? 0
+    match name {
+        "--from" => { c.from = .Some(v.clone()) }
+        "--to" => { c.to = .Some(sculta.convert.Format.from_extension(v)?) }
+        "--dialect" | "-d" => { c.dialect = sculta.lang.Dialect.parse_name(v)? }
+        "--from-unit" => { c.opts.from_unit = .Some(sculta.units.Unit.parse(v)?) }
+        "--to-unit" | "--unit" | "-u" => { c.opts.to_unit = .Some(sculta.units.Unit.parse(v)?) }
+        "--from-up" => { c.opts.from_up = sculta.convert.UpAxis.parse(v)? }
+        "--to-up" => { c.opts.to_up = sculta.convert.UpAxis.parse(v)? }
+        "--extrude" => {
+            if !(x.is_finite() && x.abs() > 1e-9) { fail usage("invalid --extrude '$v'") }
+            c.opts.extrude_depth = x
+        }
+        "--section" => {
+            if !x.is_finite() { fail usage("invalid --section '$v'") }
+            c.opts.section_z = .Some(x)
+        }
+        "--voxel-res" => {
+            if n < 4 || n > 128 { fail usage("invalid --voxel-res '$v' (expected 4..=128)") }
+            c.opts.voxel_res = n
+        }
+        "--pivot" => { c.opts.export_settings.pivot = sculta.mesh.Pivot.parse(v)? }
+        "--smooth" => {
+            if !(x.is_finite() && x >= 0.0) { fail usage("invalid --smooth '$v'") }
+            c.opts.export_settings.smooth_deg = .Some(x.min(180.0))
+        }
+        "--size" => {
+            if n == 0 { fail usage("invalid --size '$v'") }
+            c.opts.render_size = n
+        }
+        "--view" => { c.opts.render_view = v.clone() }
+        _ => {
+            for p in v.split(",") {
+                if p.trim().is_empty() { fail usage("--out list contains empty path ('$v')") }
+                c.outs.push(p.trim().clone())
+            }
+        }
+    }
+}
+
+priv fn cmd_convert(args: [str]) -> Done needs { std.sys.Host } fails { Error, Stop } {
+    let w = split_words(args, CONVERT_OPTS, ["--merge", "--repair", "--ascii", "--binary", "--json"], std.u64.MAX, " for convert")?
+    let c = ConvertJob { opts: sculta.convert.ConvertOptions.new(), outs: [] }
+    for v in w.vals {
+        try { c.set(v.0, v.1)? } catch {
+            sculta.Error { msg } => fail usage(msg)
+            Stop { code, msg } => fail Stop { code, msg }
+        }
+    }
+    for f in w.on {
+        match f {
+            "--merge" => { c.opts.parts = .Merge }
+            "--repair" => { c.opts.repair = true }
+            "--ascii" => { c.opts.encoding = .Ascii }
+            "--binary" => { c.opts.encoding = .Binary }
+            _ => {}
+        }
+    }
+    if w.pos.is_empty() || w.pos.len() > 2 { fail usage("usage: sculta-cad convert <input> [<output> | -o a,b,...] [options]") }
+    if w.pos.len() == 2 { c.outs.push(w.pos[1].clone()) }
+    if c.outs.is_empty() { fail usage("sculta-cad convert requires an output path (positional or --out/-o)") }
+    let loaded = load_cad_conversion(w.pos[0], c.from, c.dialect, c.opts)?
+    let d = Done {}
+    let many = c.outs.len() > 1
+    let list: Vec<str> = []
+    for out in c.outs {
+        let r = sculta.convert.export_loaded_to_file(loaded, out, c.to, c.opts) catch { sculta.Error { msg } => fail Stop { code: RUNTIME, msg } }
+        if w.has("--json") {
+            let text = std.json.encode(r)
+            if many { text = "${text[..text.len() - 1]},\"output\":${sculta.cli.quoted(out)}}" }
+            list.push(sculta.cli.sorted_json(text))
+            continue
+        }
+        d.line("OK ${r.input_format} -> ${r.output_format} (${r.source_unit} -> ${r.target_unit}) parts=${r.parts} V=${r.verts} F=${r.faces} WT=${if r.watertight { "ok" } else { "OPEN" }} size=[${fixed(r.size[0], 2)},${fixed(r.size[1], 2)},${fixed(r.size[2], 2)}] -> $out (${r.bytes_written} B)")
+    }
+    if w.has("--json") { d.line(if many { "{\"ok\":true,\"outputs\":[${std.text.join(list, ",")}]}" } else { list[0].clone() }) }
+    d
+}
+
+priv fn holds(xs: [str], x: str) -> bool {
+    for y in xs { if y == x { return true } }
+    false
+}

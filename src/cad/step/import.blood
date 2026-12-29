@@ -283,3 +283,81 @@ priv fn Step.extrusion_dir(d: Step, id: u64) -> Option<sculta.math.Vec3> {
 pub fn read_step_file_bounded(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
     read_file(path, MAX_STEP_BYTES, "STEP file '$path' exceeds max size ($MAX_STEP_BYTES bytes)")?
 }
+
+fn Js.color(mut j: Js, c: StepColor) {
+    j.open("{")
+    j.put("name", c.name)
+    j.put_nums("rgb", c.rgb)
+    j.close("}")
+}
+
+fn Js.summary(mut j: Js, d: StepDocumentSummary) {
+    j.open("{")
+    j.put("schema", d.schema)
+    j.put("unit", d.unit)
+    j.put_int("entity_count", d.entity_count)
+    j.put_texts("products", d.products)
+    j.key("assembly")
+    j.open("[")
+    for a in d.assembly {
+        j.open("{")
+        j.put("parent", a.parent)
+        j.put("child", a.child)
+        j.put("instance_name", a.instance_name)
+        j.close("}")
+    }
+    j.close("]")
+    j.key("colors")
+    j.open("[")
+    for c in d.colors { j.color(c) }
+    j.close("]")
+    j.key("solids")
+    j.open("[")
+    for s in d.solids {
+        j.open("{")
+        j.put("name", s.name)
+        j.put_int("face_count", s.face_count)
+        j.put_counts("surfaces", s.surfaces)
+        j.put_counts("curves", s.curves)
+        j.key("color")
+        if s.color is .Some(c) { j.color(c) } else { j.raw("null") }
+        j.close("}")
+    }
+    j.close("]")
+    j.put_counts("total_surfaces", d.total_surfaces)
+    j.put_counts("total_curves", d.total_curves)
+    j.close("}")
+}
+
+pub fn StepDocumentSummary.to_json(d: StepDocumentSummary) -> str {
+    let j = Js {}
+    j.summary(d)
+    j.s
+}
+
+/// What was read, what is missing and the file written, if any, with its size.
+pub fn StepImportedScene.report(s: StepImportedScene, exported: Option<(str, u64)>) -> str {
+    let j = Js {}
+    j.open("{")
+    j.exported(exported)
+    j.put_texts("open_parts", s.open_parts)
+    j.put_texts("parts", s.scene.part_names())
+    j.put_counts("skipped_faces", s.skipped_faces)
+    j.key("summary")
+    j.summary(s.summary)
+    j.put_flag("watertight", s.is_watertight())
+    j.close("}")
+    sculta.cli.sorted_json(j.s)
+}
+
+fn Js.exported(mut j: Js, e: Option<(str, u64)>) {
+    j.key("exported")
+    let .Some(x) = e else {
+        j.raw("null")
+        return
+    }
+    j.open("{")
+    j.put_int("bytes", x.1)
+    j.put("out", x.0)
+    j.close("}")
+}

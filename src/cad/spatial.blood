@@ -227,3 +227,20 @@ fn Js.anchor(mut j: Js, r: AnchorCheckResult) {
     j.put("message", r.message)
     j.close("}")
 }
+
+/// A few words for the command line.
+fn ProbedSurfaceKind.words(k: ProbedSurfaceKind) -> str {
+    match k {
+        .Freeform { .. } => "Freeform"
+        .Exact { surface: s, same_sense } => match s.kind {
+            .Plane => {
+                let n = if same_sense { s.axis } else { s.axis.neg() }
+                "Plane n=(${fixed(n.x, 2)},${fixed(n.y, 2)},${fixed(n.z, 2)})"
+            }
+            .Cylinder => "Cylinder ${if same_sense { "boss" } else { "bore" }} O${fixed(2.0 * s.r0, 3)}"
+            .Cone => "Cone half_angle=${fixed(sculta.math.to_degrees(s.r1), 2)} deg"
+            .Sphere => "Sphere O${fixed(2.0 * s.r0, 3)}"
+            .Torus => "Torus O${fixed(2.0 * s.r0, 3)}/O${fixed(2.0 * s.r1, 3)}"
+        }
+    }
+}

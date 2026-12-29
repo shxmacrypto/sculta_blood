@@ -1,0 +1,220 @@
+/// Sketches, anchors and face references from JSON, with serde's words for what is wrong.
+namespace sculta.cad
+
+/// The first problem of one object: wrong values in the order of the sorted keys, then the first
+/// missing field.
+priv struct Fields { at: str = "", wrong: str = "", missing: str = "" }
+
+priv fn Fields.bad(mut f: Fields, key: str, what: str) {
+    if !f.wrong.is_empty() && std.text.cmp(f.at, key) != .Greater { return }
+    f.at = key.clone()
+    f.wrong = what.clone()
+}
+
+priv fn Fields.lacks(mut f: Fields, key: str) { if f.missing.is_empty() { f.missing = "missing field `$key`" } }
+
+priv fn Fields.done(f: Fields) fails { sculta.Error } {
+    if !f.wrong.is_empty() { fail sculta.Error { msg: f.wrong.clone() } }
+    if !f.missing.is_empty() { fail sculta.Error { msg: f.missing.clone() } }
+}
+
+/// `invalid type: ..., expected ...`
+@cold
+priv fn mismatch(v: sculta.cli.Json, expected: str) -> str {
+    let found: str = match v {
+        .Null => "null"
+        .Bool(b) => "boolean `$b`"
+        .Num(text) => if text.contains(".") || text.contains("e") { "floating point `$text`" } else { "integer `$text`" }
+        .Str(s) => "string ${debug_text(s)}"
+        .Arr { .. } => "sequence"
+        .Obj { .. } => "map"
+    }
+    "invalid type: $found, expected $expected"
+}
+
+priv fn Fields.text(mut f: Fields, v: sculta.cli.Json, key: str) -> str {
+    let .Some(x) = v.member(key) else {
+        f.lacks(key)
+        return ""
+    }
+    if x.text() is .Some(s) { return s }
+    f.bad(key, mismatch(x, "a string"))
+    ""
+}
+
+priv fn Fields.opt_text(mut f: Fields, v: sculta.cli.Json, key: str) -> Option<str> {
+    let .Some(x) = v.member(key) else { return .None }
+    if x is .Null { return .None }
+    if x.text() is .None { f.bad(key, mismatch(x, "a string")) }
+    x.text()
+}
+
+/// Without `other`, the field must be there.
+priv fn Fields.num(mut f: Fields, v: sculta.cli.Json, key: str, other: Option<f64>) -> f64 {
+    let .Some(x) = v.member(key) else {
+        if other is .None { f.lacks(key) }
+        return other ?? 0.0
+    }
+    if x.float() is .Some(n) { return n }
+    f.bad(key, mismatch(x, "f64"))
+    0.0
+}
+
+priv fn Fields.flag(mut f: Fields, v: sculta.cli.Json, key: str, other: bool) -> bool {
+    let .Some(x) = v.member(key) else { return other }
+    if x.flag() is .Some(b) { return b }
+    f.bad(key, mismatch(x, "a boolean"))
+    other
+}
+
+priv fn Fields.xyz(mut f: Fields, v: sculta.cli.Json, key: str) -> Option<sculta.math.Vec3> {
+    let .Some(x) = v.member(key) else { return .None }
+    match x {
+        .Null => .None
+        .Arr(items) => {
+            let p: [f64; 3] = [0.0; 3]
+            for i in 0..std.num.min(items.len(), 3) {
+                if items[i].float() is .Some(n) { p[i] = n } else {
+                    f.bad(key, mismatch(items[i], "f64"))
+                    return .None
+                }
+            }
+            if items.len() < 3 { f.bad(key, "invalid length ${items.len()}, expected an array of length 3") }
+            if items.len() > 3 { f.bad(key, "invalid length ${items.len()}, expected fewer elements in array") }
+            .Some(sculta.math.Vec3.from_array(p))
+        }
+        _ => {
+            f.bad(key, mismatch(x, "an array of length 3"))
+            .None
+        }
+    }
+}
+
+priv fn Fields.entity(mut f: Fields, v: sculta.cli.Json, key: str) -> EntityRef {
+    let .Some(x) = v.member(key) else {
+        f.lacks(key)
+        return EntityRef { entity: "" }
+    }
+    if !(x is .Obj { .. }) {
+        f.bad(key, mismatch(x, "struct EntityRef"))
+        return EntityRef { entity: "" }
+    }
+    let g = Fields {}
+    let r = EntityRef { entity: g.text(x, "entity"), anchor: g.opt_text(x, "anchor") }
+    if (try g.done()) is .Err(e) { f.bad(key, e.msg) }
+    r
+}
+
+/// The items of an array that must be there.
+priv fn list(v: sculta.cli.Json) -> view Vec<sculta.cli.Json> from { v } fails { sculta.Error } {
+    if v is .Arr(items) { return items }
+    fail sculta.Error { msg: mismatch(v, "a sequence") }
+}
+
+priv fn need_object(v: sculta.cli.Json, expected: str) fails { sculta.Error } {
+    if !(v is .Obj { .. }) { fail sculta.Error { msg: mismatch(v, expected) } }
+}
+
+/// Index of the `kind` of an entity or constraint.
+priv fn read_kind(v: sculta.cli.Json, what: str, names: [str]) -> u64 fails { sculta.Error } {
+    need_object(v, "internally tagged enum $what")?
+    let .Some(k) = v.member("kind") else { fail sculta.Error { msg: "missing field `kind`" } }
+    let .Some(name) = k.text() else { fail sculta.Error { msg: mismatch(k, "variant identifier") } }
+    for i in 0..names.len() { if names[i] == name { return i } }
+    fail sculta.Error { msg: "unknown variant `$name`, expected one of ${std.text.join(["`$n`" for n in names], ", ")}" }
+}
+
+priv fn read_entity(v: sculta.cli.Json) -> SketchEntity fails { sculta.Error } {
+    let k = read_kind(v, "SketchEntity", SHAPES)?
+    let names = SHAPE_FIELDS[k]
+    let f = Fields {}
+    let e = SketchEntity { shape: [SketchShape.Point, .Circle, .Rect][k], id: f.text(v, "id"), at: [0.0; 4] }
+    for i in 0..4 { if !names[i].is_empty() { e.at[i] = f.num(v, names[i], .None) } }
+    e.fixed_center = f.flag(v, names[4], false)
+    if k > 0 { e.fixed_size = f.flag(v, names[5], false) }
+    f.done()?
+    e
+}
+
+const RULE_NAMES: [str; 13] = [
+    "fix_x", "fix_y", "horizontal", "vertical", "coincident", "distance", "distance_x", "distance_y", "symmetric_x", "symmetric_y", "equal_radius", "radius", "tangent_circles",
+]
+const RULES: [SketchRule; 13] = [
+    .FixX, .FixY, .Horizontal, .Vertical, .Coincident, .Distance, .DistanceX, .DistanceY, .SymmetricX, .SymmetricY, .EqualRadius, .Radius, .TangentCircles,
+]
+
+priv fn read_constraint(v: sculta.cli.Json) -> SketchConstraint fails { sculta.Error } {
+    let rule = RULES[read_kind(v, "SketchConstraint", RULE_NAMES)?]
+    let f = Fields {}
+    let c = SketchConstraint { rule, name: f.text(v, "name"), a: EntityRef { entity: "" } }
+    match rule {
+        .FixX | .FixY => { c.a = f.entity(v, "target") }
+        .Radius => { c.a.entity = f.text(v, "circle") }
+        .EqualRadius | .TangentCircles => {
+            c.a.entity = f.text(v, "a")
+            c.b.entity = f.text(v, "b")
+        }
+        _ => {
+            c.a = f.entity(v, "a")
+            c.b = f.entity(v, "b")
+        }
+    }
+    match rule {
+        .FixX | .FixY | .Radius | .Distance | .DistanceX | .DistanceY => { c.value = f.num(v, "value", .None) }
+        .SymmetricX => { c.value = f.num(v, "axis_x", .Some(0.0)) }
+        .SymmetricY => { c.value = f.num(v, "axis_y", .Some(0.0)) }
+        _ => {}
+    }
+    if rule == .DistanceX || rule == .DistanceY { c.signed = f.flag(v, "signed", true) }
+    if rule == .TangentCircles { c.internal = f.flag(v, "internal", false) }
+    c.driving = f.flag(v, "driving", true)
+    f.done()?
+    c
+}
+
+fn read_sketch(v: sculta.cli.Json) -> SketchSpec fails { sculta.Error } {
+    need_object(v, "struct SketchSpec")?
+    let s = SketchSpec { entities: [], constraints: [] }
+    if v.member("constraints") is .Some(cs) { for c in list(cs)? { s.constraints.push(read_constraint(c)?) } }
+    if v.member("entities") is .Some(es) { for e in list(es)? { s.entities.push(read_entity(e)?) } }
+    for key in ["entities", "constraints"] { if v.member(key) is .None { fail sculta.Error { msg: "missing field `$key`" } } }
+    s
+}
+
+fn read_anchors(v: sculta.cli.Json) -> Vec<NamedAnchor> fails { sculta.Error } {
+    let out: Vec<NamedAnchor> = []
+    for x in list(v)? {
+        need_object(x, "struct NamedAnchor")?
+        let f = Fields {}
+        let name = f.text(x, "name")
+        let point = f.xyz(x, "point")
+        if x.member("point") is .Some(p) {
+            if p is .Null { f.bad("point", mismatch(p, "an array of length 3")) }
+        } else { f.lacks("point") }
+        let a = NamedAnchor { name, part: f.opt_text(x, "part"), point: point ?? sculta.math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, expected_normal: f.xyz(x, "expected_normal") }
+        f.done()?
+        out.push(a)
+    }
+    out
+}
+
+fn read_references(v: sculta.cli.Json) -> Vec<FaceReference> fails { sculta.Error } {
+    let out: Vec<FaceReference> = []
+    for x in list(v)? {
+        need_object(x, "struct FaceReference")?
+        let f = Fields {}
+        let r = FaceReference {
+            id: f.text(x, "id"), part: f.text(x, "part"), face_tag: f.opt_text(x, "face_tag"), expected_normal: f.xyz(x, "expected_normal"),
+            normal_tol_deg: f.num(x, "normal_tol_deg", .Some(30.0)), anchor_hint: f.xyz(x, "anchor_hint"), edge_axis_hint: f.xyz(x, "edge_axis_hint"),
+            dependent_features: [],
+        }
+        if x.member("dependent_features") is .Some(d) {
+            if d is .Arr(items) {
+                for i in items { if i.text() is .Some(s) { r.dependent_features.push(s) } else { f.bad("dependent_features", mismatch(i, "a string")) } }
+            } else { f.bad("dependent_features", mismatch(d, "a sequence")) }
+        }
+        f.done()?
+        out.push(r)
+    }
+    out
+}
