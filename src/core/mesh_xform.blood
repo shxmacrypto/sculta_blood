@@ -116,9 +116,13 @@ pub fn PolyMesh.append_mesh(mut m: PolyMesh, o: PolyMesh) {
     for i in 0..o.decal_anchors.len() { m.add_decal_anchor(o.decal_anchors[i].clone()) }
 }
 
-pub fn PolyMesh.translate(mut m: PolyMesh, delta: sculta.math.Vec3) {
-    if delta == sculta.math.ZERO { return }
-    let (had_si, had_mf) = m.certificates()
+/// Translate for a caller that tracks `(self-intersection free, manifold)` itself and stamps the
+/// mesh later; `known` overrides what the mesh currently certifies. Returns what still holds.
+pub fn PolyMesh.translate_certified(mut m: PolyMesh, delta: sculta.math.Vec3, known: Option<(bool, bool)>) -> (bool, bool) {
+    let had = known ?? m.certificates()
+    if delta == sculta.math.ZERO { return had }
+    let had_si = had.0
+    let had_mf = had.1
     let finite = true
     let box = sculta.math.Aabb.empty()
     for i in 0..m.verts.len() {
@@ -132,13 +136,17 @@ pub fn PolyMesh.translate(mut m: PolyMesh, delta: sculta.math.Vec3) {
         m.tangent_mode = .Some(.Radial { origin: origin.add(delta), axis })
     }
     for i in 0..m.decal_anchors.len() { m.decal_anchors[i].origin = m.decal_anchors[i].origin.add(delta) }
-    if finite && (had_si || had_mf) {
-        // Keep the self-intersection proof only while the shift leaves enough mantissa bits.
-        let extent = box.size().len()
-        let shift = delta.x.abs().max(delta.y.abs()).max(delta.z.abs())
-        let keep_si = had_si && extent.is_finite() && extent > 1e-12 && shift <= 1e4 * extent
-        m.add_certificates(keep_si, had_mf)
-    }
+    if !finite || (!had_si && !had_mf) { return (false, false) }
+    // Keep the self-intersection proof only while the shift leaves enough mantissa bits.
+    let extent = box.size().len()
+    let shift = delta.x.abs().max(delta.y.abs()).max(delta.z.abs())
+    (had_si && extent.is_finite() && extent > 1e-12 && shift <= 1e4 * extent, had_mf)
+}
+
+pub fn PolyMesh.translate(mut m: PolyMesh, delta: sculta.math.Vec3) {
+    if delta == sculta.math.ZERO { return }
+    let (si, manifold) = m.translate_certified(delta, .None)
+    if si || manifold { m.add_certificates(si, manifold) }
 }
 
 /// Reverse the corners (and their UVs and colours) of face `fi`.
