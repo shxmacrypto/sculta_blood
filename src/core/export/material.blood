@@ -53,9 +53,9 @@ pub const VCOLOR_BLEND: str = r#"{"alphaMode":"BLEND","name":"vcolor_blend","pbr
 /// colours switch blending on. Extension bits used are added to `used`.
 pub fn material_json(m: sculta.mesh.Material, translucent: bool, has_uvs: bool, mut used: u32, mut tt: TextureTable) -> str {
     let o = std.bytes.Bytes.with_capacity(320)
-    o.push_byte('{')
-    if m.color[3] < 1.0 - 1e-4 || translucent { o.push_str(r#""alphaMode":"BLEND","#) }
-    if m.double_sided { o.push_str(r#""doubleSided":true,"#) }
+    sculta.out.byte(mut o, '{')
+    if m.color[3] < 1.0 - 1e-4 || translucent { sculta.out.text(mut o, r#""alphaMode":"BLEND","#) }
+    if m.double_sided { sculta.out.text(mut o, r#""doubleSided":true,"#) }
     // Images are numbered base colour first.
     let base_tex: i64 = -1
     let glow_tex: i64 = -1
@@ -65,62 +65,62 @@ pub fn material_json(m: sculta.mesh.Material, translucent: bool, has_uvs: bool, 
     }
     let glows = m.emissive_strength > 1e-4 && (m.emissive[0] > 1e-6 || m.emissive[1] > 1e-6 || m.emissive[2] > 1e-6)
     if glows {
-        o.push_str(r#""emissiveFactor":"#)
+        sculta.out.text(mut o, r#""emissiveFactor":"#)
         let lin: [f32; 3] = [srgb_to_linear(m.emissive[0]), srgb_to_linear(m.emissive[1]), srgb_to_linear(m.emissive[2])]
         push_json_f32s(mut o, lin)
-        o.push_byte(',')
+        sculta.out.byte(mut o, ',')
     }
     if glow_tex >= 0 {
-        o.push_str(r#""emissiveTexture":{"index":"#)
+        sculta.out.text(mut o, r#""emissiveTexture":{"index":"#)
         o.push_i64(glow_tex)
-        o.push_str("},")
+        sculta.out.text(mut o, "},")
     }
     let strength = glows && (m.emissive_strength - 1.0).abs() > 1e-4
     let transmission = unit(m.transmission)
     let ior = m.ior.max(1.0).min(3.0)
     let has_ior = (ior - 1.5).abs() > 1e-4
     if strength || has_ior || transmission > 1e-4 {
-        o.push_str(r#""extensions":{"#)
+        sculta.out.text(mut o, r#""extensions":{"#)
         let first = true
         if strength {
             used |= EXT_EMISSIVE
-            o.push_str(r#""KHR_materials_emissive_strength":{"emissiveStrength":"#)
+            sculta.out.text(mut o, r#""KHR_materials_emissive_strength":{"emissiveStrength":"#)
             push_json_f32(mut o, m.emissive_strength.max(0.0))
-            o.push_byte('}')
+            sculta.out.byte(mut o, '}')
             first = false
         }
         if has_ior {
             used |= EXT_IOR
-            if !first { o.push_byte(',') }
-            o.push_str(r#""KHR_materials_ior":{"ior":"#)
+            if !first { sculta.out.byte(mut o, ',') }
+            sculta.out.text(mut o, r#""KHR_materials_ior":{"ior":"#)
             push_json_f32(mut o, ior)
-            o.push_byte('}')
+            sculta.out.byte(mut o, '}')
             first = false
         }
         if transmission > 1e-4 {
             used |= EXT_TRANSMISSION
-            if !first { o.push_byte(',') }
-            o.push_str(r#""KHR_materials_transmission":{"transmissionFactor":"#)
+            if !first { sculta.out.byte(mut o, ',') }
+            sculta.out.text(mut o, r#""KHR_materials_transmission":{"transmissionFactor":"#)
             push_json_f32(mut o, transmission)
-            o.push_byte('}')
+            sculta.out.byte(mut o, '}')
         }
-        o.push_str("},")
+        sculta.out.text(mut o, "},")
     }
-    o.push_str(r#""name":"#)
+    sculta.out.text(mut o, r#""name":"#)
     push_json_str(mut o, m.name)
-    o.push_str(r#","pbrMetallicRoughness":{"baseColorFactor":"#)
+    sculta.out.text(mut o, r#","pbrMetallicRoughness":{"baseColorFactor":"#)
     let base = srgb_rgba_to_linear(m.color)
     push_json_f32s(mut o, base)
     if base_tex >= 0 {
-        o.push_str(r#","baseColorTexture":{"index":"#)
+        sculta.out.text(mut o, r#","baseColorTexture":{"index":"#)
         o.push_i64(base_tex)
-        o.push_byte('}')
+        sculta.out.byte(mut o, '}')
     }
-    o.push_str(r#","metallicFactor":"#)
+    sculta.out.text(mut o, r#","metallicFactor":"#)
     push_json_f32(mut o, unit(m.metallic))
-    o.push_str(r#","roughnessFactor":"#)
+    sculta.out.text(mut o, r#","roughnessFactor":"#)
     push_json_f32(mut o, unit(m.roughness))
-    o.push_str("}}")
+    sculta.out.text(mut o, "}}")
     std.text.from_utf8_lossy(o)
 }
 

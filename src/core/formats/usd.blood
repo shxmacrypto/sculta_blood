@@ -52,29 +52,29 @@ priv fn usda_mesh(mut out: std.bytes.Bytes, idx: u64, name: str, m: sculta.mesh.
     line(mut out, "        uniform token subdivisionScheme = \"none\"")
     line(mut out, "        rel material:binding = </ScultaScene/Materials/Mat_$idx>")
     line(mut out, "        color3f[] primvars:displayColor = [(${linear(col[0])}, ${linear(col[1])}, ${linear(col[2])})]")
-    out.push_str("        int[] faceVertexCounts = [")
+    sculta.out.text(mut out, "        int[] faceVertexCounts = [")
     for fi in 0..m.faces.len() {
-        if fi > 0 { out.push_str(", ") }
+        if fi > 0 { sculta.out.text(mut out, ", ") }
         out.push_u64(m.faces[fi].n.to_u64())
     }
     line(mut out, "]")
-    out.push_str("        int[] faceVertexIndices = [")
+    sculta.out.text(mut out, "        int[] faceVertexIndices = [")
     let first = true
     for fi in 0..m.faces.len() {
         for v in m.loop_of(fi) {
-            if !first { out.push_str(", ") }
+            if !first { sculta.out.text(mut out, ", ") }
             first = false
             out.push_u64(v.to_u64())
         }
     }
     line(mut out, "]")
-    out.push_str("        point3f[] points = [")
+    sculta.out.text(mut out, "        point3f[] points = [")
     for vi in 0..m.verts.len() {
-        if vi > 0 { out.push_str(", ") }
+        if vi > 0 { sculta.out.text(mut out, ", ") }
         let v = m.verts[vi]
-        out.push_byte('(')
+        sculta.out.byte(mut out, '(')
         push_point(mut out, if yup { zup_to_yup(v) } else { v }, ", ")
-        out.push_byte(')')
+        sculta.out.byte(mut out, ')')
     }
     line(mut out, "]")
     line(mut out, "    }")

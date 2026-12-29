@@ -12,27 +12,27 @@ pub fn push_fixed6(mut out: std.bytes.Bytes, v: f64) {
         // Away from a tie the rounding direction is certain.
         if frac < 0.499 || frac > 0.501 {
             let n = whole.to_u64() + if frac > 0.5 { 1 } else { 0 }
-            if is_negative(v) { out.push_byte('-') }
+            if is_negative(v) { sculta.out.byte(mut out, '-') }
             out.push_u64(n / 1000000)
-            out.push_byte('.')
+            sculta.out.byte(mut out, '.')
             let rest = n % 1000000
             let d: u64 = 100000
             while d > 0 {
-                out.push_byte(((rest / d) % 10).to_u8() + '0')
+                sculta.out.byte(mut out, ((rest / d) % 10).to_u8() + '0')
                 d /= 10
             }
             return
         }
     }
-    out.push_str(std.text.fmt_f64_fixed_ties_even(v, 6))
+    sculta.out.text(mut out, std.text.fmt_f64_fixed_ties_even(v, 6))
 }
 
 /// Three numbers with six decimals, separated by spaces.
 pub fn push_fixed6_xyz(mut out: std.bytes.Bytes, p: sculta.math.Vec3) {
     push_fixed6(mut out, p.x)
-    out.push_byte(' ')
+    sculta.out.byte(mut out, ' ')
     push_fixed6(mut out, p.y)
-    out.push_byte(' ')
+    sculta.out.byte(mut out, ' ')
     push_fixed6(mut out, p.z)
 }
 

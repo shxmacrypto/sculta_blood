@@ -21,9 +21,9 @@ pub fn write_stl_ascii_bytes(m: sculta.mesh.PolyMesh, name: str) -> Vec<u8> fail
             line(mut out, head)
             line(mut out, "    outer loop")
             for k in 0..3 {
-                out.push_str("      vertex ")
+                sculta.out.text(mut out, "      vertex ")
                 push_point(mut out, m.verts[t[k].to_u64()], " ")
-                out.push_byte(10)
+                sculta.out.byte(mut out, 10)
             }
             line(mut out, "    endloop")
             line(mut out, "  endfacet")
@@ -39,13 +39,13 @@ priv fn dxf_3dface(mut out: std.bytes.Bytes, layer: str, p: [sculta.math.Vec3; 4
     line(mut out, "0\n3DFACE\n8\n$layer")
     for i in 0..4 {
         out.push_u64(10 + i)
-        out.push_byte(10)
+        sculta.out.byte(mut out, 10)
         line(mut out, fmt_coord(p[i].x))
         out.push_u64(20 + i)
-        out.push_byte(10)
+        sculta.out.byte(mut out, 10)
         line(mut out, fmt_coord(p[i].y))
         out.push_u64(30 + i)
-        out.push_byte(10)
+        sculta.out.byte(mut out, 10)
         line(mut out, fmt_coord(p[i].z))
     }
 }
@@ -256,19 +256,19 @@ pub fn write_svg_section_bytes(m: sculta.mesh.PolyMesh, z: f64) -> Vec<u8> fails
     let pad = w.max(h) * 0.05
     let out = std.bytes.Bytes.with_capacity(2048)
     line(mut out, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
-    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"")
-    out.push_str("${fmt_coord(lo_x - pad)} ${fmt_coord(-(hi_y + pad))} ${fmt_coord(w + 2.0 * pad)} ${fmt_coord(h + 2.0 * pad)}")
+    sculta.out.text(mut out, "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"")
+    sculta.out.text(mut out, "${fmt_coord(lo_x - pad)} ${fmt_coord(-(hi_y + pad))} ${fmt_coord(w + 2.0 * pad)} ${fmt_coord(h + 2.0 * pad)}")
     line(mut out, "\">")
     line(mut out, "  <g fill=\"none\" stroke=\"black\" stroke-width=\"${fixed(w.max(h) * 0.004, 6)}\">")
     for i in 0..loops.len() {
-        out.push_str("    <path d=\"")
+        sculta.out.text(mut out, "    <path d=\"")
         for k in 0..loops[i].len() {
             let p = loops[i][k]
-            out.push_byte(if k == 0 { 'M' } else { 'L' })
-            out.push_str(fmt_coord(p.0))
-            out.push_byte(' ')
-            out.push_str(fmt_coord(-p.1))
-            out.push_byte(' ')
+            sculta.out.byte(mut out, if k == 0 { 'M' } else { 'L' })
+            sculta.out.text(mut out, fmt_coord(p.0))
+            sculta.out.byte(mut out, ' ')
+            sculta.out.text(mut out, fmt_coord(-p.1))
+            sculta.out.byte(mut out, ' ')
         }
         line(mut out, "Z\"/>")
     }

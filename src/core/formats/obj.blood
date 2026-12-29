@@ -17,7 +17,7 @@ pub fn obj_record(src: [u8], mut at: u64, mut out: std.bytes.Bytes) -> bool fail
         while stop < end && src[stop] != '#' { stop += 1 }
         let (_, e) = trimmed(src, start, stop)
         let e2 = if e < start { start } else { e }
-        if pending { out.push_byte(' ') }
+        if pending { sculta.out.byte(mut out, ' ') }
         if e2 > start && src[e2 - 1] == '\\' {
             out.push_bytes(src[start..e2 - 1])
             pending = true
@@ -83,7 +83,7 @@ priv struct ObjPart {
 priv fn joined_name(line: [u8], spans: [(u64, u64)]) -> str {
     let out = std.bytes.Bytes.new()
     for i in 1..spans.len() {
-        if i > 1 { out.push_byte('_') }
+        if i > 1 { sculta.out.byte(mut out, '_') }
         out.push_bytes(line[spans[i].0..spans[i].1])
     }
     text_of(out.view_of())

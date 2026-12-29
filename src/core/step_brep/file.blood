@@ -350,16 +350,16 @@ priv fn write_styles(mut w: Writer, solids: [Solid], owner: [u64], parts: [(str,
             if style == 0 {
                 let id = w.next_id
                 w.next_id += 1
-                w.out.push_byte('#')
+                sculta.out.byte(mut w.out, '#')
                 w.out.push_u64(id)
-                w.out.push_str("=COLOUR_RGB('")
+                sculta.out.text(mut w.out, "=COLOUR_RGB('")
                 push_name(mut w.out, mat.name)
-                w.out.push_byte('\'')
+                sculta.out.byte(mut w.out, '\'')
                 for c in rgb {
-                    w.out.push_byte(',')
+                    sculta.out.byte(mut w.out, ',')
                     push_fixed(mut w.out, c, 6)
                 }
-                w.out.push_str(");\n")
+                sculta.out.text(mut w.out, ");\n")
                 style = id
                 for fmt in ["FILL_AREA_STYLE_COLOUR('',@)", "FILL_AREA_STYLE('',(@))", "SURFACE_STYLE_FILL_AREA(@)", "SURFACE_SIDE_STYLE('',(@))", "SURFACE_STYLE_USAGE(.BOTH.,@)", "PRESENTATION_STYLE_ASSIGNMENT((@))"] {
                     style = ent(mut w, fmt, [style])
@@ -407,15 +407,15 @@ priv fn write_units(mut w: Writer, unit: sculta.units.Unit) {
         .Foot => ("FOOT", "304.8", "3.280840E-6"),
     }
     if size == "" {
-        w.out.push_str("#9=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($name,.METRE.));\n")
+        sculta.out.text(mut w.out, "#9=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($name,.METRE.));\n")
     } else {
-        w.out.push_str("#9=(CONVERSION_BASED_UNIT('$name',#14)LENGTH_UNIT()NAMED_UNIT(#15));\n")
-        w.out.push_str("#14=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE($size),#16);\n#15=DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.);\n")
-        w.out.push_str("#16=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n")
+        sculta.out.text(mut w.out, "#9=(CONVERSION_BASED_UNIT('$name',#14)LENGTH_UNIT()NAMED_UNIT(#15));\n")
+        sculta.out.text(mut w.out, "#14=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE($size),#16);\n#15=DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.);\n")
+        sculta.out.text(mut w.out, "#16=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n")
     }
-    w.out.push_str("#10=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($$,.RADIAN.));\n#11=(NAMED_UNIT(*)SI_UNIT($$,.STERADIAN.)SOLID_ANGLE_UNIT());\n")
-    w.out.push_str("#12=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE($accuracy),#9,'distance_accuracy_value','');\n")
-    w.out.push_str("#13=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#12))GLOBAL_UNIT_ASSIGNED_CONTEXT((#9,#10,#11))REPRESENTATION_CONTEXT('Context3D','3D Context'));\n")
+    sculta.out.text(mut w.out, "#10=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($$,.RADIAN.));\n#11=(NAMED_UNIT(*)SI_UNIT($$,.STERADIAN.)SOLID_ANGLE_UNIT());\n")
+    sculta.out.text(mut w.out, "#12=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE($accuracy),#9,'distance_accuracy_value','');\n")
+    sculta.out.text(mut w.out, "#13=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#12))GLOBAL_UNIT_ASSIGNED_CONTEXT((#9,#10,#11))REPRESENTATION_CONTEXT('Context3D','3D Context'));\n")
 }
 
 /// Several parts in one AP214 file. A group path such as `a/b` becomes nested sub-assemblies.
@@ -432,10 +432,10 @@ pub fn write_grouped_scene_step_bytes_with_unit(parts: [(str, Option<str>, view 
     if used == 0 { fail sculta.Error { msg: "cannot export empty scene to STEP" } }
     let title = if used > 1 || grouped { "sculta_scene" } else { "sculta_part" }
     let w = Writer { out: std.bytes.Bytes.with_capacity(size), next_id: 20 }
-    w.out.push_str("ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('Sculta Manifold Solid B-Rep'),'2;1');\nFILE_NAME('$title.step','2026-12-03T00:00:00',('sculta'),('sculta ${sculta.VERSION}'),'sculta','sculta','');\n")
-    w.out.push_str("FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\nENDSEC;\nDATA;\n#1=APPLICATION_CONTEXT('automotive design');\n")
-    w.out.push_str("#2=APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#1);\n#3=PRODUCT_CONTEXT('',#1,'mechanical');\n#4=PRODUCT('$title','$title','',(#3));\n")
-    w.out.push_str("#5=PRODUCT_DEFINITION_FORMATION('','',#4);\n#6=PRODUCT_DEFINITION_CONTEXT('part definition',#1,'design');\n#7=PRODUCT_DEFINITION('design','',#5,#6);\n#8=PRODUCT_DEFINITION_SHAPE('','',#7);\n")
+    sculta.out.text(mut w.out, "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('Sculta Manifold Solid B-Rep'),'2;1');\nFILE_NAME('$title.step','2026-12-03T00:00:00',('sculta'),('sculta ${sculta.VERSION}'),'sculta','sculta','');\n")
+    sculta.out.text(mut w.out, "FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\nENDSEC;\nDATA;\n#1=APPLICATION_CONTEXT('automotive design');\n")
+    sculta.out.text(mut w.out, "#2=APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#1);\n#3=PRODUCT_CONTEXT('',#1,'mechanical');\n#4=PRODUCT('$title','$title','',(#3));\n")
+    sculta.out.text(mut w.out, "#5=PRODUCT_DEFINITION_FORMATION('','',#4);\n#6=PRODUCT_DEFINITION_CONTEXT('part definition',#1,'design');\n#7=PRODUCT_DEFINITION('design','',#5,#6);\n#8=PRODUCT_DEFINITION_SHAPE('','',#7);\n")
     write_units(mut w, unit)
     let solids: Vec<Solid> = []
     let owner: Vec<u64> = []
@@ -495,7 +495,7 @@ pub fn write_grouped_scene_step_bytes_with_unit(parts: [(str, Option<str>, view 
         let _ = ent(mut w, "PRODUCT_RELATED_PRODUCT_CATEGORY('part','',(&))", products)
     }
     write_styles(mut w, solids, owner, parts)
-    w.out.push_str("ENDSEC;\nEND-ISO-10303-21;\n")
+    sculta.out.text(mut w.out, "ENDSEC;\nEND-ISO-10303-21;\n")
     std.bytes.Bytes.into_vec(move w.out)
 }
 

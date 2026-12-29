@@ -61,7 +61,7 @@ pub fn unescape(s: [u8], a: u64, b: u64) -> str {
     while i < b {
         let c = s[i]
         if c != '&' {
-            out.push_byte(c)
+            sculta.out.byte(mut out, c)
             i += 1
             continue
         }
@@ -90,7 +90,7 @@ pub fn unescape(s: [u8], a: u64, b: u64) -> str {
                 continue
             }
         }
-        out.push_byte('&')
+        sculta.out.byte(mut out, '&')
         i += 1
     }
     out.to_str() ?? ""
@@ -109,20 +109,20 @@ pub fn parse_hex(s: [u8]) -> Option<u64> {
 
 pub fn push_char(mut out: std.bytes.Bytes, cp: u64) {
     if cp < 0x80 {
-        out.push_byte(cp.to_u8())
+        sculta.out.byte(mut out, cp.to_u8())
         return
     }
     if cp < 0x800 {
-        out.push_byte((0xC0 | cp >> 6).to_u8())
+        sculta.out.byte(mut out, (0xC0 | cp >> 6).to_u8())
     } else if cp < 0x10000 {
-        out.push_byte((0xE0 | cp >> 12).to_u8())
-        out.push_byte((0x80 | cp >> 6 & 0x3F).to_u8())
+        sculta.out.byte(mut out, (0xE0 | cp >> 12).to_u8())
+        sculta.out.byte(mut out, (0x80 | cp >> 6 & 0x3F).to_u8())
     } else {
-        out.push_byte((0xF0 | cp >> 18).to_u8())
-        out.push_byte((0x80 | cp >> 12 & 0x3F).to_u8())
-        out.push_byte((0x80 | cp >> 6 & 0x3F).to_u8())
+        sculta.out.byte(mut out, (0xF0 | cp >> 18).to_u8())
+        sculta.out.byte(mut out, (0x80 | cp >> 12 & 0x3F).to_u8())
+        sculta.out.byte(mut out, (0x80 | cp >> 6 & 0x3F).to_u8())
     }
-    out.push_byte((0x80 | cp & 0x3F).to_u8())
+    sculta.out.byte(mut out, (0x80 | cp & 0x3F).to_u8())
 }
 
 pub fn xml_escape(s: str) -> str {
@@ -130,19 +130,19 @@ pub fn xml_escape(s: str) -> str {
     for i in 0..s.len() {
         let c = s.byte(i)
         if c == '&' {
-            out.push_str("&amp;")
+            sculta.out.text(mut out, "&amp;")
         } else if c == '<' {
-            out.push_str("&lt;")
+            sculta.out.text(mut out, "&lt;")
         } else if c == '>' {
-            out.push_str("&gt;")
+            sculta.out.text(mut out, "&gt;")
         } else if c == '"' {
-            out.push_str("&quot;")
+            sculta.out.text(mut out, "&quot;")
         } else if c == '\'' {
-            out.push_str("&apos;")
+            sculta.out.text(mut out, "&apos;")
         } else if c < 32 || c == 127 {
-            out.push_byte(' ')
+            sculta.out.byte(mut out, ' ')
         } else {
-            out.push_byte(c)
+            sculta.out.byte(mut out, c)
         }
     }
     out.to_str() ?? ""

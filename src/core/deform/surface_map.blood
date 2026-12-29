@@ -20,7 +20,7 @@ priv fn word(s: str) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     for i in 0..t.len() {
         let c = t.byte(i)
-        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+        sculta.out.byte(mut out, if c >= 'A' && c <= 'Z' { c + 32 } else { c })
     }
     try { out.to_str()? } catch { std.Malformed => s.clone() }
 }

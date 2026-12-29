@@ -78,17 +78,17 @@ priv fn ply_faces(m: sculta.mesh.PolyMesh) -> Vec<Vec<u32>> {
 }
 
 priv fn push_ply_header(mut out: std.bytes.Bytes, format: str, verts: u64, faces: u64, colored: bool) {
-    out.push_str("ply\nformat ")
-    out.push_str(format)
-    out.push_str(" 1.0\ncomment Exported by sculta-core ")
-    out.push_str(sculta.VERSION)
-    out.push_str("\nelement vertex ")
+    sculta.out.text(mut out, "ply\nformat ")
+    sculta.out.text(mut out, format)
+    sculta.out.text(mut out, " 1.0\ncomment Exported by sculta-core ")
+    sculta.out.text(mut out, sculta.VERSION)
+    sculta.out.text(mut out, "\nelement vertex ")
     out.push_u64(verts)
-    out.push_str("\nproperty float x\nproperty float y\nproperty float z\n")
-    if colored { out.push_str("property uchar red\nproperty uchar green\nproperty uchar blue\nproperty uchar alpha\n") }
-    out.push_str("element face ")
+    sculta.out.text(mut out, "\nproperty float x\nproperty float y\nproperty float z\n")
+    if colored { sculta.out.text(mut out, "property uchar red\nproperty uchar green\nproperty uchar blue\nproperty uchar alpha\n") }
+    sculta.out.text(mut out, "element face ")
     out.push_u64(faces)
-    out.push_str("\nproperty list uchar int vertex_indices\nend_header\n")
+    sculta.out.text(mut out, "\nproperty list uchar int vertex_indices\nend_header\n")
 }
 
 /// Binary little-endian PLY.
@@ -115,11 +115,11 @@ pub fn write_ply_bytes(m: sculta.mesh.PolyMesh) -> Vec<u8> fails { sculta.Error 
 }
 
 priv fn push_vertex_line(mut out: std.bytes.Bytes, p: sculta.math.Vec3, v: u64, colors: Option<Vec<[u8; 4]>>) {
-    out.push_str(fmt_coord(p.x))
+    sculta.out.text(mut out, fmt_coord(p.x))
     out.push_byte(' ')
-    out.push_str(fmt_coord(p.y))
+    sculta.out.text(mut out, fmt_coord(p.y))
     out.push_byte(' ')
-    out.push_str(fmt_coord(p.z))
+    sculta.out.text(mut out, fmt_coord(p.z))
     if colors is .Some(cols) {
         for k in 0..4u64 {
             out.push_byte(' ')
@@ -154,11 +154,11 @@ pub fn write_off_bytes(m: sculta.mesh.PolyMesh) -> Vec<u8> fails { sculta.Error 
     if m.verts.len() == 0 || m.faces.len() == 0 { fail sculta.Error { msg: "cannot export empty mesh to OFF" } }
     let colors = vertex_colors(m)
     let out = std.bytes.Bytes.with_capacity(64 + m.verts.len() * 36 + m.faces.len() * 24)
-    out.push_str(if colors.is_some() { "COFF\n" } else { "OFF\n" })
+    sculta.out.text(mut out, if colors.is_some() { "COFF\n" } else { "OFF\n" })
     out.push_u64(m.verts.len())
     out.push_byte(' ')
     out.push_u64(m.faces.len())
-    out.push_str(" 0\n")
+    sculta.out.text(mut out, " 0\n")
     for v in 0..m.verts.len() { push_vertex_line(mut out, m.verts[v], v, colors) }
     for fi in 0..m.faces.len() { push_face_line(mut out, m.loop_of(fi)) }
     std.bytes.Bytes.into_vec(move out)

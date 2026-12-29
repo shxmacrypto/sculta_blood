@@ -59,7 +59,7 @@ pub fn hex(v: u32, width: u32) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8)
     for k in 0..width {
         let shift = (width - 1 - k) * 4
-        out.push_byte(digits.byte(((v >> shift) & 15).to_u64()))
+        sculta.out.byte(mut out, digits.byte(((v >> shift) & 15).to_u64()))
     }
     std.text.from_utf8_lossy(out)
 }
@@ -221,20 +221,20 @@ pub fn ZipWriter.start_entry(mut z: ZipWriter, name: str) {
         }
     }
     z.entry_off = off
-    z.out.push_u32_le(LOCAL_SIG)
-    z.out.push_u16_le(20)
-    for _ in 0..4 { z.out.push_u16_le(0) }
+    sculta.out.u32_le(mut z.out, LOCAL_SIG)
+    sculta.out.u16_le(mut z.out, 20)
+    for _ in 0..4 { sculta.out.u16_le(mut z.out, 0) }
     // CRC and sizes are patched by `finish_entry`.
-    z.out.push_u32_le(0)
-    z.out.push_u32_le(0)
-    z.out.push_u32_le(0)
-    z.out.push_u16_le(name.len().to_u16())
-    z.out.push_u16_le(extra.to_u16())
-    z.out.push_str(name)
+    sculta.out.u32_le(mut z.out, 0)
+    sculta.out.u32_le(mut z.out, 0)
+    sculta.out.u32_le(mut z.out, 0)
+    sculta.out.u16_le(mut z.out, name.len().to_u16())
+    sculta.out.u16_le(mut z.out, extra.to_u16())
+    sculta.out.text(mut z.out, name)
     if extra >= 4 {
-        z.out.push_u16_le(0x1986)
-        z.out.push_u16_le((extra - 4).to_u16())
-        for _ in 0..extra - 4 { z.out.push_byte(0) }
+        sculta.out.u16_le(mut z.out, 0x1986)
+        sculta.out.u16_le(mut z.out, (extra - 4).to_u16())
+        for _ in 0..extra - 4 { sculta.out.byte(mut z.out, 0) }
     }
     z.entry_start = z.out.len()
 }
@@ -245,18 +245,18 @@ pub fn ZipWriter.finish_entry(mut z: ZipWriter, name: str) {
     patch_u32(mut z.out, z.entry_off + 14, crc)
     patch_u32(mut z.out, z.entry_off + 18, len)
     patch_u32(mut z.out, z.entry_off + 22, len)
-    z.central.push_u32_le(CENTRAL_SIG)
-    z.central.push_u16_le(20)
-    z.central.push_u16_le(20)
-    for _ in 0..4 { z.central.push_u16_le(0) }
-    z.central.push_u32_le(crc)
-    z.central.push_u32_le(len)
-    z.central.push_u32_le(len)
-    z.central.push_u16_le(name.len().to_u16())
-    for _ in 0..4 { z.central.push_u16_le(0) }
-    z.central.push_u32_le(0)
-    z.central.push_u32_le(z.entry_off.to_u32())
-    z.central.push_str(name)
+    sculta.out.u32_le(mut z.central, CENTRAL_SIG)
+    sculta.out.u16_le(mut z.central, 20)
+    sculta.out.u16_le(mut z.central, 20)
+    for _ in 0..4 { sculta.out.u16_le(mut z.central, 0) }
+    sculta.out.u32_le(mut z.central, crc)
+    sculta.out.u32_le(mut z.central, len)
+    sculta.out.u32_le(mut z.central, len)
+    sculta.out.u16_le(mut z.central, name.len().to_u16())
+    for _ in 0..4 { sculta.out.u16_le(mut z.central, 0) }
+    sculta.out.u32_le(mut z.central, 0)
+    sculta.out.u32_le(mut z.central, z.entry_off.to_u32())
+    sculta.out.text(mut z.central, name)
     z.count += 1
 }
 
@@ -271,14 +271,14 @@ pub fn ZipWriter.finish(move z: ZipWriter) -> Vec<u8> {
     let cd_off = z.out.len().to_u32()
     let cd_len = z.central.len().to_u32()
     z.out.push_bytes(z.central)
-    z.out.push_u32_le(EOCD_SIG)
-    z.out.push_u16_le(0)
-    z.out.push_u16_le(0)
-    z.out.push_u16_le(z.count.to_u16())
-    z.out.push_u16_le(z.count.to_u16())
-    z.out.push_u32_le(cd_len)
-    z.out.push_u32_le(cd_off)
-    z.out.push_u16_le(0)
+    sculta.out.u32_le(mut z.out, EOCD_SIG)
+    sculta.out.u16_le(mut z.out, 0)
+    sculta.out.u16_le(mut z.out, 0)
+    sculta.out.u16_le(mut z.out, z.count.to_u16())
+    sculta.out.u16_le(mut z.out, z.count.to_u16())
+    sculta.out.u32_le(mut z.out, cd_len)
+    sculta.out.u32_le(mut z.out, cd_off)
+    sculta.out.u16_le(mut z.out, 0)
     let ZipWriter { out, .. } = z
     std.bytes.Bytes.into_vec(move out)
 }

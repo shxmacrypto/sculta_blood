@@ -354,21 +354,21 @@ pub fn push_vertex_rows(mut out: std.bytes.Bytes, m: sculta.mesh.PolyMesh, color
         push_point(mut out, m.verts[v], " ")
         if colors is .Some(c) {
             for k in 0..4 {
-                out.push_byte(' ')
+                sculta.out.byte(mut out, ' ')
                 out.push_u64(c[v][k].to_u64())
             }
         }
-        out.push_byte(10)
+        sculta.out.byte(mut out, 10)
     }
 }
 
 pub fn push_ring_row(mut out: std.bytes.Bytes, ring: [u32]) {
     out.push_u64(ring.len())
     for v in ring {
-        out.push_byte(' ')
+        sculta.out.byte(mut out, ' ')
         out.push_u64(v.to_u64())
     }
-    out.push_byte(10)
+    sculta.out.byte(mut out, 10)
 }
 
 /// Stanford PLY, binary little-endian or ASCII.
@@ -423,11 +423,11 @@ pub fn write_ply(m: sculta.mesh.PolyMesh, ascii: bool) -> Vec<u8> fails { sculta
             out.push_u32_le(p.y.to_f32().to_bits())
             out.push_u32_le(p.z.to_f32().to_bits())
             if colors is .Some(c) {
-                for i in 0..4 { out.push_byte(c[v][i]) }
+                for i in 0..4 { sculta.out.byte(mut out, c[v][i]) }
             }
         }
         for n in lens {
-            out.push_byte(n.to_u8())
+            sculta.out.byte(mut out, n.to_u8())
             for i in k..k + n.to_u64() { out.push_u32_le(flat[i]) }
             k += n.to_u64()
         }

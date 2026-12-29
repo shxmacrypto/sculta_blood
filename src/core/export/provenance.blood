@@ -17,14 +17,14 @@ priv fn merge_object(v: Option<view std.json.Value>, set: [(str, str)]) -> str {
     for k in members.keys_view() { names.push(k.clone()) }
     names.sort()
     let out = std.bytes.Bytes.new()
-    out.push_byte('{')
+    sculta.out.byte(mut out, '{')
     for i in 0..names.len() {
-        if i > 0 { out.push_byte(',') }
+        if i > 0 { sculta.out.byte(mut out, ',') }
         push_json_str(mut out, names[i])
-        out.push_byte(':')
-        out.push_str(members.lookup(names[i]) ?? "null")
+        sculta.out.byte(mut out, ':')
+        sculta.out.text(mut out, members.lookup(names[i]) ?? "null")
     }
-    out.push_byte('}')
+    sculta.out.byte(mut out, '}')
     std.text.from_utf8_lossy(out)
 }
 
@@ -103,14 +103,14 @@ pub fn add_glb_provenance_with_decals(glb: [u8], unit: sculta.units.Unit, node_e
     }
 
     let json = std.bytes.Bytes.new()
-    json.push_str(merge_object(.Some(root), root_set.view_of()))
-    while json.len() % 4 != 0 { json.push_byte(' ') }
+    sculta.out.text(mut json, merge_object(.Some(root), root_set.view_of()))
+    while json.len() % 4 != 0 { sculta.out.byte(mut json, ' ') }
     let total = 20 + json.len() + (glb.len() - json_end)
     let out = std.bytes.Bytes.with_capacity(total)
     out.push_bytes(glb[0..8])
-    out.push_u32_le(total.to_u32())
-    out.push_u32_le(json.len().to_u32())
-    out.push_str("JSON")
+    sculta.out.u32_le(mut out, total.to_u32())
+    sculta.out.u32_le(mut out, json.len().to_u32())
+    sculta.out.text(mut out, "JSON")
     out.push_bytes(json.view_of())
     out.push_bytes(glb[json_end..glb.len()])
     std.bytes.Bytes.into_vec(move out)
