@@ -135,3 +135,16 @@ test "extraction is deterministic" {
     let m = sculta.spatial.t_pipe(2.0, 1.0, 3.0, 24)
     assert extract_features(m).summary("p", .Meter) == extract_features(m).summary("p", .Meter)
 }
+
+test "texts match the reference program" {
+    // sculta.exe inspect --json of pipe(1,0.75,2,32).
+    let p = sculta.spatial.t_pipe(1.0, 0.75, 2.0, 32)
+    let f = extract_features(p)
+    assert f.summary("q", .Meter) == "features(q): size=[2.000,2.000,2.000] center=[0.000,0.000,0.000] sym=XYZ wall_min=0.249 wall_p01=0.249 wall_med=1.124\n  planes(2):\n    +z @ z=1.000 area=1.366 center=[0.000,0.000,1.000] span=[2.000,2.000,0.000]\n    -z @ z=-1.000 area=1.366 center=[0.000,0.000,-1.000] span=[2.000,2.000,0.000]\n  cylinders(2):\n    bore axis=+z r=0.750 d=1.500 h=2.000 center=[0.000,0.000,0.000] arc=360deg\n    boss axis=+z r=1.000 d=2.000 h=2.000 center=[0.000,0.000,0.000] arc=360deg"
+    let q = sculta.spatial.t_at(mut sculta.spatial.t_pipe(1.0, 0.75, 2.0, 32), 10.0, 0.0, 0.0)
+    assert sculta.spatial.section_z(q, 0.0).summary("p") == "section(p, z=0.000): loops=2 area=1.3656 perim=10.9779 xy=[9.000,-1.000]..[11.000,1.000] size=[2.000,2.000]"
+    let b = sculta.spatial.t_box(4.0, 2.0, 0.4)
+    assert sculta.spatial.clearance(b, q).summary("b", "p") == "clearance(b, p): CLEAR min_dist=7.0000 closest_a=[2.000,0.000,0.200] closest_b=[9.000,0.000,0.200]"
+    let c = sculta.spatial.t_at(mut sculta.spatial.t_box(1.0, 1.0, 1.0), 30.0, 0.0, 0.0)
+    assert sculta.spatial.clearance(b, c).summary("b", "c") == "clearance(b, c): CLEAR min_dist=27.5000 closest_a=[2.000,-0.500,0.200] closest_b=[29.500,-0.500,0.200]"
+}
