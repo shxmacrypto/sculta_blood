@@ -12,6 +12,8 @@ pub fn main() -> u8 {
 
 fn run(args: [str]) -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
     let sc = sculta.scene.Scene.new()
+    sc.strict_manifold = true
+    sc.allow_fs_import = true
     let dialect: sculta.lang.Dialect = .Pipe
     let path = ""
     let topic = ""
@@ -22,20 +24,27 @@ fn run(args: [str]) -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Ma
     while i < args.len() {
         let value: str = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
         match args[i] {
-            "--json" => {}
-            "--strict" => { sc.strict_manifold = true }
+            "--json" | "--strict" => {}
+            "--no-strict" => { sc.strict_manifold = false }
+            "--no-fs" => { sc.allow_fs_import = false }
             "--gbnf" => { gbnf = true }
             "--scene" => { whole = true }
-            "--topic" | "--unit" | "--dialect" | "--out" => {
+            "--topic" | "--unit" | "-u" | "--dialect" | "--out" | "--fs-root" | "--allow-import-dir" | "--chord-tol" | "--profile" | "--contact-tolerance" | "--smooth" | "--pivot" => {
                 i += 1
                 match args[i - 1] {
                     "--topic" => { topic = value }
                     "--out" => out.push(value)
-                    "--unit" => { sc.set_unit(sculta.units.Unit.parse(value) catch { e => { return complain(e.msg)? } }) }
-                    _ => { dialect = sculta.lang.Dialect.parse_name(value) catch { e => { return complain(e.msg)? } } }
+                    "--fs-root" | "--allow-import-dir" => {
+                        sc.allow_fs_import = true
+                        sc.fs_import_root = .Some(value)
+                    }
+                    "--chord-tol" => sc.set_chord_tol((try std.num.parse_f64(value)).ok())
+                    "--unit" | "-u" => { sc.set_unit(sculta.units.Unit.parse(value) catch { e => { return complain(e.msg)? } }) }
+                    "--dialect" => { dialect = sculta.lang.Dialect.parse_name(value) catch { e => { return complain(e.msg)? } } }
+                    _ => {}
                 }
             }
-            _ => { path = args[i].clone() }
+            _ => { if !args[i].starts_with("-") { path = args[i].clone() } }
         }
         i += 1
     }
@@ -74,6 +83,6 @@ fn run(args: [str]) -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Ma
 }
 
 fn complain(msg: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.eprintln("error: $msg")
+    std.sys.Stdio.eprintln("ERR: $msg")
     2
 }
