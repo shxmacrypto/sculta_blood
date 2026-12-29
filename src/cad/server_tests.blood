@@ -1,0 +1,214 @@
+namespace sculta.cad
+
+/// A surface that the importer does not know, and no STEP file of ours contains.
+priv const UNKNOWN: str = "SURFACE_OF_LINEAR_EXTRUSION"
+
+/// A round pin and a drilled tile, and what an import has to report.
+priv struct Case { name: str, step: str, unknown: u64, open: Vec<str> }
+
+/// The value at `path`, where a number is an index of an array.
+priv fn at_path(v: sculta.cli.Json, path: str) -> str {
+    let cur = v.clone()
+    for key in path.split("/") {
+        let next = sculta.cli.Json.Null
+        if cur is .Arr { items } {
+            let i = std.num.parse_u64(key) ?? 0
+            if i < items.len() { next = items[i].clone() }
+        } else if cur.member(key) is .Some(x) { next = x.to_owned() }
+        cur = next
+    }
+    if cur is .Str { s } { s.clone() } else { sculta.cli.json_text(cur) }
+}
+
+priv fn parsed(text: str) -> sculta.cli.Json { sculta.cli.parse_json(std.bytes.of_str(text)) catch { e => sculta.cli.Json.Str { s: "no JSON: ${e.msg}" } } }
+
+/// Whether the tool failed, and its text.
+priv fn call(mut s: Server, name: str, args: str) -> (bool, str) needs { std.sys.Host } {
+    let line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}"
+    let reply = parsed(s.answer(std.bytes.of_str(line)) ?? "null")
+    (at_path(reply, "result/isError") == "true", at_path(reply, "result/content/0/text"))
+}
+
+/// The sound file, then the same file with statements that lead nowhere. The statement of a solid
+/// comes after those of its parts, so the lines are read backwards.
+priv fn cases() -> Vec<Case> needs { std.sys.Fs, std.sys.Clock } fails { sculta.Error, sculta.scene.SceneError, std.Malformed } {
+    let s = built("units(\"mm\")\npin = cyl(4, 18, segs=24) | move(60, 0, 0)\ntile = box(40, 30, 6) | cut(cyl(5, 20, segs=24))")?
+    let sound = std.text.from_utf8(s.export_scene_bytes("step")?)?
+    [
+        Case { name: "sound", step: sound.clone(), unknown: 0, open: [] },
+        Case { name: "no-ends", step: without(sound, ["pin"], "PLANE", ""), unknown: 2, open: ["pin"] },
+        Case { name: "no-round-sides", step: without(sound, ["pin", "tile"], "CYLINDRICAL_SURFACE", ""), unknown: 2, open: ["pin", "tile"] },
+        Case { name: "no-shell", step: without(sound, [], "", "tile"), unknown: 0, open: ["tile"] },
+    ]
+}
+
+priv fn without(text: str, solids: [str], surface: str, shell: str) -> str {
+    let lines = text.lines()
+    let solid = ""
+    for i in 0..lines.len() {
+        let k = lines.len() - 1 - i
+        let line = lines[k].clone()
+        let id: str = line.split("=")[0].clone()
+        if line.contains("=MANIFOLD_SOLID_BREP('") {
+            solid = line.split("'")[1].clone()
+            if solid == shell { lines[k] = "$id=MANIFOLD_SOLID_BREP('$shell',#999998);" }
+        }
+        if !surface.is_empty() && line.contains("=$surface(") && holds(solids, solid) { lines[k] = "$id=$UNKNOWN('',#999998,#999999);" }
+    }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+priv fn Case.skipped(c: Case) -> str { if c.unknown == 0 { "{}" } else { "{\"$UNKNOWN\":${c.unknown}}" } }
+priv fn Case.open_json(c: Case) -> str { if c.open.is_empty() { "[]" } else { "[\"${std.text.join(c.open, "\",\"")}\"]" } }
+
+test "server: an incomplete STEP import says what is missing, in the library and in the tool" {
+    provide { std.sys.Host } {
+        for c in cases()? {
+            let got = import_step_bytes(c.step)?
+            assert got.is_watertight() == c.open.is_empty() && got.open_parts == c.open
+            assert count_of(got.skipped_faces, UNKNOWN) == c.unknown && (got.skipped_faces.len() == 0) == (c.unknown == 0)
+            let said = got.defect_summary() ?? ""
+            assert said.is_empty() == c.open.is_empty()
+            assert c.unknown == 0 || said.contains("$UNKNOWN=${c.unknown}")
+            for part in c.open { assert said.contains(part) }
+
+            let s = Server { roots: [] }
+            let (failed, text) = call(mut s, "cad_import_step", "{\"input\":${sculta.cli.quoted(c.step)}}")
+            let r = parsed(text)
+            assert !failed && at_path(r, "watertight") == "${c.open.is_empty()}" && at_path(r, "skipped_faces") == c.skipped() && at_path(r, "open_parts") == c.open_json()
+        }
+    }
+}
+
+test "command line: an incomplete STEP import is written only with --no-strict" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sculta-cad-step")?.keep()
+        for c in cases()? {
+            let source = "$dir/${c.name}.step"
+            std.sys.write_text(source, c.step)?
+            for strict in [true, false] {
+                let target = "$dir/${c.name}-$strict.glb"
+                let args: Vec<str> = ["import-step", source.clone(), "--json", "--out", target.clone()]
+                if !strict { args.push("--no-strict") }
+                let d = command(args)?
+                let accepted = c.open.is_empty() || !strict
+                assert d.code == (if accepted { 0 } else { 3 }) && std.sys.Fs.exists(target)? == accepted
+                let r = parsed(d.out)
+                assert at_path(r, "watertight") == "${c.open.is_empty()}" && at_path(r, "skipped_faces") == c.skipped() && at_path(r, "open_parts") == c.open_json()
+                if accepted { assert at_path(r, "exported/bytes") == "${std.sys.Fs.read(target)?.len()}" } else { assert at_path(r, "exported") == "null" }
+                assert d.err.contains("${if strict { "error" } else { "warning" }}: incomplete STEP import") == !c.open.is_empty()
+                if !accepted {
+                    for part in c.open { assert d.err.contains(part) }
+                    assert d.err.contains("--no-strict") && (c.unknown == 0 || d.err.contains(UNKNOWN))
+                }
+            }
+        }
+    }
+}
+
+test "server: files outside the root are neither read nor written" {
+    provide { std.sys.Host } {
+        let base = std.r#test.TempDir.with_prefix("sculta-cad-root")?.keep().replace("\\", "/")
+        let (root, outside) = ("$base/root", "$base/outside")
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(outside)?
+        let tet = "v 0 0 0\nv 10 0 0\nv 0 10 0\nv 0 0 10\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n"
+        std.sys.write_text("$root/tet.obj", tet)?
+        std.sys.write_text("$outside/tet.obj", tet)?
+        std.sys.write_text("$outside/part.sculta", "p = box(10, 10, 10)\n")?
+        std.sys.write_text("$outside/part.step", "ISO-10303-21;\nEND-ISO-10303-21;\n")?
+        let s = Server { roots: sculta.fs_roots.parse_mcp_root_args(["--root", root.clone()], .None)? }
+        let script = "p = box(10, 10, 10)"
+        for (tool, args) in [
+            ("cad_params", "{\"input\":\"$script\",\"out\":\"$outside/a.glb\"}"),
+            ("cad_params", "{\"input\":\"$script\",\"out\":\"$root/../outside/b.glb\"}"),
+            ("cad_params", "{\"input\":\"$outside/part.sculta\",\"out\":\"$root/c.glb\"}"),
+            ("cad_import_step", "{\"input\":\"$outside/part.step\",\"out\":\"$root/d.glb\"}"),
+            ("cad_import_step", "{\"input\":\"ISO-10303-21;\\nEND-ISO-10303-21;\",\"out\":\"$outside/e.glb\"}"),
+            ("cad_inspect_step", "{\"input\":\"$outside/part.step\"}"),
+            ("cad_cnc_check", "{\"input\":\"$outside/tet.obj\"}"),
+            ("cad_probe", "{\"input\":\"p = load(\\\"$outside/tet.obj\\\")\",\"point\":[1,1,0]}"),
+            ("cad_params", "{\"input\":\"p = load(\\\"$outside/tet.obj\\\")\",\"out\":\"$root/f.glb\"}"),
+        ] {
+            let (failed, text) = call(mut s, tool, args)
+            assert failed && text.contains("outside the allowed --root")
+        }
+        assert std.sys.Fs.list(outside)?.len() == 3 && std.sys.Fs.list(root)?.len() == 1
+
+        let (failed, _) = call(mut s, "cad_params", "{\"input\":\"p = load(\\\"$root/tet.obj\\\")\",\"out\":\"$root/g.glb\"}")
+        assert !failed && std.sys.Fs.exists("$root/g.glb")?
+        let (failed, _) = call(mut s, "cad_cnc_check", "{\"input\":\"$root/tet.obj\"}")
+        assert !failed
+
+        let free = Server { roots: [] }
+        let (failed, text) = call(mut free, "cad_params", "{\"input\":\"$script\",\"out\":\"$outside/h.glb\"}")
+        assert !failed && !text.contains("\n") && std.sys.Fs.exists("$outside/h.glb")?
+    }
+}
+
+test "server: tools, a fit, and lines that are no request" {
+    provide { std.sys.Host } {
+        let s = Server { roots: [] }
+        let list = parsed(s.answer(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")) ?? "null")
+        assert at_path(list, "result/tools/7/name") != "null" && at_path(list, "result/tools/8") == "null"
+        let (failed, text) = call(mut s, "cad_iso_fit", "{\"nominal_mm\":12.0,\"hole\":\"H7\",\"shaft\":\"g6\"}")
+        assert !failed && text.contains("H7/g6") && text.contains("clearance")
+
+        assert s.answer(std.bytes.of_str(" \r\n")).is_none()
+        assert s.answer(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")).is_none()
+        for bad in ["{", "nope", "{\"id\":1,\"method\":", "\"\\ud800\"", "[[[["] {
+            assert (s.answer(std.bytes.of_str(bad)) ?? "").contains("-32700")
+        }
+        assert (s.answer([0xFFu8, 0xFE, '{']) ?? "").contains("-32700")
+        assert (s.answer(std.bytes.of_str("{\"id\":null,\"method\":\"x\"}")) ?? "").contains("-32601")
+        // Every tool answers odd arguments with a message.
+        for tool in ["cad_inspect_step", "cad_import_step", "cad_cnc_check", "cad_iso_fit", "cad_params", "cad_probe", "cad_resolve_workplane", "cad_solve_sketch", "nothing"] {
+            for args in ["null", "{}", "[]", "7", "{\"input\":7}", "{\"input\":\"\"}", "{\"input\":\"a = \",\"point\":[1e999,0]}", "{\"sketch\":{\"entities\":[{}]}}"] {
+                let (_, text) = call(mut s, tool, args)
+                assert !text.is_empty()
+            }
+        }
+    }
+}
+
+test "command line: fits, screws, conversions and mistakes" {
+    provide { std.sys.Host } {
+        let fit = parsed(command(["fit", "20", "H7", "g6", "--json"])?.out)
+        assert at_path(fit, "fit_class") == "clearance" && at_path(fit, "hole/lower_um") == "0.0"
+        let k = parsed(command(["fit", "20", "K7", "h6", "--json"])?.out)
+        assert at_path(k, "hole/lower_um") == "-15.0" && at_path(k, "max_clearance_um") == "19.0"
+        let m4 = parsed(command(["hardware", "M4", "--json"])?.out)
+        assert at_path(m4, "size") == "M4" && at_path(m4, "tap_drill_mm") == "3.3"
+
+        for line in ["fit", "nope", "inspect-step", "import-step --out", "probe", "params"] { assert stop_of(line.split(" ")) == 2 }
+        assert stop_of(["inspect-step", "no such file.step"]) == 1
+
+        let dir = std.r#test.TempDir.with_prefix("sculta-cad-convert")?.keep()
+        let s = built("units(\"mm\")\nflange = box(40, 30, 8) | cut(cyl(5, 20))")?
+        let was = s.get_invariants("flange")?.volume
+        std.sys.Fs.write("$dir/flange.step", s.export_scene_bytes("step")?)?
+        let opts = sculta.convert.ConvertOptions.new()
+        assert convert_cad_file("$dir/flange.step", "$dir/flange.usda", opts)?.watertight
+        let back = sculta.import.import_mesh_bytes(std.sys.Fs.read("$dir/flange.usda")?, "usda")?
+        assert (sculta.invariants.MeshInvariants.compute(back).volume / was - 1.0).abs() < 0.02
+        let r = convert_cad_file("$dir/flange.step", "$dir/flange.3mf", opts)?
+        assert r.watertight && r.target_unit == "mm"
+        opts.section_z = .Some(0.0)
+        assert convert_cad_file("$dir/flange.step", "$dir/cut.dxf", opts)?.watertight
+        assert std.sys.Fs.read_text("$dir/cut.dxf")?.contains("LWPOLYLINE")
+        let two = command(["convert", "$dir/flange.step", "-o", "$dir/a.glb,$dir/b.usdz", "--json"])?
+        let j = parsed(two.out)
+        assert two.code == 0 && at_path(j, "ok") == "true" && at_path(j, "outputs/1/output_format") == "usdz" && at_path(j, "outputs/2") == "null"
+        assert std.sys.Fs.exists("$dir/a.glb")? && std.sys.Fs.exists("$dir/b.usdz")?
+    }
+}
+
+priv fn stop_of(args: [str]) -> u8 needs { std.sys.Host } {
+    match try command(args) { .Ok(d) => d.code, .Err(e) => e.code }
+}
+
+test "server: the journal option" {
+    assert extract_log_arg(["--log", "a", "--root", "b"], .None)? == (.Some("a"), ["--root", "b"])
+    assert extract_log_arg(["--log=c"], .Some("env"))?.0 == .Some("c") && extract_log_arg([], .Some("env"))?.0 == .Some("env")
+    for bad in [["--log"], ["--log="], ["--log= "]] { assert (try extract_log_arg(bad, .None)).is_err() }
+}

@@ -31,19 +31,22 @@ priv fn first_hit(tris: [sculta.math.Vec3], o: sculta.math.Vec3, dir: sculta.mat
         let h = dir.cross(e2)
         let det = e1.dot(h)
         if det.abs() < 1e-12 { continue }
+        // A ray through a shared edge hits both triangles: the rounding here picks the normal.
+        let inv = 1.0 / det
         let s = o.sub(a)
         let q = s.cross(e1)
-        let u = s.dot(h) / det
-        let v = dir.dot(q) / det
+        let u = inv * s.dot(h)
+        let v = inv * dir.dot(q)
         if u < -1e-6 || u > 1.0 + 1e-6 || v < -1e-6 || u + v > 1.0 + 1e-6 { continue }
-        let d = e2.dot(q) / det
+        let d = inv * e2.dot(q)
         if d > 0.0 && d < best {
             best = d
             hit = t
         }
     }
     if best == std.f64.INFINITY { return .None }
-    let n = tris[3 * hit + 1].sub(tris[3 * hit]).cross(tris[3 * hit + 2].sub(tris[3 * hit])).normalized()
+    let up = tris[3 * hit + 1].sub(tris[3 * hit]).cross(tris[3 * hit + 2].sub(tris[3 * hit]))
+    let n = up.mul(1.0 / up.len())
     .Some((o.add_scaled(dir, best), if n.dot(dir) <= 0.0 { n } else { n.neg() }))
 }
 

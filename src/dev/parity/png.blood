@@ -1,0 +1,81 @@
+// Decodes the PNG previews, so that renders are compared by their pixels and not by their bytes.
+namespace sculta.parity
+
+pub struct Image {
+    pub width: u64
+    pub height: u64
+    /// Bytes per pixel: 3 (RGB) or 4 (RGBA).
+    pub channels: u64
+    pub pixels: Vec<u8>
+}
+
+fn big(b: [u8], at: u64) -> u64 {
+    (b[at].to_u64() << 24) | (b[at + 1].to_u64() << 16) | (b[at + 2].to_u64() << 8) | b[at + 3].to_u64()
+}
+
+fn paeth(a: i32, b: i32, c: i32) -> i32 {
+    let p = a + b - c
+    let pa = std.num.max(p - a, a - p)
+    let pb = std.num.max(p - b, b - p)
+    let pc = std.num.max(p - c, c - p)
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+/// An 8-bit RGB or RGBA PNG without interlacing.
+pub fn decode_png(b: [u8]) -> Image fails { sculta.Error } {
+    if b.len() < 33 || b[1] != 'P' || b[2] != 'N' || b[3] != 'G' { fail bad("not a PNG") }
+    let width = big(b, 16)
+    let height = big(b, 20)
+    let channels: u64 = if b[25] == 2 { 3 } else if b[25] == 6 { 4 } else { fail bad("PNG colour type not RGB or RGBA") }
+    if b[24] != 8 || b[28] != 0 { fail bad("PNG is not 8-bit without interlacing") }
+    let packed = std.bytes.Bytes.new()
+    let at: u64 = 8
+    while at + 12 <= b.len() {
+        let n = big(b, at)
+        if at + 12 + n > b.len() { fail bad("PNG is cut short") }
+        if b[at + 4] == 'I' && b[at + 5] == 'D' && b[at + 6] == 'A' && b[at + 7] == 'T' { packed.push_bytes(b[at + 8..at + 8 + n]) }
+        at += 12 + n
+    }
+    if packed.len() < 6 { fail bad("PNG has no image data") }
+    let stride = width * channels
+    let z = packed.view_of()
+    let raw = std.compress.deflate.inflate_raw(z[2..z.len() - 4], (stride + 1) * height) catch { _ => fail bad("PNG data does not inflate") }
+    if raw.len() != (stride + 1) * height { fail bad("PNG data has the wrong size") }
+    let pixels: Vec<u8> = Vec.filled(stride * height, 0)
+    for y in 0..height {
+        let filter = raw[y * (stride + 1)]
+        for x in 0..stride {
+            let i = y * stride + x
+            let left = if x >= channels { pixels[i - channels].to_i32() } else { 0 }
+            let up = if y > 0 { pixels[i - stride].to_i32() } else { 0 }
+            let corner = if x >= channels && y > 0 { pixels[i - stride - channels].to_i32() } else { 0 }
+            let predicted = if filter == 0 { 0 }
+                else if filter == 1 { left }
+                else if filter == 2 { up }
+                else if filter == 3 { (left + up) / 2 }
+                else { paeth(left, up, corner) }
+            pixels[i] = ((raw[y * (stride + 1) + 1 + x].to_i32() + predicted) & 255).to_u8()
+        }
+    }
+    Image { width: width, height: height, channels: channels, pixels: pixels }
+}
+
+/// The mean difference of two pictures per channel (0 to 255), and the share of pixels that differ.
+pub fn image_difference(a: Image, b: Image) -> (f64, f64) fails { sculta.Error } {
+    if a.width != b.width || a.height != b.height || a.channels != b.channels {
+        fail bad("pictures differ in size: ${a.width}x${a.height}x${a.channels} and ${b.width}x${b.height}x${b.channels}")
+    }
+    let sum: u64 = 0
+    let changed: u64 = 0
+    for p in 0..a.width * a.height {
+        let different = false
+        for c in 0..a.channels {
+            let i = p * a.channels + c
+            let d = std.num.max(a.pixels[i], b.pixels[i]) - std.num.min(a.pixels[i], b.pixels[i])
+            sum += d.to_u64()
+            if d != 0 { different = true }
+        }
+        if different { changed += 1 }
+    }
+    (sum.to_f64() / a.pixels.len().to_f64(), changed.to_f64() / (a.width * a.height).to_f64())
+}

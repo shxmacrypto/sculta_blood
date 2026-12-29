@@ -226,3 +226,87 @@ test "lint instance names work in inspect and export" {
             }
     }
 }
+
+// ---- the engine's side of the pipe; `parity --commands` covers the two processes together ----
+
+priv fn drive(lines: str) -> Vec<str> needs { std.sys.Host } {
+    let input: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(64)
+    let sink: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(64)
+    let _ = input.try_send(std.bytes.of_str(lines))
+    provide { std.sys.Stdio.Feed(input, sink) } {
+        try { engine(mut session(), .None)? } catch { sculta.cli.Exit { .. } => { assert false } }
+    }
+    std.sync.Channel.release(move input)
+    let out = std.bytes.Bytes.new()
+    for c in std.sync.Channel.into_vec(move sink) { out.push_bytes(c.view_of()) }
+    (out.to_str() ?? "").lines()
+}
+
+test "the engine answers every line with exactly one line" {
+    provide { std.sys.Host } {
+        let notification = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+        let ping = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+        let out = drive(" $ping\n $notification\n junk\nN7\n \n")
+        assert out.len() == 5
+        assert out[0].contains("\"id\":1")
+        assert out[1].is_empty()
+        assert out[2].contains("parse error")
+        assert out[3].is_empty() && out[4].is_empty()
+    }
+}
+
+test "a redone call changes the session, answers nothing and writes no file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sculta_redo")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let file = "${dir.path()}/again.stl".replace("\\", "/")
+        let eval = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"part_one = box(1,1,1)\",\"out\":\"$file\"}}}"
+        let look = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect\",\"arguments\":{}}}"
+        let out = drive("R$eval\n $look\n")
+        assert out.len() == 2
+        assert out[0].is_empty()
+        assert out[1].contains("part_one")
+        assert !std.sys.Fs.exists(file)?
+    }
+}
+
+priv fn call_of(name: str) -> Kind {
+    kind_of("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\"}}")
+}
+
+test "only eval and tx calls are redone" {
+    assert call_of("eval").changes && call_of("tx").changes
+    assert !call_of("inspect").changes && !call_of("export").changes
+    assert call_of("inspect").is_call
+    let note = kind_of("{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"eval\"}}")
+    assert note.id.is_none() && !note.changes
+}
+
+/// A reader that went away: every write fails.
+priv layer std.sys.Stdio.Gone(input: std.sync.Channel<Vec<u8>>): std.sys.Stdio {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        match input.try_recv() {
+            .Ok(piece) => {
+                into.push_bytes(piece.view_of())
+                piece.len()
+            },
+            .Err(_) => 0,
+        }
+    }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } { fail std.sys.IoError { kind: .BrokenPipe, path: "stdout" } }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(s: str) {}
+    fn is_tty(fd: i32) -> bool { false }
+}
+
+test "a closed output pipe ends the session quietly" {
+    provide { std.sys.Host } {
+        let input: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(4)
+        let ping = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n"
+        let _ = input.try_send(std.bytes.of_str("$ping$ping"))
+        provide { std.sys.Stdio.Gone(input) } {
+            try { run(mut session(), .None)? } catch { sculta.cli.Exit { .. } => { assert false } }
+        }
+        std.sync.Channel.release(move input)
+    }
+}

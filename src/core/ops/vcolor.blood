@@ -34,10 +34,7 @@ pub fn VColorParams.default() -> VColorParams {
 }
 
 /// A 32-bit number as Rust prints it.
-priv fn fmt_num32(x: f32) -> str {
-    let s = std.text.show(x)
-    if s.ends_with(".0") { s[..s.len() - 2].clone() } else { s }
-}
+@inline priv fn fmt_num32(x: f32) -> str { sculta.mesh.display32(x) }
 
 priv fn check_ramp(p: VColorParams) fails { sculta.Error } {
     let .Some(stops) = p.ramp else { return }

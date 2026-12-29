@@ -133,22 +133,31 @@ priv fn steps(knots: [f64], n: u64, p: u64, segs: u64) -> Vec<Basis> {
     [basis(knots, n, p, knots[p] + (knots[n] - knots[p]) * (i.to_f64() / segs.to_f64())) for i in 0..=segs]
 }
 
+/// Projects many points on one patch: its 16 by 16 grid is evaluated once.
+struct Projector { seeds: Vec<sculta.math.Vec3> }
+
+fn Projector.new(s: NurbsSurface) -> Projector {
+    let bus = steps(s.knots_u, s.nu, s.degree_u, 16)
+    let bvs = steps(s.knots_v, s.nv, s.degree_v, 16)
+    let seeds: Vec<sculta.math.Vec3> = Vec.with_capacity(289)
+    for bu in bus { for bv in bvs { seeds.push(combine(s, bu, bv).0) } }
+    Projector { seeds }
+}
+
 /// Parameters of the point of the patch nearest to `target`: a 16 by 16 grid, then damped Gauss-Newton.
-pub fn NurbsSurface.project_uv(s: NurbsSurface, target: sculta.math.Vec3) -> (f64, f64) {
+pub fn NurbsSurface.project_uv(s: NurbsSurface, target: sculta.math.Vec3) -> (f64, f64) { Projector.new(s).project(s, target) }
+
+fn Projector.project(grid: Projector, s: NurbsSurface, target: sculta.math.Vec3) -> (f64, f64) {
     let ((u0, u1), (v0, v1)) = s.domain()
     let u = 0.5 * (u0 + u1)
     let v = 0.5 * (v0 + v1)
     let best = std.f64.INFINITY
-    let bus = steps(s.knots_u, s.nu, s.degree_u, 16)
-    let bvs = steps(s.knots_v, s.nv, s.degree_v, 16)
-    for i in 0..=16 {
-        for j in 0..=16 {
-            let d2 = combine(s, bus[i], bvs[j]).0.sub(target).len_sq()
-            if d2 < best {
-                best = d2
-                u = u0 + (u1 - u0) * (i.to_f64() / 16.0)
-                v = v0 + (v1 - v0) * (j.to_f64() / 16.0)
-            }
+    for i in 0..grid.seeds.len() {
+        let d2 = grid.seeds[i].sub(target).len_sq()
+        if d2 < best {
+            best = d2
+            u = u0 + (u1 - u0) * ((i / 17).to_f64() / 16.0)
+            v = v0 + (v1 - v0) * ((i % 17).to_f64() / 16.0)
         }
     }
     for _ in 0..12 {
@@ -185,28 +194,32 @@ pub fn NurbsSurface.project_uv(s: NurbsSurface, target: sculta.math.Vec3) -> (f6
 
 /// Open sheet of quads tagged `nurbs`.
 pub fn NurbsSurface.tessellate(s: NurbsSurface, opts: NurbsTessOptions) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let m = sculta.mesh.PolyMesh.new()
+    let tags = m.intern_tags(["nurbs"])
+    s.tessellate_into(mut m, opts, Paint { tags, op: opts.op_id })?
+    m
+}
+
+fn NurbsSurface.tessellate_into(s: NurbsSurface, mut m: sculta.mesh.PolyMesh, opts: NurbsTessOptions, paint: Paint) fails { sculta.Error } {
     let us = std.num.clamp(opts.u_segs, 2, 256)
     let vs = std.num.clamp(opts.v_segs, 2, 256)
     let bus = steps(s.knots_u, s.nu, s.degree_u, us)
     let bvs = steps(s.knots_v, s.nv, s.degree_v, vs)
-    let m = sculta.mesh.PolyMesh.new()
+    let base = m.verts.len().to_u32()
     for bu in bus {
         for bv in bvs {
             let p = combine(s, bu, bv).0
             if !p.is_finite() { fail nurbs_error("non-finite point encountered during NURBS tessellation") }
-            let _ = m.add_vert(p)
+            m.verts.push(p)
         }
     }
-    let tag = m.intern_tags(["nurbs"])
     let row = vs.to_u32() + 1
     for i in 0..us.to_u32() {
         for j in 0..vs.to_u32() {
-            let a = i * row + j
-            let fi = m.add_face([a, a + row, a + row + 1, a + 1], opts.op_id)
-            m.faces[fi].tags = tag
+            let a = base + i * row + j
+            paint.face(mut m, [a, a + row, a + row + 1, a + 1])
         }
     }
-    m
 }
 
 /// Points along a STEP `B_SPLINE_CURVE_WITH_KNOTS`, `segs` (4 to 64) steps; `None` when it is malformed.
@@ -219,7 +232,8 @@ pub fn eval_bspline_curve_step(degree: u64, mults: [u64], unique: [f64], ctrl: [
     let .Ok(knots) = try expand_step_knots(mults, unique, n + degree + 1) else { return .None }
     let t0 = knots[degree]
     let t1 = knots[n]
-    if !t0.is_finite() || !t1.is_finite() || t1 <= t0 { return .None }
+    // The search of a knot span needs them in order.
+    if t1 <= t0 || !rising(knots) { return .None }
     let count = std.num.clamp(segs, 4, 64)
     let out: Vec<sculta.math.Vec3> = Vec.with_capacity(count + 1)
     for b in steps(knots, n, degree, count) {

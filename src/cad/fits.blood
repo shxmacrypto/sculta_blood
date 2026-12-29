@@ -1,0 +1,248 @@
+/// ISO 286-1/2 limits and fits from 1 to 500 mm, and metric fastener sizes.
+namespace sculta.cad
+
+/// Deviations in micrometres and limits in millimetres of one hole or shaft.
+@derive(Eq, Show)
+pub struct ToleranceBand {
+    pub symbol: str
+    pub is_hole: bool
+    pub it_grade: u8
+    pub lower_um: f64
+    pub upper_um: f64
+    pub min_mm: f64
+    pub max_mm: f64
+}
+
+@derive(Copy, Eq, Show)
+pub enum FitClass { Clearance, Transition, Interference }
+
+@derive(Eq, Show)
+pub struct IsoFitResult {
+    pub nominal_mm: f64
+    pub fit_designation: str
+    pub hole: ToleranceBand
+    pub shaft: ToleranceBand
+    pub min_clearance_um: f64
+    pub max_clearance_um: f64
+    pub fit_class: FitClass
+}
+
+/// Upper ends of the 13 main size steps, inclusive.
+const STEPS_MM: [f64; 13] = [3.0, 6.0, 10.0, 18.0, 30.0, 50.0, 80.0, 120.0, 180.0, 250.0, 315.0, 400.0, 500.0]
+
+/// ISO 286-1:2010 table 1, IT4 to IT11 in micrometres. IT4 serves the delta of IT5.
+const IT_UM: [[i16; 8]; 13] = [
+    [3, 4, 6, 10, 14, 25, 40, 60],
+    [4, 5, 8, 12, 18, 30, 48, 75],
+    [4, 6, 9, 15, 22, 36, 58, 90],
+    [5, 8, 11, 18, 27, 43, 70, 110],
+    [6, 9, 13, 21, 33, 52, 84, 130],
+    [7, 11, 16, 25, 39, 62, 100, 160],
+    [8, 13, 19, 30, 46, 74, 120, 190],
+    [10, 15, 22, 35, 54, 87, 140, 220],
+    [12, 18, 25, 40, 63, 100, 160, 250],
+    [14, 20, 29, 46, 72, 115, 185, 290],
+    [16, 23, 32, 52, 81, 130, 210, 320],
+    [18, 25, 36, 57, 89, 140, 230, 360],
+    [20, 27, 40, 63, 97, 155, 250, 400],
+]
+
+/// Tables 4 and 5: the deviation nearest to zero of shafts d, e, f, g (upper) and k, m, n, p (lower).
+const SHAFT_UM: [[i16; 13]; 8] = [
+    [-20, -30, -40, -50, -65, -80, -100, -120, -145, -170, -190, -210, -230],
+    [-14, -20, -25, -32, -40, -50, -60, -72, -85, -100, -110, -125, -135],
+    [-6, -10, -13, -16, -20, -25, -30, -36, -43, -50, -56, -62, -68],
+    [-2, -4, -5, -6, -7, -9, -10, -12, -14, -15, -17, -18, -20],
+    [0, 1, 1, 1, 2, 2, 2, 3, 3, 4, 4, 4, 5],
+    [2, 4, 6, 7, 8, 9, 11, 13, 15, 17, 20, 21, 23],
+    [4, 8, 10, 12, 15, 17, 20, 23, 27, 31, 34, 37, 40],
+    [6, 12, 15, 18, 22, 26, 32, 37, 43, 50, 56, 62, 68],
+]
+
+/// Table 5, shaft s: it has finer steps above 50 mm.
+const SHAFT_S: [(f64, i16); 22] = [
+    (3.0, 14), (6.0, 19), (10.0, 23), (18.0, 28), (30.0, 35), (50.0, 43), (65.0, 53), (80.0, 59), (100.0, 71), (120.0, 79), (140.0, 92),
+    (160.0, 100), (180.0, 108), (200.0, 122), (225.0, 130), (250.0, 140), (280.0, 158), (315.0, 170), (355.0, 190), (400.0, 208), (450.0, 232), (500.0, 252),
+]
+
+@cold
+priv fn fit_err(what: str) -> Error { Error.new(.InvalidFit, what) }
+
+priv fn tenth(x: f64) -> f64 { (x * 10.0).round() / 10.0 }
+
+/// `compute_iso_fit(10.0, "H7", "g6")`.
+pub fn compute_iso_fit(nominal_mm: f64, hole_class: str, shaft_class: str) -> IsoFitResult fails { Error } {
+    if !(nominal_mm >= 1.0 && nominal_mm <= 500.0) { fail fit_err("nominal_mm must be in 1.0..=500.0 mm (got ${sculta.ops.fmt_num(nominal_mm)})") }
+    let hole = band(nominal_mm, hole_class, true)?
+    let shaft = band(nominal_mm, shaft_class, false)?
+    let least = hole.lower_um - shaft.upper_um
+    let most = hole.upper_um - shaft.lower_um
+    IsoFitResult {
+        nominal_mm,
+        fit_designation: "${hole.symbol}/${shaft.symbol}",
+        min_clearance_um: tenth(least),
+        max_clearance_um: tenth(most),
+        fit_class: if least >= 0.0 { .Clearance } else if most <= 0.0 { .Interference } else { .Transition },
+        hole,
+        shaft,
+    }
+}
+
+priv fn band(nominal: f64, spec: str, is_hole: bool) -> ToleranceBand fails { Error } {
+    let s = spec.trim()
+    let split: u64 = 0
+    while split < s.len() && !(s.byte(split) >= '0' && s.byte(split) <= '9') { split += 1 }
+    if split == s.len() { fail fit_err("missing IT grade in '$spec'") }
+    let letters = s[..split]
+    let grade: u64 = 0
+    for i in split..s.len() {
+        let c = s.byte(i)
+        if !(c >= '0' && c <= '9') { fail fit_err("invalid IT grade in '$spec'") }
+        grade = grade * 10 + (c - '0').to_u64()
+        if grade > 255 { fail fit_err("invalid IT grade in '$spec'") }
+    }
+    if grade < 5 || grade > 11 { fail fit_err("unsupported IT grade IT$grade (supported: IT5..=IT11)") }
+    let first: u8 = if is_hole { 'A' } else { 'a' }
+    for i in 0..letters.len() {
+        if letters.byte(i) >= first && letters.byte(i) < first + 26 { continue }
+        fail fit_err(if is_hole {
+            "hole class '$spec' must use uppercase fundamental deviation (e.g. H7)"
+        } else {
+            "shaft class '$spec' must use lowercase fundamental deviation (e.g. g6)"
+        })
+    }
+    let step: u64 = 0
+    while nominal > STEPS_MM[step] { step += 1 }
+    let col = grade - 4
+    let width = IT_UM[step][col].to_f64()
+    // The deviation that is known, and whether it is the lower one.
+    let edge = 0.0
+    let lower = true
+    if is_hole {
+        match letters {
+            "H" => {}
+            "JS" => { edge = -0.5 * width }
+            "G" => { edge = -SHAFT_UM[3][step].to_f64() }
+            "F" => { edge = -SHAFT_UM[2][step].to_f64() }
+            "K" => {
+                // Up to IT8 and above 3 mm the upper deviation is that of the shaft plus a delta.
+                lower = false
+                if grade <= 8 && step > 0 { edge = width - IT_UM[step][col - 1].to_f64() - SHAFT_UM[4][step].to_f64() }
+            }
+            _ => { fail fit_err("unsupported hole deviation '$letters' (supported: H, JS, G, F, K)") }
+        }
+    } else {
+        lower = false
+        match letters {
+            "h" => {}
+            "js" => { edge = 0.5 * width }
+            "d" => { edge = SHAFT_UM[0][step].to_f64() }
+            "e" => { edge = SHAFT_UM[1][step].to_f64() }
+            "f" => { edge = SHAFT_UM[2][step].to_f64() }
+            "g" => { edge = SHAFT_UM[3][step].to_f64() }
+            "k" | "m" | "n" | "p" | "s" => {
+                lower = true
+                edge = match letters {
+                    // Table 5 gives k up to IT7; above, it is 0.
+                    "k" => if grade <= 7 { SHAFT_UM[4][step].to_f64() } else { 0.0 },
+                    "m" => SHAFT_UM[5][step].to_f64(),
+                    "n" => SHAFT_UM[6][step].to_f64(),
+                    "p" => SHAFT_UM[7][step].to_f64(),
+                    _ => {
+                        let i: u64 = 0
+                        while nominal > SHAFT_S[i].0 { i += 1 }
+                        SHAFT_S[i].1.to_f64()
+                    }
+                }
+            }
+            _ => { fail fit_err("unsupported shaft deviation '$letters' (supported: d, e, f, g, h, js, k, m, n, p, s)") }
+        }
+    }
+    let lo = if lower { edge } else { edge - width }
+    let hi = if lower { edge + width } else { edge }
+    ToleranceBand {
+        symbol: "$letters$grade",
+        is_hole,
+        it_grade: grade.to_u8(),
+        lower_um: tenth(lo),
+        upper_um: tenth(hi),
+        min_mm: nominal + lo * 1e-3,
+        max_mm: nominal + hi * 1e-3,
+    }
+}
+
+/// Clearance holes of ISO 273, counterbores for ISO 4762 screws and pockets for ISO 4032 nuts.
+pub struct MetricFastenerSpec {
+    pub size: str
+    /// Columns in the order of `FASTENER_FIELDS`.
+    pub mm: [f64; 11]
+}
+
+pub const FASTENER_FIELDS: [str; 11] = [
+    "nominal_mm", "pitch_mm", "tap_drill_mm", "clearance_close_mm", "clearance_normal_mm", "clearance_loose_mm", "shcs_head_dia_mm",
+    "shcs_counterbore_dia_mm", "shcs_counterbore_depth_mm", "hex_nut_across_flats_mm", "hex_nut_thickness_mm",
+]
+
+const FASTENERS: [(str, [f64; 11]); 9] = [
+    ("M2", [2.0, 0.4, 1.6, 2.2, 2.4, 2.6, 3.8, 4.3, 2.2, 4.0, 1.6]),
+    ("M2.5", [2.5, 0.45, 2.05, 2.7, 2.9, 3.1, 4.5, 5.0, 2.7, 5.0, 2.0]),
+    ("M3", [3.0, 0.5, 2.5, 3.2, 3.4, 3.6, 5.5, 6.0, 3.2, 5.5, 2.4]),
+    ("M4", [4.0, 0.7, 3.3, 4.3, 4.5, 4.8, 7.0, 7.6, 4.3, 7.0, 3.2]),
+    ("M5", [5.0, 0.8, 4.2, 5.3, 5.5, 5.8, 8.5, 9.2, 5.3, 8.0, 4.0]),
+    ("M6", [6.0, 1.0, 5.0, 6.4, 6.6, 7.0, 10.0, 11.0, 6.4, 10.0, 5.0]),
+    ("M8", [8.0, 1.25, 6.8, 8.4, 9.0, 10.0, 13.0, 14.5, 8.4, 13.0, 6.5]),
+    ("M10", [10.0, 1.5, 8.5, 10.5, 11.0, 12.0, 16.0, 17.5, 10.5, 16.0, 8.0]),
+    ("M12", [12.0, 1.75, 10.2, 13.0, 13.5, 14.5, 18.0, 20.0, 12.5, 18.0, 10.0]),
+]
+
+/// M2 to M12.
+pub fn list_metric_fasteners() -> Vec<MetricFastenerSpec> { [MetricFastenerSpec { size: f.0.clone(), mm: f.1 } for f in FASTENERS] }
+
+/// By size: `"M3"`, `"m6"`, `"M2.5"`.
+pub fn lookup_metric_fastener(size: str) -> MetricFastenerSpec fails { Error } {
+    let want = size.trim()
+    for f in FASTENERS { if std.text.eq_ignore_ascii_case(f.0, want) { return MetricFastenerSpec { size: f.0.clone(), mm: f.1 } } }
+    fail fit_err("unknown metric fastener '$size' (supported: M2, M2.5, M3, M4, M5, M6, M8, M10, M12)")
+}
+
+priv fn Js.band(mut j: Js, k: str, b: ToleranceBand) {
+    j.key(k)
+    j.open("{")
+    j.put("symbol", b.symbol)
+    j.put_flag("is_hole", b.is_hole)
+    j.put_int("it_grade", b.it_grade.to_u64())
+    j.put_num("lower_um", b.lower_um)
+    j.put_num("upper_um", b.upper_um)
+    j.put_num("min_mm", b.min_mm)
+    j.put_num("max_mm", b.max_mm)
+    j.close("}")
+}
+
+pub fn IsoFitResult.to_json(f: IsoFitResult) -> str {
+    let j = Js {}
+    j.open("{")
+    j.put_num("nominal_mm", f.nominal_mm)
+    j.put("fit_designation", f.fit_designation)
+    j.band("hole", f.hole)
+    j.band("shaft", f.shaft)
+    j.put_num("min_clearance_um", f.min_clearance_um)
+    j.put_num("max_clearance_um", f.max_clearance_um)
+    j.put("fit_class", match f.fit_class { .Clearance => "clearance", .Transition => "transition", .Interference => "interference" })
+    j.close("}")
+    j.s
+}
+
+fn Js.fastener(mut j: Js, f: MetricFastenerSpec) {
+    j.open("{")
+    j.put("size", f.size)
+    for i in 0..11 { j.put_num(FASTENER_FIELDS[i], f.mm[i]) }
+    j.close("}")
+}
+
+fn fasteners_json() -> str {
+    let j = Js {}
+    j.open("[")
+    for f in list_metric_fasteners() { j.fastener(f) }
+    j.close("]")
+    j.s
+}

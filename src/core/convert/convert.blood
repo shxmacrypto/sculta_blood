@@ -518,7 +518,7 @@ pub fn load_scene_from_file(input: str, format_override: Option<Format>, opts: C
         loaded.input_format_label = "blend"
         return loaded
     }
-    let bytes = try { std.sys.Fs.read(input)? } catch { e => fail io_error(input, "$e") }
+    let bytes = try { std.sys.Fs.read(input)? } catch { std.sys.IoError { kind, .. } => fail io_error(input, sculta.fs_roots.io_text(input, kind)) }
     let ext = Externals {}
     if format == .Gltf && bytes.len() <= opts.limits.max_bytes * 2 {
         ext.has_dir = true

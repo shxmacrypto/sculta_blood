@@ -275,10 +275,10 @@ priv fn set_surface(mut m: sculta.mesh.PolyMesh, from: u64, to: u64, surf: u32) 
 /// with a larger minor radius it intersects itself.
 pub fn validate_torus_radii(major: f64, minor: f64) fails { sculta.Error } {
     if !major.is_finite() || !minor.is_finite() || major <= 1e-9 || minor <= 1e-9 {
-        fail sculta.Error { msg: "torus requires positive major and minor radii (R=$major, r=$minor)" }
+        fail sculta.Error { msg: "torus requires positive major and minor radii (R=${sculta.mesh.display(major)}, r=${sculta.mesh.display(minor)})" }
     }
     if minor >= major {
-        fail sculta.Error { msg: "torus minor radius (r=$minor) must be less than the major radius (R=$major)" }
+        fail sculta.Error { msg: "torus minor radius (r=${sculta.mesh.display(minor)}) must be less than the major radius (R=${sculta.mesh.display(major)})" }
     }
 }
 
