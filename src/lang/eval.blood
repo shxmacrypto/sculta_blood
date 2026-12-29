@@ -1,0 +1,58 @@
+namespace sculta.lang
+
+/// Runs a script against the scene and describes what changed. After an error the scene is as it was.
+pub fn eval_script(mut sc: sculta.scene.Scene, dialect: Dialect, src: str) -> sculta.scene.Observation needs { std.sys.Fs, std.sys.Clock } fails { sculta.Error } {
+    eval_script_with_unit(mut sc, dialect, src, .None)?
+}
+
+pub fn eval_script_typed(mut sc: sculta.scene.Scene, dialect: Dialect, src: str) -> sculta.scene.Observation needs { std.sys.Fs, std.sys.Clock } fails { LangError } {
+    eval_script_with_unit_typed(mut sc, dialect, src, .None)?
+}
+
+/// The unit is set inside the same undo step as the script.
+pub fn eval_script_with_unit(mut sc: sculta.scene.Scene, dialect: Dialect, src: str, unit: Option<sculta.units.Unit>) -> sculta.scene.Observation needs { std.sys.Fs, std.sys.Clock } fails { sculta.Error } {
+    eval_script_with_unit_typed(mut sc, dialect, src, unit) catch { e => { fail bad(e.text()) } }
+}
+
+pub fn eval_script_with_unit_typed(mut sc: sculta.scene.Scene, dialect: Dialect, src: str, unit: Option<sculta.units.Unit>) -> sculta.scene.Observation needs { std.sys.Fs, std.sys.Clock } fails { LangError } {
+    // Some editors put a byte order mark at the start of a file.
+    let body: str = if src.starts_with("\u{FEFF}") { src[3..].clone() } else { src.clone() }
+    run_script(mut sc, dialect, body, unit)?
+}
+
+/// Runs a script as one transaction.
+fn run_script(mut sc: sculta.scene.Scene, dialect: Dialect, src: str, unit: Option<sculta.units.Unit>) -> sculta.scene.Observation needs { std.sys.Fs, std.sys.Clock } fails { LangError } {
+    let started = std.sys.Clock.now()
+    let (_, before) = sc.with_transaction_observe<(), LangError>({ mut s => run_in(mut s, dialect, src, unit)? })?
+    let ms = (std.sys.Clock.now() - started).to_f64() / 1e6
+    let seen = sc.observe_with_pre_snapshot(ms, before)
+    let _ = sc.take_notes()
+    let _ = sc.take_warnings()
+    seen
+}
+
+fn run_in(mut sc: sculta.scene.Scene, dialect: Dialect, src: str, unit: Option<sculta.units.Unit>) needs { std.sys.Fs } fails { LangError } {
+    if unit is .Some(u) { sc.now.unit = u }
+    sc.require_unperturbed_session() catch { e => { fail LangError.from_scene("eval", e) } }
+    let _ = sc.take_notes()
+    let _ = sc.take_warnings()
+    sc.subsurf_seam_warnings.clear()
+    let shifts = if dialect is .Pipe { eval_pipe_inner(mut sc, src)? } else { fail .Message("the compact dialect is not ported yet") }
+    if shifts.is_empty() { return }
+    sc.accept_boolean_nudges("eval: nested Boolean", "scene", shifts) catch { e => { fail LangError.from_scene("eval", e) } }
+}
+
+/// Runs a script as is, and returns the shifted tools that no operation reported. Transactions are
+/// the caller's.
+pub fn eval_pipe_inner(mut sc: sculta.scene.Scene, src: str) -> Vec<sculta.boolean.ToolNudge> needs { std.sys.Fs } fails { LangError } {
+    let source = tokenize(src) catch { e => { fail .Message(e.msg.clone()) } }
+    let r = Run.new(sc, move source)
+    match try r.script(mut sc) {
+        .Ok(_) => {}
+        .Err(e) => {
+            if r.broken is .Some(typed) && typed.text() == e.msg { fail typed.clone() }
+            fail .Message(e.msg.clone())
+        }
+    }
+    std.mem.take(mut r.pool.nudges)
+}

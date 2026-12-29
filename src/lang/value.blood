@@ -324,6 +324,8 @@ fn compare_detail(op: T, a: Val, b: Val, shown: str) -> str {
 pub struct Pool {
     slots: Vec<Slot>
     free: Vec<u32>
+    /// Shifted tools of booleans that no operation has reported.
+    nudges: Vec<sculta.boolean.ToolNudge>
 }
 
 struct Slot {
@@ -336,6 +338,7 @@ const LOOSE: u8 = 1
 const PINNED: u8 = 2
 
 pub fn Pool.put(mut p: Pool, move m: sculta.mesh.PolyMesh) -> Val {
+    p.keep_nudges(mut m)
     if p.free.is_empty() {
         p.slots.push(Slot { mesh: move m, state: LOOSE })
         return .Mesh((p.slots.len() - 1).to_u32())
@@ -345,6 +348,12 @@ pub fn Pool.put(mut p: Pool, move m: sculta.mesh.PolyMesh) -> Val {
     p.slots[i.to_u64()].mesh = move m
     p.slots[i.to_u64()].state = LOOSE
     .Mesh(i)
+}
+
+/// Moves the record of shifted tools out of a mesh. The evaluation reports it at its end.
+fn Pool.keep_nudges(mut p: Pool, mut m: sculta.mesh.PolyMesh) {
+    if m.nudges.is_empty() { return }
+    for n in sculta.boolean.take_tool_nudges(mut m) { p.nudges.push(n) }
 }
 
 pub fn Pool.take(mut p: Pool, i: u32) -> sculta.mesh.PolyMesh {

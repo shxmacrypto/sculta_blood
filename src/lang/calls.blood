@@ -1,0 +1,783 @@
+namespace sculta.lang
+
+/// The mesh a value refers to, as an index into the pool.
+fn mesh_id(v: Val) -> u64 fails { sculta.Error } {
+    let .Mesh(i) = v else { fail bad("expected mesh") }
+    i.to_u64()
+}
+
+fn is_mesh(v: Option<view Val>) -> bool {
+    if v is .Some(x) { return x is .Mesh(_) }
+    false
+}
+
+/// Calls the function `name`. Its errors hold only the reason.
+fn Run.builtin(mut r: Run, mut sc: sculta.scene.Scene, name: str, move a: Args, line: u32) -> Val needs { std.sys.Fs } fails { sculta.Error } {
+    let row = table_row(mut r.call_rows, CALLS, name)
+    let key = "-"
+    if row != NONE {
+        a.params = CALLS[row.to_u64()].params.clone()
+        a.check(CALLS[row.to_u64()].max)?
+        key = first_name(CALLS[row.to_u64()].names)
+    }
+    let mesh_first = is_mesh(a.pos.get_view(0))
+    let v = match key {
+        "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2" | "abs" | "deg" | "rad" | "floor" | "ceil" | "round" | "min" | "max" | "clamp"
+            | "lerp" | "smoothstep" | "sign" | "exp" | "log" | "hypot" | "pow" | "rand" | "noise" => maths(key, a)?
+        "len" | "sum" | "rev" | "concat" | "linspace" | "range" | "between" | "slope" => lists(key, a)?
+        "bezier" | "nurbs" | "spline" => sample_curve(mut sc, key, a)?
+        "rect2d" | "rrect" | "circle2d" | "ellipse2d" | "ellipse" | "slot2d" | "regpoly2d" | "superellipse" | "lens" => {
+            a.brief = true
+            sketch_shape(mut sc, key, a)?
+        }
+        "fillet2d" | "chamfer2d" | "offset2d" | "union2d" | "cut2d" | "intersect2d" => { return r.sketch_call(mut sc, key, move a, line)? }
+        "clearance" | "section" | "features" | "scatter" => r.measure(mut sc, key, a)?
+        "swing_clear" | "slide_clear" | "grounded" | "connected" | "section_loops" | "section_area" | "volume" | "size_x" | "size_y" | "size_z" => {
+            a.brief = true
+            r.query(mut sc, key, a)?
+        }
+        "checkpoint" | "rollback" | "undo" | "units" | "chord_tol" | "del" | "group" | "camera" | "light" | "sun" => r.scene_call(mut sc, key, a)?
+        "inst" => r.instances(mut sc, a, line)?
+        "include" => r.include(mut sc, a)?
+        "load_csv" => load_csv(sc, a)?
+        "load_json" => load_json(sc, a)?
+        "pivot" | "smooth" | "flat" if !mesh_first => scene_default(mut sc, key, a)?
+        "decal_anchor" if !mesh_first => r.scene_anchor(mut sc, a, line)?
+        "-" | "pivot" | "smooth" | "flat" | "decal_anchor" | "tangents" | "smooth_add" | "smooth_cut" | "smooth_intersect" | "repair" | "box_uv" | "offset" => {
+            return r.op_as_call(mut sc, name, move a, line)?
+        }
+        _ => r.shape_call(mut sc, key, a, line)?
+    }
+    // Nothing else refers to the meshes given as arguments, unless the result is one of them.
+    if !(v is .List(_) && has_mesh(v)) {
+        for x in a.pos { r.release(x, v) }
+        for k in a.kw { r.release(k.val, v) }
+    }
+    v
+}
+
+fn Run.release(mut r: Run, v: Val, keep: Val) {
+    if keep is .Mesh(k) && v is .Mesh(i) && i == k { return }
+    if keep is .Mesh(_) && v is .List(_) { return }
+    r.pool.done(v)
+}
+
+fn first_name(names: str) -> str {
+    let from: u64 = if names.starts_with("-") { 1 } else { 0 }
+    names[from..next_word(names, 0, " ")].clone()
+}
+
+/// `cut(base, tool)` for `base | cut(tool)`.
+fn Run.op_as_call(mut r: Run, mut sc: sculta.scene.Scene, name: str, move a: Args, line: u32) -> Val needs { std.sys.Fs } fails { sculta.Error } {
+    if table_row(mut r.pipe_rows, PIPES, name) == NONE || name == "map_surface" {
+        let known: Vec<str> = []
+        shown_names(CALLS, mut known)
+        shown_names(PIPES, mut known)
+        fail bad("unknown function '$name'${unknown_name_hint(name, known)}")
+    }
+    if a.pos.is_empty() { fail bad("requires target mesh as first argument (or use `mesh | $name(...)`)") }
+    let first = a.pos[0].clone()
+    a.pos = a.pos.slice(1, a.pos.len())
+    let m = r.one_mesh(mut sc, first)?
+    // `union([a, b, c])`: the list is the whole operation.
+    if first is .List(_) && a.pos.is_empty() && a.kw.is_empty() && (name == "add" || name == "union") { return r.pool.put(move m) }
+    let out = r.mesh_op(mut sc, move m, name, move a, line, "")?
+    r.pool.put(move out)
+}
+
+fn maths(key: str, a: Args) -> Val fails { sculta.Error } {
+    match key {
+        "atan2" => {
+            let y = a.num("y")?
+            return .Num(finite(std.f64.atan2(y, a.num("x")?))?)
+        }
+        "min" | "max" => {
+            if a.pos.len() < 2 { fail bad("takes at least 2 positional arguments, got ${a.pos.len()}") }
+            let least = key == "min"
+            let best = if least { std.f64.INFINITY } else { std.f64.NEG_INFINITY }
+            for v in a.pos {
+                let x = num(v)?
+                best = if least { std.f64.min(best, x) } else { std.f64.max(best, x) }
+            }
+            return result(best)?
+        }
+        "clamp" => {
+            let x = a.num("x")?
+            let lo = a.num("lo")?
+            let hi = a.num("hi")?
+            if lo > hi { fail bad("lo (${num_text(lo)}) must not be greater than hi (${num_text(hi)})") }
+            return result(std.f64.min(std.f64.max(x, lo), hi))?
+        }
+        "lerp" => {
+            let from = a.num("a")?
+            let to = a.num("b")?
+            return result(from + (to - from) * a.num("t")?)?
+        }
+        "smoothstep" => {
+            let e0 = if a.keyword("edge0").is_none() && a.keyword("e0") is .Some(k) { num(a.kw[k].val)? } else { a.num("edge0")? }
+            let e1 = if a.keyword("edge1").is_none() && a.keyword("e1") is .Some(k) { num(a.kw[k].val)? } else { a.num("edge1")? }
+            let x = a.num("x")?
+            if std.f64.abs(e1 - e0) <= 1e-15 { fail bad("edge0 and edge1 must differ") }
+            let t = std.f64.clamp((x - e0) / (e1 - e0), 0.0, 1.0)
+            return result(t * t * (3.0 - 2.0 * t))?
+        }
+        "hypot" => {
+            let x = if a.keyword("a").is_none() && a.keyword("x") is .Some(k) { num(a.kw[k].val)? } else { a.num("a")? }
+            let y = if a.keyword("b").is_none() && a.keyword("y") is .Some(k) { num(a.kw[k].val)? } else { a.num("b")? }
+            return result(std.f64.hypot(x, y))?
+        }
+        "pow" => {
+            let base = a.num("base")?
+            return result(std.f64.pow(base, a.num("exp")?))?
+        }
+        "rand" => {
+            let i = seed_arg(a.num("i")?, "i")?
+            return .Num(seeded_rand(i, seed_arg(a.num("seed")?, "seed")?))
+        }
+        "noise" => {
+            let x = a.num("x")?
+            let y = a.num("y")?
+            let z = a.num("z")?
+            return result(sculta.deform.noise3(x, y, z, seed_bits(seed_arg(a.num("seed")?, "seed")?)))?
+        }
+        _ => {}
+    }
+    let x = a.num("x")?
+    match key {
+        "sqrt" => .Num(finite(std.f64.sqrt(x))?)
+        "sin" => .Num(finite(std.f64.sin(x))?)
+        "cos" => .Num(finite(std.f64.cos(x))?)
+        "tan" => .Num(finite(std.f64.tan(x))?)
+        "asin" => .Num(finite(std.f64.asin(x))?)
+        "acos" => .Num(finite(std.f64.acos(x))?)
+        "atan" => .Num(finite(std.f64.atan(x))?)
+        "deg" => .Num(finite(sculta.math.to_degrees(x))?)
+        "abs" => .Num(std.f64.abs(x))
+        "rad" => .Num(sculta.math.to_radians(x))
+        "sign" => .Num(if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 })
+        "floor" => result(std.f64.floor(x))?
+        "ceil" => result(std.f64.ceil(x))?
+        "round" => result(std.f64.round(x))?
+        "exp" => result(std.f64.exp(x))?
+        _ => result(std.f64.ln(x))?
+    }
+}
+
+/// A whole number as a seed; a negative one counts as zero.
+fn seed_bits(v: f64) -> u64 { if v > 0.0 { v.to_u64() } else { 0 } }
+
+fn lists(key: str, a: Args) -> Val fails { sculta.Error } {
+    match key {
+        "len" | "sum" => {
+            let given = a.pos.len() + a.kw.len()
+            if given == 0 { fail bad("missing argument 'xs'") }
+            if given > 1 { fail bad("multiple values for argument 'xs'") }
+            let v = a.need("xs", "")?
+            if key == "len" {
+                return match v {
+                    .List(xs) => .Num(xs.len().to_f64())
+                    .Str(s) | .Axis(s) => .Num(char_count(s).to_f64())
+                    _ => { fail bad("expected list or string") }
+                }
+            }
+            let .List(xs) = v else { fail bad("expected list of numbers") }
+            let total = 0.0
+            for x in xs { total += num(x)? }
+            result(total)?
+        }
+        "rev" => match a.need("xs", "missing list argument")? {
+            .List(xs) => {
+                let out = Vec.with_capacity<Val>(xs.len())
+                for i in 0..xs.len() { out.push(xs[xs.len() - 1 - i].clone()) }
+                .List(move out)
+            }
+            .Str(s) => {
+                let at: Vec<i64> = []
+                let n = char_count(s).to_i64()
+                for i in 0..n { at.push(n - 1 - i) }
+                pick_chars(s, at)
+            }
+            _ => { fail bad("expected a list or string") }
+        }
+        "concat" => {
+            let out: Vec<Val> = []
+            for v in a.pos {
+                let .List(xs) = v else { fail bad("concat() expects list arguments") }
+                if out.len() + xs.len() > MAX_BATCH_POINTS { fail bad("concatenated list exceeds limit ($MAX_BATCH_POINTS)") }
+                for x in xs { out.push(x.clone()) }
+            }
+            .List(move out)
+        }
+        "linspace" => {
+            let start = a.num("start")?
+            let stop = a.num("stop")?
+            let n = a.count("n")?
+            if n == 0 || n > MAX_BATCH_POINTS { fail bad("count must be in 1..=$MAX_BATCH_POINTS (got $n)") }
+            let out = Vec.with_capacity<Val>(n)
+            for i in 0..n {
+                let t = if n == 1 { 0.0 } else { i.to_f64() / (n - 1).to_f64() }
+                out.push(.Num(finite(start + (stop - start) * t)?))
+            }
+            .List(move out)
+        }
+        "range" => .List(expand_range(a.pos, !a.kw.is_empty())?)
+        "between" => {
+            let first = text(a.need("a", "missing first face selector (e.g. between(top, sides))")?)?
+            let second = text(a.need("b", "missing second face selector (e.g. between(top, sides))")?)?
+            let _ = sculta.selector.FaceSelector.parse_simple(first)?
+            let _ = sculta.selector.FaceSelector.parse_simple(second)?
+            .Str("between:$first,$second")
+        }
+        _ => {
+            let lo = num(a.need("min", "missing min_deg (e.g. slope(55, 90))")?)?
+            let hi = num(a.need("max", "missing max_deg (e.g. slope(55, 90))")?)?
+            let sel = "slope(${num_text(lo)},${num_text(hi)})"
+            let _ = sculta.selector.FaceSelector.parse_simple(sel)?
+            .Str(sel)
+        }
+    }
+}
+
+/// Points of one curve, and whether they are 2D.
+fn curve_points(v: Val) -> (Vec<sculta.math.Vec3>, bool) fails { sculta.Error } {
+    let .List(xs) = v else { fail bad("expected list of 2D or 3D points") }
+    if xs.is_empty() { fail bad("curve requires at least 2 control points") }
+    let flat = false
+    if xs[0] is .List(p) { flat = p.len() == 2 }
+    let out = Vec.with_capacity<sculta.math.Vec3>(xs.len())
+    for x in xs {
+        if x is .List(p) {
+            if p.len() == (if flat { 2 } else { 3 }) {
+                let z = if flat { 0.0 } else { num(p[2])? }
+                out.push(sculta.math.v3(num(p[0])?, num(p[1])?, z))
+                continue
+            }
+        }
+        fail bad("expected uniform list of ${if flat { "(x, y)" } else { "(x, y, z)" }} points")
+    }
+    (out, flat)
+}
+
+fn sample_curve(mut sc: sculta.scene.Scene, key: str, a: Args) -> Val fails { sculta.Error } {
+    let (ctrl, flat) = curve_points(a.need("points", "missing control points")?)?
+    let pts: Vec<sculta.math.Vec3> = []
+    match key {
+        "bezier" => {
+            let segs = a.count("segs")?
+            warn_if_clamped(mut sc, "bezier", "segs", segs, 4, 128)
+            pts = sculta.curves.eval_bezier_3d(ctrl, segs)?
+        }
+        "nurbs" => {
+            let degree = a.count("degree")?
+            let segs = a.count("segs")?
+            warn_if_clamped(mut sc, "nurbs", "segs", segs, 4, 128)
+            let weights: Vec<f64> = []
+            let given = a.has("weights")
+            if a.at("weights") is .Some(w) { weights = num_list(w, "weights must be list of numbers")? }
+            let pull: Option<[f64]> = if given { .Some(weights.view_of()) } else { .None }
+            pts = sculta.curves.eval_nurbs_3d(ctrl, pull, degree, segs)?
+        }
+        _ => {
+            let segs = a.count("segs")?
+            pts = sculta.curves.eval_catmull_rom_3d(ctrl, segs, a.flag("closed", false)?)?
+        }
+    }
+    let out = Vec.with_capacity<Val>(pts.len())
+    for p in pts { out.push(if flat { point2((p.x, p.y)) } else { point3(p) }) }
+    .List(move out)
+}
+
+/// Every height in the argument `z`, and whether it was a list.
+fn heights(a: Args) -> (Vec<f64>, bool) fails { sculta.Error } {
+    if a.at("z") is .Some(v) {
+        if v is .List(xs) {
+            if xs.len() > MAX_COMP_ITERS { fail bad("height list length (${xs.len()}) exceeds limit ($MAX_COMP_ITERS)") }
+            return (num_list(v, "")?, true)
+        }
+    }
+    ([a.num("z")?], false)
+}
+
+fn Run.measure(mut r: Run, mut sc: sculta.scene.Scene, key: str, a: Args) -> Val fails { sculta.Error } {
+    match key {
+        "clearance" => {
+            let first = mesh_id(a.need("a", "missing part a")?)?
+            let second = mesh_id(a.need("b", "missing part b")?)?
+            let (an, bn) = (r.arg_name(a, "a") ?? "a", r.arg_name(a, "b") ?? "b")
+            if a.flag("analytic", false)? {
+                let rep = sculta.spatial.clearance_analytic(r.pool.slots[first].mesh, r.pool.slots[second].mesh)
+                sc.push_note(rep.summary(an, bn))
+                return .Num(if rep.intersecting { -1e-6 } else { rep.min_distance })
+            }
+            let rep = sculta.spatial.clearance(r.pool.slots[first].mesh, r.pool.slots[second].mesh)
+            sc.push_note(rep.summary(an, bn))
+            .Num(if rep.intersecting { -1e-6 } else { rep.min_distance })
+        }
+        "section" => {
+            let m = mesh_id(a.need("part", "missing part")?)?
+            let name = r.arg_name(a, "part") ?? "part"
+            let (zs, many) = heights(a)?
+            let out: Vec<Val> = []
+            for z in zs {
+                let rep = sculta.spatial.section_z(r.pool.slots[m].mesh, z)
+                out.push(.Num(rep.area))
+                sc.push_section(name, move rep)
+            }
+            if many { .List(move out) } else { out[0].clone() }
+        }
+        "features" => {
+            let v = a.need("part", "missing part")?
+            let name = r.arg_name(a, "part")
+            if name is .Some(word) {
+                let n = word.clone()
+                match try sc.features(.Some(n.clone())) {
+                    .Ok(found) => {
+                        sc.push_note(found.1.summary(n, sc.now.unit))
+                        return .Num((found.1.planes.len() + found.1.cylinders.len()).to_f64())
+                    }
+                    .Err(_) => {}
+                }
+            }
+            let rep = sculta.features.extract_features(r.pool.slots[mesh_id(v)?].mesh)
+            sc.push_note(rep.summary(name ?? "part", sc.now.unit))
+            .Num((rep.planes.len() + rep.cylinders.len()).to_f64())
+        }
+        _ => {
+            let m = mesh_id(a.need("part", "missing part/mesh argument")?)?
+            let count = whole(num(a.need("count", "missing point count")?)?)?
+            if count > MAX_BATCH_POINTS { fail bad("scatter count $count exceeds limit ($MAX_BATCH_POINTS)") }
+            let seed = seed_bits(seed_arg(a.num("seed")?, "seed")?)
+            let pts = sculta.ops.scatter_points(r.pool.slots[m].mesh, count, seed, face_selector(a, "faces")?)?
+            let out = Vec.with_capacity<Val>(pts.len())
+            for p in pts { out.push(point3(p)) }
+            .List(move out)
+        }
+    }
+}
+
+fn face_selector(a: Args, key: str) -> Option<sculta.selector.FaceSelector> fails { sculta.Error } {
+    if a.at(key) is .Some(v) { return .Some(sculta.selector.FaceSelector.parse_simple(text(v)?)?) }
+    .None
+}
+
+fn Run.query(mut r: Run, mut sc: sculta.scene.Scene, key: str, a: Args) -> Val fails { sculta.Error } {
+    match key {
+        "swing_clear" | "slide_clear" => {
+            let m = mesh_id(a.need("moving", "missing moving part")?)?
+            let o = mesh_id(a.need("obstacle", "missing obstacle part")?)?
+            let mn = "moving"
+            if a.pos.len() > 0 && r.arg_name(a, "moving") is .Some(w) { mn = w.clone() }
+            let on = "obstacle"
+            if a.pos.len() > 1 && r.arg_name(a, "obstacle") is .Some(w) { on = w.clone() }
+            if key == "swing_clear" {
+                let origin = a.vec3("origin", sculta.math.ZERO)?
+                let axis = if a.at("axis") is .Some(v) { direction(v)? } else { sculta.math.v3(0.0, 0.0, 1.0) }
+                let deg = a.num("deg")?
+                let steps = a.count("steps")?
+                let rep = sculta.spatial.swing_clearance(r.pool.slots[m].mesh, r.pool.slots[o].mesh, origin, axis, deg, steps, a.num("tol")?)?
+                sc.push_note(rep.summary("swing_clear", mn, on, "deg"))
+                return .Num(rep.min_clearance)
+            }
+            let dir = if a.at("dir") is .Some(v) { direction(v)? } else { sculta.math.v3(1.0, 0.0, 0.0) }
+            let dist = a.num("dist")?
+            let steps = a.count("steps")?
+            let rep = sculta.spatial.slide_clearance(r.pool.slots[m].mesh, r.pool.slots[o].mesh, dir, dist, steps, a.num("tol")?)?
+            sc.push_note(rep.summary("slide_clear", mn, on, ""))
+            return .Num(rep.min_clearance)
+        }
+        "connected" if !a.has("part") => {
+            let tol = a.some_num("tol")?
+            let parts: Vec<(str, sculta.mesh.PolyMesh)> = []
+            for n in sc.part_names() {
+                if sc.try_get_part(n) is .Some(m) { parts.push((n.clone(), m.to_owned())) }
+            }
+            return .Bool(sculta.spatial.is_assembly_connected(parts, tol).0)
+        }
+        _ => {}
+    }
+    let m = mesh_id(a.need("part", "missing part")?)?
+    match key {
+        "grounded" => {
+            let z = a.num("z")?
+            let tol = a.num("tol")?
+            let box = r.pool.slots[m].mesh.aabb()
+            .Bool(box.is_valid() && std.f64.abs(box.min.z - z) <= tol)
+        }
+        "connected" => {
+            let _ = a.some_num("tol")?
+            .Bool(sculta.invariants.MeshInvariants.compute(r.pool.slots[m].mesh).components == 1)
+        }
+        "section_loops" | "section_area" => {
+            let (zs, many) = heights(a)?
+            let out: Vec<Val> = []
+            for z in zs {
+                let rep = sculta.spatial.section_z(r.pool.slots[m].mesh, z)
+                out.push(.Num(if key == "section_loops" { rep.loops.to_f64() } else { rep.area }))
+            }
+            if many { .List(move out) } else { out[0].clone() }
+        }
+        "volume" => result(std.f64.abs(sculta.invariants.MeshInvariants.compute(r.pool.slots[m].mesh).signed_volume))?
+        "size_x" => result(r.pool.slots[m].mesh.aabb().size().x)?
+        "size_y" => result(r.pool.slots[m].mesh.aabb().size().y)?
+        _ => result(r.pool.slots[m].mesh.aabb().size().z)?
+    }
+}
+
+/// A direction as a vector, or by the name of an axis or side.
+fn direction(v: Val) -> sculta.math.Vec3 fails { sculta.Error } {
+    match try vec3(v) { .Ok(d) => { return d }, .Err(_) => {} }
+    let s = text(v)?
+    match lower(s.trim()) {
+        "x" | "+x" | "right" => sculta.math.v3(1.0, 0.0, 0.0)
+        "-x" | "left" => sculta.math.v3(-1.0, 0.0, 0.0)
+        "y" | "+y" | "back" => sculta.math.v3(0.0, 1.0, 0.0)
+        "-y" | "front" => sculta.math.v3(0.0, -1.0, 0.0)
+        "z" | "+z" | "top" => sculta.math.v3(0.0, 0.0, 1.0)
+        "-z" | "bottom" => sculta.math.v3(0.0, 0.0, -1.0)
+        _ => { fail bad("expected direction vector (x,y,z) or axis/face name (x, y, z, top, bottom, front, back, left, right), got '$s'") }
+    }
+}
+
+fn Run.scene_call(mut r: Run, mut sc: sculta.scene.Scene, key: str, a: Args) -> Val fails { sculta.Error } {
+    match key {
+        "checkpoint" => { sc.checkpoint(text(a.need("name", "missing tag")?)?) }
+        "rollback" => {
+            let tag = text(a.need("name", "missing tag")?)?
+            sc.rollback(tag) catch { e => { fail bad(e.text()) } }
+            r.load_scalars(sc)
+        }
+        "undo" => {
+            sc.undo() catch {
+                e => {
+                    let more = if e is .NothingToUndo { ". Undo reverts a whole earlier eval. Within this script, use checkpoint(\"x\") before editing and rollback(\"x\") to restore it." } else { "" }
+                    fail bad("${e.text()}$more")
+                }
+            }
+            r.load_scalars(sc)
+        }
+        "units" => {
+            let name = text(a.need("name", "missing unit name (m, cm, mm, um, in, ft)")?)?
+            let unit = sculta.units.Unit.parse(name)?
+            if sc.now.unit != unit && (sc.last_part_name().is_some() || sc.total_instance_count() > 0) {
+                sc.push_warning("units(\"$name\"): unit metadata changed after parts were created; existing geometry is not rescaled")
+            }
+            sc.now.unit = unit
+        }
+        "chord_tol" => {
+            let tol = num(a.need("tol", "missing chord error budget")?)?
+            if !std.f64.is_finite(tol) || tol <= 0.0 { fail bad("chord_tol requires a positive finite tolerance (got ${num_text(tol)})") }
+            sc.set_chord_tol(.Some(tol))
+        }
+        "del" => {
+            let name = text(a.need("name", "missing part name")?)?
+            sc.remove_part(name) catch { e => { fail bad(e.text()) } }
+            let _ = r.vars.remove(name)
+        }
+        "group" => { return group_parts(mut sc, a)? }
+        "camera" => {
+            let eye = a.vec3("eye", sculta.math.v3(3.0, -4.0, 2.5))?
+            let target = a.vec3("target", sculta.math.ZERO)?
+            let up = a.vec3("up", sculta.math.v3(0.0, 0.0, 1.0))?
+            let fov = a.num("fov")?
+            if !(fov >= 1.0 && fov < 179.0) { fail bad("fov must be in (1, 179) degrees (got ${num_text(fov)})") }
+            let znear = a.num("znear")?
+            let zfar = a.some_num("zfar")?
+            let name = a.text("name", "camera_${sc.cameras().len()}")?
+            sc.add_camera(sculta.scene.SceneCamera { name, eye, target, up, fov_deg: fov, znear, zfar })
+        }
+        _ => add_light(mut sc, key == "sun", a)?
+    }
+    .Bool(true)
+}
+
+fn add_light(mut sc: sculta.scene.Scene, sun: bool, a: Args) fails { sculta.Error } {
+    let kind: sculta.scene.SceneLightKind = .Directional
+    let shift: u64 = 0
+    if !sun {
+        let word = lower(a.text("kind", "directional")?)
+        kind = if has_name("directional sun dir", word) {
+            .Directional
+        } else if word == "point" || word == "omni" {
+            .Point
+        } else if word == "spot" {
+            .Spot
+        } else {
+            fail bad("unknown light kind '$word' (expected directional, point, or spot)")
+        }
+        // With the kind given by keyword, positional arguments start at the position.
+        if a.has_kw("kind") || a.has_kw("type") { shift = 1 }
+    }
+    let l = Args { params: if shift == 1 { "at,pos target,look_at color intensity *inner_cone=15 *outer_cone=30 *name" } else { a.params.clone() }, pos: a.pos.clone(), kw: a.kw.clone(), node: a.node }
+    let pos = l.vec3("at", sculta.math.v3(4.0, -4.0, 6.0))?
+    let target = l.vec3("target", sculta.math.ZERO)?
+    let c = l.vec3("color", sculta.math.v3(1.0, 1.0, 1.0))?
+    let intensity = l.num_or("intensity", 1.0)?
+    if !std.f64.is_finite(intensity) || intensity < 0.0 { fail bad("intensity must be finite and >= 0") }
+    let inner = std.f64.clamp(l.num_or("inner_cone", 15.0)?, 0.0, 89.0)
+    let outer = std.f64.clamp(l.num_or("outer_cone", 30.0)?, inner + 0.1, 89.9)
+    let name = l.text("name", "${kind.as_str()}_${sc.lights().len()}")?
+    sc.add_light(sculta.scene.SceneLight {
+        name, kind, color: [std.f64.clamp(c.x, 0.0, 1.0), std.f64.clamp(c.y, 0.0, 1.0), std.f64.clamp(c.z, 0.0, 1.0)], intensity, pos, target,
+        inner_cone_deg: inner, outer_cone_deg: outer,
+    })
+}
+
+fn group_parts(mut sc: sculta.scene.Scene, a: Args) -> Val fails { sculta.Error } {
+    let path = text(a.need("path", "missing group path (e.g. group(\"pavilion/drum\", [\"a\", \"b\"]))")?)?
+    let names: Vec<str> = []
+    match a.need("parts", "missing parts list (e.g. [\"a\", \"b\"])")? {
+        .Str(s) | .Axis(s) => names.push(s.clone())
+        .List(xs) => { for x in xs { names.push(text(x)?) } }
+        _ => { fail bad("parts must be a part name string or list of part name strings") }
+    }
+    for n in names { sc.set_part_group(n, path) catch { e => { fail bad(e.text()) } } }
+    if a.at("pivot") is .Some(v) {
+        let p = pivot(v)?
+        sc.set_group_pivot(path, p) catch { e => { fail bad(e.text()) } }
+    }
+    .Num(names.len().to_f64())
+}
+
+/// `pivot("base")`, `smooth(50)` and `flat()` without a mesh set the defaults of an export.
+fn scene_default(mut sc: sculta.scene.Scene, key: str, a: Args) -> Val fails { sculta.Error } {
+    match key {
+        "pivot" => {
+            let v = a.need("mode", "missing pivot mode (\"origin\", \"center\", \"base\")")?
+            if a.has_kw("at") || v is .List(_) { fail bad("a point pivot applies to one part: `part | pivot((x, y, z))`") }
+            sc.now.export_settings.pivot = sculta.mesh.Pivot.parse(text(v)?)?
+        }
+        "smooth" => {
+            if a.has_kw("weighted") || a.pos.len() > 1 {
+                fail bad("the scene default takes only an angle; use `part | smooth(angle, weighted)` per part")
+            }
+            sc.now.export_settings.smooth_deg = .Some(std.f64.clamp(a.num_or("angle", sculta.mesh.DEFAULT_SMOOTH_ANGLE_DEG)?, 0.0, 180.0))
+        }
+        // Parts are flat unless they call `smooth()` themselves.
+        _ => { sc.now.export_settings.smooth_deg = .Some(0.0) }
+    }
+    .Bool(true)
+}
+
+/// The scale of one instance: one number or three.
+fn scale_item(v: Val) -> sculta.math.Vec3 fails { sculta.Error } {
+    if v is .Num(s) {
+        if !std.f64.is_finite(s) || s <= 1e-9 { fail bad("scale must be positive (got ${num_text(s)})") }
+        return sculta.math.v3(s, s, s)
+    }
+    let s = vec3(v)?
+    if s.x <= 1e-9 || s.y <= 1e-9 || s.z <= 1e-9 { fail bad("scale components must be positive") }
+    s
+}
+
+fn instance_scales(v: Val, n: u64) -> Vec<sculta.math.Vec3> fails { sculta.Error } {
+    match try scale_item(v) {
+        .Ok(one) => {
+            // Three numbers are also one per instance when there are three.
+            if n == 3 && (one.x != one.y || one.y != one.z) {
+                fail bad("three scale numbers for 3 instances are ambiguous. Use [(s, s, s), ...] for one scale per instance or [(sx, sy, sz)] for one shared scale")
+            }
+            return [one]
+        }
+        .Err(_) => {}
+    }
+    let .List(xs) = v else { fail bad("invalid scale value") }
+    if xs.len() == 3 && xs[0] is .Num(_) && xs[1] is .Num(_) && xs[2] is .Num(_) {
+        if n != 3 { fail bad("scale list has 3 items for $n instances") }
+        return [splat(num(xs[0])?), splat(num(xs[1])?), splat(num(xs[2])?)]
+    }
+    let out = Vec.with_capacity<sculta.math.Vec3>(xs.len())
+    for x in xs { out.push(scale_item(x)?) }
+    if out.len() != 1 && out.len() != n { fail bad("scale list length (${out.len()}) must match at length ($n)") }
+    out
+}
+
+fn splat(v: f64) -> sculta.math.Vec3 { sculta.math.v3(v, v, v) }
+
+/// One 3D point or a list of them. A lone point that does not parse is reported as a list.
+fn Run.instances(mut r: Run, mut sc: sculta.scene.Scene, a: Args, line: u32) -> Val fails { sculta.Error } {
+    let proto = mesh_id(a.need("part", "missing prototype mesh")?)?
+    let at = vec3_list(a.need("at", "missing at=(x,y,z) or at=[(x,y,z), ...]")?)?
+    let n = at.len()
+    if n == 0 { fail bad("at list must not be empty") }
+    let rots = [sculta.math.ZERO].to_vec()
+    if a.at("rot") is .Some(v) {
+        rots = vec3_list(v)?
+        if rots.len() != 1 && rots.len() != n { fail bad("rot list length (${rots.len()}) must match at length ($n)") }
+    }
+    let scales = if a.at("scale") is .Some(v) { instance_scales(v, n)? } else { [splat(1.0)].to_vec() }
+    let group = a.some_text("group")?
+    let name = "inst"
+    if a.pos.len() > 0 || !a.has_kw("mesh") {
+        let given = r.arg_name(a, "part") ?? ""
+        let i: u64 = 0
+        while i < given.len() && given.byte(i) == '_' { i += 1 }
+        if i < given.len() { name = given[i..].clone() }
+    }
+    name = a.text("name", name)?
+    let trs = Vec.with_capacity<sculta.instancing.Trs>(n)
+    for i in 0..n {
+        trs.push(sculta.instancing.Trs.from_translation_rot_deg_scale(at[i], rots[i % rots.len()], scales[i % scales.len()]))
+    }
+    let m = r.pool.take(proto.to_u32())
+    .Num((sc.add_instances(name, move m, trs, group) catch { e => { fail r.scene_error("line $line: ${r.code.src.word(r.code.nodes[a.node.to_u64()].tok.to_u64())}()", e) } }).to_f64())
+}
+
+/// Runs another script in the same variables and scene.
+fn Run.include(mut r: Run, mut sc: sculta.scene.Scene, a: Args) -> Val needs { std.sys.Fs } fails { sculta.Error } {
+    let path = text(a.need("path", "missing file path (e.g. include(\"lib.sculta\"))")?)?
+    if r.includes.len() >= MAX_INCLUDE_DEPTH { fail bad("include depth exceeds limit ($MAX_INCLUDE_DEPTH)") }
+    let (src, id, dir) = sc.load_include_text(path, r.dir)?
+    if r.includes.contains(id) { fail bad("include cycle detected for '$path'") }
+    let toks = tokenize(src) catch { e => { fail bad("in '$path': ${e.msg}") } }
+    let start = r.code.append(toks)
+    r.includes.push(id)
+    let back = std.mem.replace(mut r.code.pos, start)
+    let outer = std.mem.replace(mut r.dir, dir)
+    // The statement that includes keeps its own names and reads.
+    let target = r.target.clone()
+    r.run_all(mut sc) catch { e => { fail bad("in '$path': ${e.msg}") } }
+    r.code.pos = back
+    r.dir = outer
+    r.target = target
+    let _ = r.includes.pop() catch { _ => "" }
+    .Bool(true)
+}
+
+fn Run.scene_anchor(mut r: Run, mut sc: sculta.scene.Scene, a: Args, line: u32) -> Val fails { sculta.Error } {
+    let part = a.some_text("part")?
+    let fields = Args { params: "name size at,origin normal up mode", pos: a.pos.clone(), kw: a.kw.clone(), node: a.node }
+    let target = part ?? sc.last_part_name() ?? ""
+    let box = sculta.math.Aabb.empty()
+    if sc.try_get_part(target) is .Some(m) { box = m.aabb() }
+    let anchor = decal_anchor(fields, box)?
+    sc.add_part_decal_anchor(part, move anchor) catch { e => { fail r.scene_error("line $line: ${r.code.src.word(r.code.nodes[a.node.to_u64()].tok.to_u64())}()", e) } }
+    .Bool(true)
+}
+
+/// An anchor for a decal. Without `at`, it sits on the side of `box` that `normal` points to.
+fn decal_anchor(a: Args, box: sculta.math.Aabb) -> sculta.mesh.DecalAnchor fails { sculta.Error } {
+    let name = text(a.need("name", "missing anchor name")?)?
+    let sv = a.need("size", "missing size=(width, height[, depth])")?
+    let size: [f64; 3] = [0.0, 0.0, 0.0]
+    let pair = false
+    if sv is .List(xs) {
+        if xs.len() == 2 {
+            pair = true
+            let (w, h) = (num(xs[0])?, num(xs[1])?)
+            size = [w, h, std.f64.max(0.25 * std.f64.min(w, h), 1e-3)]
+        }
+    }
+    if !pair {
+        let v = vec3(sv)?
+        size = [v.x, v.y, v.z]
+    }
+    let normal = if a.at("normal") is .Some(v) { direction(v)? } else { sculta.math.v3(0.0, 0.0, 1.0) }
+    let origin = sculta.math.ZERO
+    if a.at("at") is .Some(v) {
+        origin = vec3(v)?
+    } else if box.is_valid() {
+        let n = if normal.dot(normal) > 1e-18 { normal.normalized() } else { sculta.math.v3(0.0, 0.0, 1.0) }
+        let half = box.size().mul(0.5)
+        let reach = std.f64.abs(n.x) * half.x + std.f64.abs(n.y) * half.y + std.f64.abs(n.z) * half.z
+        origin = box.center().add(n.mul(reach))
+    } else {
+        fail bad("missing at=(x,y,z) anchor position")
+    }
+    let up: Option<sculta.math.Vec3> = .None
+    if a.at("up") is .Some(v) { up = .Some(direction(v)?) }
+    sculta.mesh.DecalAnchor.try_new(name, origin, normal, up, size, a.some_text("mode")?)?
+}
+
+fn utf8_asset(sc: sculta.scene.Scene, path: str) -> str needs { std.sys.Fs } fails { sculta.Error } {
+    let bytes = sc.read_sandboxed_asset_bytes(path)?
+    std.text.from_utf8(bytes) catch { _ => { fail bad("'$path' is not valid UTF-8") } }
+}
+
+fn load_csv(sc: sculta.scene.Scene, a: Args) -> Val needs { std.sys.Fs } fails { sculta.Error } {
+    let path = text(a.need("path", "missing CSV path or asset key")?)?
+    let header = a.flag("header", false)?
+    let sep = first_char(a.text("sep", ",")?)
+    if sep.is_empty() { sep = "," }
+    let rows: Vec<Val> = []
+    for raw in utf8_asset(sc, path)?.lines() {
+        let l = raw.trim()
+        if l.is_empty() || l.starts_with("#") { continue }
+        if header {
+            header = false
+            continue
+        }
+        let cells: Vec<Val> = []
+        for cell in l.split(sep) {
+            let c = cell.trim()
+            while c.starts_with("\"") { c = c[1..].clone() }
+            while c.ends_with("\"") { c = c[0..c.len() - 1].clone() }
+            let n = number_word(c)
+            cells.push(if std.f64.is_finite(n) { .Num(n) } else { .Str(c) })
+        }
+        rows.push(.List(move cells))
+    }
+    .List(move rows)
+}
+
+/// The number a word spells, or NaN.
+fn number_word(s: str) -> f64 {
+    let t: view str = if s.starts_with("+") && !s.starts_with("+-") { s[1..] } else { s[0..] }
+    std.num.parse_f64(t) catch { _ => std.f64.INFINITY - std.f64.INFINITY }
+}
+
+fn load_json(sc: sculta.scene.Scene, a: Args) -> Val needs { std.sys.Fs } fails { sculta.Error } {
+    let path = text(a.need("path", "missing JSON path or asset key")?)?
+    let key = a.text("key", "")?
+    let bytes = sc.read_sandboxed_asset_bytes(path)?
+    let cur = std.json.Value.parse_bytes(bytes) catch { e => { fail bad("invalid JSON in '$path': ${e.format()}") } }
+    for seg in key.split(".") {
+        if seg.is_empty() { continue }
+        match cur {
+            .Object { keys, values } => {
+                let found = NONE
+                for i in 0..keys.len() { if keys[i] == seg { found = i.to_u32() } }
+                if found == NONE { fail bad("key '$seg' not found in JSON path '$key'") }
+                cur = values[found.to_u64()].clone()
+            }
+            .List { items } => {
+                let i = std.num.parse_u64(seg) catch { _ => { fail bad("expected array index for '$seg' in '$key'") } }
+                if i >= items.len() { fail bad("index $i out of bounds in '$key'") }
+                cur = items[i].clone()
+            }
+            _ => { fail bad("cannot traverse '$seg' into non-container JSON value") }
+        }
+    }
+    json_value(cur)?
+}
+
+/// JSON as a value: an object becomes a list of `(key, value)` sorted by key.
+fn json_value(v: std.json.Value) -> Val fails { sculta.Error } {
+    match v {
+        .Null => .Num(0.0)
+        .Bool { value } => .Bool(value)
+        .Number { .. } => {
+            let .Some(n) = v.as_f64() else { fail bad("JSON number out of f64 range") }
+            if !std.f64.is_finite(n) { fail bad("non-finite JSON number") }
+            .Num(n)
+        }
+        .Str { value } => .Str(value.clone())
+        .List { items } => {
+            let out = Vec.with_capacity<Val>(items.len())
+            for i in 0..items.len() { out.push(json_value(items[i])?) }
+            .List(move out)
+        }
+        .Object { keys, values } => {
+            let order: Vec<u64> = []
+            for i in 0..keys.len() {
+                // The last of several equal keys counts.
+                let again = false
+                for k in i + 1..keys.len() { if keys[k] == keys[i] { again = true } }
+                if !again { order.push(i) }
+            }
+            order.sort_by { x, y => keys[x].cmp(keys[y]) }
+            let out = Vec.with_capacity<Val>(order.len())
+            for i in order { out.push(.List([.Str(keys[i].clone()), json_value(values[i])?])) }
+            .List(move out)
+        }
+    }
+}

@@ -1,0 +1,513 @@
+namespace sculta.lang
+
+/// Runs `| name(..)` on a mesh. Errors carry the line, the name and how the operation is written.
+/// `head` is the name the pipe started from, or empty.
+fn Run.mesh_op(mut r: Run, mut sc: sculta.scene.Scene, move m: sculta.mesh.PolyMesh, name: str, move a: Args, line: u32, head: str) -> sculta.mesh.PolyMesh needs { std.sys.Fs } fails { sculta.Error } {
+    r.pool.keep_nudges(mut m)
+    let node = a.node
+    let out = match try r.run_op(mut sc, move m, name, move a, line) {
+        .Ok(made) => made
+        .Err(e) => { fail with_usage(name, at(line, "| $name()", e)) }
+    }
+    let shifts = sculta.boolean.take_tool_nudges(mut out)
+    if !shifts.is_empty() {
+        let part = if r.target.is_empty() { "result" } else { r.target.clone() }
+        let left = if head.is_empty() { part.clone() } else { head.clone() }
+        let pair = "$left $name ${r.operand_label(node)}"
+        let ctx = "line $line: | $name()"
+        sc.accept_boolean_nudges_with_operands(ctx, part, .Some(pair), shifts) catch { e => { fail r.scene_error(ctx, e) } }
+    }
+    out
+}
+
+/// How the first argument of a call is written, shortened.
+@cold
+fn Run.operand_label(r: Run, node: u32) -> str {
+    let i = r.code.nodes[node.to_u64()].tok.to_u64() + 2
+    let out = ""
+    let depth: u64 = 0
+    while i < r.code.src.toks.len() {
+        let t = r.code.src.kind(i)
+        if depth == 0 && t is .Comma | .RParen | .Eof { break }
+        match t {
+            .LParen | .LBracket => {
+                if depth == 0 { out.push(if t is .LParen { "(...)" } else { "[...]" }) }
+                depth += 1
+            }
+            .RParen | .RBracket => { if depth > 0 { depth -= 1 } }
+            .Ident if depth == 0 => out.push(r.code.src.word(i))
+            .Str if depth == 0 => out.push("\"${r.code.src.word(i)}\"")
+            .Num if depth == 0 => out.push(num_text(r.code.src.toks[i].num))
+            .Pipe if depth == 0 => out.push(" | ")
+            .Eq | .Plus | .Minus | .Star | .Slash if depth == 0 => out.push(symbol(t))
+            _ => {}
+        }
+        if out.len() >= 48 {
+            out = out[..out.floor_char_boundary(45)].clone()
+            out.push("...")
+            break
+        }
+        i += 1
+    }
+    let shown: str = out.trim().clone()
+    if shown.is_empty() { "tool" } else { shown }
+}
+
+/// Runs one operation. Its errors hold only the reason.
+fn Run.run_op(mut r: Run, mut sc: sculta.scene.Scene, move m: sculta.mesh.PolyMesh, name: str, move a: Args, line: u32) -> sculta.mesh.PolyMesh needs { std.sys.Fs } fails { sculta.Error } {
+    let row = table_row(mut r.pipe_rows, PIPES, name)
+    if row == NONE {
+        let _ = sc.next_op()
+        let known: Vec<str> = []
+        shown_names(PIPES, mut known)
+        fail bad("unknown pipeline op '$name'${unknown_name_hint(name, known)}")
+    }
+    a.params = PIPES[row.to_u64()].params.clone()
+    a.check(PIPES[row.to_u64()].max)?
+    let key = first_name(PIPES[row.to_u64()].names)
+    let plain_mat = key == "mat" && !a.has("texture") && !a.has("emissive_texture")
+    let op: u32 = if plain_mat || key == "move" || key == "align_z0" { 0 } else { sc.next_op() }
+    match key {
+        "add" => r.boolean(move m, .Union, a, op)?
+        "cut" => r.boolean(move m, .Difference, a, op)?
+        "intersect" => r.boolean(move m, .Intersect, a, op)?
+        "smooth_add" => r.smooth_boolean(mut sc, m, .Union, a, op)?
+        "smooth_cut" => r.smooth_boolean(mut sc, m, .Difference, a, op)?
+        "smooth_intersect" => r.smooth_boolean(mut sc, m, .Intersection, a, op)?
+        "move" | "rot" | "scale" | "align_z0" | "align" | "on" => r.placed(move m, key, a)?
+        "mat" | "color" | "vcolor" | "smooth" | "flat" | "unwrap" | "box_uv" | "tangents" => r.finish(mut sc, move m, key, a, line)?
+        "group" => {
+            let path = text(a.need("path", "missing group path (e.g. | group(\"pavilion/drum\"))")?)?
+            let where: Option<sculta.mesh.Pivot> = if a.at("pivot") is .Some(v) { .Some(pivot(v)?) } else { .None }
+            r.group = .Some((path, where))
+            m
+        }
+        "pivot" => {
+            let v = a.at("at")
+            if v.is_none() { v = a.at("mode") }
+            let .Some(p) = v else { fail bad("missing pivot (\"origin\", \"center\", \"base\" or (x, y, z))") }
+            m.pivot = .Some(pivot(p)?)
+            m
+        }
+        "intent" => {
+            add_intents(mut m, a)?
+            m
+        }
+        "decal_anchor" => {
+            let anchor = decal_anchor(a, m.aabb())?
+            m.add_decal_anchor(move anchor)
+            m
+        }
+        "map_surface" => r.map_surface(m, a, op)?
+        "bevel" => {
+            let made = bevel(m, a, op)?
+            if made.1 is .Some(msg) {
+                sc.push_warning(if r.target.is_empty() { "line $line: $msg" } else { "line $line ('${r.target}'): $msg" })
+            }
+            made.0
+        }
+        "repair" => {
+            let opts = sculta.repair.RepairOptions { weld_tol: a.num_or("weld_tol", 0.0)?, fill_holes: a.flag("fill_holes", true)?, fix_winding: a.flag("fix_winding", true)? }
+            let (healed, report) = sculta.repair.repair_mesh(m, opts)
+            sc.push_note(report.summary(if r.target.is_empty() { "mesh" } else { r.target.clone() }))
+            healed
+        }
+        "imprint" => r.imprint(m, a, op)?
+        "deform" => deform(m, a, op)?
+        "-" => if name == "hull" { sculta.ops.convex_hull_points(m.verts, op)? } else { m }
+        _ => reshape(mut sc, m, key, a, op)?
+    }
+}
+
+/// `add`, `cut` and `intersect`: every tool at every placement, in one batch.
+fn Run.boolean(mut r: Run, move m: sculta.mesh.PolyMesh, kind: sculta.boolean.BoolOp, a: Args, op: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let operand = a.need("other", "missing operand mesh")?
+    let tools: Vec<sculta.mesh.PolyMesh> = []
+    if operand is .List(xs) { tools = r.mesh_list(xs)? } else { tools.push(r.pool.take(mesh_id(operand)?.to_u32())) }
+    // A list stands for its union: `intersect` keeps what lies inside any of its meshes.
+    if kind is .Intersect && tools.len() > 1 {
+        let first = std.mem.replace(mut tools[0], sculta.mesh.PolyMesh.new())
+        tools = [sculta.boolean.boolean_batch(first, tools.slice(1, tools.len()), .Union, .None, op)?]
+    }
+    if a.at("rot") is .Some(v) {
+        let turn = vec3(v)?
+        if turn.len_sq() > 1e-12 { for t in mut tools { t.rotate_deg(turn.x, turn.y, turn.z) } }
+    }
+    let spots: Vec<sculta.math.Vec3> = [sculta.math.ZERO]
+    if a.at("at") is .Some(v) {
+        spots = vec3_list(v)?
+        let most = MAX_BATCH_POINTS / tools.len()
+        if spots.len() > most {
+            let count = if tools.len() == 1 { "at=[...] count ${spots.len()}" } else { "${tools.len()} tools x ${spots.len()} placements" }
+            fail bad("$count exceeds limit ($MAX_BATCH_POINTS). Split into batches of $most or fewer placements, one call each")
+        }
+    }
+    if spots.is_empty() { return m }
+    if spots.len() == 1 {
+        if spots[0].len_sq() > 1e-12 { for t in mut tools { t.translate(spots[0]) } }
+    } else {
+        let all = Vec.with_capacity<sculta.mesh.PolyMesh>(spots.len() * tools.len())
+        for p in spots {
+            for t in tools {
+                let c = t.clone()
+                if p.len_sq() > 1e-12 { c.translate(p) }
+                all.push(move c)
+            }
+        }
+        tools = move all
+    }
+    if tools.len() == 1 { return sculta.boolean.boolean_op_owned_certified(move m, .None, tools[0], kind, .None, op)?.0 }
+    sculta.boolean.boolean_batch_owned_certified(move m, .None, tools, kind, .None, op)?.0
+}
+
+fn Run.smooth_boolean(mut r: Run, mut sc: sculta.scene.Scene, m: sculta.mesh.PolyMesh, kind: sculta.sdf_blend.SmoothBoolOp, a: Args, op: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let other = r.one_mesh(mut sc, a.need("other", "missing operand mesh")?)?
+    if a.at("at") is .Some(v) { other.translate(vec3(v)?) }
+    let radius = num(a.need("r", "missing smooth blend radius r")?)?
+    sculta.sdf_blend.smooth_boolean(m, other, kind, radius, a.num_or("voxel_size", 0.0)?, op)?
+}
+
+/// Moves, turns and scales.
+fn Run.placed(mut r: Run, move m: sculta.mesh.PolyMesh, key: str, a: Args) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    match key {
+        "move" => m.translate(if a.pos.len() == 1 { vec3(a.pos[0])? } else { sculta.math.v3(a.nth(0, 0.0)?, a.nth(1, 0.0)?, a.nth(2, 0.0)?) })
+        "rot" => m.rotate_deg(a.nth(0, 0.0)?, a.nth(1, 0.0)?, a.nth(2, 0.0)?)
+        "scale" => {
+            if a.pos.is_empty() { fail bad("missing scale") }
+            let x = num(a.pos[0])?
+            let y = a.nth(1, x)?
+            let z = a.nth(2, y)?
+            if !(std.f64.is_finite(x + y + z) && std.f64.abs(x) > 1e-9 && std.f64.abs(y) > 1e-9 && std.f64.abs(z) > 1e-9) {
+                fail bad("scale requires non-zero finite axes (sx=${num_text(x)}, sy=${num_text(y)}, sz=${num_text(z)})")
+            }
+            m.scale(sculta.math.v3(x, y, z))
+        }
+        "align_z0" => {
+            let z = a.nth(0, 0.0)?
+            let box = m.aabb()
+            if box.is_valid() { m.translate(sculta.math.v3(0.0, 0.0, z - box.min.z)) }
+        }
+        "align" => {
+            let axis = text(a.need("axis", "missing axis")?)?
+            if axis.is_empty() { fail bad("invalid axis '' (use x, y, z)") }
+            let mode = a.text("mode", "min")?
+            sculta.spatial.align_mesh(mut m, axis.byte(0).to_u32(), mode, a.num("val")?)?
+        }
+        _ => {
+            let base = mesh_id(a.need("base", "missing base part")?)?
+            sculta.spatial.place_on_mesh(mut m, r.pool.slots[base].mesh, a.num("gap")?)
+        }
+    }
+    m
+}
+
+/// Positional argument `i` as a number.
+fn Args.nth(a: Args, i: u64, default: f64) -> f64 fails { sculta.Error } { if i < a.pos.len() { num(a.pos[i])? } else { default } }
+
+/// The keyword `name`, else positional argument `i`.
+fn Args.either(a: Args, name: str, i: u64) -> Option<view Val> {
+    if a.keyword(name) is .Some(k) { return .Some(a.kw[k].val) }
+    a.pos.get_view(i)
+}
+
+fn add_intents(mut m: sculta.mesh.PolyMesh, a: Args) fails { sculta.Error } {
+    let labels: Vec<str> = []
+    for v in a.pos { labels_of(v, mut labels)? }
+    for w in ["kind", "tag", "intent"] {
+        if a.keyword(w) is .Some(k) {
+            labels_of(a.kw[k].val, mut labels)?
+            break
+        }
+    }
+    if labels.is_empty() { fail bad("missing intent (\"seated\", \"reveal\", \"display\", or \"sheet\")") }
+    for l in labels { m.add_intent(l)? }
+}
+
+fn labels_of(v: Val, mut out: Vec<str>) fails { sculta.Error } {
+    if v is .List(xs) { for x in xs { out.push(text(x)?) } } else { out.push(text(v)?) }
+}
+
+fn bevel(m: sculta.mesh.PolyMesh, a: Args, op: u32) -> (sculta.mesh.PolyMesh, Option<str>) fails { sculta.Error } {
+    let edges = text(a.need("edges", "missing edges selector")?)?
+    let sel = sculta.selector.EdgeSelector.parse_simple(edges)?
+    // With the edges given by keyword, positional arguments start at the width.
+    let from: u64 = if a.has_kw("edges") || a.has_kw("select") { 0 } else { 1 }
+    let b = Args { params: "w,width,r,radius segs,segments=1 shape=0.5", pos: a.pos.slice(from, a.pos.len()), kw: [Kw { name: k.name.clone(), val: k.val.clone() } for k in a.kw], node: a.node }
+    let w = num(b.need("w", "missing width")?)?
+    let segs = b.count("segs")?
+    sculta.ops.bevel_edges_with_shape(m, sel, w, segs, b.num("shape")?, op)?
+}
+
+fn faces_arg(a: Args, missing: str) -> sculta.selector.FaceSelector fails { sculta.Error } {
+    sculta.selector.FaceSelector.parse_simple(text(a.need("faces", missing)?)?)?
+}
+
+/// Operations that need nothing but the mesh and their arguments.
+fn reshape(mut sc: sculta.scene.Scene, m: sculta.mesh.PolyMesh, key: str, a: Args, op: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    match key {
+        "offset" => sculta.ops.offset_mesh(m, num(a.need("d", "missing offset distance")?)?, op)?
+        "shell" => {
+            let t = num(a.need("t", "missing thickness")?)?
+            sculta.ops.shell_solid(m, t, a.flag("open_top", true)?, op)?
+        }
+        "extrude" => {
+            let sel = faces_arg(a, "missing faces selector")?
+            sculta.ops.extrude_faces(m, sel, num(a.need("dist", "missing dist")?)?, .None, op)?
+        }
+        "inset" => {
+            let sel = faces_arg(a, "missing faces selector")?
+            let amount = num(a.need("amt", "missing amount")?)?
+            sculta.ops.inset_faces(m, sel, amount, a.num("depth")?, op)?
+        }
+        "subsurf" => subsurf(mut sc, m, a, op)?
+        "mirror" => {
+            let axis = text(a.need("axis", "missing axis")?)?
+            if axis.is_empty() { fail bad("invalid axis '' (use x, y, z)") }
+            sculta.ops.mirror_mesh(m, axis.byte(0), a.flag("union", true)?, op)?
+        }
+        "pattern_linear" => {
+            let n = whole(num(a.need("count", "missing count")?)?)?
+            let step = vec3(a.need("step", "missing step (dx,dy,dz)")?)?
+            sculta.ops.array_linear_bounded(m, n, step, a.flag("union", true)?, sc.max_faces_per_part, op)?
+        }
+        "pattern_radial" => {
+            let n = whole(num(a.need("count", "missing count")?)?)?
+            // The second positional argument is the radius, or `union` when it is a boolean.
+            let flag_second = a.pos.len() > 1 && a.pos[1] is .Bool(_)
+            let radius = a.either("r", if flag_second { 9 } else { 1 })
+            if a.keyword("r").is_none() && a.has_kw("radius") { radius = a.either("radius", 9) }
+            let reach = if radius is .Some(v) { num(v)? } else { 0.0 }
+            let axis = axis_letter(a.either("axis", 9))?
+            let join = if a.either("union", if flag_second { 1 } else { 2 }) is .Some(v) { flag(v)? } else { true }
+            sculta.ops.array_radial_ex_bounded(m, n, reach, axis, join, sc.max_faces_per_part, op)?
+        }
+        "decimate" => {
+            let ratio = a.num_or("ratio", 0.5)?
+            let goal: Option<u64> = .None
+            if a.some_num("faces")? is .Some(x) {
+                if std.f64.is_finite(x) && x < 4.0 { sc.push_warning("decimate: faces=${num_text(x)} clamped to 4 (a closed solid has at least 4 faces)") }
+                goal = .Some(saturate(std.f64.max(x, 4.0)))
+            }
+            sculta.ops.decimate_mesh(m, ratio, goal, op)?
+        }
+        "solidify" => {
+            let t = num(a.need("t", "missing thickness")?)?
+            let offset = a.num_or("offset", -1.0)?
+            sculta.deform.solidify_mesh(m, t, offset, a.flag("open_top", false)?, op)?
+        }
+        "remesh" => sculta.remesh.remesh_voxel(m, a.num_or("voxel_size", 0.0)?, op)?
+        "bisect" => {
+            let n = a.vec3("normal", sculta.math.v3(0.0, 0.0, 1.0))?
+            let offset = a.num_or("offset", 0.0)?
+            sculta.remesh.bisect_mesh(m, n, offset, a.flag("clear_inner", false)?, op)?
+        }
+        "grid_on" => {
+            let sel = faces_arg(a, "missing face selector (e.g. | grid_on(front, du=1.5, dv=4.2, w=0.07, d=0.2))")?
+            let du = a.some_num("du")?
+            let dv = a.some_num("dv")?
+            let width = a.num_or("w", 0.05)?
+            let depth = a.num_or("d", 0.1)?
+            let origin = a.vec3("origin", sculta.math.ZERO)?
+            sculta.ops.grid_on_faces(m, sel, sculta.ops.FaceGridOptions { du, dv, width, depth, origin, offset: a.num_or("offset", 1.0)? }, op)?
+        }
+        _ => { fail bad("unknown pipeline op '$key'") }
+    }
+}
+
+/// The whole part of `x` as a count, limited to what a count can hold.
+fn saturate(x: f64) -> u64 { if !(x > 0.0) { 0 } else if x >= 9e15 { 9000000000000000 } else { std.f64.floor(x).to_u64() } }
+
+fn subsurf(mut sc: sculta.scene.Scene, m: sculta.mesh.PolyMesh, a: Args, op: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let levels = a.count("levels")?
+    warn_if_clamped(mut sc, "subsurf", "levels", levels, 0, 4)
+    let crease: Option<f64> = .None
+    let seams = false
+    if a.at("crease") is .Some(v) {
+        if v is .Bool(on) {
+            if on { crease = .Some(55.0) }
+            seams = on
+        } else if v is .Num(deg) && std.f64.is_finite(deg) {
+            if deg > 0.0 { crease = .Some(deg) }
+        } else {
+            fail bad("invalid crease value (expected bool or finite angle in degrees)")
+        }
+    }
+    let used = std.num.min(levels, 4)
+    if sc.max_faces_per_part > 0 && used > 0 {
+        let made = m.corners.len()
+        for _ in 1..used { made *= 4 }
+        if made > sc.max_faces_per_part {
+            fail bad("subsurf($levels) would produce ~$made faces, exceeding max_faces_per_part (${sc.max_faces_per_part}). Lower levels (e.g. subsurf(1)) or reduce input segs before subsurf")
+        }
+    }
+    let watch = used > 0 && crease.is_none()
+    let before: (u64, u64) = if watch { sculta.ops.count_sharp_dihedral_edges(m, 15.0) } else { (0, 0) }
+    let out = sculta.ops.subsurf_catmull_clark_with_seam_creases(m, levels, crease, seams, op)
+    if watch && before.1 >= 4 {
+        let after = sculta.ops.count_sharp_dihedral_edges(out, 15.0).0
+        if after >= before.0 + 12 && after > before.0 * 2 {
+            let msg = "subsurf: smooth subdivision creased/wrinkled a seam (${after - before.0} new sharp convex edges >15°); pass crease=true or crease=20 to keep boolean seams clean"
+            sc.subsurf_seam_warnings.push(msg.clone())
+            sc.push_warning(msg)
+        }
+    }
+    out
+}
+
+fn deform(m: sculta.mesh.PolyMesh, a: Args, op: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let mode = text(a.need("mode", "missing deform mode (bend|twist|taper|shear|curve|lattice)")?)?
+    let kind = lower(mode)
+    // The parameter each positional argument fills. The kernel reports an unknown mode.
+    match kind {
+        "curve" => a.check_slots(["mode", "path", "axis"])?
+        "lattice" => a.check_slots(["mode", "corners"])?
+        "bend" | "twist" => a.check_slots(["mode", "axis", "angle"])?
+        "taper" => a.check_slots(["mode", "axis", "factor"])?
+        "noise" => a.check_slots(["mode", "amount", "scale", "octaves", "seed"])?
+        "shear" => a.check_slots(["mode", "axis", "factor", "dir"])?
+        _ => {}
+    }
+    match kind {
+        "curve" => {
+            let .Some(p) = a.either("path", 1) else { fail bad("deform('curve') missing path=[(x,y,z),...]") }
+            let path = vec3_list(p)?
+            let axis = axis_letter(a.either("axis", 2))?
+            let passes: u64 = 1
+            if a.either("subdivs", 9) is .Some(v) {
+                let n = num(v)?
+                if !std.f64.is_finite(n) || n < 1.0 { fail bad("deform('curve') requires subdivs >= 1 (got ${num_text(n)})") }
+                passes = saturate(std.f64.round(n))
+            }
+            sculta.deform.deform_curve_subdivs(m, path, axis, passes, op)?
+        }
+        "lattice" => {
+            let .Some(p) = a.either("corners", 1) else { fail bad("deform('lattice') missing 8 corner points") }
+            let pts = vec3_list(p)?
+            if pts.len() != 8 { fail bad("deform('lattice') requires exactly 8 corner points, got ${pts.len()}") }
+            sculta.deform.deform_lattice(m, pts, op)?
+        }
+        "shear" => {
+            let axis = axis_letter(a.either("axis", 1))?
+            let (dir, sign) = shear_dir(a.either("dir", 3), axis)?
+            if a.has_kw("angle") && (a.has_kw("factor") || a.pos.len() >= 3) { fail bad("deform('shear'): specify either 'factor' or 'angle', not both") }
+            let slope: f64 = 0.5
+            if a.either("angle", 9) is .Some(v) {
+                let deg = num(v)?
+                if !std.f64.is_finite(deg) || std.f64.abs(deg) >= 89.0 { fail bad("deform('shear'): angle must be strictly between -89 and 89 degrees (got ${num_text(deg)})") }
+                slope = std.f64.tan(sculta.math.to_radians(deg))
+            } else if a.either("factor", 2) is .Some(v) {
+                slope = num(v)?
+            }
+            sculta.deform.deform_shear(m, axis, dir, slope * sign, subdivs_arg(a)?, op)?
+        }
+        "noise" => {
+            let given = a.either("amount", 9)
+            if given.is_none() { given = a.either("amp", 1) }
+            let .Some(v) = given else { fail bad("deform('noise') missing amount=") }
+            let amount = num(v)?
+            let scale = if a.either("scale", 2) is .Some(x) { num(x)? } else { 1.0 }
+            let octaves = whole(if a.either("octaves", 3) is .Some(x) { num(x)? } else { 4.0 })?
+            let seed = seed_arg(if a.either("seed", 4) is .Some(x) { num(x)? } else { 0.0 }, "seed")?
+            sculta.deform.deform_noise(m, amount, scale, octaves, seed_bits(seed), op)?
+        }
+        _ => {
+            let axis = axis_letter(a.either("axis", 1))?
+            let angle = if a.either("angle", 2) is .Some(v) { num(v)? } else { 45.0 }
+            let factor = if a.either("factor", 2) is .Some(v) { num(v)? } else { 0.5 }
+            sculta.deform.deform_simple(m, mode, axis, angle, factor, subdivs_arg(a)?, op)?
+        }
+    }
+}
+
+fn subdivs_arg(a: Args) -> u64 fails { sculta.Error } { if a.either("subdivs", 99) is .Some(v) { whole(num(v)?)? } else { 0 } }
+
+/// The axis a shear leans towards and its sign.
+fn shear_dir(v: Option<view Val>, axis: u8) -> (u8, f64) fails { sculta.Error } {
+    let .Some(x) = v else { return (if axis == 'x' || axis == 'y' || axis == 'X' || axis == 'Y' { 'z' } else { 'x' }, 1.0) }
+    if x is .Str(s) | .Axis(s) {
+        let w = lower(s.trim())
+        let sign: f64 = if w.starts_with("-") { -1.0 } else { 1.0 }
+        let from: u64 = if w.starts_with("-") || w.starts_with("+") { 1 } else { 0 }
+        if w.len() != from + 1 || w.byte(from) < 'x' || w.byte(from) > 'z' { fail bad("invalid shear dir '$s' (use x, y, z, -x, -y, -z)") }
+        return (w.byte(from), sign)
+    }
+    fail wrong_axis("shear dir", x)
+}
+
+fn Run.map_surface(mut r: Run, m: sculta.mesh.PolyMesh, a: Args, op: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let onto = a.need("target", "missing target surface mesh")?
+    let .Mesh(i) = onto else { fail bad("target must be a mesh") }
+    let p = sculta.deform.MapSurfaceParams {}
+    if a.at("mode") is .Some(v) { p.mode = sculta.deform.SurfaceMapMode.parse(text(v)?)? }
+    // One name after the other: `dir=` wins over `normal=`, and that over `side=`.
+    if a.at("dir") is .Some(v) { p.dir = direction(v)? } else if a.at("normal") is .Some(v) { p.dir = direction(v)? } else if a.at("side") is .Some(v) { p.dir = direction(v)? }
+    p.axis = axis_letter(a.at("axis"))?
+    p.offset = if a.at("offset") is .Some(v) { num(v)? } else { a.num_or("depth", 0.0)? }
+    if a.at("anchor") is .Some(v) { p.anchor = sculta.deform.SurfaceAnchor.parse(text(v)?)? }
+    p.angle_deg = a.num_or("angle", 0.0)?
+    p.span_deg = a.num_or("span", 0.0)?
+    p.subdivs = whole(a.num_or("subdivs", 0.0)?)?
+    sculta.deform.map_surface(m, r.pool.slots[i.to_u64()].mesh, p, op)?
+}
+
+fn Run.imprint(mut r: Run, m: sculta.mesh.PolyMesh, a: Args, op: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let src = a.at("curves")
+    if !(a.has_kw("curves") || a.has_kw("curve") || a.has_kw("profile")) && a.either("text", 99) is .Some(v) { src = .Some(v) }
+    let .Some(v) = src else { fail bad("missing curve points [(x,y[,z]), ...] or text(...) mesh to imprint") }
+    let closed: Option<bool> = if a.either("closed", 99) is .Some(c) { .Some(flag(c)?) } else { .None }
+    let curves: Vec<sculta.ops.ImprintCurve> = []
+    match v {
+        .Mesh(i) => curves.push(.Segments2D(sculta.ops.extract_mesh_imprint_segments(r.pool.slots[i.to_u64()].mesh)?))
+        .List(xs) => {
+            if xs.is_empty() { fail bad("empty curve list") }
+            if is_point(xs[0]) {
+                curves.push(polyline(xs, closed)?)
+            } else {
+                for x in xs {
+                    match x {
+                        .Mesh(i) => curves.push(.Segments2D(sculta.ops.extract_mesh_imprint_segments(r.pool.slots[i.to_u64()].mesh)?))
+                        .List(pts) => curves.push(polyline(pts, closed)?)
+                        _ => { fail bad("expected polyline [(x,y[,z]), ...], list of polylines, or mesh") }
+                    }
+                }
+            }
+        }
+        _ => { fail bad("expected polyline [(x,y[,z]), ...], list of polylines, or text(...) mesh") }
+    }
+    let sel: Option<sculta.selector.FaceSelector> = .None
+    if a.either("faces", 1) is .Some(f) { sel = .Some(sculta.selector.FaceSelector.parse_simple(text(f)?)?) }
+    let tag = if a.either("tag", 99) is .Some(t) { text(t)? } else { "imprint" }
+    sculta.ops.imprint_curves_on_faces(m, curves, sel, tag, op)?
+}
+
+/// Two or three numbers.
+fn is_point(v: Val) -> bool {
+    let .List(xs) = v else { return false }
+    for x in xs { if !(x is .Num(_)) { return false } }
+    xs.len() == 2 || xs.len() == 3
+}
+
+fn polyline(items: [Val], closed: Option<bool>) -> sculta.ops.ImprintCurve fails { sculta.Error } {
+    if items.len() < 2 { fail bad("imprint polyline requires at least 2 points") }
+    let .List(first) = items[0] else { fail bad("expected (x, y) or (x, y, z) point in polyline") }
+    if first.len() == 3 {
+        let pts: Vec<sculta.math.Vec3> = []
+        for p in items { pts.push(vec3(p)?) }
+        let meets = pts.len() >= 3 && pts[0].sub(pts[pts.len() - 1]).len() < 1e-6
+        let shut = closed ?? meets
+        if shut && meets { pts.truncate(pts.len() - 1) }
+        return .Poly3D { pts, closed: shut }
+    }
+    if first.len() != 2 { fail bad("expected (x, y) or (x, y, z) points, got tuple of length ${first.len()}") }
+    let pts: Vec<(f64, f64)> = []
+    for p in items {
+        let .List(pair) = p else { fail bad("expected (x, y) point in 2D polyline") }
+        if pair.len() != 2 { fail bad("expected 2 coordinates in 2D polyline point") }
+        pts.push((num(pair[0])?, num(pair[1])?))
+    }
+    let last = pts[pts.len() - 1]
+    let meets = pts.len() >= 3 && std.f64.hypot(pts[0].0 - last.0, pts[0].1 - last.1) < 1e-6
+    let shut = closed ?? (pts.len() >= 3)
+    if shut && meets { pts.truncate(pts.len() - 1) }
+    .Poly2D { pts, closed: shut }
+}

@@ -1,0 +1,189 @@
+namespace sculta.lang
+
+/// `rect2d`, `circle2d` and the other closed outlines.
+fn sketch_shape(mut sc: sculta.scene.Scene, key: str, a: Args) -> Val fails { sculta.Error } {
+    let at: (f64, f64) = (0.0, 0.0)
+    if a.at("at") is .Some(v) { at = vec2(v)? }
+    let pts = match key {
+        "rect2d" | "rrect" => {
+            let w = a.num("w")?
+            let h = a.num_or("h", w)?
+            let r = a.num("r")?
+            let segs = a.count("segs")?
+            if r > 1e-9 && sc.chord_tol().is_some() {
+                let full = circular_segs(mut sc, "rect2d", r, segs * 4, 8, 256)
+                segs = std.num.clamp((full + 3) / 4, 2, 256)
+            }
+            sculta.sketch2d.rect_2d(w, h, at, r, segs)?
+        }
+        "circle2d" => {
+            let r = a.num("r")?
+            let segs = circular_segs(mut sc, "circle2d", r, a.count("segs")?, 3, 256)
+            sculta.sketch2d.circle_2d(r, at, segs)?
+        }
+        "ellipse2d" | "ellipse" => {
+            let rx = a.num("rx")?
+            let ry = a.num("ry")?
+            sculta.sketch2d.ellipse_2d(rx, ry, at, a.count("segs")?)?
+        }
+        "superellipse" => {
+            let rx = a.num("a")?
+            let ry = a.num_or("b", rx)?
+            let n = a.num("n")?
+            shifted(sculta.curves.make_superellipse_2d(rx, ry, n, a.count("segs")?)?, at)
+        }
+        "lens" => {
+            let l = a.num("a")?
+            let w = a.num("b")?
+            shifted(sculta.curves.make_lens_2d(l, w, a.count("segs")?)?, at)
+        }
+        "slot2d" => {
+            let l = a.num("length")?
+            let w = a.num("width")?
+            sculta.sketch2d.slot_2d(l, w, at, a.count("segs")?)?
+        }
+        _ => {
+            let n = a.count("n")?
+            let r = a.num("r")?
+            sculta.sketch2d.regpoly_2d(n, r, at, a.num("rot")?)?
+        }
+    }
+    loop_value(pts)
+}
+
+fn shifted(pts: [(f64, f64)], by: (f64, f64)) -> Vec<(f64, f64)> { [(p.0 + by.0, p.1 + by.1) for p in pts] }
+
+/// `fillet2d(outline, ..)` for `outline | fillet2d(..)`.
+fn Run.sketch_call(mut r: Run, mut sc: sculta.scene.Scene, key: str, move a: Args, line: u32) -> Val fails { sculta.Error } {
+    let first: Val = .Bool(false)
+    if a.pos.len() > 0 {
+        first = a.pos[0].clone()
+        a.pos = a.pos.slice(1, a.pos.len())
+    } else {
+        let found = false
+        for w in ["points", "pts", "profile", "a"] {
+            if !found && a.keyword(w) is .Some(k) {
+                first = a.kw[k].val.clone()
+                found = true
+            }
+        }
+        if !found { fail bad("missing 2D profile") }
+    }
+    let rest: Vec<Kw> = []
+    for k in a.kw { if !has_name("points pts profile a", k.name) { rest.push(Kw { name: k.name.clone(), val: k.val.clone() }) } }
+    a.kw = move rest
+    r.sketch_op(mut sc, first, key, move a) catch { e => { fail at(line, "| $key()", e) } }
+}
+
+/// An operation on a 2D shape. All but `extrude2d` give a shape.
+fn Run.sketch_op(mut r: Run, mut sc: sculta.scene.Scene, input: Val, name: str, move a: Args) -> Val fails { sculta.Error } {
+    let row = PIPES[table_row(mut r.pipe_rows, PIPES, name).to_u64()]
+    a.params = row.params.clone()
+    a.check(row.max)?
+    if name == "fillet2d" {
+        if fillet_corners(input, a)? is .Some(v) { return v }
+    }
+    let shape = loops_2d(input)?
+    let out: Vec<Vec<(f64, f64)>> = []
+    match name {
+        "fillet2d" => {
+            let radius = num(a.need("r", "missing fillet radius r")?)?
+            let segs = a.count("segs")?
+            for l in shape { out.push(sculta.sketch2d.fillet_2d(l, radius, segs)?) }
+        }
+        "chamfer2d" => {
+            let d = num(a.need("d", "missing chamfer distance d")?)?
+            for l in shape { out.push(sculta.sketch2d.chamfer_2d(l, d)?) }
+        }
+        "offset2d" => {
+            let d = num(a.need("d", "missing offset distance d")?)?
+            let join = sculta.sketch2d.JoinStyle2d.parse(a.text("join", "miter")?)?
+            let segs = a.count("segs")?
+            for l in shape {
+                for made in sculta.sketch2d.offset_2d(l, d, join, segs)? { out.push(made.clone()) }
+            }
+        }
+        "extrude2d" => {
+            let m = extrude_sketch(move shape, a, sc.next_op())?
+            if a.at("rot") is .Some(v) {
+                let turn = vec3(v)?
+                m.rotate_deg(turn.x, turn.y, turn.z)
+            }
+            if a.at("at") is .Some(v) { m.translate(vec3(v)?) }
+            return r.pool.put(move m)
+        }
+        _ => {
+            let other = loops_2d(a.need("other", "missing second 2D profile")?)?
+            let op: sculta.sketch2d.BoolOp2d = if name == "union2d" { .Union } else if name == "cut2d" { .Difference } else { .Intersection }
+            out = sculta.sketch2d.boolean_2d(shape, other, op)?
+        }
+    }
+    region_value(out)
+}
+
+/// Corners `(x, y, r)` with their own radius, or an open line. `.None` when neither is asked for.
+fn fillet_corners(input: Val, a: Args) -> Option<Val> fails { sculta.Error } {
+    let closed = a.some_flag("closed")?
+    let own = false
+    if input is .List(xs) {
+        for x in xs {
+            if x is .List(p) { if p.len() == 3 && p[0] is .Num(_) && p[1] is .Num(_) && p[2] is .Num(_) { own = true } }
+        }
+    }
+    if !own && (closed ?? true) { return .None }
+    let radius = a.num_or("r", 0.0)?
+    let segs = whole(a.num_or("segs", 4.0)?)?
+    let .List(xs) = input else { fail bad("expected list of (x, y) or (x, y, r) points") }
+    let pts = Vec.with_capacity<(f64, f64, f64)>(xs.len())
+    for x in xs {
+        let p = num_corner(x)?
+        pts.push((p.0, p.1, p.2 ?? radius))
+    }
+    .Some(loop_value(sculta.curves.fillet_2d_per_corner(pts, segs, closed ?? true)?))
+}
+
+fn num_corner(v: Val) -> (f64, f64, Option<f64>) fails { sculta.Error } {
+    if v is .List(p) {
+        if p.len() == 2 { return (num(p[0])?, num(p[1])?, .None) }
+        if p.len() == 3 { return (num(p[0])?, num(p[1])?, .Some(num(p[2])?)) }
+    }
+    fail bad("expected (x, y) or (x, y, r) points")
+}
+
+/// Extrudes a shape along the normal of `plane`. The bounds have their own names per plane.
+fn extrude_sketch(move loops: Vec<Vec<(f64, f64)>>, a: Args, op: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let plane: sculta.curves.SketchPlane = .Xy
+    if a.at("plane") is .Some(v) { plane = sculta.curves.SketchPlane.parse(text(v)?)? }
+    let x = a.has_kw("x0") || a.has_kw("x1")
+    let y = a.has_kw("y0") || a.has_kw("y1")
+    match plane {
+        .Xy => { if x || y { fail bad("x0/x1 require plane=\"yz\" and y0/y1 require plane=\"xz\" (use z0/z1 or d0/d1 for default XY plane)") } }
+        .Xz => { if x { fail bad("x0/x1 require plane=\"yz\" (plane=\"xz\" extrudes along Y: use positional args, y0/y1, or d0/d1)") } }
+        .Yz => { if y { fail bad("y0/y1 require plane=\"xz\" (plane=\"yz\" extrudes along X: use positional args, x0/x1, or d0/d1)") } }
+    }
+    let own = match plane { .Xy => "z", .Xz => "y", .Yz => "x" }
+    let bounds: [f64; 2] = [0.0, 1.0]
+    for i in 0..2 {
+        // The plane's own name, then `d`, then `z`, then the position.
+        let k = a.keyword("$own$i")
+        if k.is_none() { k = a.keyword("d$i") }
+        if k.is_none() { k = a.keyword("z$i") }
+        if k is .Some(j) { bounds[i] = num(a.kw[j].val)? } else { bounds[i] = a.num_or("z$i", bounds[i])? }
+    }
+    let holes: Vec<Vec<(f64, f64)>> = []
+    if a.at("holes") is .Some(v) {
+        let .List(xs) = v else { fail bad("holes must be list of 2D polygons") }
+        for h in xs { holes.push(vec2_list(h)?) }
+    }
+    let m = sculta.mesh.PolyMesh.new()
+    if loops.len() == 1 && holes.is_empty() {
+        m = sculta.primitives.make_extrude_2d(loops[0], bounds[0], bounds[1], op)?
+    } else if loops.len() == 1 {
+        m = sculta.curves.make_extrude_2d_with_holes(loops[0], holes, bounds[0], bounds[1], op)?
+    } else {
+        for h in holes { loops.push(h.clone()) }
+        m = sculta.sketch2d.extrude_region_2d(loops, bounds[0], bounds[1], op)?
+    }
+    sculta.curves.orient_extrude_2d_plane(mut m, plane)
+    m
+}
