@@ -1,0 +1,56 @@
+namespace sculta.lang
+
+/// Why a script failed. An invariant violation keeps its parts, so a caller can tell it from a
+/// mistake in the script.
+@derive(Eq)
+pub enum LangError {
+    Invariant { context: str, part: str, reason: str }
+    Message(str)
+}
+
+pub fn LangError.text(e: LangError) -> str {
+    match e {
+        .Invariant { context, part, reason } => "$context: invariant violation on '$part': $reason (auto-rolled back)",
+        .Message(msg) => msg.clone(),
+    }
+}
+
+pub fn LangError.is_invariant_violation(e: LangError) -> bool { e is .Invariant { .. } }
+
+pub fn LangError.from_scene(context: str, e: sculta.scene.SceneError) -> LangError {
+    if e is .InvariantViolation { part, reason } {
+        return .Invariant { context: context.clone(), part: part.clone(), reason: reason.clone() }
+    }
+    .Message("$context: ${e.text()}")
+}
+
+/// Whether the text of an error reports an invariant violation.
+pub fn is_invariant_violation_err(msg: str) -> bool { msg.contains("invariant violation on '") }
+
+@derive(Copy, Eq)
+pub enum Dialect { Pipe, Compact }
+
+pub fn Dialect.parse_name(s: str) -> Dialect fails { sculta.Error } {
+    let name = lower(s)
+    if has_name("pipe sculta-pipe a default", name) { return .Pipe }
+    if has_name("compact dsl sculta-dsl b", name) { return .Compact }
+    fail bad("unknown dialect '$s' (use 'pipe' or 'compact')")
+}
+
+/// Whether the message already says which line it is about.
+fn has_line(msg: str) -> bool { msg.len() > 5 && msg.starts_with("line ") && msg.byte(5) >= '0' && msg.byte(5) <= '9' }
+
+/// Puts `line N: what: ` in front of an error, unless it already names its line.
+@cold
+fn at(line: u32, what: str, e: sculta.Error) -> sculta.Error {
+    if has_line(e.msg) { bad(e.msg) } else { bad("line $line: $what: ${e.msg}") }
+}
+
+/// Adds how the operation is written, where the table has it and the message lacks it.
+@cold
+fn with_usage(name: str, e: sculta.Error) -> sculta.Error {
+    if !e.msg.contains("usage:") {
+        if op_usage_hint(name) is .Some(usage) { return bad("${e.msg} (usage: $usage)") }
+    }
+    bad(e.msg)
+}

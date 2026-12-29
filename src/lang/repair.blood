@@ -1,0 +1,475 @@
+/// Repair of a failed script: turns the failed line into one corrected line that was tried.
+///
+/// Agents who never read the reference write what they know from OpenSCAD, CadQuery or bpy. The
+/// error then ends with `; fix: <corrected line>`. It runs only after a script failed, and a fix is
+/// shown only when the corrected script gets past the failed line.
+namespace sculta.lang
+
+const MAX_ROUNDS: u64 = 4
+const MAX_FIXED_LINES: u64 = 5
+const MAX_REPAIR_BYTES: u64 = 65536
+/// Trial runs for one failed script. Each runs the whole script again.
+const MAX_TRIALS: u64 = 12
+
+struct Fixed { line: u64, text: str }
+
+/// The lines being repaired, and what the message will say.
+struct Repair {
+    lines: Vec<str>
+    trials: u64 = 0
+    fixes: Vec<Fixed>
+    notes: Vec<str>
+    /// The error after the last fix, or empty when the script then runs.
+    left: str = ""
+}
+
+/// The error text with the fixes that work, or with a hint. `trial` runs a script on a copy of the
+/// scene and gives its error, or an empty text.
+@cold
+fn annotate(src: str, err: str, trial: (str) -> str) -> str {
+    if src.len() > MAX_REPAIR_BYTES { return err.clone() }
+    let r = Repair { lines: [], fixes: [], notes: [] }
+    for l in src.split("\n") {
+        let n = l.len()
+        while n > 0 && l.byte(n - 1) == '\r' { n -= 1 }
+        r.lines.push(l[..n].clone())
+    }
+    let cur = err.clone()
+    let hint = ""
+    while r.fixes.len() < MAX_FIXED_LINES {
+        let n = error_line(cur)
+        if n == 0 || n > r.lines.len() || (!r.fixes.is_empty() && r.fixes[r.fixes.len() - 1].line >= n) { break }
+        let before: str = r.lines[n - 1].clone()
+        if !r.fix_line(n, cur, trial) {
+            r.lines[n - 1] = before.clone()
+            if r.fixes.is_empty() { hint = line_hint(before) }
+            break
+        }
+        r.fixes.push(Fixed { line: n, text: r.lines[n - 1].clone() })
+        if r.left.is_empty() { break }
+        cur = r.left.clone()
+    }
+    if r.fixes.is_empty() { return if hint.is_empty() || err.contains(hint) { err.clone() } else { "$err; hint: $hint" } }
+    let out = without_names(err)
+    for note in r.notes { out.push("; note: $note") }
+    for f in r.fixes {
+        let label = if r.fixes.len() == 1 { "fix" } else { "fix line ${f.line}" }
+        let shown = f.text.trim()
+        out.push(if shown.is_empty() { "; $label: delete line ${f.line} (not Sculta-Pipe)" } else { "; $label: $shown" })
+    }
+    // The next error is shown too, to save a round trip.
+    if !r.left.is_empty() { out.push("; next: ${without_names(r.left)}") }
+    out
+}
+
+/// Rewrites line `n` until the script gets past it.
+fn Repair.fix_line(mut r: Repair, n: u64, err: str, trial: (str) -> str) -> bool {
+    let cur = err.clone()
+    let notes: Vec<str> = []
+    for _ in 0..MAX_ROUNDS {
+        let note = ""
+        let next = rewrite(r.lines[n - 1], cur, mut note)
+        if next == r.lines[n - 1] { return false }
+        if !note.is_empty() && !notes.contains(note) { notes.push(note) }
+        // A deleted line stays as an empty one, so later line numbers still match.
+        r.lines[n - 1] = next
+        r.trials += 1
+        if r.trials > MAX_TRIALS { return false }
+        let e = trial(std.text.join(r.lines, "\n"))
+        let at = error_line(e)
+        if e.is_empty() || at > n {
+            r.left = e
+            for x in notes { if !r.notes.contains(x) { r.notes.push(x.clone()) } }
+            return true
+        }
+        if at != n || e == cur { return false }
+        cur = e
+    }
+    false
+}
+
+/// `line N: ...` is about line N. 0 when there is none.
+fn error_line(err: str) -> u64 {
+    if !err.starts_with("line ") { return 0 }
+    let end = err.find(":") catch { std.NotFound { .. } => { return 0 } }
+    std.num.parse_u64(err[5..end].trim()) catch {
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
+}
+
+/// Drops the list of accepted names, which a fix makes redundant.
+fn without_names(err: str) -> str {
+    let from = err.find("; accepted: ") catch { std.NotFound { .. } => { return err.clone() } }
+    let to = err.find_from(" (usage:", from) catch { std.NotFound { .. } => err.len() }
+    "${err[..from]}${err[to..]}"
+}
+
+/// What to do about constructs that no single line replaces.
+fn line_hint(line: str) -> str {
+    let t = line.trim()
+    if t.starts_with("for ") && t.ends_with(":") { return "no for-blocks: build a list [expr for i in range(n)] and add/cut it, or use array(n, step) / radial(n, r=)" }
+    if t.starts_with("with ") && t.ends_with(":") { return "no context managers: name = prim(...) | op(...)" }
+    if t.starts_with("def ") && t.ends_with(":") { return "macros are one line: def name(a, b=1) = expr" }
+    if t.starts_with("module ") || t.contains("{") { return "no { } blocks: name = box(...) | cut(cyl(...)) | move(x, y, z)" }
+    ""
+}
+
+/// Applies the first rule that changes the line for this error. The line comes back as it was when
+/// no rule does.
+fn rewrite(line: str, err: str, mut note: str) -> str {
+    for rule in 0..10 {
+        note = ""
+        let next = match rule {
+            0 => drop_import(line)
+            1 => slash_comment(line, err)
+            2 => if err.contains("unexpected character '$'") { openscad_fn(line) } else { line.clone() }
+            3 => if err.contains("unexpected character '.'") { method_chain(line) } else { line.clone() }
+            4 => rename_keyword(line, err)
+            5 => rename_op(line, err, mut note)
+            6 => if err.contains("arithmetic") { mesh_arithmetic(line) } else { line.clone() }
+            7 => if err.contains("expected number") { unwrap_vector(line, err) } else { line.clone() }
+            8 => if err.contains("color") || err.contains("RGB") { named_color(line) } else { line.clone() }
+            _ => drop_center(line, mut note)
+        }
+        if next != line { return next }
+    }
+    note = ""
+    line.clone()
+}
+
+/// `import cadquery as cq` and the like.
+fn drop_import(line: str) -> str {
+    let t = line.trim_start()
+    let one = t.starts_with("import ") || t.starts_with("from ") || t.starts_with("using ") || t.starts_with("include <")
+    if one && !t.contains("(") && !t.contains("=") { "" } else { line.clone() }
+}
+
+/// A trailing `// comment` becomes `# comment`, unless the error is about floor division.
+fn slash_comment(line: str, err: str) -> str {
+    if err.contains("arithmetic:") || err.contains("start comments with '#'") || err.contains("unexpected '//'") || err.contains("unexpected end of input") { return line.clone() }
+    let at = find_code(line, "//", 0)
+    if at == NOWHERE || line[at + 2..].trim().is_empty() { return line.clone() }
+    "${line[..at]}#${line[at + 2..]}"
+}
+
+/// OpenSCAD's `$fn=64` becomes `segs=64`.
+fn openscad_fn(line: str) -> str {
+    let out = line.replace(r"$fn", "segs")
+    for special in [r"$fa", r"$fs"] {
+        while out.contains(special) {
+            let at = out.find(special) catch { std.NotFound { .. } => { return out } }
+            let (from, to) = argument_span(out, at)
+            out = "${out[..from]}${out[to..]}"
+        }
+    }
+    out
+}
+
+/// `box(1,1,1).cut(x)` becomes `box(1,1,1) | cut(x)`.
+fn method_chain(line: str) -> str {
+    let quoted = in_strings(line)
+    let out = std.bytes.Bytes.new()
+    for i in 0..line.len() {
+        if line.byte(i) == '.' && !quoted[i] && is_method_dot(line, i) { out.push_str(" | ") } else { out.push_byte(line.byte(i)) }
+    }
+    out.to_str() catch { std.Malformed { .. } => line.clone() }
+}
+
+fn is_letter(c: u8) -> bool { is_name_byte(c) && !(c >= '0' && c <= '9') }
+
+fn is_method_dot(s: str, i: u64) -> bool {
+    if i == 0 || i + 1 >= s.len() || !is_letter(s.byte(i + 1)) { return false }
+    let before = s.byte(i - 1)
+    if before == ')' || before == ']' { return true }
+    let j = i
+    while j > 0 && is_name_byte(s.byte(j - 1)) { j -= 1 }
+    // `1.` starts with a digit: that is a number.
+    j < i && is_letter(s.byte(j))
+}
+
+/// The quoted text after `prefix`, or empty.
+fn quoted_after(s: str, prefix: str) -> str {
+    let at = s.find(prefix) catch { std.NotFound { .. } => { return "" } }
+    let from = at + prefix.len()
+    let to = s.find_from("'", from) catch { std.NotFound { .. } => { return "" } }
+    s[from..to].clone()
+}
+
+fn rename_keyword(line: str, err: str) -> str {
+    let wrong = quoted_after(err, "unknown keyword argument '")
+    let right = quoted_after(err, "did you mean '")
+    if wrong.is_empty() || right.is_empty() { return line.clone() }
+    let at = find_keyword(line, wrong)
+    if at == NOWHERE { line.clone() } else { "${line[..at]}$right${line[at + wrong.len()..]}" }
+}
+
+fn rename_op(line: str, err: str, mut note: str) -> str {
+    let wrong = quoted_after(err, "unknown function '")
+    if wrong.is_empty() { wrong = quoted_after(err, "unknown pipeline op '") }
+    if wrong.is_empty() { return line.clone() }
+    let w = lower(wrong)
+    if w == "fillet" || w == "chamfer" { return fillet_to_bevel(line, wrong, w == "fillet", mut note) }
+    let right = synonym(wrong)
+    if right.starts_with("?") { return line.clone() }
+    if right.is_empty() { right = quoted_after(err, "did you mean '") }
+    if right.is_empty() { return line.clone() }
+    if w == "cube" || w == "cuboid" || w == "block" { note = "box is centered on the origin; add | align(z, min, 0) to rest it on z=0" }
+    let out = line.clone()
+    let from: u64 = 0
+    loop {
+        let (start, open, _) = find_call(out, wrong, from)
+        if start == NOWHERE { return out }
+        out = "${out[..start]}$right${out[start + wrong.len()..]}"
+        // A name that contains the wrong one is not renamed again.
+        from = start + right.len()
+        if open < start { return out }
+    }
+}
+
+/// `fillet(0.1)` becomes `bevel(all, 0.1, segs=3)`.
+fn fillet_to_bevel(line: str, name: str, rounded: bool, mut note: str) -> str {
+    let (start, open, close) = find_call(line, name, 0)
+    if start == NOWHERE { return line.clone() }
+    let inside: str = line[open + 1..close].clone()
+    let args = split_arguments(inside)
+    let body: str = if args.len() == 1 && !args[0].contains("=") {
+        "bevel(all, ${args[0].trim()}${if rounded { ", segs=3" } else { "" }})"
+    } else {
+        "bevel($inside)"
+    }
+    note = "bevel(all, ...) touches every sharp edge; use vertical, top_rim, bottom_rim or outer_rim to limit it"
+    "${line[..start]}$body${line[close + 1..]}"
+}
+
+/// `p = a - b + c` on meshes becomes `p = a | cut(b) | add(c)`.
+fn mesh_arithmetic(line: str) -> str {
+    let eq = line.find("=") catch { std.NotFound { .. } => { return line.clone() } }
+    let name = line[..eq].trim()
+    let plain = !name.is_empty() && !(eq + 1 < line.len() && line.byte(eq + 1) == '=')
+    for i in 0..name.len() { if !is_name_byte(name.byte(i)) { plain = false } }
+    if !plain { return line.clone() }
+    let out = "${line[..eq + 1]} "
+    let depth: i64 = 0
+    let quote: u8 = 0
+    let from = eq + 1
+    let op = ""
+    let terms: u64 = 0
+    for i in eq + 1..line.len() + 1 {
+        let c: u8 = if i < line.len() { line.byte(i) } else { 0 }
+        let cut = i == line.len()
+        if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if c == '"' || c == '\'' {
+            quote = c
+        } else if c == '(' || c == '[' {
+            depth += 1
+        } else if c == ')' || c == ']' {
+            depth -= 1
+        } else if (c == '+' || c == '-') && depth == 0 {
+            let k = i
+            while k > eq + 1 && line.byte(k - 1) <= 32 { k -= 1 }
+            if k > eq + 1 {
+                let p = line.byte(k - 1)
+                let digit = i >= eq + 3 && line.byte(i - 2) >= '0' && line.byte(i - 2) <= '9'
+                cut = (is_name_byte(p) || p == ')' || p == ']') && !((p == 'e' || p == 'E') && digit)
+            }
+        }
+        if !cut { continue }
+        let term = line[from..i].trim()
+        out.push(if op.is_empty() { term.clone() } else { " | $op($term)" })
+        terms += 1
+        op = if c == '-' { "cut" } else { "add" }
+        from = i + 1
+    }
+    if terms < 2 { line.clone() } else { out }
+}
+
+/// `rotate([0,0,45])` becomes `rotate(0,0,45)`.
+fn unwrap_vector(line: str, err: str) -> str {
+    let end = err.find("():") catch { std.NotFound { .. } => { return line.clone() } }
+    let from = end
+    while from > 0 && is_name_byte(err.byte(from - 1)) { from -= 1 }
+    let name: str = err[from..end].clone()
+    if name.is_empty() || !has_name("move translate rot rotate scale box", name) { return line.clone() }
+    let (start, open, close) = find_call(line, name, 0)
+    if start == NOWHERE { return line.clone() }
+    let args = split_arguments(line[open + 1..close])
+    if args.is_empty() || args[0].contains("=") { return line.clone() }
+    let first = args[0].trim()
+    if !((first.starts_with("[") && first.ends_with("]")) || (first.starts_with("(") && first.ends_with(")"))) { return line.clone() }
+    let inner: str = first[1..first.len() - 1].clone()
+    let n = split_arguments(inner).len()
+    if n < 2 || n > 3 { return line.clone() }
+    let all: Vec<str> = [inner.trim().clone()]
+    for i in 1..args.len() { all.push(args[i].trim().clone()) }
+    "${line[..open + 1]}${std.text.join(all, ", ")}${line[close..]}"
+}
+
+const COLORS: [(str, str); 17] = [
+    ("red", "1, 0, 0"),
+    ("green", "0, 0.5, 0"),
+    ("lime", "0, 1, 0"),
+    ("blue", "0, 0, 1"),
+    ("navy", "0, 0, 0.5"),
+    ("white", "1, 1, 1"),
+    ("black", "0, 0, 0"),
+    ("gray grey", "0.5, 0.5, 0.5"),
+    ("silver", "0.75, 0.75, 0.75"),
+    ("yellow", "1, 1, 0"),
+    ("gold", "1, 0.84, 0"),
+    ("orange", "1, 0.65, 0"),
+    ("brown", "0.65, 0.16, 0.16"),
+    ("purple", "0.5, 0, 0.5"),
+    ("pink", "1, 0.75, 0.8"),
+    ("cyan", "0, 1, 1"),
+    ("magenta", "1, 0, 1"),
+]
+
+/// `color("red")` becomes `color(1, 0, 0)`.
+fn named_color(line: str) -> str {
+    let i: u64 = 0
+    while i < line.len() {
+        let q = line.byte(i)
+        if q != '"' && q != '\'' {
+            i += 1
+            continue
+        }
+        let end = i + 1
+        while end < line.len() && line.byte(end) != q { end += 1 }
+        if end == line.len() { return line.clone() }
+        if row(COLORS, lower(line[i + 1..end].trim())) is .Some(rgb) {
+            let before = line[..i].trim_end()
+            if before.ends_with("color(") { return "${line[..i]}$rgb${line[end + 1..]}" }
+            if before.ends_with("color=") { return "${line[..i]}($rgb)${line[end + 1..]}" }
+        }
+        i = end + 1
+    }
+    line.clone()
+}
+
+/// OpenSCAD's `center=true` is dropped: shapes are centred already.
+fn drop_center(line: str, mut note: str) -> str {
+    let at = find_keyword(line, "center")
+    if at == NOWHERE { return line.clone() }
+    let (from, to) = argument_span(line, at)
+    if to < at { return line.clone() }
+    let eq = line.find_from("=", at) catch { std.NotFound { .. } => { return line.clone() } }
+    let value: str = line[eq + 1..std.num.max(eq + 1, to)].trim().clone()
+    let v = lower(value)
+    if v == "false" { note = "primitives are centered on the origin; add | align(z, min, 0) to rest one on z=0" }
+    if v == "true" || v == "false" { "${line[..from]}${line[to..]}" } else { line.clone() }
+}
+
+const NOWHERE: u64 = std.u64.MAX
+
+/// Which bytes lie inside quotes.
+fn in_strings(s: str) -> Vec<bool> {
+    let out = Vec.with_capacity<bool>(s.len())
+    let quote: u8 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push(quote != 0 || c == '"' || c == '\'')
+        if quote != 0 { if c == quote { quote = 0 } } else if c == '"' || c == '\'' { quote = c }
+    }
+    out
+}
+
+/// The first `pat` at or after `from` that is not inside quotes. Lines with other than ASCII
+/// characters are left alone.
+fn find_code(line: str, pat: str, from: u64) -> u64 {
+    for i in 0..line.len() { if line.byte(i) > 127 { return NOWHERE } }
+    let quoted = in_strings(line)
+    let at = from
+    loop {
+        at = line.find_from(pat, at) catch { std.NotFound { .. } => { return NOWHERE } }
+        if !quoted[at] { return at }
+        at += 1
+    }
+}
+
+/// A call `name(`: where the name starts and where its brackets are.
+fn find_call(line: str, name: str, from: u64) -> (u64, u64, u64) {
+    let at = from
+    loop {
+        at = find_code(line, name, at)
+        if at == NOWHERE { return (NOWHERE, 0, 0) }
+        let j = at + name.len()
+        while j < line.len() && line.byte(j) == ' ' { j += 1 }
+        if (at == 0 || !is_name_byte(line.byte(at - 1))) && j < line.len() && line.byte(j) == '(' {
+            let close = closing(line, j)
+            return if close == NOWHERE { (NOWHERE, 0, 0) } else { (at, j, close) }
+        }
+        at += 1
+    }
+}
+
+/// The bracket that closes the one at `open`.
+fn closing(s: str, open: u64) -> u64 {
+    let quoted = in_strings(s)
+    let depth: i64 = 0
+    for i in open..s.len() {
+        if quoted[i] { continue }
+        let c = s.byte(i)
+        if c == '(' || c == '[' { depth += 1 }
+        if c == ')' || c == ']' {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+    }
+    NOWHERE
+}
+
+/// Splits at the commas outside brackets and quotes. An empty last part is dropped.
+fn split_arguments(s: str) -> Vec<str> {
+    let quoted = in_strings(s)
+    let out: Vec<str> = []
+    let depth: i64 = 0
+    let from: u64 = 0
+    for i in 0..s.len() {
+        if quoted[i] { continue }
+        let c = s.byte(i)
+        if c == '(' || c == '[' { depth += 1 }
+        if c == ')' || c == ']' { depth -= 1 }
+        if c == ',' && depth == 0 {
+            out.push(s[from..i].clone())
+            from = i + 1
+        }
+    }
+    if !s[from..].trim().is_empty() { out.push(s[from..].clone()) }
+    out
+}
+
+/// Where the keyword argument `name=` is written.
+fn find_keyword(line: str, name: str) -> u64 {
+    let at: u64 = 0
+    loop {
+        at = find_code(line, name, at)
+        if at == NOWHERE { return NOWHERE }
+        let j = at + name.len()
+        let whole = (at == 0 || !is_name_byte(line.byte(at - 1))) && !(j < line.len() && is_name_byte(line.byte(j)))
+        while j < line.len() && line.byte(j) == ' ' { j += 1 }
+        if whole && j < line.len() && line.byte(j) == '=' && !(j + 1 < line.len() && line.byte(j + 1) == '=') { return at }
+        at += 1
+    }
+}
+
+/// The argument whose keyword starts at `at`, with the comma that separates it.
+fn argument_span(line: str, at: u64) -> (u64, u64) {
+    let depth: i64 = 0
+    let end = at
+    while end < line.len() {
+        let c = line.byte(end)
+        if depth == 0 && (c == ')' || c == ']' || c == ',') { break }
+        if c == '(' || c == '[' { depth += 1 }
+        if c == ')' || c == ']' { depth -= 1 }
+        end += 1
+    }
+    let before = line[..at].trim_end().len()
+    if before > 0 && line.byte(before - 1) == ',' { return (before - 1, end) }
+    if end < line.len() && line.byte(end) == ',' {
+        end += 1
+        while end < line.len() && line.byte(end) == ' ' { end += 1 }
+    }
+    (at, end)
+}

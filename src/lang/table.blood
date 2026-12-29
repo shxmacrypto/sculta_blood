@@ -163,7 +163,7 @@ pub const CALLS: [Op; 121] = [
     Op { names: "-flat", max: 1, params: "" },
 ]
 
-const SMOOTH_PIPE: str = "other,b r,radius,k voxel_size,size *at"
+const SMOOTH_PIPE: str = "^other,b r,radius,k voxel_size,size *at"
 const MOVE: str = ""
 const BOOLEAN: str = "^other *at *rot,rotate"
 const BOOL2D_PIPE: str = "^other,b"
@@ -198,7 +198,7 @@ pub const PIPES: [Op; 50] = [
     Op { names: "on place_on", max: 2, params: "^base gap=0" },
     Op { names: "mat material", max: 5, params: "name color metallic,m=0 roughness,r=0.5 alpha,opacity,a *emissive *emissive_strength=1 *transmission=0 *ior=1.5 *double_sided *texture,map,base_color_texture *emissive_texture,emissive_map *faces,tag" },
     Op { names: "color", max: 4, params: "*alpha,opacity,a *faces,tag" },
-    Op { names: "mirror", max: 2, params: "axis union" },
+    Op { names: "mirror", max: 2, params: "^axis union" },
     Op { names: "pattern_linear array", max: 3, params: "count,n step union" },
     Op { names: "pattern_radial radial", max: 3, params: "count,n *r,radius axis union" },
     Op { names: "decimate lod", max: 1, params: "ratio *faces,target_faces" },
