@@ -309,11 +309,11 @@ pub fn export_3mf_parts(parts: [Part3mf], printer: PrinterProfile, material: Mat
 
 /// The shared archive writer stores entries as they are. Here it gets compressed bytes, and the
 /// headers are then corrected to say so.
-priv struct DeflatedZip { zip: sculta.codecs.ZipWriter, plain: Vec<(u32, u32)> }
+pub struct DeflatedZip { zip: sculta.codecs.ZipWriter, plain: Vec<(u32, u32)> }
 
-priv fn DeflatedZip.new() -> DeflatedZip { DeflatedZip { zip: sculta.codecs.ZipWriter.new(65536, 1), plain: [] } }
+pub fn DeflatedZip.new() -> DeflatedZip { DeflatedZip { zip: sculta.codecs.ZipWriter.new(65536, 1), plain: [] } }
 
-priv fn DeflatedZip.add(mut z: DeflatedZip, name: str, data: [u8]) {
+pub fn DeflatedZip.add(mut z: DeflatedZip, name: str, data: [u8]) {
     z.zip.add(name, std.compress.deflate.deflate(data))
     z.plain.push((sculta.codecs.crc32(data), data.len().to_u32()))
 }
@@ -332,7 +332,7 @@ priv fn put_header(mut b: [u8], at: u64, crc: u32, size: u32) {
 priv fn u16_at(b: [u8], i: u64) -> u64 { b[i].to_u64() | b[i + 1].to_u64() << 8 }
 priv fn u32_at(b: [u8], i: u64) -> u64 { u16_at(b, i) | u16_at(b, i + 2) << 16 }
 
-priv fn DeflatedZip.finish(move z: DeflatedZip) -> Vec<u8> {
+pub fn DeflatedZip.finish(move z: DeflatedZip) -> Vec<u8> {
     let DeflatedZip { zip, plain } = z
     let out = sculta.codecs.ZipWriter.finish(move zip)
     let p = u32_at(out, out.len() - 6)

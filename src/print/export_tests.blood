@@ -1,0 +1,266 @@
+namespace sculta.print
+
+priv fn to_3mf(m: sculta.mesh.PolyMesh, o: Export3mfOptions) -> Vec<u8> fails { PrintError } {
+    let (p, f) = resolve_profiles("bambu_p1s", .None)?
+    export_3mf_parts([Part3mf { name: o.part_name.clone(), mesh: m.clone() }], p, f, o)?
+}
+priv fn painted(name: str, r: f32, g: f32, b: f32) -> sculta.mesh.Material {
+    let mat = sculta.mesh.Material.default()
+    mat.name = name.clone()
+    mat.color = [r, g, b, 1.0]
+    mat
+}
+priv const ALL_FILES: [str; 8] = [
+    "[Content_Types].xml", "_rels/.rels", "3D/3dmodel.model", "Metadata/model_settings.config", "Metadata/project_settings.config",
+    "Metadata/plate_1.json", "Metadata/Slic3r_PE_model.config", "Metadata/plate_1.png",
+]
+
+test "3mf: compressed data comes back unchanged" {
+    let xml = ""
+    for i in 0..3500 { xml.push("<triangle v1=\"${i % 120}\" v2=\"${(i + 1) % 120}\" v3=\"${(i + 2) % 120}\"/>") }
+    let noise: Vec<u8> = []
+    let s: u64 = 0x1234_5678_9ABC_DEF0
+    for _ in 0..40000 {
+        s = s ^ (s & 0x7_FFFF_FFFF_FFFF) << 13
+        s = s ^ s >> 7
+        s = s ^ (s & 0x7FFF_FFFF_FFFF) << 17
+        noise.push((s & 255).to_u8())
+    }
+    let z = DeflatedZip.new()
+    z.add("empty", [])
+    z.add("one", std.bytes.of_str("Z"))
+    z.add("xml", std.bytes.of_str(xml))
+    z.add("noise", noise)
+    let b = DeflatedZip.finish(move z)
+    assert xml.len() > 100000 && b.len() < noise.len() + xml.len() / 5 + 600
+    let es = sculta.codecs.read_zip_entries(b, 1 << 24)?
+    assert es.len() == 4 && es[0].data.len() == 0 && unzipped(b, "one")? == "Z" && unzipped(b, "xml")? == xml && es[3].data == noise
+}
+
+test "3mf: every file is compressed, dated and checked" {
+    let b = to_3mf(block(20.0, 20.0, 20.0, 0.0, 0.0, 10.0), Export3mfOptions {})?
+    let names = zip_list(b)
+    assert names.len() == 8
+    for f in ALL_FILES { assert names.contains("8 $f") }
+    for e in sculta.codecs.read_zip_entries(b, 1 << 28)? { assert e.data.len() > 0 }
+    assert u16_at(b, 12) != 0
+}
+
+test "3mf: metres become millimetres" {
+    let b = to_3mf(block(0.04, 0.03, 0.02, 0.0, 0.0, 0.01), Export3mfOptions { scale_to_mm: 1000.0 })?
+    let model = unzipped(b, "3D/3dmodel.model")?
+    for w in ["unit=\"millimeter\"", "http://schemas.microsoft.com/3dmanufacturing/material/2015/05", "<basematerials id=\"1\">", "<m:colorgroup id=\"2\">", "x=\"20.000000\"", "y=\"15.000000\"", "z=\"20.000000\""] { assert model.contains(w) }
+    let types = unzipped(b, "[Content_Types].xml")?
+    for w in ["png", "config", "json"] { assert types.contains("Extension=\"$w\"") }
+    let rels = unzipped(b, "_rels/.rels")?
+    assert rels.contains("/3D/3dmodel.model") && rels.contains("/Metadata/plate_1.png")
+}
+
+test "3mf: colours, escaped names and the slicer files" {
+    let m = block(20.0, 20.0, 20.0, 0.0, 0.0, 10.0)
+    m.assign_material(painted("base & mat", 0.8, 0.2, 0.2), .None)
+    m.assign_material(painted("top <accent>", 0.2, 0.8, 0.3), .Some("top"))
+    let b = to_3mf(m, Export3mfOptions { part_name: "a & b <1> \"test\"" })?
+    let model = unzipped(b, "3D/3dmodel.model")?
+    for w in ["a &amp; b &lt;1&gt; &quot;test&quot;", "base &amp; mat", "top &lt;accent&gt;", "pindex=\"0\"", "pindex=\"1\"", "<components>"] { assert model.contains(w) }
+    let bambu = unzipped(b, "Metadata/model_settings.config")?
+    for w in ["key=\"extruder\" value=\"1\"", "key=\"extruder\" value=\"2\"", "subtype=\"normal_part\""] { assert bambu.contains(w) }
+    let prusa = unzipped(b, "Metadata/Slic3r_PE_model.config")?
+    assert prusa.contains("firstid=\"0\" lastid=\"9\"") && prusa.contains("firstid=\"10\" lastid=\"11\"")
+    let project = unzipped(b, "Metadata/project_settings.config")?
+    assert jstr(project, "printer_id") == "bambu_p1s" && jlen(project, "filament_colour") == 2
+    let plate = unzipped(b, "Metadata/plate_1.json")?
+    assert jnum(plate, "plate_id") == 1.0 && jstr(plate, "printer_id") == "bambu_p1s"
+}
+
+test "3mf: a scene with a modifier part and a picture" {
+    let s = sculta.scene.Scene.new()
+    let _ = s.set_part("body", block(20.0, 20.0, 20.0, -20.0, 0.0, 10.0))?
+    let _ = s.set_part("enforcer", block(15.0, 15.0, 10.0, 20.0, 0.0, 5.0))?
+    let l = LoadedInput { label: "two", is_script: true, unit: .None, mesh: sculta.mesh.PolyMesh.new(), scene: .Some(move s) }
+    let (p, f) = resolve_profiles("prusa_mk4s", .Some("PETG"))?
+    let b = l.export_3mf(p, f, Export3mfOptions { modifier_parts: ["enforcer"] })?
+    let model = unzipped(b, "3D/3dmodel.model")?
+    assert model.contains("name=\"body\"") && model.contains("name=\"enforcer\"")
+    let bambu = unzipped(b, "Metadata/model_settings.config")?
+    assert bambu.contains("subtype=\"modifier_part\"") && bambu.contains("subtype=\"normal_part\"")
+    let prusa = unzipped(b, "Metadata/Slic3r_PE_model.config")?
+    assert prusa.contains("value=\"ParameterModifier\"") && prusa.contains("value=\"ModelPart\"")
+    let seen = false
+    for e in sculta.codecs.read_zip_entries(b, 1 << 28)? {
+        if e.name == "Metadata/plate_1.png" {
+            let (w, h) = png_size(e.data)
+            assert w == 256 && h == 256
+            seen = true
+        }
+    }
+    assert seen
+}
+
+test "3mf: both placed copies of a part are built" {
+    provide { std.sys.Host } {
+        let l = load_script("body=box(10,10,10)\n_pin=box(2,2,2)\ninst(_pin, at=[(20,0,0),(40,0,0)], name=\"pin\")", "assembly", [])?
+        let (p, f) = resolve_profiles("bambu_p1s", .None)?
+        let model = unzipped(l.export_3mf(p, f, Export3mfOptions {})?, "3D/3dmodel.model")?
+        assert count_of(model, "<item objectid=") == 3
+        for name in ["body", "pin_0", "pin_1"] {
+            let found = false
+            for part in model.split("<object id=\"") {
+                let head = part.split(">")
+                if head[0].contains("name=\"$name\"") {
+                    let id = part.split("\"")
+                    found = model.contains("<item objectid=\"${id[0]}\"/>")
+                }
+            }
+            assert found
+        }
+        assert model.contains("<vertex x=\"41.000000\"")
+    }
+}
+
+priv fn step_text(m: sculta.mesh.PolyMesh, k: f64) -> str fails { PrintError } {
+    let b = export_step_bytes(m, k)?
+    std.text.from_utf8_slice(b) catch { std.Malformed => "" }
+}
+priv fn no_solid(m: sculta.mesh.PolyMesh, k: f64) -> bool { (try export_step_bytes(m, k)) is .Err(e) && e.msg.starts_with("invalid or empty mesh") }
+
+test "step: millimetres, cylinders and refused meshes" {
+    let m = block(40.0, 30.0, 20.0, 0.0, 0.0, 10.0)
+    let s = step_text(m, 1.0)?
+    assert s.starts_with("ISO-10303-21;") && s.trim().ends_with("END-ISO-10303-21;")
+    for w in ["SI_UNIT(.MILLI.,.METRE.)", "CLOSED_SHELL", "MANIFOLD_SOLID_BREP", "20.000000"] { assert s.contains(w) }
+    let big = step_text(sculta.primitives.make_box(0.04, 0.03, 0.02, 1), 1000.0)?
+    assert big.contains("20.000000") && big.contains("15.000000")
+    let c = step_text(sculta.primitives.make_cylinder(0.01, 0.02, 32, 1), 1000.0)?
+    assert c.contains("CYLINDRICAL_SURFACE") && c.contains("CIRCLE") && c.contains("10.00000000")
+    let nan = m.clone()
+    nan.verts[0].x = std.f64.NAN
+    let oob = m.clone()
+    let _ = oob.add_face([0, 1, 999], 2)
+    let far = m.clone()
+    far.verts[0].x = 1e306
+    assert no_solid(sculta.mesh.PolyMesh.new(), 1.0) && no_solid(nan, 1.0) && no_solid(oob, 1.0) && no_solid(far, 1000.0)
+    assert (try export_step_bytes(m, 0.0)) is .Err(e) && e.msg.starts_with("invalid unit or scale")
+}
+
+test "3mf: without a picture; step: an edge of no length" {
+    let b = to_3mf(block(20.0, 20.0, 10.0, 0.0, 0.0, 5.0), Export3mfOptions { include_thumbnail: false })?
+    assert zip_list(b).len() == 7 && !zip_list(b).contains("8 Metadata/plate_1.png")
+    assert !unzipped(b, "_rels/.rels")?.contains("plate_1.png")
+    let cube = sculta.primitives.make_box(10.0, 10.0, 10.0, 1)
+    let m = sculta.mesh.PolyMesh.new()
+    for v in cube.verts { let _ = m.add_vert(v) }
+    for fi in 0..cube.faces.len() {
+        let l = cube.loop_of(fi).to_vec()
+        if fi == 0 {
+            let twin = m.add_vert(cube.verts[l[0].to_u64()])
+            l = [l[0], twin, l[1], l[2], l[3]]
+        }
+        let _ = m.add_face(l, 1)
+    }
+    let s = step_text(m, 1.0)?
+    assert !s.contains("DIRECTION('',(0.00000000,0.00000000,0.00000000))")
+    assert count_of(s, "=EDGE_CURVE(") == 12 && count_of(s, "=ADVANCED_FACE(") == 6
+    while m.faces.len() > 1 { let _ = m.faces.pop()? }
+    assert (try export_step_bytes(m, 1.0)).is_err()
+}
+
+priv fn no_3mf(m: sculta.mesh.PolyMesh) -> bool { (try to_3mf(m, Export3mfOptions {})) is .Err(e) && e.msg.starts_with("invalid or empty mesh") }
+
+test "3mf: endless and flat meshes are refused, an empty part is left out" {
+    for p in [((1e308f64, 0.0f64), (0.0f64, 1e308f64)), ((10.0, 0.0), (20.0, 0.0))] {
+        let m = sculta.mesh.PolyMesh.new()
+        add_points(mut m, [(0.0, 0.0, 0.0), (p.0.0, p.0.1, 0.0), (p.1.0, p.1.1, 0.0)])
+        add_faces(mut m, [[0, 1, 2]])
+        assert no_3mf(m)
+    }
+    assert no_3mf(sculta.mesh.PolyMesh.new())
+    let s = two_parts(block(20.0, 20.0, 20.0, 0.0, 0.0, 10.0), sculta.mesh.PolyMesh.new())?
+    let l = LoadedInput { label: "s", is_script: true, unit: .None, mesh: sculta.mesh.PolyMesh.new(), scene: .Some(move s) }
+    let (p, f) = resolve_profiles("bambu_p1s", .None)?
+    assert zip_list(l.export_3mf(p, f, Export3mfOptions {})?).len() == 8
+}
+
+test "heatmap: one colour per severity" {
+    let m = sculta.primitives.make_box(20.0, 20.0, 20.0, 1)
+    m.assign_material(painted("user_custom", 0.1, 0.2, 0.3), .None)
+    let sev: Vec<u8> = [SEV_OK, SEV_BED, SEV_BRIDGE, SEV_WARNING, SEV_CRITICAL, SEV_OK]
+    let h = heatmap_mesh(m, sev)
+    assert h.materials.len() == 5
+    let names: Vec<str> = [x.name.clone() for x in h.materials]
+    assert std.text.join(names, " ") == "dfm_ok dfm_bed_contact dfm_bridge dfm_warning dfm_critical"
+    let c: Vec<[f32; 4]> = [x.color for x in h.materials]
+    assert c[0][1] > c[0][0] && c[0][1] > c[0][2] && c[1][2] > c[1][1] && c[1][1] > c[1][0]
+    assert c[2][0] > 0.8 && c[2][1] > 0.7 && c[2][2] < 0.3 && c[3][0] > c[3][1] && c[3][1] > c[3][2]
+    assert c[4][0] > 0.8 && c[4][1] < 0.25 && c[4][2] < 0.25
+    for i in 0..6 { assert h.faces[i].mat_id == sev[i].to_u16() }
+}
+
+/// Red, green and blue of an 8-bit RGB picture without interlacing, filters undone.
+priv fn png_pixels(b: [u8]) -> Vec<u8> fails { sculta.Error } {
+    let (w, h) = png_size(b)
+    let z: Vec<u8> = []
+    let at: u64 = 8
+    while at + 12 <= b.len() {
+        let n = b[at].to_u64() << 24 | b[at + 1].to_u64() << 16 | b[at + 2].to_u64() << 8 | b[at + 3].to_u64()
+        if b[at + 4] == 'I' && b[at + 5] == 'D' { for v in b[at + 8..at + 8 + n] { z.push(v) } }
+        at += 12 + n
+    }
+    let raw = sculta.codecs.inflate_zlib(z, 1 << 26)?
+    let row = w * 3
+    if raw.len() != h * (row + 1) { fail err("wrong picture size") }
+    let out: Vec<u8> = []
+    for y in 0..h {
+        let kind = raw[y * (row + 1)]
+        for x in 0..row {
+            let a: u64 = if x >= 3 { out[y * row + x - 3].to_u64() } else { 0 }
+            let up: u64 = if y > 0 { out[(y - 1) * row + x].to_u64() } else { 0 }
+            if kind > 2 { fail err("unexpected filter $kind") }
+            let add: u64 = if kind == 1 { a } else if kind == 2 { up } else { 0 }
+            out.push(((raw[y * (row + 1) + 1 + x].to_u64() + add) & 255).to_u8())
+        }
+    }
+    out
+}
+
+test "heatmap: critical is red and fine is green" {
+    let m = block(30.0, 30.0, 30.0, 0.0, 0.0, 15.0)
+    let r = look(m, "bambu_p1s", "PLA")?
+    let b = render_heatmap_png(m, r.face_severities, 256)?
+    let (w, h) = png_size(b)
+    assert w == 256 && h == 256 && b[24] == 8 && b[25] == 2 && b.len() > 500
+    let red = png_pixels(render_heatmap_png(m, [4, 4, 4, 4, 4, 4], 128)?)?
+    let green = png_pixels(render_heatmap_png(m, [0, 0, 0, 0, 0, 0], 128)?)?
+    let reds: u64 = 0
+    let greens: u64 = 0
+    for i in 0..red.len() / 3 {
+        if red[i * 3].to_u64() > std.num.max(red[i * 3 + 1], red[i * 3 + 2]).to_u64() + 40 { reds += 1 }
+        if green[i * 3 + 1].to_u64() > std.num.max(green[i * 3], green[i * 3 + 2]).to_u64() + 15 { greens += 1 }
+    }
+    assert reds > 0 && greens > 0
+}
+
+test "heatmap: what cannot be drawn" {
+    let m = sculta.primitives.make_box(10.0, 10.0, 10.0, 1)
+    let sev: Vec<u8> = [0, 0, 0, 0, 0, 0]
+    assert (try render_heatmap_png(sculta.mesh.PolyMesh.new(), [], 256)) is .Err(a) && a.msg.starts_with("invalid or empty mesh")
+    assert (try render_heatmap_png(m, sev, 0)) is .Err(b) && b.msg.starts_with("render error")
+    assert (try render_heatmap_png(m, [0], 256)) is .Err(c) && c.msg.starts_with("render error")
+    let nan = m.clone()
+    nan.verts[0].x = std.f64.NAN
+    assert (try render_heatmap_png(nan, sev, 256)) is .Err(d) && d.msg.starts_with("invalid or empty mesh")
+    let _ = m.add_face([0, 1, 999], 2)
+    sev.push(0)
+    assert (try render_heatmap_png(m, sev, 256)) is .Err(e) && e.msg.starts_with("invalid or empty mesh")
+}
+
+test "heatmap: a scene, parts in the order of the report" {
+    let s = sculta.scene.Scene.new()
+    let _ = s.set_part("zeta", block(20.0, 20.0, 20.0, 20.0, 0.0, 10.0))?
+    let _ = s.set_part("alpha", block(20.0, 20.0, 20.0, -20.0, 0.0, 10.0))?
+    let r = look_scene(s, "bambu_p1s", "PLA", DfmOptions {})?
+    let m = merge_scene(s)
+    assert m.faces.len() == 12 && r.face_severities.len() == 12
+    let (w, h) = png_size(render_heatmap_png(m, r.face_severities, 256)?)
+    assert w == 256 && h == 256
+}

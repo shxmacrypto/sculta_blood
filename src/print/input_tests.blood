@@ -1,0 +1,102 @@
+namespace sculta.print
+
+priv fn refused(b: [u8], ext: str) -> bool { (try load_mesh_bytes(b, ext, "bad")) is .Err(e) && e.msg.starts_with("invalid or empty mesh") }
+
+test "input: a GLB with impossible offsets or counts" {
+    let bin: Vec<u8> = Vec.filled(36, 0)
+    assert refused(glb_of(FAR_OFFSET_GLB, bin), "glb") && refused(glb_of(HUGE_COUNT_GLB, bin), "glb")
+}
+
+priv fn small_glb(stride: str, len: u64) -> str {
+    let tail = "\"buffers\":[{\"byteLength\":${12 + len}}]}"
+    let head = """
+        {"asset":{"version":"2.0"},"extensionsUsed":["KHR_mesh_quantization"],"extensionsRequired":["KHR_mesh_quantization"],
+        "scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0,"scale":[0.001,0.001,0.001]}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":1},"indices":0}]}],
+        "accessors":[{"bufferView":0,"componentType":5121,"count":12,"type":"SCALAR"},{"bufferView":1,"componentType":5123,"count":4,"type":"VEC3"}],
+        "bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":12},
+        """
+    "$head{\"buffer\":0,\"byteOffset\":12,\"byteLength\":$len$stride}],$tail"
+}
+
+test "input: a GLB with 16-bit positions" {
+    let zero: Vec<u8> = Vec.filled(36, 0)
+    assert refused(glb_of(small_glb(",\"byteStride\":4", 24), zero), "glb")
+    for pad in [2u64, 0] {
+        let bin: Vec<u8> = [0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3]
+        for corner in 0u64..4 {
+            for axis in 1u64..4 {
+                let v: u64 = if corner == axis { 1000 } else { 0 }
+                bin.push((v & 255).to_u8())
+                bin.push((v >> 8).to_u8())
+            }
+            for _ in 0..pad { bin.push(0) }
+        }
+        let l = load_mesh_bytes(glb_of(small_glb(if pad == 2 { ",\"byteStride\":8" } else { "" }, bin.len() - 12), bin), "glb", "quantized")?
+        assert l.mesh.verts.len() == 4 && close_to(l.mesh.aabb().size().x, 1.0, 1e-9)
+    }
+}
+
+test "input: STL and OBJ are told from scripts" {
+    assert is_ascii_stl("SOLID cube\n  FACET normal 0 0 1\n    outer loop\n      vertex 0 0 0\n      vertex 1 0 0\n      vertex 0 1 0\n    endloop\n  endfacet\nENDSOLID cube\n")
+    assert !is_ascii_stl("solid = box(1,1,1)\nfacet = 1")
+    assert is_obj("v 0 0 0 # pt (0,0,0)\nv 10 0 0 # x=10\nv 0 10 0 # y=10\nf 1 2 3\n")
+    assert !is_obj("v = box(0.02, 0.02, 0.02, z0=0)\nv") && !is_obj("") && !is_ascii_stl("")
+}
+
+test "input: the smallest negative OBJ index" {
+    assert refused(std.bytes.of_str("v 0 0 0\nv 1 0 0\nv 0 1 0\nf -9223372036854775808 2 3\n"), "obj")
+}
+
+test "input: coordinates that overflow in millimetres" {
+    let m = sculta.mesh.PolyMesh.new()
+    add_points(mut m, [(0.0, 0.0, 0.0), (1e308, 0.0, 0.0), (0.0, 1e308, 0.0)])
+    add_faces(mut m, [[0, 1, 2]])
+    let l = LoadedInput { label: "huge", is_script: false, unit: .None, mesh: move m }
+    assert (try l.scaled_to_mm(1000.0)) is .Err(a) && a.msg.starts_with("invalid or empty mesh")
+    assert (try l.resolve_units(.Meters, .None)) is .Err(b) && b.msg.starts_with("invalid or empty mesh")
+}
+
+priv fn sized(l: LoadedInput, mode: UnitMode, k: Option<f64>, x: f64, y: f64, z: f64) -> bool fails { PrintError } {
+    let s = l.scaled_to_mm(l.resolve_units(mode, k)?.scale_to_mm)?.aabb().size()
+    close_to(s.x, x, 0.1) && close_to(s.y, y, 0.1) && close_to(s.z, z, 0.1)
+}
+
+test "input: files, bytes and scripts have the same size" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sculta-print")?.keep()
+        let m = block(40.0, 30.0, 20.0, 0.0, 0.0, 10.0)
+        for ext in ["stl", "obj", "glb"] {
+            let b = sculta.export.export_mesh_bytes_with_unit(m, ext, .Millimeter)?
+            let path = std.path.join(dir, "box.$ext")
+            std.sys.Fs.write(path, b)?
+            assert sized(load_mesh_bytes(b, ext, "b")?, .Auto, .None, 40.0, 30.0, 20.0)?
+            assert sized(load_input_path(path, [])?, .Auto, .None, 40.0, 30.0, 20.0)?
+        }
+        let metres = std.path.join(dir, "m.sculta")
+        let mm = std.path.join(dir, "mm.sculta")
+        std.sys.write_text(metres, "b = box(0.04, 0.03, 0.02, z0=0)")?
+        std.sys.write_text(mm, "b = box(40, 30, 20, z0=0)")?
+        assert sized(load_input_path(metres, [])?, .Auto, .None, 40.0, 30.0, 20.0)?
+        assert sized(load_input_path(mm, [])?, .Millimeters, .None, 40.0, 30.0, 20.0)?
+        assert sized(load_input_or_inline(metres, [])?, .Meters, .Some(2.0), 80.0, 60.0, 40.0)?
+        let small = sculta.export.export_mesh_bytes(block(0.04, 0.03, 0.02, 0.0, 0.0, 0.01), "stl")?
+        assert sized(load_mesh_bytes(small, "stl", "sub")?, .Auto, .None, 40.0, 30.0, 20.0)?
+    }
+}
+
+test "input: text given instead of a path" {
+    provide { std.sys.Host } {
+        for src in ["x = box(0.02, 0.02, 0.02, z0=0)", "box(0.02, 0.02, 0.02, z0=0)", "a = box(0.02, 0.02, 0.02, z0=0)\na", "box(0.02, 0.02, 0.02, z0=0) # save as part.stl", "box(0.02, 0.02, 0.02, z0=0) | mat(\"steel\") # part.stl"] {
+            let l = load_input_or_inline(src, [])?
+            assert l.is_script && l.part_count() == 1
+        }
+        for path in ["/nonexistent/part.stl", "box(1,1,1).stl", "/nonexistent/part=1.stl", "missing_dir/file", "./missing_box(1).sculta"] {
+            assert (try load_input_or_inline(path, [])) is .Err(e) && e.msg.starts_with("I/O error")
+        }
+        assert (try load_input_or_inline("-", [])).is_err()
+        let (p, f) = resolve_profiles("bambu_p1s", .None)?
+        let l = load_script("box(0.02, 0.02, 0.02, z0=0)", "x", [])?.scaled_to_mm(1000.0)?
+        assert (try l.export_bytes("", p, f, Export3mfOptions {})) is .Err(e) && e.msg.contains("unsupported output format '<none>'")
+    }
+}
