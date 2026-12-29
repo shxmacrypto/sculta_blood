@@ -23,14 +23,14 @@ pub fn make_gear(teeth: u64, module: f64, height: f64, pressure_angle_deg: f64, 
 
 /// Spur gear, or helical gear when `helix_deg` is not zero.
 pub fn make_gear_helical(teeth: u64, module: f64, height: f64, pressure_angle_deg: f64, bore: f64, helix_deg: f64, helix_steps: Option<u64>, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
-    if !helix_deg.is_finite() || helix_deg.abs() > 60.0 { fail sculta.Error { msg: "gear: helix angle must be finite and in -60..=60 degrees (got $helix_deg)" } }
+    if !helix_deg.is_finite() || helix_deg.abs() > 60.0 { fail sculta.Error { msg: "gear: helix angle must be finite and in -60..=60 degrees (got ${sculta.mesh.display(helix_deg)})" } }
     if teeth < 4 || teeth > 200 { fail sculta.Error { msg: "gear: teeth must be in 4..=200 (got $teeth)" } }
-    if !module.is_finite() || module <= 1e-6 { fail sculta.Error { msg: "gear: module must be finite and > 0 (got $module)" } }
-    if !height.is_finite() || height <= 1e-6 { fail sculta.Error { msg: "gear: height must be finite and > 0 (got $height)" } }
+    if !module.is_finite() || module <= 1e-6 { fail sculta.Error { msg: "gear: module must be finite and > 0 (got ${sculta.mesh.display(module)})" } }
+    if !height.is_finite() || height <= 1e-6 { fail sculta.Error { msg: "gear: height must be finite and > 0 (got ${sculta.mesh.display(height)})" } }
     if !pressure_angle_deg.is_finite() || pressure_angle_deg < 5.0 || pressure_angle_deg > 45.0 {
-        fail sculta.Error { msg: "gear: pressure_angle must be in 5..=45 degrees (got $pressure_angle_deg)" }
+        fail sculta.Error { msg: "gear: pressure_angle must be in 5..=45 degrees (got ${sculta.mesh.display(pressure_angle_deg)})" }
     }
-    if !bore.is_finite() || bore < 0.0 { fail sculta.Error { msg: "gear: bore radius must be finite and >= 0 (got $bore)" } }
+    if !bore.is_finite() || bore < 0.0 { fail sculta.Error { msg: "gear: bore radius must be finite and >= 0 (got ${sculta.mesh.display(bore)})" } }
 
     let z = teeth.to_f64()
     let rp = module * z * 0.5
@@ -166,7 +166,7 @@ pub fn make_gear_helical(teeth: u64, module: f64, height: f64, pressure_angle_de
 pub fn make_gear_internal(teeth: u64, module: f64, height: f64, pressure_angle_deg: f64, rim_thickness: f64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
     if teeth < 8 || teeth > 200 { fail sculta.Error { msg: "internal gear: teeth must be in 8..=200 (got $teeth)" } }
     if !module.is_finite() || module <= 1e-6 || !height.is_finite() || height <= 1e-6 { fail sculta.Error { msg: "internal gear: module and height must be finite and > 0" } }
-    if !rim_thickness.is_finite() || rim_thickness <= 1e-4 { fail sculta.Error { msg: "internal gear: rim thickness must be > 0 (got $rim_thickness)" } }
+    if !rim_thickness.is_finite() || rim_thickness <= 1e-4 { fail sculta.Error { msg: "internal gear: rim thickness must be > 0 (got ${sculta.mesh.display(rim_thickness)})" } }
     let z = teeth.to_f64()
     let rp = module * z * 0.5
     let r_tip_in = (rp - module).max(0.2 * rp)
@@ -197,7 +197,7 @@ pub fn make_gear_internal(teeth: u64, module: f64, height: f64, pressure_angle_d
 /// Straight bevel gear: a spur gear whose top tapers toward the pitch cone apex.
 pub fn make_bevel_gear(teeth: u64, module: f64, cone_angle_deg: f64, face_width: f64, pressure_angle_deg: f64, bore: f64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
     if teeth < 6 || teeth > 120 { fail sculta.Error { msg: "bevel_gear: teeth must be in 6..=120 (got $teeth)" } }
-    if !cone_angle_deg.is_finite() || cone_angle_deg < 10.0 || cone_angle_deg > 80.0 { fail sculta.Error { msg: "bevel_gear: cone angle must be in 10..=80 deg (got $cone_angle_deg)" } }
+    if !cone_angle_deg.is_finite() || cone_angle_deg < 10.0 || cone_angle_deg > 80.0 { fail sculta.Error { msg: "bevel_gear: cone angle must be in 10..=80 deg (got ${sculta.mesh.display(cone_angle_deg)})" } }
     if !module.is_finite() || module <= 1e-6 { fail sculta.Error { msg: "bevel_gear: module must be > 0" } }
     let rp_back = module * teeth.to_f64() * 0.5
     let (s, c) = std.f64.sin_cos(sculta.math.to_radians(cone_angle_deg))
@@ -223,18 +223,13 @@ pub fn make_bevel_gear(teeth: u64, module: f64, cone_angle_deg: f64, face_width:
 
 /// Worm screw of `starts` threads matching `module`.
 pub fn make_worm(module: f64, starts: u64, length: f64, pitch_radius: f64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
-    if !module.is_finite() || module <= 1e-6 { fail sculta.Error { msg: "worm: module must be finite and > 0 (got $module)" } }
+    if !module.is_finite() || module <= 1e-6 { fail sculta.Error { msg: "worm: module must be finite and > 0 (got ${sculta.mesh.display(module)})" } }
     if starts < 1 || starts > 4 { fail sculta.Error { msg: "worm: starts must be in 1..=4 (got $starts)" } }
-    if !length.is_finite() || length <= 1e-4 { fail sculta.Error { msg: "worm: length must be finite and > 0 (got $length)" } }
+    if !length.is_finite() || length <= 1e-4 { fail sculta.Error { msg: "worm: length must be finite and > 0 (got ${sculta.mesh.display(length)})" } }
     let rp = if pitch_radius > 0.0 { pitch_radius } else { 5.0 * module }
     let axial_pitch = std.f64.PI * module * starts.to_f64()
     make_thread((rp - 1.2 * module).max(0.25 * rp), rp + module, axial_pitch, (length / axial_pitch).max(0.5), 24, op_id)?
 }
 
 /// `v` with four decimals, as Rust's `{:.4}` prints it.
-priv fn fixed4(v: f64) -> str {
-    let scaled: u64 = std.f64.floor(v.abs() * 10000.0 + 0.5).to_u64()
-    let frac = "${scaled % 10000 + 10000}"
-    let sign = if v < 0.0 { "-" } else { "" }
-    "$sign${scaled / 10000}.${frac[1..5]}"
-}
+priv fn fixed4(v: f64) -> str { std.text.fmt_f64_fixed_ties_even(v, 4) }

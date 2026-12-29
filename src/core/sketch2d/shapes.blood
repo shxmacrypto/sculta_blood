@@ -77,7 +77,7 @@ priv fn finite(p: (f64, f64)) -> bool { p.0.is_finite() && p.1.is_finite() }
 
 /// Rectangle of `w` by `h` around `center`, with corner radius `radius`.
 pub fn rect_2d(w: f64, h: f64, center: (f64, f64), radius: f64, segs: u64) -> Vec<(f64, f64)> fails { sculta.Error } {
-    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 { fail sculta.Error { msg: "rect2d: w and h must be > 0 (got w=$w, h=$h)" } }
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 { fail sculta.Error { msg: "rect2d: w and h must be > 0 (got w=${sculta.mesh.display(w)}, h=${sculta.mesh.display(h)})" } }
     if !finite(center) { fail sculta.Error { msg: "rect2d: center must be finite" } }
     if !radius.is_finite() || radius < 0.0 { fail sculta.Error { msg: "rect2d: radius must be >= 0 (got ${sculta.mesh.display(radius)})" } }
     let hw = 0.5 * w
@@ -98,15 +98,15 @@ pub fn circle_2d(r: f64, center: (f64, f64), segs: u64) -> Vec<(f64, f64)> fails
 }
 
 pub fn ellipse_2d(rx: f64, ry: f64, center: (f64, f64), segs: u64) -> Vec<(f64, f64)> fails { sculta.Error } {
-    if !rx.is_finite() || !ry.is_finite() || rx <= 0.0 || ry <= 0.0 { fail sculta.Error { msg: "ellipse2d: rx and ry must be > 0 (got rx=$rx, ry=$ry)" } }
+    if !rx.is_finite() || !ry.is_finite() || rx <= 0.0 || ry <= 0.0 { fail sculta.Error { msg: "ellipse2d: rx and ry must be > 0 (got rx=${sculta.mesh.display(rx)}, ry=${sculta.mesh.display(ry)})" } }
     if !finite(center) { fail sculta.Error { msg: "ellipse2d: center must be finite" } }
     ring(center, rx, ry, sculta.primitives.clamp_count(segs, 6, sculta.primitives.MAX_CHORD_SEGS))
 }
 
 /// Stadium slot along X with overall length `length`.
 pub fn slot_2d(length: f64, width: f64, center: (f64, f64), segs: u64) -> Vec<(f64, f64)> fails { sculta.Error } {
-    if !length.is_finite() || !width.is_finite() || length <= 0.0 || width <= 0.0 { fail sculta.Error { msg: "slot2d: length and width must be > 0 (got length=$length, width=$width)" } }
-    if length + 1e-9 < width { fail sculta.Error { msg: "slot2d: overall length ($length) must be >= width ($width)" } }
+    if !length.is_finite() || !width.is_finite() || length <= 0.0 || width <= 0.0 { fail sculta.Error { msg: "slot2d: length and width must be > 0 (got length=${sculta.mesh.display(length)}, width=${sculta.mesh.display(width)})" } }
+    if length + 1e-9 < width { fail sculta.Error { msg: "slot2d: overall length (${sculta.mesh.display(length)}) must be >= width (${sculta.mesh.display(width)})" } }
     if !finite(center) { fail sculta.Error { msg: "slot2d: center must be finite" } }
     let r = 0.5 * width
     let half = 0.5 * (length - width).max(0.0)

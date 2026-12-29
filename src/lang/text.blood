@@ -6,66 +6,10 @@ priv fn no_neg_zero(v: f64) -> f64 { v + 0.0 }
 
 /// A number as scripts and messages write it: the shortest digits that read back the same value,
 /// never with an exponent.
-priv fn num_text(v: f64) -> str {
-    if std.f64.is_nan(v) { return "NaN" }
-    if std.f64.is_infinite(v) { return if v > 0.0 { "inf" } else { "-inf" } }
-    plain_digits("$v", v < 0.0 || (v == 0.0 && 1.0 / v < 0.0))
-}
+@inline priv fn num_text(v: f64) -> str { sculta.mesh.display(v) }
 
 /// `num_text` for a 32-bit value, with the digits that identify it at that precision.
-priv fn num_text_f32(v: f32) -> str {
-    let w = v.to_f64()
-    if std.f64.is_nan(w) { return "NaN" }
-    if std.f64.is_infinite(w) { return if w > 0.0 { "inf" } else { "-inf" } }
-    plain_digits("$v", w < 0.0 || (w == 0.0 && 1.0 / w < 0.0))
-}
-
-/// Rewrites `1.5e-7`, `3.0` and the like as plain decimal text.
-priv fn plain_digits(s: str, neg: bool) -> str {
-    let digits = std.bytes.Bytes.new()
-    let exp: i64 = 0
-    let point: i64 = -1
-    let i: u64 = 0
-    while i < s.len() {
-        let c = s.byte(i)
-        if c >= '0' && c <= '9' {
-            digits.push_byte(c)
-        } else if c == '.' {
-            point = digits.len().to_i64()
-        } else if c == 'e' || c == 'E' {
-            exp = std.num.parse_i64(if s.byte(i + 1) == '+' { s[i + 2..] } else { s[i + 1..] }) ?? 0
-            break
-        }
-        i += 1
-    }
-    let n = digits.len().to_i64()
-    if point < 0 { point = n }
-    point += exp
-    let d: [u8] = digits.view_of()
-    let hi = n
-    while hi > 0 && hi > point && d[(hi - 1).to_u64()] == '0' { hi -= 1 }
-    let lo: i64 = 0
-    while lo < hi && lo < point && d[lo.to_u64()] == '0' { lo += 1 }
-    let out = std.bytes.Bytes.new()
-    if neg { out.push_byte('-') }
-    if point <= 0 { out.push_byte('0') } else {
-        if lo == point { out.push_byte('0') }
-        for k in lo..point { out.push_byte(if k < n { d[k.to_u64()] } else { '0' }) }
-    }
-    if hi > point && hi > 0 {
-        out.push_byte('.')
-        let k = point
-        while k < 0 {
-            out.push_byte('0')
-            k += 1
-        }
-        while k < hi {
-            out.push_byte(d[k.to_u64()])
-            k += 1
-        }
-    }
-    out.to_str() ?? ""
-}
+@inline priv fn num_text_f32(v: f32) -> str { sculta.mesh.display32(v) }
 
 /// Fixed decimals, rounded like the reference (ties to even on the exact value).
 @inline

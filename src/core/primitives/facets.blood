@@ -81,8 +81,8 @@ pub fn make_facets(points: [sculta.math.Vec3], faces: [Vec<u64>], thickness: Opt
         for t in list { tags.push(t.clone()) }
     }
     for i in 0..nv { if !points[i].is_finite() { fail sculta.Error { msg: "facets: point $i contains non-finite coordinates" } } }
-    if thickness is .Some(t) && (!t.is_finite() || t <= 1e-6) { fail sculta.Error { msg: "facets: thickness 't' must be finite and > 0 (got $t)" } }
-    if !offset.is_finite() { fail sculta.Error { msg: "facets: offset must be finite (got $offset)" } }
+    if thickness is .Some(t) && (!t.is_finite() || t <= 1e-6) { fail sculta.Error { msg: "facets: thickness 't' must be finite and > 0 (got ${sculta.mesh.display(t)})" } }
+    if !offset.is_finite() { fail sculta.Error { msg: "facets: offset must be finite (got ${sculta.mesh.display(offset)})" } }
 
     let normals: Vec<sculta.math.Vec3> = []
     // Directed edge -> face that walks it; undirected edge -> the faces on it.

@@ -1,0 +1,4 @@
+soft = box(2,2,2) | subsurf(3)
+few = soft | decimate(0.3)
+many = soft | decimate(target_faces=500)
+low = soft | lod(ratio=0.25)
