@@ -1,0 +1,154 @@
+namespace sculta.export
+
+priv fn without_dots(ext: str) -> str {
+    let start: u64 = 0
+    while start < ext.len() && ext.byte(start) == '.' { start += 1 }
+    ext[start..ext.len()].lower()
+}
+
+priv fn stand_in_format(ext: str) -> str {
+    if ext == "vrml" { "wrl" } else if ext == "usd" { "usda" } else if ext == "blend" || ext == "fbx" || ext == "3ds" { "glb" } else { "" }
+}
+
+priv fn one_edit_apart(x: str, y: str) -> bool {
+    let a: str = x
+    let b: str = y
+    if x.len() < y.len() {
+        a = y
+        b = x
+    }
+    if a.len() - b.len() > 1 { return false }
+    let i: u64 = 0
+    while i < b.len() && a.byte(i) == b.byte(i) { i += 1 }
+    if a.len() == b.len() {
+        i < b.len() && a[i + 1..a.len()] == b[i + 1..b.len()]
+    } else {
+        a[i + 1..a.len()] == b[i..b.len()]
+    }
+}
+
+priv fn closest_extension(ext: str, supported: [str]) -> str {
+    let wanted = stand_in_format(ext)
+    if !wanted.is_empty() {
+        for s in supported {
+            if s == wanted { return wanted.clone() }
+        }
+        return "".clone()
+    }
+    // Suggest a spelling correction only when exactly one extension is one edit away.
+    let first: str = ""
+    let hits: u64 = 0
+    for s in supported {
+        if one_edit_apart(ext, s) {
+            if hits == 0 { first = s.clone() }
+            hits += 1
+        }
+    }
+    if hits == 1 { first.clone() } else { "".clone() }
+}
+
+/// Error text for an extension outside `supported`, naming the nearest format when there is one.
+pub fn unsupported_export_extension(kind: str, ext: str, supported: [str]) -> str {
+    let ext = without_dots(ext)
+    let msg = "unsupported $kind extension '.$ext' (supported: ."
+    for i in 0..supported.len() {
+        if i > 0 { msg.push(", .") }
+        msg.push(supported[i])
+    }
+    msg.push(")")
+    let closest = closest_extension(ext, supported)
+    if !closest.is_empty() {
+        msg.push(". Closest supported format is .$closest.")
+        if ext == "fbx" { msg.push(" For FBX, export .glb and convert it in Blender or another DCC tool.") }
+    }
+    msg
+}
+
+priv fn mesh_file_formats() -> Vec<str> {
+    ["glb", "gltf", "obj", "stl", "3mf", "ply", "off", "usda", "usdz", "dae", "amf", "x3d", "wrl", "vox", "dxf", "pdf", "step", "stp", "blend"]
+}
+
+pub fn scene_file_formats() -> Vec<str> {
+    ["glb", "gltf", "blend", "obj", "3mf", "stl", "ply", "off", "usda", "usdz", "dae", "amf", "x3d", "wrl", "vox", "dxf", "pdf", "step", "stp", "png", "svg"]
+}
+
+/// Check an output extension without opening the path.
+pub fn validate_export_path(path: str, scene: bool) fails { sculta.Error } {
+    let formats = if scene { scene_file_formats() } else { mesh_file_formats() }
+    let ext = path_extension(path)
+    if formats.contains(ext.lower()) { return }
+    fail sculta.Error { msg: unsupported_export_extension(if scene { "scene export" } else { "export" }, ext, formats.view_of()) }
+}
+
+pub fn write_gltf_bytes_with_unit(m: sculta.mesh.PolyMesh, yup: bool, unit: sculta.units.Unit) -> Vec<u8> fails { sculta.Error } {
+    let glb = write_glb_bytes_with_unit(m, yup, unit)?
+    sculta.formats.glb_to_gltf_bytes(glb.view_of())?
+}
+
+pub fn write_gltf_with_unit(m: sculta.mesh.PolyMesh, path: str, yup: bool, unit: sculta.units.Unit) needs { std.sys.Fs } fails { sculta.Error } {
+    save_file(path, write_gltf_bytes_with_unit(m, yup, unit)?)?
+}
+
+/// Bytes by extension, model units taken as metres.
+pub fn export_mesh_bytes(m: sculta.mesh.PolyMesh, ext: str) -> Vec<u8> fails { sculta.Error } {
+    export_mesh_bytes_with_unit(m, ext, .Meter)?
+}
+
+/// Bytes by extension for a model authored in `unit`. 3MF and STEP declare the unit, glTF
+/// scales to metres, and the rest keep model units.
+pub fn export_mesh_bytes_with_unit(m: sculta.mesh.PolyMesh, ext: str, unit: sculta.units.Unit) -> Vec<u8> fails { sculta.Error } {
+    let e = without_dots(ext)
+    if e == "glb" { return write_glb_bytes_with_unit(m, true, unit)? }
+    if e == "gltf" { return write_gltf_bytes_with_unit(m, true, unit)? }
+    if e == "obj" { return write_obj_bytes(m)? }
+    if e == "stl" { return write_stl_binary_bytes(m)? }
+    if e == "3mf" { return write_3mf_bytes_with_unit(m, unit)? }
+    if e == "ply" { return write_ply_bytes(m)? }
+    if e == "off" { return write_off_bytes(m)? }
+    if e == "usda" { return sculta.formats.write_usda_bytes_with_unit(m, unit, true)? }
+    if e == "usdz" { return sculta.formats.write_usdz_bytes_with_unit(m, unit, true)? }
+    if e == "dae" { return sculta.formats.write_dae_bytes_with_unit(m, unit, false)? }
+    if e == "amf" { return sculta.formats.write_amf_bytes_with_unit(m, unit)? }
+    if e == "x3d" { return sculta.formats.write_x3d_bytes(m, true)? }
+    if e == "wrl" { return sculta.formats.write_wrl_bytes(m, true)? }
+    if e == "vox" { return sculta.formats.write_vox_bytes(m, 32)? }
+    if e == "dxf" {
+        let parts: Vec<(str, view sculta.mesh.PolyMesh)> = []
+        parts.push(("mesh".clone(), m))
+        return sculta.formats.write_dxf_mesh_bytes(parts.view_of())?
+    }
+    if e == "pdf" { return sculta.render.render_blueprint_pdf_bytes_with_options(m, "sculta_part", unit, sculta.render.BlueprintOptions.default())? }
+    if e == "step" || e == "stp" { return sculta.step_brep.write_step_bytes_with_unit(m, unit)? }
+    let supported: Vec<str> = ["glb", "gltf", "obj", "stl", "3mf", "ply", "off", "usda", "usdz", "dae", "amf", "x3d", "wrl", "vox", "dxf", "step", "stp"]
+    fail sculta.Error { msg: unsupported_export_extension("export", e, supported.view_of()) }
+}
+
+pub fn export_mesh(m: sculta.mesh.PolyMesh, path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { sculta.Error } {
+    export_mesh_with_unit(m, path, .Meter)?
+}
+
+pub fn export_mesh_with_unit(m: sculta.mesh.PolyMesh, path: str, unit: sculta.units.Unit) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { sculta.Error } {
+    export_mesh_with_name(m, path, unit, "sculta_mesh")?
+}
+
+pub fn export_mesh_with_name(m: sculta.mesh.PolyMesh, path: str, unit: sculta.units.Unit, name: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { sculta.Error } {
+    let ext = path_extension(path).lower()
+    if ext == "glb" {
+        save_file(path, write_named_glb_bytes(m, true, unit, name)?)?
+    } else if ext == "gltf" {
+        let glb = write_named_glb_bytes(m, true, unit, name)?
+        save_file(path, sculta.formats.glb_to_gltf_bytes(glb.view_of())?)?
+    } else if ext == "blend" {
+        let glb = write_named_glb_bytes(m, true, unit, name)?
+        write_blend_from_glb_bytes(glb.view_of(), path)?
+    } else if ext == "dxf" {
+        let parts: Vec<(str, view sculta.mesh.PolyMesh)> = []
+        parts.push((name.clone(), m))
+        save_file(path, sculta.formats.write_dxf_mesh_bytes(parts.view_of())?)?
+    } else if ext != "pdf" && mesh_file_formats().contains(ext) {
+        save_file(path, export_mesh_bytes_with_unit(m, ext, unit)?)?
+    } else {
+        let formats = mesh_file_formats()
+        fail sculta.Error { msg: unsupported_export_extension("export", ext, formats.view_of()) }
+    }
+}

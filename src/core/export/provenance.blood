@@ -1,0 +1,121 @@
+namespace sculta.export
+
+/// The members of `v` (none unless it is an object) with `set` replacing or adding JSON texts,
+/// written with sorted keys.
+priv fn merge_object(v: Option<view std.json.Value>, set: [(str, str)]) -> str {
+    let members: Map<str, str> = Map.new()
+    if v is .Some(obj) {
+        match obj {
+            .Object { keys, values } => {
+                for i in 0..keys.len() { members.insert(keys[i].clone(), values[i].encode()) }
+            },
+            _ => {},
+        }
+    }
+    for i in 0..set.len() { members.insert(set[i].0.clone(), set[i].1.clone()) }
+    let names: Vec<str> = Vec.with_capacity(members.len())
+    for k in members.keys_view() { names.push(k.clone()) }
+    names.sort()
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    for i in 0..names.len() {
+        if i > 0 { out.push_byte(',') }
+        push_json_str(mut out, names[i])
+        out.push_byte(':')
+        out.push_str(members.lookup(names[i]) ?? "null".clone())
+    }
+    out.push_byte('}')
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn quoted(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    push_json_str(mut out, s)
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn read_u32(b: [u8], at: u64) -> u64 {
+    b[at].to_u64() | (b[at + 1].to_u64() << 8) | (b[at + 2].to_u64() << 16) | (b[at + 3].to_u64() << 24)
+}
+
+/// Stamp the unit and engine version on `asset.extras`, world-space decals on
+/// `asset.extras.sculta_decals`, and `extras` on each named part node of a finished `.glb`.
+pub fn add_glb_provenance_with_decals(glb: [u8], unit: sculta.units.Unit, node_extras: [(str, str)], asset_decals: [str]) -> Vec<u8> fails { sculta.Error } {
+    if glb.len() < 20 || read_u32(glb, 0) != 0x46546c67 || read_u32(glb, 16) != 0x4e4f534a { fail sculta.Error { msg: "not a binary glTF file".clone() } }
+    let json_len = read_u32(glb, 12)
+    if json_len > glb.len() - 20 { fail sculta.Error { msg: "truncated glTF JSON chunk".clone() } }
+    let json_end = 20 + json_len
+    let root = std.json.Value.parse_bytes(glb[20..json_end]) catch {
+        std.json.Bad { .. } => fail sculta.Error { msg: "glTF JSON: invalid JSON".clone() },
+    }
+
+    let asset = root.get_view("asset")
+    let extras_set: Vec<(str, str)> = []
+    extras_set.push(("sculta_unit".clone(), quoted(unit.symbol())))
+    extras_set.push(("sculta_version".clone(), quoted(sculta.VERSION)))
+    if asset_decals.len() > 0 {
+        let list: Vec<str> = []
+        for d in asset_decals { list.push(d.clone()) }
+        extras_set.push(("sculta_decals".clone(), "[${std.text.join(list, ",")}]"))
+    }
+    let old_extras: Option<view std.json.Value> = .None
+    if asset is .Some(a) { old_extras = a.get_view("extras") }
+    let asset_set: Vec<(str, str)> = []
+    asset_set.push(("generator".clone(), quoted("sculta-core ${sculta.VERSION}")))
+    asset_set.push(("extras".clone(), merge_object(old_extras, extras_set.view_of())))
+    let root_set: Vec<(str, str)> = []
+    root_set.push(("asset".clone(), merge_object(asset, asset_set.view_of())))
+
+    if node_extras.len() > 0 {
+        if root.get_view("nodes") is .Some(nodes) {
+            let count = nodes.len()
+            // Which extras each node gets; a mesh node wins over a group of the same name.
+            let chosen: Vec<i64> = Vec.filled(count, -1i64)
+            for e in 0..node_extras.len() {
+                let pick: i64 = -1
+                let fallback: i64 = -1
+                for i in 0..count {
+                    let n = nodes.at_view(i) ?? continue
+                    let name = n.get_view("name") ?? continue
+                    if name.as_str() != .Some(node_extras[e].0.clone()) { continue }
+                    if fallback < 0 { fallback = i.to_i64() }
+                    if n.get_view("mesh").is_some() {
+                        pick = i.to_i64()
+                        break
+                    }
+                }
+                if pick < 0 { pick = fallback }
+                if pick >= 0 { chosen[pick.to_u64()] = e.to_i64() }
+            }
+            let texts: Vec<str> = Vec.with_capacity(count)
+            for i in 0..count {
+                let n = nodes.at_view(i) ?? continue
+                if chosen[i] < 0 {
+                    texts.push(n.encode())
+                } else {
+                    let set: Vec<(str, str)> = []
+                    set.push(("extras".clone(), node_extras[chosen[i].to_u64()].1.clone()))
+                    texts.push(merge_object(.Some(n), set.view_of()))
+                }
+            }
+            root_set.push(("nodes".clone(), "[${std.text.join(texts, ",")}]"))
+        }
+    }
+
+    let json = std.bytes.Bytes.new()
+    json.push_str(merge_object(.Some(root), root_set.view_of()))
+    while json.len() % 4 != 0 { json.push_byte(' ') }
+    let total = 20 + json.len() + (glb.len() - json_end)
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_bytes(glb[0..8])
+    out.push_u32_le(total.to_u32())
+    out.push_u32_le(json.len().to_u32())
+    out.push_str("JSON")
+    out.push_bytes(json.view_of())
+    out.push_bytes(glb[json_end..glb.len()])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn add_glb_provenance(glb: [u8], unit: sculta.units.Unit, node_extras: [(str, str)]) -> Vec<u8> fails { sculta.Error } {
+    add_glb_provenance_with_decals(glb, unit, node_extras, [])?
+}

@@ -1,0 +1,71 @@
+namespace sculta.export
+
+/// Positions (x, y, z interleaved) and triangle corner indices, in the mesh's vertex order.
+pub struct IndexedTriangles {
+    pub positions: Vec<f32>
+    pub indices: Vec<u32>
+}
+
+/// Triangle corner indices, dropping degenerate triangles and out-of-range vertices.
+priv fn triangle_indices(m: sculta.mesh.PolyMesh) -> Vec<u32> {
+    let nv = m.verts.len()
+    let out: Vec<u32> = Vec.with_capacity(m.corners.len() * 3)
+    let scratch: Vec<u32> = []
+    for fi in 0..m.faces.len() {
+        let fv = m.loop_of(fi)
+        if fv.len() < 3 { continue }
+        if fv.len() > 3 {
+            scratch.clear()
+            face_triangles(m, fi, mut scratch)
+        }
+        let count = if fv.len() == 3 { 3u64 } else { scratch.len() }
+        loop (k: u64 = 0) {
+            if k + 2 >= count { break }
+            let a = if fv.len() == 3 { fv[0] } else { fv[scratch[k].to_u64()] }
+            let b = if fv.len() == 3 { fv[1] } else { fv[scratch[k + 1].to_u64()] }
+            let c = if fv.len() == 3 { fv[2] } else { fv[scratch[k + 2].to_u64()] }
+            if a != b && b != c && c != a && a.to_u64() < nv && b.to_u64() < nv && c.to_u64() < nv {
+                out.push(a)
+                out.push(b)
+                out.push(c)
+            }
+            continue(k + 3)
+        }
+    }
+    out
+}
+
+/// Indexed triangles with `map_pos` applied in f64 before narrowing to f32.
+pub fn export_indexed_triangles_mapped(m: sculta.mesh.PolyMesh, map_pos: (sculta.math.Vec3) -> sculta.math.Vec3) -> IndexedTriangles {
+    let positions: Vec<f32> = Vec.with_capacity(m.verts.len() * 3)
+    for p in m.verts {
+        let q = map_pos(p)
+        positions.push(q.x.to_f32())
+        positions.push(q.y.to_f32())
+        positions.push(q.z.to_f32())
+    }
+    IndexedTriangles { positions, indices: triangle_indices(m) }
+}
+
+pub fn export_indexed_triangles(m: sculta.mesh.PolyMesh) -> IndexedTriangles {
+    export_indexed_triangles_mapped(m) { p => p }
+}
+
+/// `[vertex_count, index_count, positions.., indices..]`, little-endian.
+pub fn write_indexed_triangles_bytes(m: sculta.mesh.PolyMesh, map_pos: (sculta.math.Vec3) -> sculta.math.Vec3) -> Vec<u8> fails { sculta.Error } {
+    let nv = m.verts.len()
+    if nv > 0xffffffff { fail sculta.Error { msg: "mesh has $nv vertices, exceeding u32 index limit" } }
+    let indices = triangle_indices(m)
+    if indices.len() > 0xffffffff { fail sculta.Error { msg: "mesh triangle index count exceeds u32".clone() } }
+    let out = std.bytes.Bytes.with_capacity(8 + nv * 12 + indices.len() * 4)
+    out.push_u32_le(nv.to_u32())
+    out.push_u32_le(indices.len().to_u32())
+    for p in m.verts {
+        let q = map_pos(p)
+        out.push_u32_le(q.x.to_f32().to_bits())
+        out.push_u32_le(q.y.to_f32().to_bits())
+        out.push_u32_le(q.z.to_f32().to_bits())
+    }
+    for i in indices { out.push_u32_le(i) }
+    std.bytes.Bytes.into_vec(move out)
+}

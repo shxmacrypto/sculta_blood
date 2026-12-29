@@ -1,0 +1,100 @@
+namespace sculta.export
+
+priv fn blender_bin() -> str needs { std.sys.Env } {
+    let set = std.sys.Env.var("BLENDER_BIN") ?? "".clone()
+    if set.trim().is_empty() { "blender".clone() } else { set.clone() }
+}
+
+priv fn timeout_secs() -> u64 needs { std.sys.Env } {
+    let text = std.sys.Env.var("BLENDER_TIMEOUT_SECS") ?? "".clone()
+    let v = std.num.parse_u64(text) ?? 60
+    std.num.clamp(v, 5, 600)
+}
+
+/// A path as a quoted Python string.
+priv fn py_quoted(path: str) -> str {
+    "\"${path.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+}
+
+priv fn invalid(msg: str) -> sculta.Error { sculta.Error { msg: msg.clone() } }
+
+/// Run a Python snippet in headless Blender (`BLENDER_BIN` or `blender` on `PATH`).
+priv fn run_blender_python(py: str, label: str) needs { std.sys.Env, std.sys.Process } fails { sculta.Error } {
+    let bin = blender_bin()
+    let secs = timeout_secs()
+    let cmd = std.sys.command(bin)
+    for a in ["--background", "--factory-startup", "--python-exit-code", "1", "--python-expr"] { cmd.args.push(a.clone()) }
+    cmd.args.push(py.clone())
+    cmd.timeout_ns = secs * 1000000000
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .TimedOut { fail invalid("Blender $label timed out after ${secs}s ($bin)") }
+            if kind is .NotFound { fail invalid("Blender executable not found for $label (tried: $bin; install Blender or set BLENDER_BIN=/path/to/blender)") }
+            fail invalid("failed to invoke Blender bridge ($bin)")
+        },
+        std.sys.Nonzero { output } => {
+            let err = output.stderr.trim()
+            let detail = if err.is_empty() { output.stdout.trim() } else { err }
+            fail invalid("Blender $label failed ($bin): $detail")
+        },
+    }
+}
+
+/// Make the parent directory of `path`.
+priv fn make_parent(path: str) needs { std.sys.Fs } fails { sculta.Error } {
+    let dir = std.path.parent(path) catch { NotFound { .. } => return }
+    if dir.is_empty() { return }
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => fail invalid("create output dir $dir: cannot create directory"),
+    }
+}
+
+/// Run `script` with a `.glb` of `bytes` in a temporary directory.
+priv fn with_glb(bytes: [u8], out: str, operator: str, label: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { sculta.Error } {
+    make_parent(out)?
+    let dir = std.r#test.TempDir.with_prefix("sculta_bridge_") catch {
+        std.sys.IoError { .. } => fail invalid("write temp glb: no temporary directory"),
+    }
+    let tmp = "${dir.path()}/in.glb"
+    let written = try std.sys.Fs.write(tmp, sculta.codecs.to_vec(bytes))
+    let py = "import bpy; bpy.ops.wm.read_factory_settings(use_empty=True); bpy.ops.import_scene.gltf(filepath=${py_quoted(tmp)}); $operator(filepath=${py_quoted(out)})"
+    let result: Result<(), sculta.Error> = if written.is_ok() { try run_blender_python(py, label) } else { .Err(invalid("write temp glb $tmp: cannot write file")) }
+    std.r#test.TempDir.close_quiet(move dir)
+    result?
+}
+
+/// A native `.blend` from `.glb` bytes, through the Blender command line.
+pub fn write_blend_from_glb_bytes(glb: [u8], out: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { sculta.Error } {
+    with_glb(glb, out, "bpy.ops.wm.save_as_mainfile", ".blend export")?
+}
+
+/// An `.fbx` from `.glb` bytes, through the Blender command line.
+pub fn write_fbx_from_glb_bytes(glb: [u8], out: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { sculta.Error } {
+    with_glb(glb, out, "bpy.ops.export_scene.fbx", ".fbx export")?
+}
+
+pub fn write_blend_with_unit(m: sculta.mesh.PolyMesh, path: str, unit: sculta.units.Unit) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { sculta.Error } {
+    write_named_blend_with_unit(m, path, unit, "sculta_mesh")?
+}
+
+pub fn write_named_blend_with_unit(m: sculta.mesh.PolyMesh, path: str, unit: sculta.units.Unit, name: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { sculta.Error } {
+    let glb = write_named_glb_bytes(m, true, unit, name)?
+    write_blend_from_glb_bytes(glb.view_of(), path)?
+}
+
+/// Convert a `.blend` file to `.glb` bytes through the Blender command line.
+pub fn read_blend_to_glb_bytes(blend_path: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { sculta.Error } {
+    let dir = std.r#test.TempDir.with_prefix("sculta_bridge_") catch {
+        std.sys.IoError { .. } => fail invalid("read Blender exported glb: no temporary directory"),
+    }
+    let tmp = "${dir.path()}/out.glb"
+    let py = "import bpy; bpy.ops.wm.open_mainfile(filepath=${py_quoted(blend_path)}); bpy.ops.export_scene.gltf(filepath=${py_quoted(tmp)}, export_format='GLB')"
+    let ran = try run_blender_python(py, ".blend import")
+    let read = try std.sys.Fs.read(tmp)
+    std.r#test.TempDir.close_quiet(move dir)
+    ran?
+    match read {
+        .Ok(bytes) => bytes.clone(),
+        .Err(_) => fail invalid("read Blender exported glb $tmp: cannot read file"),
+    }
+}

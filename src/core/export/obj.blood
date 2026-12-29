@@ -1,0 +1,161 @@
+namespace sculta.export
+
+/// Running totals, so several objects can share one file.
+priv struct ObjOffsets {
+    v: u64 = 0
+    vt: u64 = 0
+    vn: u64 = 0
+}
+
+/// Value rounded to `scale` as an integer key; NaN maps to 0.
+priv fn round_key(v: f64, scale: f64) -> i64 {
+    let r = (v * scale).round()
+    if r != r { return 0 }
+    std.num.clamp(r, -9.0e18, 9.0e18).to_i64()
+}
+
+priv fn push_obj_records(mut out: std.bytes.Bytes, m: sculta.mesh.PolyMesh, yup: bool, mut off: ObjOffsets) {
+    for p in m.verts {
+        out.push_str("v ")
+        push_fixed6_xyz(mut out, if yup { sculta.math.v3(p.x, p.z, -p.y) } else { p })
+        out.push_byte('\n')
+    }
+
+    let has_uvs = m.uvs.view_of().len() == m.corners.len() && m.uvs.len() > 0 && any_uv(m)
+    let vt_map: Map<(i64, i64), u64> = Map.new()
+    let corner_vt: Vec<u64> = []
+    let vt_count: u64 = 0
+    if has_uvs {
+        for f in m.faces {
+            let start = f.start.to_u64()
+            for c in start..start + f.n.to_u64() {
+                let uv = m.uvs[c]
+                let u = finite_or_zero(uv[0])
+                let v = finite_or_zero(uv[1])
+                let key = (round_key(u.to_f64(), 1e6), round_key(v.to_f64(), 1e6))
+                if vt_map.lookup(key) is .Some(id) {
+                    corner_vt.push(id)
+                } else {
+                    vt_map.insert(key, vt_count)
+                    corner_vt.push(vt_count)
+                    vt_count += 1
+                    out.push_str("vt ")
+                    push_fixed6(mut out, u.to_f64())
+                    out.push_byte(' ')
+                    push_fixed6(mut out, v.to_f64())
+                    out.push_byte('\n')
+                }
+            }
+        }
+    }
+
+    let (normals, offs) = m.compute_corner_normals_flat()
+    let vn_map: Map<(i64, i64, i64), u64> = Map.new()
+    let corner_vn: Vec<u64> = Vec.with_capacity(m.corners.len())
+    let vn_count: u64 = 0
+    for fi in 0..m.faces.len() {
+        let fallback = m.face_normal(fi)
+        for ci in 0..m.faces[fi].n.to_u64() {
+            let raw = normals[offs[fi] + ci]
+            let n = if raw.len_sq() > 1e-18 { raw.normalized() } else if fallback.len_sq() > 1e-18 { fallback.normalized() } else { sculta.math.v3(0.0, 0.0, 1.0) }
+            let n = if yup { sculta.math.v3(n.x, n.z, -n.y) } else { n }
+            let key = (round_key(n.x, 1e5), round_key(n.y, 1e5), round_key(n.z, 1e5))
+            if vn_map.lookup(key) is .Some(id) {
+                corner_vn.push(id)
+            } else {
+                vn_map.insert(key, vn_count)
+                corner_vn.push(vn_count)
+                vn_count += 1
+                out.push_str("vn ")
+                push_fixed6_xyz(mut out, n)
+                out.push_byte('\n')
+            }
+        }
+    }
+
+    // `corner_vt` and `corner_vn` are in face order, which need not be the corner order.
+    let k: u64 = 0
+    for fi in 0..m.faces.len() {
+        out.push_byte('f')
+        for v in m.loop_of(fi) {
+            out.push_byte(' ')
+            out.push_u64(off.v + v.to_u64() + 1)
+            out.push_byte('/')
+            if has_uvs { out.push_u64(off.vt + corner_vt[k] + 1) }
+            out.push_byte('/')
+            out.push_u64(off.vn + corner_vn[k] + 1)
+            k += 1
+        }
+        out.push_byte('\n')
+    }
+    off.v += m.verts.len()
+    off.vt += vt_count
+    off.vn += vn_count
+}
+
+priv fn any_uv(m: sculta.mesh.PolyMesh) -> bool {
+    for uv in m.uvs {
+        if uv[0] == uv[0] || uv[1] == uv[1] { return true }
+    }
+    false
+}
+
+priv fn finite_or_zero(v: f32) -> f32 {
+    if v - v == 0.0 { v } else { 0.0 }
+}
+
+pub fn write_obj_bytes(m: sculta.mesh.PolyMesh) -> Vec<u8> fails { sculta.Error } { write_obj_bytes_with_yup(m, false)? }
+
+/// Wavefront OBJ with corner normals and, when present, UVs. `yup` maps (x, y, z) to (x, z, -y).
+pub fn write_obj_bytes_with_yup(m: sculta.mesh.PolyMesh, yup: bool) -> Vec<u8> fails { sculta.Error } {
+    let out = std.bytes.Bytes.with_capacity(m.verts.len() * 64 + m.faces.len() * 32 + 64)
+    out.push_str(if yup { "# Exported by sculta-core 0.4\n# up: Y\n" } else { "# Exported by sculta-core 0.4\n# up: Z\n" })
+    let off = ObjOffsets {}
+    push_obj_records(mut out, m, yup, mut off)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn write_scene_obj_bytes(parts: [(str, view sculta.mesh.PolyMesh)]) -> Vec<u8> fails { sculta.Error } { write_scene_obj_bytes_with_yup(parts, false)? }
+
+/// Several named objects in one OBJ, each under its own `o` line.
+pub fn write_scene_obj_bytes_with_yup(parts: [(str, view sculta.mesh.PolyMesh)], yup: bool) -> Vec<u8> fails { sculta.Error } {
+    if parts.len() == 0 { fail sculta.Error { msg: "cannot export empty scene to OBJ".clone() } }
+    let total_v: u64 = 0
+    let total_f: u64 = 0
+    for i in 0..parts.len() {
+        total_v += parts[i].1.verts.len()
+        total_f += parts[i].1.faces.len()
+    }
+    if total_v == 0 || total_f == 0 { fail sculta.Error { msg: "scene had no non-empty meshes to export".clone() } }
+    let out = std.bytes.Bytes.with_capacity(total_v * 64 + total_f * 32 + parts.len() * 24 + 64)
+    out.push_str(if yup { "# Exported by sculta-core 0.4 (multi-object scene)\n# up: Y\n" } else { "# Exported by sculta-core 0.4 (multi-object scene)\n# up: Z\n" })
+    let off = ObjOffsets {}
+    for i in 0..parts.len() {
+        if parts[i].1.verts.len() == 0 || parts[i].1.faces.len() == 0 { continue }
+        out.push_str("o ")
+        push_object_name(mut out, parts[i].0)
+        out.push_byte('\n')
+        push_obj_records(mut out, parts[i].1, yup, mut off)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn push_object_name(mut out: std.bytes.Bytes, name: str) {
+    if name.len() == 0 {
+        out.push_str("part")
+        return
+    }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        out.push_byte(if c == ' ' || (c >= 9 && c <= 13) { '_' } else { c })
+    }
+}
+
+pub fn write_obj(m: sculta.mesh.PolyMesh, path: str) needs { std.sys.Fs } fails { sculta.Error } { save_file(path, write_obj_bytes(m)?)? }
+
+/// Write `bytes` to `path`.
+pub fn save_file(path: str, move bytes: Vec<u8>) needs { std.sys.Fs } fails { sculta.Error } {
+    std.sys.Fs.write(path, bytes) catch {
+        std.sys.IoError { .. } => fail sculta.Error { msg: "create $path: cannot write file" },
+    }
+}
