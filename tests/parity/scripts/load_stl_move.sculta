@@ -1,0 +1,1 @@
+a = import(path="fixtures/cube_40mm.stl", at=(10,0,0), rot=(0,0,45))

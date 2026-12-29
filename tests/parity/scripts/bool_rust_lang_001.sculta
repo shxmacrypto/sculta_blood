@@ -1,0 +1,8 @@
+units("mm")
+housing = box(40, 40, 10) | cut(cyl(10.0, 20.0, segs=32))
+shaft = cyl(9.9965, 20.0, segs=32) | rot(0, 0, 5.625)
+g_mesh = clearance(housing, shaft)
+g_ana = clearance(housing, shaft, analytic=true)
+b1 = box(10, 10, 10)
+b2 = box(10, 10, 10, at=(13, 0, 0))
+g_fb = clearance(b1, b2, analytic=true)

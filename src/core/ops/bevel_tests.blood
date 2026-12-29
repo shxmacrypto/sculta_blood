@@ -1,0 +1,94 @@
+namespace sculta.ops
+
+// Counts, volumes, tags and remarks come from the reference program.
+
+priv fn look(m: sculta.mesh.PolyMesh, w: str, width: f64, segs: u64, shape: f64) -> str {
+    let sel = sculta.selector.EdgeSelector.parse_simple(w) catch { sculta.Error { msg } => { return "selector: $msg" } }
+    match try bevel_edges_with_shape(m, sel, width, segs, shape, 9) {
+        .Err(e) => e.msg.clone(),
+        .Ok(r) => {
+            let (out, note) = r
+            let i = sculta.invariants.MeshInvariants.compute(out)
+            let bad = if i.is_valid_solid() && i.signed_volume > 0.0 { "" } else { "BAD " }
+            let more = if note is .Some(n) { " | $n" } else { "" }
+            "${bad}V=${i.verts} F=${i.faces} g=${i.genus} vol=${fixed(i.volume, 3)} ${tags(out)}$more"
+        },
+    }
+}
+
+priv fn slab() -> sculta.mesh.PolyMesh { sculta.primitives.make_box(4.0, 2.0, 1.0, 1) }
+priv fn cyl(n: u64) -> sculta.mesh.PolyMesh { sculta.primitives.make_cylinder(1.0, 2.0, n, 1) }
+priv fn arrow() -> sculta.mesh.PolyMesh fails { sculta.Error } { sculta.primitives.make_extrude_2d([(-2.0, -2.0), (2.0, -2.0), (2.0, 2.0), (0.0, 0.5), (-2.0, 2.0)], 0.0, 1.0, 1)? }
+priv fn ell() -> sculta.mesh.PolyMesh fails { sculta.Error } { sculta.primitives.make_extrude_2d([(0.0, 0.0), (3.0, 0.0), (3.0, 1.0), (1.0, 1.0), (1.0, 3.0), (0.0, 3.0)], 0.0, 1.0, 1)? }
+
+test "upright edges" {
+    assert look(slab(), "vertical", 0.3, 4, 0.5) == "V=40 F=22 g=0 vol=7.916 bevel(22) bottom(1) side(20) top(1)"
+    assert look(slab(), "vertical", 0.3, 1, 0.5) == "V=16 F=10 g=0 vol=7.820 bevel(10) bottom(1) side(8) top(1)"
+    assert look(slab(), "vertical", 5.0, 3, 0.5) == "V=28 F=16 g=0 vol=7.000 bevel(16) bottom(1) side(14) top(1) | bevel: width=5 clamped to 1.0000 to fit edge geometry"
+    assert look(slab(), "vertical", 0.2, 4, 0.7) == "V=40 F=22 g=0 vol=7.984 bevel(22) bottom(1) side(20) top(1)"
+    assert look(arrow()?, "vertical", 0.1, 3, 0.5) == "V=40 F=22 g=0 vol=12.992 bevel(22) bottom(1) side(20) top(1)"
+    assert look(ell()?, "vertical", 0.8, 2, 0.5) == "V=32 F=18 g=0 vol=4.707 bevel(18) bottom(1) side(16) top(1) | bevel: width=0.8 clamped to 0.5000 to fit edge geometry"
+}
+
+test "rims" {
+    assert look(cyl(32), "top_rim", 0.2, 3, 0.5) == "V=160 F=130 g=0 vol=6.183 bevel(96) bottom(1) side(32) top(1)"
+    assert look(cyl(32), "outer_rim", 0.2, 1, 0.5) == "V=128 F=98 g=0 vol=6.010 bevel(64) bottom(1) side(32) top(1)"
+    assert look(slab(), "outer_rim", 0.2, 2, 0.5) == "V=24 F=22 g=0 vol=7.729 bevel(16) bottom(1) side(4) top(1)"
+    assert look(slab(), "outer_rim", 0.2, 4, 0.7) == "V=40 F=38 g=0 vol=7.905 bevel(32) bottom(1) side(4) top(1)"
+    assert look(ell()?, "outer_rim", 0.1, 2, 0.5) == "V=36 F=32 g=0 vol=4.931 bevel(24) bottom(1) side(6) top(1)"
+    assert look(ell()?, "top_rim", 0.7, 2, 0.5) == "V=24 F=20 g=0 vol=4.345 bevel(12) bottom(1) side(6) top(1) | bevel: width=0.7 clamped to 0.4500 to fit edge geometry"
+    let cone = sculta.primitives.make_cone(1.0, 0.0, 2.0, 8, 1)
+    assert look(cone, "bottom_rim", 0.1, 2, 0.5) == "V=25 F=25 g=0 vol=1.868 bevel(16) bottom(1) side(8)"
+    let pipe = sculta.primitives.make_pipe(1.0, 0.5, 1.0, 16, 1)?
+    assert look(pipe, "top_rim", 0.1, 2, 0.5) == "V=96 F=128 g=1 vol=2.278 bevel(32) bottom(32) side(32) top(32) | bevel: top_rim skipped 1 hole rim; use between(top, sides) to bevel hole rims too"
+}
+
+test "any edges of a box" {
+    let box = slab()
+    let names = "bottom(1) front(1) left(1) right(1) top(1)"
+    assert look(box, "all", 0.1, 1, 0.5) == "V=24 F=26 g=0 vol=7.865 back(1) bevel(12) bevel_corner(8) $names"
+    assert look(box, "all", 0.1, 3, 0.5) == "V=80 F=114 g=0 vol=7.931 back(1) bevel(36) bevel_corner(72) $names"
+    assert look(box, "sharp", 0.6, 4, 0.5) == "V=120 F=182 g=0 vol=6.437 back(1) bevel(48) bevel_corner(128) $names | bevel: width=0.6 clamped to 0.4500 to fit edge geometry"
+    assert look(box, "between(top, right)", 0.2, 3, 0.5) == "V=14 F=9 g=0 vol=7.960 back(1) bevel(3) $names"
+    assert look(box, "between(top, sides)", 0.2, 3, 0.5) == "V=20 F=18 g=0 vol=7.884 back(1) bevel(12) $names"
+    assert look(box, "all", 0.1, 12, 0.5) == "V=360 F=614 g=0 vol=7.939 back(1) bevel(96) bevel_corner(512) $names | bevel: segs=12 clamped to 8 (supported range 1..=8)"
+    assert look(box, "all", 0.1, 3, 0.7) == "V=96 F=98 g=0 vol=7.967 back(1) bevel(36) bevel_corner(56) $names"
+    let turned = box.clone()
+    turned.rotate_deg(0.0, 0.0, 30.0)
+    assert look(turned, "all", 0.1, 2, 0.5) == "V=48 F=62 g=0 vol=7.920 back(1) bevel(24) bevel_corner(32) $names"
+    let tilted = box.clone()
+    tilted.rotate_deg(10.0, 20.0, 30.0)
+    assert look(tilted, "vertical", 0.1, 2, 0.5) == "V=24 F=14 g=0 vol=7.980 back(1) bevel(8) $names"
+}
+
+test "any edges of other solids" {
+    assert look(arrow()?, "all", 0.1, 3, 0.5) == "V=100 F=142 g=0 vol=12.908 bevel(45) bevel_corner(90) bottom(1) side(5) top(1)"
+    assert look(ell()?, "all", 0.1, 2, 0.5) == "V=72 F=92 g=0 vol=4.920 bevel(36) bevel_corner(48) bottom(1) side(6) top(1)"
+    assert look(sculta.primitives.make_icosphere(1.0, 0, 1), "all", 0.1, 2, 0.5) == "V=192 F=320 g=0 vol=2.469 bevel(60) bevel_corner(240) surface(20)"
+    assert look(sculta.primitives.make_icosphere(1.0, 1, 1), "all", 0.03, 2, 0.5) == "V=762 F=1280 g=0 vol=3.652 bevel(240) bevel_corner(960) surface(80)"
+    assert look(sculta.primitives.make_cone(1.0, 0.5, 2.0, 16, 1), "all", 0.05, 2, 0.5) == "V=192 F=242 g=0 vol=3.557 bevel(96) bevel_corner(128) bottom(1) side(16) top(1)"
+    assert look(sculta.primitives.make_cone(1.0, 0.0, 2.0, 8, 1), "all", 0.05, 2, 0.5) == "V=73 F=105 g=0 vol=1.878 bevel(32) bevel_corner(64) bottom(1) side(8)"
+    assert look(cyl(16), "sharp", 0.1, 2, 0.5) == "V=96 F=82 g=0 vol=6.087 bevel(64) bottom(1) side(16) top(1)"
+    let pipe = sculta.primitives.make_pipe(1.0, 0.5, 1.0, 16, 1)?
+    assert look(pipe, "sharp", 0.1, 2, 0.5) == "V=192 F=192 g=1 vol=2.241 bevel(128) bore(16) bottom(16) side(16) top(16)"
+    assert look(pipe, "all", 0.05, 2, 0.5) == "V=384 F=512 g=1 vol=2.282 bevel(192) bevel_corner(256) bore(16) bottom(16) side(16) top(16)"
+}
+
+test "tiny and huge solids" {
+    let names = "bottom(1) front(1) left(1) right(1) top(1)"
+    assert look(sculta.primitives.make_box(4000.0, 2000.0, 1000.0, 1), "all", 100.0, 2, 0.5) == "V=48 F=62 g=0 vol=7919962145.025 back(1) bevel(24) bevel_corner(32) $names"
+    let tiny = bevel_edges(sculta.primitives.make_box(0.001, 0.001, 0.001, 1), .All, 0.0001, 2, 2)?
+    assert tiny.verts.len() == 48 && tiny.faces.len() == 62 && near(tiny.signed_volume(), 9.67e-10, 1e-12)
+    assert look(slab(), "all", 1e-9, 1, 0.5) == "V=8 F=6 g=0 vol=8.000 back(1) $names"
+}
+
+test "requests a bevel refuses" {
+    let box = slab()
+    assert look(box, "all", -1.0, 1, 0.5) == "bevel: width must be finite and greater than 0 (got -1)"
+    assert look(box, "all", 0.0, 1, 0.5) == "bevel: width must be finite and greater than 0 (got 0)"
+    assert look(box, "all", std.f64.NAN, 1, 0.5) == "bevel: width must be finite and greater than 0 (got NaN)"
+    assert look(box, "all", std.f64.INFINITY, 1, 0.5) == "bevel: width must be finite and greater than 0 (got inf)"
+    assert look(box, "all", 0.1, 1, 1.0) == "bevel: shape must be strictly between 0 and 1 (got 1; 0.5 is circular)"
+    assert look(box, "seam", 0.1, 1, 0.5) == "bevel: edge selector matched 0 edges"
+    assert look(sculta.mesh.PolyMesh.new(), "all", 0.1, 1, 0.5) == "bevel: edge selector matched 0 edges"
+}

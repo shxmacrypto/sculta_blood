@@ -1,0 +1,385 @@
+namespace sculta.selector
+
+/// Chooses faces by tag, creation step, direction or position instead of by index.
+@derive(Eq, Show)
+pub enum FaceSelector {
+    All
+    Top
+    Bottom
+    Front
+    Back
+    Left
+    Right
+    Sides
+    Normal { dir: sculta.math.Vec3, tol_deg: f64 }
+    /// Faces whose angle from +Z lies in `[min_deg, max_deg]`.
+    Slope { min_deg: f64, max_deg: f64 }
+    Tag(str)
+    Op(u32)
+    MaxZ
+    MinZ
+    MaxX
+    MinX
+    MaxY
+    MinY
+    CoordGt { axis: u8, val: f64 }
+    CoordLt { axis: u8, val: f64 }
+    And(Box<FaceSelector>, Box<FaceSelector>)
+    Or(Box<FaceSelector>, Box<FaceSelector>)
+    Not(Box<FaceSelector>)
+}
+
+@derive(Eq, Show)
+pub enum EdgeSelector {
+    All
+    Vertical
+    Horizontal
+    TopRim
+    BottomRim
+    OuterRim
+    Sharp { min_deg: f64 }
+    /// Edges between the faces of the latest operation and older faces.
+    Seam
+    Boundary
+    OnFaces(FaceSelector)
+    Between(FaceSelector, FaceSelector)
+    And(Box<EdgeSelector>, Box<EdgeSelector>)
+    Or(Box<EdgeSelector>, Box<EdgeSelector>)
+    Not(Box<EdgeSelector>)
+}
+
+priv fn bad_number(text: str) -> sculta.Error {
+    sculta.Error { msg: if text.is_empty() { "cannot parse float from empty string" } else { "invalid float literal" } }
+}
+
+priv fn number(text: str) -> f64 fails { sculta.Error } {
+    std.num.parse_f64(text) catch { std.Malformed { .. } => fail bad_number(text) }
+}
+
+/// The text inside `name(...)`.
+priv fn call_args(s: str, open: str) -> Option<str> {
+    if s.starts_with(open) && s.ends_with(")") { .Some(s[open.len()..s.len() - 1].clone()) } else { .None }
+}
+
+priv fn parse_slope(s: str, inner: str) -> FaceSelector fails { sculta.Error } {
+    let parts = inner.split(",")
+    if parts.len() != 2 {
+        fail sculta.Error { msg: "slope selector expects slope(min_deg, max_deg), got '$s'" }
+    }
+    let min_deg = std.num.parse_f64(parts[0].trim()) catch {
+        std.Malformed { .. } => fail sculta.Error { msg: "invalid slope min_deg in '$s'" }
+    }
+    let max_deg = std.num.parse_f64(parts[1].trim()) catch {
+        std.Malformed { .. } => fail sculta.Error { msg: "invalid slope max_deg in '$s'" }
+    }
+    if !min_deg.is_finite() || !max_deg.is_finite() || min_deg < 0.0 || max_deg > 180.0 || min_deg > max_deg {
+        let (a, b) = (sculta.ops.fmt_num(min_deg), sculta.ops.fmt_num(max_deg))
+        fail sculta.Error { msg: "slope(min_deg, max_deg) requires 0 <= min_deg <= max_deg <= 180 (got $a, $b)" }
+    }
+    .Slope { min_deg, max_deg }
+}
+
+pub fn FaceSelector.parse_simple(text: str) -> FaceSelector fails { sculta.Error } {
+    let s = text.trim()
+    let low = std.text.lower(s)
+    match low {
+        "all" | "*" => return .All
+        "top" | "+z" => return .Top
+        "bottom" | "bot" | "-z" => return .Bottom
+        "front" | "-y" => return .Front
+        "back" | "+y" => return .Back
+        "left" | "-x" => return .Left
+        "right" | "+x" => return .Right
+        "sides" | "side" => return .Sides
+        "max_z" => return .MaxZ
+        "min_z" => return .MinZ
+        "max_x" => return .MaxX
+        "min_x" => return .MinX
+        "max_y" => return .MaxY
+        "min_y" => return .MinY
+        _ => {}
+    }
+    if s.starts_with("tag:") { return .Tag(s[4..].clone()) }
+    if low.len() >= 2 {
+        let axis = low.byte(0)
+        let cmp = low.byte(1)
+        if axis >= 'x' && axis <= 'z' && (cmp == '>' || cmp == '<') {
+            let val = number(low[2..].trim())?
+            return if cmp == '>' { .CoordGt { axis, val } } else { .CoordLt { axis, val } }
+        }
+    }
+    if call_args(low, "slope(") is .Some(inner) { return parse_slope(s, inner)? }
+    // A bare word is a tag.
+    .Tag(s)
+}
+
+pub fn FaceSelector.is_all(s: FaceSelector) -> bool { s is .All }
+
+/// Tolerance along one axis of the bounding box, the same for a part in metres and in millimetres.
+@inline priv fn axis_tol(span: f64, max_extent: f64) -> f64 { (span * 1e-5).max(max_extent * 1e-9).max(1e-12) }
+
+@inline priv fn max_of(e: sculta.math.Vec3) -> f64 { e.x.abs().max(e.y.abs()).max(e.z.abs()) }
+
+priv fn centroid(m: sculta.mesh.PolyMesh, fi: u64) -> sculta.math.Vec3 {
+    let l = m.loop_of(fi)
+    let sum = sculta.math.ZERO
+    if l.len() == 0 { return sum }
+    for v in l { sum = sum.add(m.verts[v.to_u64()]) }
+    sum.div(l.len().to_f64())
+}
+
+/// The face centre lies on the `hi` or low end of the bounding box along `axis`.
+priv fn at_end(m: sculta.mesh.PolyMesh, fi: u64, bb: sculta.math.Aabb, axis: u64, hi: bool) -> bool {
+    let ext = bb.max.sub(bb.min)
+    let end = if hi { bb.max.at(axis) } else { bb.min.at(axis) }
+    (centroid(m, fi).at(axis) - end).abs() < axis_tol(ext.at(axis).abs(), max_of(ext))
+}
+
+@inline priv fn axis_no(c: u8) -> u64 { if c == 'x' || c == 'X' { 0 } else if c == 'y' || c == 'Y' { 1 } else { 2 } }
+
+priv fn face_matches(s: FaceSelector, m: sculta.mesh.PolyMesh, fi: u64, bb: sculta.math.Aabb) -> bool {
+    match s {
+        .All => true
+        .Top => m.face_normal(fi).z > 0.7
+        .Bottom => m.face_normal(fi).z < -0.7
+        .Front => m.face_normal(fi).y < -0.7
+        .Back => m.face_normal(fi).y > 0.7
+        .Left => m.face_normal(fi).x < -0.7
+        .Right => m.face_normal(fi).x > 0.7
+        .Sides => m.face_normal(fi).z.abs() < 0.3
+        .Normal { dir, tol_deg } => m.face_normal(fi).dot(dir.normalized()) >= sculta.math.to_radians(tol_deg).cos()
+        .Slope { min_deg, max_deg } => {
+            let n = m.face_normal(fi)
+            let deg = sculta.math.to_degrees(n.z.clamp(-1.0, 1.0).acos())
+            n.len_sq() > 1e-18 && deg >= min_deg - 1e-9 && deg <= max_deg + 1e-9
+        }
+        .Tag(t) => m.has_tag(fi, t)
+        .Op(id) => m.faces[fi].op_id == id
+        .MaxZ => at_end(m, fi, bb, 2, true)
+        .MinZ => at_end(m, fi, bb, 2, false)
+        .MaxX => at_end(m, fi, bb, 0, true)
+        .MinX => at_end(m, fi, bb, 0, false)
+        .MaxY => at_end(m, fi, bb, 1, true)
+        .MinY => at_end(m, fi, bb, 1, false)
+        .CoordGt { axis, val } => centroid(m, fi).at(axis_no(axis)) > val
+        .CoordLt { axis, val } => centroid(m, fi).at(axis_no(axis)) < val
+        .And(a, b) => face_matches(a.view(), m, fi, bb) && face_matches(b.view(), m, fi, bb)
+        .Or(a, b) => face_matches(a.view(), m, fi, bb) || face_matches(b.view(), m, fi, bb)
+        .Not(a) => !face_matches(a.view(), m, fi, bb)
+    }
+}
+
+/// Indices of the matching faces, ascending.
+pub fn FaceSelector.select(s: FaceSelector, m: sculta.mesh.PolyMesh) -> Vec<u64> {
+    let bb = m.aabb()
+    let out: Vec<u64> = []
+    for fi in 0..m.faces.len() {
+        if face_matches(s, m, fi, bb) { out.push(fi) }
+    }
+    out
+}
+
+priv fn parse_pair(s: str, inner: str, form: str) -> EdgeSelector fails { sculta.Error } {
+    let at = inner.find(",") catch {
+        NotFound { .. } => fail sculta.Error { msg: "between selector requires two face selectors '$form', got '$s'" }
+    }
+    .Between(FaceSelector.parse_simple(inner[..at])?, FaceSelector.parse_simple(inner[at + 1..])?)
+}
+
+pub fn EdgeSelector.parse_simple(text: str) -> EdgeSelector fails { sculta.Error } {
+    let s = text.trim()
+    let low = std.text.lower(s)
+    match low {
+        "all" | "*" => return .All
+        "vertical" | "vert" => return .Vertical
+        "horizontal" | "horiz" => return .Horizontal
+        "top_rim" | "top" | "top_edges" => return .TopRim
+        "bottom_rim" | "bottom" | "bot_rim" => return .BottomRim
+        "outer_rim" | "rim" | "rims" | "top_and_bottom" => return .OuterRim
+        "sharp" => return .Sharp(35.0)
+        "seam" | "cut_rim" | "boolean_seam" | "last_op" => return .Seam
+        "boundary" => return .Boundary
+        _ => {}
+    }
+    if s.starts_with("sharp:") { return .Sharp(number(s[6..])?) }
+    if s.starts_with("dihedral>") { return .Sharp(number(s[9..])?) }
+    if s.starts_with("between:") { return parse_pair(s, s[8..], "between:a,b")? }
+    if call_args(s, "between(") is .Some(inner) { return parse_pair(s, inner, "between(a,b)")? }
+    if s.starts_with("on:") { return .OnFaces(FaceSelector.parse_simple(s[3..])?) }
+    if call_args(s, "on(") is .Some(inner) { return .OnFaces(FaceSelector.parse_simple(inner)?) }
+    fail sculta.Error { msg: "unknown edge selector '$s' (valid: all, vertical, horizontal, top_rim, bottom_rim, outer_rim, sharp, sharp:<deg>, seam, between:<a>,<b>, on:<face>, boundary)" }
+}
+
+/// One face corner seen from the lower end of the edge that leaves it.
+@derive(Copy)
+pub struct EdgeUse {
+    /// Higher vertex of the edge.
+    pub v: u32
+    pub face: u32
+    /// Index into `PolyMesh.corners` of the corner the edge leaves from.
+    pub corner: u32
+}
+
+/// Every edge of a mesh with the corners that use it: `uses[ends[u - 1]..ends[u]]` are the edges
+/// from `u` to a higher vertex, sorted by that vertex and then by corner.
+pub struct EdgeTable { pub uses: Vec<EdgeUse>, pub ends: Vec<u32> }
+
+/// Edges of the faces `faces`, or of all faces when it is `.None`. Corners that repeat the vertex
+/// before them make no edge.
+pub fn EdgeTable.of(m: sculta.mesh.PolyMesh, faces: Option<[u64]>) -> EdgeTable {
+    let nv = m.verts.len()
+    let ends = Vec.filled<u32>(nv + 1, 0)
+    let corners: [u32] = m.corners
+    let count = if faces is .Some(l) { l.len() } else { m.faces.len() }
+    let total: u64 = 0
+    // Pass 0 counts, pass 1 fills.
+    for i in 0..count {
+        let f = m.faces[if faces is .Some(l) { l[i] } else { i }]
+        let (start, n) = (f.start.to_u64(), f.n.to_u64())
+        for k in 0..n {
+            let a = corners[start + k]
+            let b = corners[start + (if k + 1 < n { k + 1 } else { 0 })]
+            if a != b {
+                ends[std.num.min(a, b).to_u64() + 1] += 1
+                total += 1
+            }
+        }
+    }
+    for u in 0..nv { ends[u + 1] += ends[u] }
+    let uses = Vec.filled(total, EdgeUse { v: 0, face: 0, corner: 0 })
+    for i in 0..count {
+        let fi = if faces is .Some(l) { l[i] } else { i }
+        let f = m.faces[fi]
+        let (start, n) = (f.start.to_u64(), f.n.to_u64())
+        for k in 0..n {
+            let a = corners[start + k]
+            let b = corners[start + (if k + 1 < n { k + 1 } else { 0 })]
+            if a != b {
+                let u = std.num.min(a, b).to_u64()
+                let entry = EdgeUse { v: std.num.max(a, b), face: fi.to_u32(), corner: (start + k).to_u32() }
+                uses[ends[u].to_u64()] = entry
+                ends[u] += 1
+            }
+        }
+    }
+    let _ = ends.pop() catch { NotFound { .. } => 0 }
+    let from: u64 = 0
+    for u in 0..nv {
+        let to = ends[u].to_u64()
+        sort_star(mut uses.slice_mut(from, to))
+        from = to
+    }
+    EdgeTable { uses, ends }
+}
+
+priv fn sort_star(mut star: [EdgeUse]) {
+    if star.len() > 24 {
+        star.sort_by { a, b => (a.v.to_u64() << 32 | a.corner.to_u64()).cmp(b.v.to_u64() << 32 | b.corner.to_u64()) }
+        return
+    }
+    for i in 1..star.len() {
+        let cur = star[i]
+        let j = i
+        while j > 0 && star[j - 1].v > cur.v {
+            star[j] = star[j - 1]
+            j -= 1
+        }
+        star[j] = cur
+    }
+}
+
+/// Calls `f(u, v, uses)` for every edge, ordered by `u`, then `v`, with `u < v`.
+@inline pub fn EdgeTable.each(t: EdgeTable, f: (u32, u32, [EdgeUse]) -> ()) {
+    let uses: [EdgeUse] = t.uses
+    let i: u64 = 0
+    for u in 0..t.ends.len() {
+        let end = t.ends[u].to_u64()
+        while i < end {
+            let v = uses[i].v
+            let j = i + 1
+            while j < end && uses[j].v == v { j += 1 }
+            f(u.to_u32(), v, uses[i..j])
+            i = j
+        }
+    }
+}
+
+/// What every edge test needs to know about the mesh.
+priv struct EdgeCtx { bb: sculta.math.Aabb, eps: f64, seam_op: Option<u32>, normals: Vec<sculta.math.Vec3> }
+
+/// The two faces of an edge meet at `min_deg` or more. True on an open or non-manifold edge.
+priv fn bent(c: EdgeCtx, uses: [EdgeUse], min_deg: f64) -> bool {
+    uses.len() != 2 || dihedral_ge(c.normals[uses[0].face.to_u64()], c.normals[uses[1].face.to_u64()], min_deg)
+}
+
+priv fn dihedral_ge(a: sculta.math.Vec3, b: sculta.math.Vec3, min_deg: f64) -> bool {
+    let dot = a.dot(b).clamp(-1.0, 1.0)
+    let cos_t = sculta.math.to_radians(min_deg).cos()
+    if dot > cos_t + 1e-12 { return false }
+    dot < cos_t - 1e-12 || sculta.math.to_degrees(dot.acos()) >= min_deg
+}
+
+priv fn edge_matches(s: EdgeSelector, m: sculta.mesh.PolyMesh, c: EdgeCtx, u: u32, v: u32, uses: [EdgeUse]) -> bool {
+    let pu = m.verts[u.to_u64()]
+    let pv = m.verts[v.to_u64()]
+    let d = pv.sub(pu)
+    let len_sq = d.len_sq()
+    if len_sq < 1e-24 { return false }
+    let on_top = (pu.z - c.bb.max.z).abs() < c.eps && (pv.z - c.bb.max.z).abs() < c.eps
+    let on_bottom = (pu.z - c.bb.min.z).abs() < c.eps && (pv.z - c.bb.min.z).abs() < c.eps
+    match s {
+        .All => bent(c, uses, 2.0)
+        .Vertical => d.z.abs() > 0.7 * len_sq.sqrt() && bent(c, uses, 20.0)
+        .Horizontal => d.z.abs() < 0.2 * len_sq.sqrt() && bent(c, uses, 2.0)
+        .TopRim => on_top && bent(c, uses, 2.0)
+        .BottomRim => on_bottom && bent(c, uses, 2.0)
+        .OuterRim => (on_top || on_bottom) && bent(c, uses, 2.0)
+        .Sharp(min_deg) => uses.len() == 2 && bent(c, uses, min_deg)
+        .Seam => {
+            let .Some(op) = c.seam_op else { return false }
+            uses.len() == 2
+                && (m.faces[uses[0].face.to_u64()].op_id == op) != (m.faces[uses[1].face.to_u64()].op_id == op)
+                && bent(c, uses, 2.0)
+        }
+        .Boundary => uses.len() == 1
+        .OnFaces(fs) => {
+            let hit = false
+            for e in uses { hit = hit || face_matches(fs, m, e.face.to_u64(), c.bb) }
+            hit && bent(c, uses, 2.0)
+        }
+        .Between(a, b) => {
+            if uses.len() != 2 { return false }
+            let f0 = uses[0].face.to_u64()
+            let f1 = uses[1].face.to_u64()
+            (face_matches(a, m, f0, c.bb) && face_matches(b, m, f1, c.bb)
+                || face_matches(a, m, f1, c.bb) && face_matches(b, m, f0, c.bb)) && bent(c, uses, 2.0)
+        }
+        .And(a, b) => edge_matches(a.view(), m, c, u, v, uses) && edge_matches(b.view(), m, c, u, v, uses)
+        .Or(a, b) => edge_matches(a.view(), m, c, u, v, uses) || edge_matches(b.view(), m, c, u, v, uses)
+        .Not(a) => !edge_matches(a.view(), m, c, u, v, uses)
+    }
+}
+
+/// The matching edges as `(u, v)` with `u < v`, ascending.
+pub fn EdgeSelector.select(s: EdgeSelector, m: sculta.mesh.PolyMesh) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if m.verts.len() == 0 || m.faces.len() == 0 { return out }
+    let bb = m.aabb()
+    let ext = bb.max.sub(bb.min)
+    let lo: u32 = 0xFFFF_FFFF
+    let hi: u32 = 0
+    for f in m.faces {
+        lo = std.num.min(lo, f.op_id)
+        hi = std.num.max(hi, f.op_id)
+    }
+    let c = EdgeCtx {
+        bb,
+        eps: axis_tol(ext.z.abs(), max_of(ext)),
+        seam_op: if lo < hi { .Some(hi) } else { .None },
+        normals: Vec.from_fn(m.faces.len()) { fi => m.face_normal(fi) },
+    }
+    EdgeTable.of(m, .None).each { u, v, uses =>
+        if edge_matches(s, m, c, u, v, uses) { out.push((u.to_u64(), v.to_u64())) }
+    }
+    out
+}

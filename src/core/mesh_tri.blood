@@ -1,0 +1,242 @@
+namespace sculta.mesh
+
+/// Which diagonal splits a quad: true for 0-2, false for 1-3. A concave quad has only one
+/// diagonal inside it; otherwise the shorter one wins.
+@inline pub fn quad_uses_02(v0: sculta.math.Vec3, v1: sculta.math.Vec3, v2: sculta.math.Vec3, v3: sculta.math.Vec3) -> bool {
+    let e1 = v1.sub(v0)
+    let e2 = v2.sub(v0)
+    let e3 = v3.sub(v0)
+    let c012 = e1.cross(e2)
+    let c023 = e2.cross(e3)
+    // Newell normal of the quad is the sum of its two fan crosses.
+    let n = c012.add(c023)
+    if n.len_sq() <= 1e-30 { n = sculta.math.ZERO }
+    let ok02 = c012.dot(n) >= 0.0 && c023.dot(n) >= 0.0
+    let ok13 = v2.sub(v1).cross(v3.sub(v1)).dot(n) >= 0.0 && v3.sub(v1).cross(v0.sub(v1)).dot(n) >= 0.0
+    if ok02 != ok13 { ok02 } else { e2.len_sq() <= v1.sub(v3).len_sq() }
+}
+
+@inline priv fn turn2(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 {
+    (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+}
+
+@inline priv fn in_tri_2d(p: (f64, f64), a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> bool {
+    turn2(a, b, p) >= -1e-12 && turn2(b, c, p) >= -1e-12 && turn2(c, a, p) >= -1e-12
+}
+
+/// Append to `out` the triangles of face `fi` as corner numbers local to the face.
+/// Triangles and quads are direct; longer polygons are ear-clipped.
+pub fn PolyMesh.triangulate_face_corners_into(m: PolyMesh, fi: u64, mut out: Vec<[u32; 3]>) {
+    let l = m.loop_of(fi)
+    let n = l.len()
+    if n < 3 { return }
+    if n == 3 {
+        out.push([0, 1, 2])
+        return
+    }
+    let vs: [sculta.math.Vec3] = m.verts
+    if n == 4 {
+        if quad_uses_02(vs[l[0].to_u64()], vs[l[1].to_u64()], vs[l[2].to_u64()], vs[l[3].to_u64()]) {
+            out.push([0, 1, 2])
+            out.push([0, 2, 3])
+        } else {
+            out.push([1, 2, 3])
+            out.push([1, 3, 0])
+        }
+        return
+    }
+    let normal = m.face_normal(fi)
+    if normal.len_sq() < 1e-18 { return }
+    let u = normal.cross(if normal.x.abs() < 0.9 { sculta.math.X } else { sculta.math.Y }).normalized()
+    let v = normal.cross(u).normalized()
+    let o = vs[l[0].to_u64()]
+    let pts: Vec<(f64, f64)> = Vec.with_capacity(n)
+    for vi in l {
+        let d = vs[vi.to_u64()].sub(o)
+        pts.push((d.dot(u), d.dot(v)))
+    }
+    // Convex caps fan from the last corner: every turn is counter-clockwise and the outline
+    // winds once, so each ear is free of other points.
+    let convex = true
+    let wraps: u64 = 0
+    let pe0 = pts[0].0 - pts[n - 1].0
+    let pe1 = pts[0].1 - pts[n - 1].1
+    for i in 0..n {
+        let j = if i + 1 < n { i + 1 } else { 0 }
+        let e0 = pts[j].0 - pts[i].0
+        let e1 = pts[j].1 - pts[i].1
+        if pe0 * e1 - pe1 * e0 <= 1e-12 {
+            convex = false
+            break
+        }
+        let was_low = pe1 < 0.0 || (pe1 == 0.0 && pe0 < 0.0)
+        let is_low = e1 < 0.0 || (e1 == 0.0 && e0 < 0.0)
+        if was_low && !is_low { wraps += 1 }
+        pe0 = e0
+        pe1 = e1
+    }
+    let first: u64 = 0
+    let a = pts[n - 1]
+    if convex && wraps == 1 {
+        let last = pts[n - 2]
+        while first + 3 < n {
+            let b = pts[first]
+            let c = pts[first + 1]
+            if turn2(a, b, c) <= 1e-12 { break }
+            let next = pts[first + 2]
+            let acx = a.0 - c.0
+            let acy = a.1 - c.1
+            if acx * (next.1 - c.1) - acy * (next.0 - c.0) >= -1e-9
+                || acx * (last.1 - c.1) - acy * (last.0 - c.0) >= -1e-9 { break }
+            out.push([(n - 1).to_u32(), first.to_u32(), (first + 1).to_u32()])
+            first += 1
+        }
+    } else {
+        // Nearly convex caps: take ears in the same order while no point is near the diagonal.
+        while first + 3 < n {
+            let b = pts[first]
+            let c = pts[first + 1]
+            if turn2(a, b, c) <= 1e-12 { break }
+            let near = false
+            for k in first + 2..n - 1 {
+                let p = pts[k]
+                if (a.0 - c.0) * (p.1 - c.1) - (a.1 - c.1) * (p.0 - c.0) >= -1e-12 {
+                    near = true
+                    break
+                }
+            }
+            if near { break }
+            out.push([(n - 1).to_u32(), first.to_u32(), (first + 1).to_u32()])
+            first += 1
+        }
+    }
+    if first + 3 == n {
+        out.push([first.to_u32(), (first + 1).to_u32(), (first + 2).to_u32()])
+        return
+    }
+    clip_ears(pts, l, first, mut out)
+}
+
+priv fn clip_ears(pts: [(f64, f64)], l: [u32], first: u64, mut out: Vec<[u32; 3]>) {
+    let n = pts.len()
+    let poly: Vec<u32> = Vec.with_capacity(n - first)
+    for i in first..n { poly.push(i.to_u32()) }
+    let guard = n * n + 10
+    while poly.len() > 3 && guard > 0 {
+        guard -= 1
+        let m = poly.len()
+        let clipped = false
+        for i in 0..m {
+            let prev = poly[(i + m - 1) % m].to_u64()
+            let curr = poly[i].to_u64()
+            let next = poly[(i + 1) % m].to_u64()
+            let a = pts[prev]
+            let b = pts[curr]
+            let c = pts[next]
+            let cross = turn2(a, b, c)
+            if cross <= 1e-12 { continue }
+            let min_x = a.0.min(b.0).min(c.0)
+            let max_x = a.0.max(b.0).max(c.0)
+            let min_y = a.1.min(b.1).min(c.1)
+            let max_y = a.1.max(b.1).max(c.1)
+            // Points outside this widened box cannot pass the triangle test.
+            let e = 2.0e-12 / cross + 1e-12
+            let lo_x = min_x - e * (max_x - min_x) - 1e-12
+            let hi_x = max_x + e * (max_x - min_x) + 1e-12
+            let lo_y = min_y - e * (max_y - min_y) - 1e-12
+            let hi_y = max_y + e * (max_y - min_y) + 1e-12
+            let inside = false
+            for cj in poly {
+                let p = pts[cj.to_u64()]
+                if p.0 < lo_x || p.0 > hi_x || p.1 < lo_y || p.1 > hi_y { continue }
+                let vj = l[cj.to_u64()]
+                if vj == l[prev] || vj == l[curr] || vj == l[next] { continue }
+                if in_tri_2d(p, a, b, c) {
+                    inside = true
+                    break
+                }
+            }
+            if !inside {
+                out.push([prev.to_u32(), curr.to_u32(), next.to_u32()])
+                for k in i + 1..poly.len() { poly[k - 1] = poly[k] }
+                poly.truncate(poly.len() - 1)
+                clipped = true
+                break
+            }
+        }
+        if !clipped {
+            for i in 1..poly.len() - 1 { out.push([poly[0], poly[i], poly[i + 1]]) }
+            return
+        }
+    }
+    if poly.len() == 3 { out.push([poly[0], poly[1], poly[2]]) }
+}
+
+pub fn PolyMesh.triangulate_face_corners(m: PolyMesh, fi: u64) -> Vec<[u32; 3]> {
+    let out: Vec<[u32; 3]> = []
+    m.triangulate_face_corners_into(fi, mut out)
+    out
+}
+
+/// Append the triangles of face `fi` as vertex indices.
+pub fn PolyMesh.triangulate_face_into(m: PolyMesh, fi: u64, mut out: Vec<[u32; 3]>) {
+    let from = out.len()
+    m.triangulate_face_corners_into(fi, mut out)
+    let l = m.loop_of(fi)
+    for i in from..out.len() {
+        let t = out[i]
+        out[i] = [l[t[0].to_u64()], l[t[1].to_u64()], l[t[2].to_u64()]]
+    }
+}
+
+pub fn PolyMesh.triangulate_face(m: PolyMesh, fi: u64) -> Vec<[u32; 3]> {
+    let out: Vec<[u32; 3]> = []
+    m.triangulate_face_into(fi, mut out)
+    out
+}
+
+/// The same mesh with every face cut into triangles that keep its tags, material, surface,
+/// lineage, UVs and colours.
+pub fn PolyMesh.triangulated(m: PolyMesh) -> PolyMesh {
+    let out = PolyMesh.new()
+    out.verts = m.verts.clone()
+    out.tagsets = m.tagsets.clone()
+    out.materials = m.materials.clone()
+    out.surfaces = m.surfaces.clone()
+    out.smooth_angle_deg = m.smooth_angle_deg
+    out.weighted_normals = m.weighted_normals
+    out.pivot = m.pivot
+    out.tangent_mode = m.tangent_mode
+    out.decal_anchors = m.decal_anchors.clone()
+    out.next_lineage = m.next_lineage
+    let cap = m.corners.len() * 3
+    out.corners = Vec.with_capacity(cap)
+    out.faces = Vec.with_capacity(cap / 3)
+    let has_uvs = m.uvs.len() > 0
+    let has_colors = m.colors.len() > 0
+    let tris: Vec<[u32; 3]> = []
+    let has_spans = m.smooth_spans.len() > 0
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        let s = f.start.to_u64()
+        tris.clear()
+        m.triangulate_face_corners_into(fi, mut tris)
+        for t in tris {
+            let g = f
+            g.start = out.corners.len().to_u32()
+            g.n = 3
+            for k in 0..3 {
+                let c = s + t[k].to_u64()
+                out.corners.push(m.corners[c])
+                if has_uvs { out.uvs.push(m.uvs[c]) }
+                if has_colors { out.colors.push(m.colors[c]) }
+            }
+            out.faces.push(g)
+        }
+        if has_spans && out.faces.len() > 0 {
+            let (angle, weighted) = m.face_smooth_policy(fi)
+            push_span(mut out.smooth_spans, SmoothSpan { face_end: out.faces.len(), smooth_angle_deg: angle, weighted_normals: weighted })
+        }
+    }
+    out
+}

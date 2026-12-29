@@ -1,0 +1,386 @@
+namespace sculta.uv
+
+// Rectangular charts for curved grids of quads (sweeps, lofts, sheets, freeform revolves).
+
+/// A grid of half-edges: `rows * cols` entries, each `4 * face in component + corner` of the
+/// bottom side of its cell.
+priv struct Grid { he: Vec<u64>, rows: u64, cols: u64 }
+
+/// Surface lengths of the two sides of one cell.
+priv fn cell_size(mesh: sculta.mesh.PolyMesh, comp: [u64], h: u64) -> (f64, f64) {
+    let l = mesh.loop_of(comp[h / 4])
+    let ci = h % 4
+    let p00 = mesh.verts[l[ci].to_u64()]
+    let p10 = mesh.verts[l[(ci + 1) % 4].to_u64()]
+    let p11 = mesh.verts[l[(ci + 2) % 4].to_u64()]
+    let p01 = mesh.verts[l[(ci + 3) % 4].to_u64()]
+    (0.5 * (p10.sub(p00).len() + p11.sub(p01).len()), 0.5 * (p01.sub(p00).len() + p11.sub(p10).len()))
+}
+
+/// An aspect-preserving rectangle chart of the window `[r0, r1) x [c0, c1)` of the grid.
+priv fn grid_chart(mesh: sculta.mesh.PolyMesh, prep: Prep, comp: [u64], g: Grid, r0: u64, r1: u64, c0: u64, c1: u64, diag: f64) -> Option<Chart> {
+    let rows = r1 - r0
+    let cols = c1 - c0
+    if rows == 0 || cols == 0 { return .None }
+    let min_step = 1e-6 * diag
+    let col_du: Vec<f64> = Vec.filled(cols, 0.0)
+    let row_dv: Vec<f64> = Vec.filled(rows, 0.0)
+    let min_row = std.f64.INFINITY
+    let max_row = 0.0
+    for r in 0..rows {
+        let perimeter = 0.0
+        for c in 0..cols {
+            let (w_u, w_v) = cell_size(mesh, comp, g.he[(r0 + r) * g.cols + c0 + c])
+            col_du[c] += w_u
+            row_dv[r] += w_v
+            perimeter += w_u
+        }
+        min_row = std.f64.min(min_row, perimeter)
+        max_row = std.f64.max(max_row, perimeter)
+    }
+    let min_col = std.f64.INFINITY
+    let max_col = 0.0
+    for c in 0..cols {
+        let length = 0.0
+        for r in 0..rows {
+            let (_, w_v) = cell_size(mesh, comp, g.he[(r0 + r) * g.cols + c0 + c])
+            length += w_v
+        }
+        min_col = std.f64.min(min_col, length)
+        max_col = std.f64.max(max_col, length)
+    }
+    // A strongly flared cone or ring would over-stretch a rectangle.
+    if min_row <= 1e-12 || min_col <= 1e-12 || max_row > 3.2 * min_row || max_col > 3.2 * min_col { return .None }
+
+    let u_pos: Vec<f64> = [0.0]
+    for c in 0..cols { u_pos.push(u_pos[c] + std.f64.max(col_du[c] / rows.to_f64(), min_step)) }
+    let v_pos: Vec<f64> = [0.0]
+    for r in 0..rows { v_pos.push(v_pos[r] + std.f64.max(row_dv[r] / cols.to_f64(), min_step)) }
+
+    let faces: Vec<u64> = Vec.with_capacity(rows * cols)
+    let corner: Vec<Vec<[f64; 2]>> = Vec.with_capacity(rows * cols)
+    for r in 0..rows {
+        for c in 0..cols {
+            let h = g.he[(r0 + r) * g.cols + c0 + c]
+            let ci = h % 4
+            let cu: Vec<[f64; 2]> = Vec.filled(4, [0.0, 0.0])
+            cu[ci] = [u_pos[c], v_pos[r]]
+            cu[(ci + 1) % 4] = [u_pos[c + 1], v_pos[r]]
+            cu[(ci + 2) % 4] = [u_pos[c + 1], v_pos[r + 1]]
+            cu[(ci + 3) % 4] = [u_pos[c], v_pos[r + 1]]
+            faces.push(comp[h / 4])
+            corner.push(cu)
+        }
+    }
+    chart_from_corners(mesh, prep, faces.view_of(), mut corner)
+}
+
+/// Claim every curved, edge-connected, smooth patch of quads that forms a regular grid.
+pub fn grid_charts(mesh: sculta.mesh.PolyMesh, prep: Prep, mut claimed: Vec<bool>, angle_deg: f64, mut out: Vec<Chart>) {
+    let nf = mesh.faces.len()
+    if nf < 4 || mesh.verts.is_empty() { return }
+    let diag = diagonal(mesh)
+    let cos_thresh = sculta.math.to_radians(std.f64.min(std.f64.max(angle_deg, 15.0), 85.0)).cos()
+    let eligible: Vec<bool> = Vec.with_capacity(nf)
+    let any = false
+    for fi in 0..nf {
+        let f = mesh.faces[fi]
+        let plane = f.surf != sculta.mesh.NO_SURF && f.surf.to_u64() < mesh.surfaces.len() && is_plane(mesh.surfaces[f.surf.to_u64()])
+        let ok = !claimed[fi] && prep.face_a[fi] > 1e-14 && f.n == 4 && !plane
+        eligible.push(ok)
+        any = any || ok
+    }
+    if !any { return }
+
+    // Uses of every edge in the whole mesh: other than two makes it a seam.
+    let solid: Vec<u64> = []
+    for fi in 0..nf {
+        if prep.face_a[fi] > 1e-14 { solid.push(fi) }
+    }
+    let links = edge_links(mesh, solid.view_of())
+    let uses: Map<u64, u64> = Map.new()
+    let smooth: Vec<Vec<u64>> = Vec.with_capacity(nf)
+    for _ in 0..nf { smooth.push([]) }
+    let i: u64 = 0
+    while i < links.len() {
+        let j = run_end(links.view_of(), i)
+        uses.insert(links[i].k, j - i)
+        if j - i == 2 {
+            let a = solid[links[i].v]
+            let b = solid[links[i + 1].v]
+            if eligible[a] && eligible[b] && mesh.faces[a].mat_id == mesh.faces[b].mat_id && prep.face_n[a].dot(prep.face_n[b]) >= cos_thresh {
+                smooth[a].push(b)
+                smooth[b].push(a)
+            }
+        }
+        i = j
+    }
+
+    let visited: Vec<bool> = Vec.filled(nf, false)
+    for start in 0..nf {
+        if !eligible[start] || visited[start] { continue }
+        visited[start] = true
+        let comp: Vec<u64> = [start]
+        let head: u64 = 0
+        while head < comp.len() {
+            let fi = comp[head]
+            head += 1
+            for nb in smooth[fi].view_of() {
+                if !visited[nb] {
+                    visited[nb] = true
+                    comp.push(nb)
+                }
+            }
+        }
+        if comp.len() < 4 { continue }
+        comp.sort()
+        // Flat grids keep their exact outline in the ordinary solver.
+        if is_flat(prep, comp.view_of()) { continue }
+        if unwrap_component(mesh, prep, comp.view_of(), uses, cos_thresh, diag) is .Some(parts) {
+            claim(parts.clone(), comp.view_of(), mut claimed, mut out)
+        }
+    }
+}
+
+priv fn is_plane(s: sculta.analytic.Surface) -> bool { match s.kind { .Plane => true, _ => false } }
+
+priv fn is_flat(prep: Prep, comp: [u64]) -> bool {
+    let avg = sculta.math.ZERO
+    for fi in comp { avg = avg.add_scaled(prep.face_n[fi], prep.face_a[fi]) }
+    if !(avg.len_sq() > 1e-16) { return false }
+    let dir = avg.normalized()
+    for fi in comp {
+        if !(prep.face_n[fi].dot(dir) >= 0.998) { return false }
+    }
+    true
+}
+
+@inline priv fn next_he(h: u64) -> u64 { h / 4 * 4 + (h + 1) % 4 }
+@inline priv fn prev_he(h: u64) -> u64 { h / 4 * 4 + (h + 3) % 4 }
+@inline priv fn opp_he(h: u64) -> u64 { h / 4 * 4 + (h + 2) % 4 }
+
+priv fn right_of(twin: [u64], h: u64) -> u64 {
+    let t = twin[next_he(h)]
+    if t == NONE { NONE } else { next_he(t) }
+}
+
+priv fn up_of(twin: [u64], h: u64) -> u64 { twin[opp_he(h)] }
+
+/// Fill a grid upward from its bottom row. A column must end after `rows` cells, unless it wraps.
+priv fn fill(twin: [u64], row0: [u64], nf: u64, wraps: bool) -> Option<Grid> {
+    let cols = row0.len()
+    if cols == 0 || nf % cols != 0 { return .None }
+    let rows = nf / cols
+    let he: Vec<u64> = Vec.filled(rows * cols, 0)
+    let seen: Vec<bool> = Vec.filled(nf, false)
+    for c in 0..cols {
+        let h = row0[c]
+        for r in 0..rows {
+            if h == NONE { return .None }
+            if seen[h / 4] { return .None }
+            seen[h / 4] = true
+            he[r * cols + c] = h
+            h = up_of(twin, h)
+        }
+        if !wraps && h != NONE { return .None }
+        if wraps && h == NONE { return .None }
+    }
+    for s in seen {
+        if !s { return .None }
+    }
+    .Some(Grid { he, rows, cols })
+}
+
+/// Each cell's right neighbour is the next column; `wraps` closes the last onto the first.
+priv fn rows_connect(twin: [u64], g: Grid, wraps: bool) -> bool {
+    for r in 0..g.rows {
+        for c in 0..g.cols {
+            if !wraps && c + 1 == g.cols { continue }
+            if right_of(twin, g.he[r * g.cols + c]) != g.he[r * g.cols + (c + 1) % g.cols] { return false }
+        }
+    }
+    true
+}
+
+priv fn unwrap_component(mesh: sculta.mesh.PolyMesh, prep: Prep, comp: [u64], uses: Map<u64, u64>, cos_thresh: f64, diag: f64) -> Option<Vec<Chart>> {
+    let nf = comp.len()
+    let orig: Vec<u32> = Vec.with_capacity(4 * nf)
+    for fi in comp {
+        let l = mesh.loop_of(fi)
+        for c in 0..4 {
+            if l[c] == l[(c + 1) % 4] { return .None }
+            orig.push(l[c])
+        }
+    }
+    let links = edge_links(mesh, comp)
+    let twin: Vec<u64> = Vec.filled(4 * nf, NONE)
+    let i: u64 = 0
+    while i < links.len() {
+        let j = run_end(links.view_of(), i)
+        if j - i > 2 { return .None }
+        if j - i == 2 {
+            let h0 = half_edge(orig.view_of(), links[i].v, links[i].k, 0)?
+            let skip = if links[i].v == links[i + 1].v { 1 } else { 0 }
+            let h1 = half_edge(orig.view_of(), links[i + 1].v, links[i].k, skip)?
+            if orig[h0] != orig[next_he(h1)] || orig[next_he(h0)] != orig[h1] { return .None }
+            let a = comp[h0 / 4]
+            let b = comp[h1 / 4]
+            if (uses.lookup(links[i].k) ?? 0) == 2 && mesh.faces[a].mat_id == mesh.faces[b].mat_id && prep.face_n[a].dot(prep.face_n[b]) >= cos_thresh {
+                twin[h0] = h1
+                twin[h1] = h0
+            }
+        }
+        i = j
+    }
+
+    // Regular valence: 4 quads inside, 1 or 2 on the outline.
+    let quads: Map<u32, u64> = Map.new()
+    let out_edges: Map<u32, u64> = Map.new()
+    let in_edges: Map<u32, u64> = Map.new()
+    let border: Vec<u64> = []
+    let corners: Vec<u64> = []
+    for h in 0..4 * nf {
+        let u = orig[h]
+        let v = orig[next_he(h)]
+        quads.insert(u, (quads.lookup(u) ?? 0) + 1)
+        if twin[h] == NONE {
+            border.push(h)
+            out_edges.insert(u, (out_edges.lookup(u) ?? 0) + 1)
+            in_edges.insert(v, (in_edges.lookup(v) ?? 0) + 1)
+            if twin[prev_he(h)] == NONE { corners.push(h) }
+        }
+    }
+    for u in quads.keys_view() {
+        let count = quads.lookup(u) ?? 0
+        let bo = out_edges.lookup(u) ?? 0
+        let bi = in_edges.lookup(u) ?? 0
+        if bo != bi || bo > 1 { return .None }
+        if bo == 0 && count != 4 { return .None }
+        if bo == 1 && count != 1 && count != 2 { return .None }
+    }
+
+    if corners.len() == 4 { return open_sheet(mesh, prep, comp, orig.view_of(), twin.view_of(), corners.view_of(), diag) }
+    if corners.is_empty() && !border.is_empty() { return tube(mesh, prep, comp, orig.view_of(), twin.view_of(), border.view_of(), diag) }
+    if border.is_empty() { return ring(mesh, prep, comp, twin.view_of(), diag) }
+    .None
+}
+
+/// The half-edge of face `lfi` on the edge `key`, after skipping `skip` of them.
+priv fn half_edge(orig: [u32], lfi: u64, key: u64, skip: u64) -> Option<u64> {
+    let left = skip
+    for c in 0..4 {
+        if sculta.deform.edge_key(orig[4 * lfi + c], orig[4 * lfi + (c + 1) % 4]) == key {
+            if left == 0 { return .Some(4 * lfi + c) }
+            left -= 1
+        }
+    }
+    .None
+}
+
+priv fn lowest_edge(orig: [u32], list: [u64]) -> u64 {
+    let best = list[0]
+    for h in list {
+        if orig[h] < orig[best] || (orig[h] == orig[best] && orig[next_he(h)] < orig[next_he(best)]) { best = h }
+    }
+    best
+}
+
+/// An open curved sheet of rows and columns.
+priv fn open_sheet(mesh: sculta.mesh.PolyMesh, prep: Prep, comp: [u64], orig: [u32], twin: [u64], corners: [u64], diag: f64) -> Option<Vec<Chart>> {
+    let nf = comp.len()
+    let row0: Vec<u64> = []
+    let h = lowest_edge(orig, corners)
+    while h != NONE {
+        if row0.len() > nf || twin[h] != NONE { return .None }
+        row0.push(h)
+        h = right_of(twin, h)
+    }
+    let g = fill(twin, row0.view_of(), nf, false)?
+    for r in 0..g.rows {
+        if twin[prev_he(g.he[r * g.cols])] != NONE || twin[next_he(g.he[r * g.cols + g.cols - 1])] != NONE { return .None }
+    }
+    if !rows_connect(twin, g, false) { return .None }
+    let out: Vec<Chart> = [grid_chart(mesh, prep, comp, g, 0, g.rows, 0, g.cols, diag)?]
+    .Some(out)
+}
+
+/// The ring of bottom sides that closes on itself, starting at `seed`.
+priv fn closed_row(twin: [u64], seed: u64, nf: u64) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    let seen: Vec<bool> = Vec.filled(nf, false)
+    let h = seed
+    loop () {
+        if seen[h / 4] { return .None }
+        seen[h / 4] = true
+        out.push(h)
+        h = right_of(twin, h)
+        if h == NONE { return .None }
+        if h != seed { continue() }
+    }
+    .Some(out)
+}
+
+/// A mantle periodic in one direction: cut along one column.
+priv fn tube(mesh: sculta.mesh.PolyMesh, prep: Prep, comp: [u64], orig: [u32], twin: [u64], border: [u64], diag: f64) -> Option<Vec<Chart>> {
+    let nf = comp.len()
+    let seed = lowest_edge(orig, border)
+    if twin[seed] != NONE { return .None }
+    let row0 = closed_row(twin, seed, nf)?
+    for i in 0..row0.len() {
+        if twin[row0[i]] != NONE { return .None }
+    }
+    if row0.len() < 3 { return .None }
+    let raw = fill(twin, row0.view_of(), nf, false)?
+    if !rows_connect(twin, raw, true) { return .None }
+    for c in 0..raw.cols {
+        if twin[opp_he(raw.he[(raw.rows - 1) * raw.cols + c])] != NONE { return .None }
+    }
+
+    // Seam on the sharpest lengthwise crease, then towards -X.
+    let cols = raw.cols
+    let best: u64 = 0
+    let best_dot = std.f64.INFINITY
+    let best_x = std.f64.INFINITY
+    let best_y = std.f64.INFINITY
+    for c in 0..cols {
+        let prev = (c + cols - 1) % cols
+        let sum = 0.0
+        for r in 0..raw.rows {
+            sum += prep.face_n[comp[raw.he[r * cols + prev] / 4]].dot(prep.face_n[comp[raw.he[r * cols + c] / 4]])
+        }
+        let mean = (sum / raw.rows.to_f64() * 1e3).round()
+        let p = mesh.verts[orig[raw.he[c]].to_u64()]
+        let y = p.y.abs()
+        if mean < best_dot || (mean == best_dot && (p.x < best_x || (p.x == best_x && y < best_y))) {
+            best_dot = mean
+            best_x = p.x
+            best_y = y
+            best = c
+        }
+    }
+    let he: Vec<u64> = Vec.with_capacity(raw.he.len())
+    for r in 0..raw.rows {
+        for dc in 0..cols { he.push(raw.he[r * cols + (best + dc) % cols]) }
+    }
+    let g = Grid { he, rows: raw.rows, cols }
+    let out: Vec<Chart> = [grid_chart(mesh, prep, comp, g, 0, g.rows, 0, cols, diag)?]
+    .Some(out)
+}
+
+/// A grid periodic both ways: four quadrants.
+priv fn ring(mesh: sculta.mesh.PolyMesh, prep: Prep, comp: [u64], twin: [u64], diag: f64) -> Option<Vec<Chart>> {
+    let nf = comp.len()
+    let row0 = closed_row(twin, 0, nf)?
+    if row0.len() < 3 || nf % row0.len() != 0 || nf / row0.len() < 3 { return .None }
+    let g = fill(twin, row0.view_of(), nf, true)?
+    if !rows_connect(twin, g, true) { return .None }
+    let r_mid = g.rows / 2
+    let c_mid = g.cols / 2
+    let out: Vec<Chart> = [
+        grid_chart(mesh, prep, comp, g, 0, r_mid, 0, c_mid, diag)?,
+        grid_chart(mesh, prep, comp, g, 0, r_mid, c_mid, g.cols, diag)?,
+        grid_chart(mesh, prep, comp, g, r_mid, g.rows, 0, c_mid, diag)?,
+        grid_chart(mesh, prep, comp, g, r_mid, g.rows, c_mid, g.cols, diag)?,
+    ]
+    .Some(out)
+}

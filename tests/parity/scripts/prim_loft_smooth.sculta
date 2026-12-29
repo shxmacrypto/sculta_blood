@@ -1,0 +1,1 @@
+a = loft([(0,rect2d(4,4)),(2,rect2d(2,2)),(4,rect2d(3,3))], interp="pchip", steps=4)

@@ -1,0 +1,1 @@
+a = superellipse(2, 1, n=4, segs=32) | extrude2d(0,1)

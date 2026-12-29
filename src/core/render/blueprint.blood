@@ -1,0 +1,377 @@
+namespace sculta.render
+
+/// A fit the designer attaches to a bore. Fits are never made up: a drawing shows only these.
+@derive(Eq)
+pub struct FitCalloutSpec {
+    /// Bore diameter in model units; `None` means the largest bore outside bolt circles.
+    pub nominal_diameter: Option<f64> = .None
+    /// Fit or tolerance class such as `H7` or `H7/g6`.
+    pub designation: str
+}
+
+/// Parse `H7` (largest bore), or `20=H7`, `Ø20=H7`, `20:H7` (the bore of that diameter).
+pub fn FitCalloutSpec.parse(spec: str) -> FitCalloutSpec fails { sculta.Error } {
+    let s: str = spec.trim()
+    if s.is_empty() { fail sculta.Error { msg: "fit callout specification must not be empty" } }
+    let cut = std.text.split_once(s, "=") catch { NotFound { .. } =>
+        std.text.split_once(s, ":") catch { NotFound { .. } => return FitCalloutSpec { designation: s } }
+    }
+    let dia: str = cut.before.trim().clone()
+    while dia.starts_with("Ø") || dia.starts_with("ø") { dia = dia[2..dia.len()].clone() }
+    dia = dia.trim().clone()
+    let designation: str = cut.after.trim().clone()
+    if designation.is_empty() { fail sculta.Error { msg: "missing fit designation in '$spec'" } }
+    let v = std.num.parse_f64(dia) catch { _ => std.f64.NAN }
+    if !(v.is_finite() && v > 0.0) {
+        fail sculta.Error { msg: "invalid nominal bore diameter '$dia' in fit spec '$spec'" }
+    }
+    FitCalloutSpec { nominal_diameter: .Some(v), designation }
+}
+
+/// Notes added to a blueprint. The default draws the outer dimensions only.
+pub struct BlueprintOptions {
+    /// Label bores (`Ø20`) and bolt circles (`4 × Ø5 on Ø36 bolt circle`).
+    pub feature_callouts: bool = false
+    pub fit_callouts: Vec<FitCalloutSpec>
+}
+
+pub fn BlueprintOptions.default() -> BlueprintOptions { BlueprintOptions { fit_callouts: [] } }
+pub fn BlueprintOptions.wants_callouts(o: BlueprintOptions) -> bool { o.feature_callouts || o.fit_callouts.len() > 0 }
+
+/// Append `tpl` with each `~d` replaced by the next number at `d` decimals.
+priv fn put(mut s: str, tpl: str, v: [f64]) {
+    let at: u64 = 0
+    let zero: u8 = '0'
+    for x in v {
+        let p = tpl.find_from("~", at) ?? tpl.len()
+        s.push(tpl[at..p])
+        std.text.push_f64_ties_even(mut s, x, tpl.byte(p + 1) - zero)
+        at = p + 2
+    }
+    s.push(tpl[at..tpl.len()])
+}
+
+/// Up to three decimals, without trailing zeros.
+priv fn number(x: f64) -> str {
+    let s = std.text.fmt_f64_fixed_ties_even((x * 1000.0).round() / 1000.0, 3)
+    let n = s.len()
+    while s[0..n].ends_with("0") { n -= 1 }
+    if s[0..n].ends_with(".") { n -= 1 }
+    if s[0..n] == "-0" { "0" } else { s[0..n].clone() }
+}
+
+priv fn escape(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;") }
+
+@derive(Copy)
+priv struct Bore { u: f64, v: f64, radius: f64, dia: f64 }
+
+@derive(Copy)
+priv struct Ring { u: f64, v: f64, r: f64 }
+
+/// Bores of one diameter, and the circle their centers lie on.
+priv struct BoreGroup { bores: Vec<Bore>, dia: f64, ring: Option<Ring> }
+
+priv fn ring_at(b: [Bore], dia: f64, u: f64, v: f64) -> Option<Ring> {
+    let r = 0.0
+    for x in b { r += std.f64.hypot(x.u - u, x.v - v) }
+    r /= b.len().to_f64()
+    if !(r > 0.5 * dia) { return .None }
+    let tol = (0.02 * r).max(1e-3)
+    for x in b { if !((std.f64.hypot(x.u - u, x.v - v) - r).abs() <= tol) { return .None } }
+    .Some(Ring { u, v, r })
+}
+
+/// The circle through the centers of three or more bores: about their mean, or for a partial
+/// arc through three of them.
+priv fn bolt_circle(b: [Bore], dia: f64) -> Option<Ring> {
+    let n = b.len()
+    if n < 3 { return .None }
+    let mu = 0.0
+    let mv = 0.0
+    for x in b {
+        mu += x.u
+        mv += x.v
+    }
+    if ring_at(b, dia, mu / n.to_f64(), mv / n.to_f64()) is .Some(r) { return .Some(r) }
+    let p = b[0]
+    let q = b[n / 2]
+    let s = b[n - 1]
+    let d = 2.0 * (p.u * (q.v - s.v) + q.u * (s.v - p.v) + s.u * (p.v - q.v))
+    if !(d.abs() >= 1e-12) { return .None }
+    let pp = p.u * p.u + p.v * p.v
+    let qq = q.u * q.u + q.v * q.v
+    let ss = s.u * s.u + s.v * s.v
+    let u = (pp * (q.v - s.v) + qq * (s.v - p.v) + ss * (p.v - q.v)) / d
+    let v = (pp * (s.u - q.u) + qq * (p.u - s.u) + ss * (q.u - p.u)) / d
+    if !(std.f64.hypot(p.u - u, p.v - v) > 1e-6) { return .None }
+    ring_at(b, dia, u, v)
+}
+
+/// The fit for a bore of diameter `dia`, with a leading space, or nothing.
+priv fn fit_label(dia: f64, primary: bool, fits: [FitCalloutSpec]) -> str {
+    let tol = (0.01 * dia).max(0.05)
+    for f in fits {
+        if f.nominal_diameter is .Some(d) { if (d - dia).abs() <= tol { return " ${escape(f.designation)}" } }
+    }
+    if primary { for f in fits { if f.nominal_diameter.is_none() { return " ${escape(f.designation)}" } } }
+    ""
+}
+
+/// Model to page of one panel.
+priv struct Page { x: f64, y: f64, u: f64, v: f64, scale: f64 }
+
+@inline priv fn Page.px(p: Page, u: f64) -> f64 { p.x + (u - p.u) * p.scale }
+@inline priv fn Page.py(p: Page, v: f64) -> f64 { p.y - (v - p.v) * p.scale }
+
+priv const CALLOUT_GROUP: str = "<g class=\"feature-callouts\" stroke=\"#0369a1\" stroke-width=\"1.0\" fill=\"#0369a1\" font-family=\"ui-monospace, Menlo, monospace\" font-size=\"11\">\n"
+
+/// Labels for the bores seen end-on, in the panel `w` wide at `(x0, y0)`.
+priv fn callouts(mut s: str, cyls: [sculta.features.CylindricalFeature], fits: [FitCalloutSpec], cam: OrthoCam, pg: Page, x0: f64, y0: f64, w: f64) {
+    let bores: Vec<Bore> = []
+    for c in cyls {
+        if c.kind != "bore" || !(c.arc_deg >= 175.0) { continue }
+        if !(sculta.math.v3(c.axis[0], c.axis[1], c.axis[2]).dot(cam.fwd).abs() >= 0.996) { continue }
+        let p = cam.to_view(sculta.math.v3(c.center[0], c.center[1], c.center[2]))
+        bores.push(Bore { u: p.x, v: p.y, radius: c.radius, dia: c.diameter })
+    }
+    if bores.len() == 0 { return }
+    bores.sort_by { a, b => if a.dia != b.dia { order(b.dia, a.dia) } else if a.u != b.u { order(a.u, b.u) } else { order(a.v, b.v) } }
+
+    let groups: Vec<BoreGroup> = []
+    for b in bores {
+        let tol = (0.01 * b.dia).max(0.05)
+        let at: u64 = 0
+        while at < groups.len() && !((groups[at].bores[0].dia - b.dia).abs() <= tol) { at += 1 }
+        if at == groups.len() { groups.push(BoreGroup { bores: [], dia: 0.0, ring: .None }) }
+        groups[at].bores.push(b)
+    }
+    // Groups go from large to small, so the first one off a bolt circle holds the main bore.
+    let main = groups.len()
+    for i in 0..groups.len() {
+        let sum = 0.0
+        for b in groups[i].bores { sum += b.dia }
+        let dia = sum / groups[i].bores.len().to_f64()
+        groups[i].dia = dia
+        groups[i].ring = bolt_circle(groups[i].bores, dia)
+        if main == groups.len() && groups[i].ring.is_none() { main = i }
+    }
+
+    s.push(CALLOUT_GROUP)
+    for g in groups {
+        if g.ring is .Some(r) {
+            put(mut s, "<circle cx=\"~2\" cy=\"~2\" r=\"~2\" fill=\"none\" stroke-dasharray=\"6,3,1.5,3\" stroke-opacity=\"0.65\"/>\n", [pg.px(r.u), pg.py(r.v), r.r * pg.scale])
+        }
+    }
+    for g in groups {
+        for b in g.bores {
+            let x = pg.px(b.u)
+            let y = pg.py(b.v)
+            let h = ((b.radius * pg.scale).clamp(4.0, 14.0) * 0.45).clamp(3.0, 8.0)
+            put(mut s, "<line x1=\"~2\" y1=\"~2\" x2=\"~2\" y2=\"~2\" stroke-opacity=\"0.45\"/>\n", [x - h, y, x + h, y])
+            put(mut s, "<line x1=\"~2\" y1=\"~2\" x2=\"~2\" y2=\"~2\" stroke-opacity=\"0.45\"/>\n", [x, y - h, x, y + h])
+        }
+    }
+    // One leader per group, stacked below the panel title and alternating sides.
+    for i in 0..groups.len() {
+        let g = groups[i]
+        let n = g.bores.len()
+        let label = "Ø${number(g.dia)}${fit_label(g.dia, i == main, fits)}"
+        if n > 1 { label = "$n × $label" }
+        let b = g.bores[0]
+        let tx = pg.px(b.u) + b.radius * pg.scale * 0.7071067811865476
+        let ty = pg.py(b.v) - b.radius * pg.scale * 0.7071067811865476
+        if g.ring is .Some(r) {
+            label.push(" on Ø${number(2.0 * r.r)} bolt circle")
+            // The hole nearest the upper left corner keeps the leader short.
+            tx = pg.px(b.u)
+            ty = pg.py(b.v)
+            for c in g.bores {
+                if pg.px(c.u) + pg.py(c.v) < tx + ty {
+                    tx = pg.px(c.u)
+                    ty = pg.py(c.v)
+                }
+            }
+        }
+        let y = y0 + 46.0 + i.to_f64() * 18.0
+        let right = i % 2 == 0
+        let elbow = if right { x0 + w - 22.0 } else { x0 + 22.0 }
+        let shoulder = if right { (tx + 28.0).min(elbow - 16.0) } else { (tx - 28.0).max(elbow + 16.0) }
+        put(mut s, "<polyline points=\"~1,~1 ~1,~1 ~1,~1\" fill=\"none\" marker-start=\"url(#arr)\"/>\n", [tx, ty, shoulder, y, elbow, y])
+        put(mut s, "<text x=\"~1\" y=\"~1\" text-anchor=\"", [if right { elbow + 4.0 } else { elbow - 4.0 }, y - 3.0])
+        s.push(if right { "end" } else { "start" })
+        s.push("\" stroke=\"none\">$label</text>\n")
+    }
+    s.push("</g>\n")
+}
+
+priv fn push_segs(mut s: str, segs: [Seg], cam: OrthoCam, pg: Page) {
+    for e in segs {
+        let x1 = pg.px(e.a.dot(cam.right))
+        let y1 = pg.py(e.a.dot(cam.up))
+        let x2 = pg.px(e.b.dot(cam.right))
+        let y2 = pg.py(e.b.dot(cam.up))
+        // Lines too short to see are left out.
+        if !(std.f64.hypot(x2 - x1, y2 - y1) > 0.3) { continue }
+        s.push("<line x1=\"")
+        std.text.push_f64_ties_even(mut s, x1, 2)
+        s.push("\" y1=\"")
+        std.text.push_f64_ties_even(mut s, y1, 2)
+        s.push("\" x2=\"")
+        std.text.push_f64_ties_even(mut s, x2, 2)
+        s.push("\" y2=\"")
+        std.text.push_f64_ties_even(mut s, y2, 2)
+        s.push("\"/>")
+    }
+}
+
+priv const SHEET: str = """
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 900" width="1200" height="900">
+    <rect width="1200" height="900" fill="#f8fafc"/>
+    <rect x="20" y="20" width="1160" height="860" fill="none" stroke="#1e293b" stroke-width="2"/>
+    <line x1="600" y1="20" x2="600" y2="880" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="6,4"/>
+    <line x1="20" y1="450" x2="1180" y2="450" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="6,4"/>
+    <defs><marker id="arr" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb"/></marker></defs>
+
+    """
+
+priv const DIMENSIONS_ACROSS: str = """
+    <g stroke="#2563eb" stroke-width="1.1" fill="#2563eb" font-family="ui-monospace, Menlo, monospace" font-size="12">
+    <line x1="~1" y1="~1" x2="~1" y2="~1" stroke-opacity="0.45"/>
+    <line x1="~1" y1="~1" x2="~1" y2="~1" stroke-opacity="0.45"/>
+    <line x1="~1" y1="~1" x2="~1" y2="~1" marker-start="url(#arr)" marker-end="url(#arr)"/>
+    <text x="~1" y="~1" text-anchor="middle" stroke="none">~3 
+    """
+
+priv const DIMENSIONS_UP: str = """
+    <line x1="~1" y1="~1" x2="~1" y2="~1" stroke-opacity="0.45"/>
+    <line x1="~1" y1="~1" x2="~1" y2="~1" stroke-opacity="0.45"/>
+    <line x1="~1" y1="~1" x2="~1" y2="~1" marker-start="url(#arr)" marker-end="url(#arr)"/>
+    <text x="~1" y="~1" stroke="none">~3 
+    """
+
+priv struct Panel { label: str, dir: sculta.math.Vec3, up: sculta.math.Vec3, x: f64, y: f64, h: f64, dims: Option<(f64, f64)> }
+
+/// A 1200 x 900 drawing: front, right and top views with dimensions, and an isometric view.
+/// Dimensions are in metres.
+pub fn render_blueprint_svg_string(mesh: sculta.mesh.PolyMesh, title: str) -> str fails { sculta.Error } {
+    render_blueprint_svg_string_with_unit(mesh, title, .Meter)?
+}
+
+pub fn render_blueprint_svg_string_with_unit(mesh: sculta.mesh.PolyMesh, title: str, unit: sculta.units.Unit) -> str fails { sculta.Error } {
+    render_blueprint_svg_string_with_options(mesh, title, unit, BlueprintOptions.default())?
+}
+
+pub fn render_blueprint_svg_string_with_options(mesh: sculta.mesh.PolyMesh, title: str, unit: sculta.units.Unit, opts: BlueprintOptions) -> str fails { sculta.Error } {
+    if mesh.faces.len() == 0 || mesh.verts.len() == 0 { fail sculta.Error { msg: "cannot draw blueprint of empty mesh" } }
+    let sym = unit.symbol()
+    let cyls: Vec<sculta.features.CylindricalFeature> = []
+    if opts.wants_callouts() { cyls = sculta.features.extract_features(mesh).cylinders }
+    let info = sculta.invariants.MeshInvariants.compute_for_blueprint(mesh, std.f64.cos(sculta.math.to_radians(22.0)))
+    let size = info.size
+
+    let s = ""
+    s.push(SHEET)
+    let panels: Vec<Panel> = [
+        Panel { label: "FRONT (X-Z)", dir: sculta.math.Y, up: sculta.math.Z, x: 20.0, y: 20.0, h: 430.0, dims: .Some((size.x, size.z)) },
+        Panel { label: "RIGHT (Y-Z)", dir: sculta.math.X.neg(), up: sculta.math.Z, x: 600.0, y: 20.0, h: 430.0, dims: .Some((size.y, size.z)) },
+        Panel { label: "TOP (X-Y)", dir: sculta.math.Z.neg(), up: sculta.math.Y, x: 20.0, y: 450.0, h: 430.0, dims: .Some((size.x, size.y)) },
+        Panel { label: "ISOMETRIC 3/4", dir: iso_dir(), up: sculta.math.Z, x: 600.0, y: 450.0, h: 340.0, dims: .None },
+    ]
+    let side: Vec<u8> = Vec.filled(if info.smooth_edges.len() == 0 { 0 } else { info.face_normals.len() }, 0)
+    let edges: Vec<Seg> = []
+    let seen: Vec<Seg> = []
+    let hidden: Vec<Seg> = []
+    for p in panels {
+        let cam = OrthoCam.from_dir(p.dir, p.up)
+        let bb = cam.bounds(mesh.verts)
+        // Room for the title and bore labels above, and for dimensions below and to the right.
+        let flat = p.dims.is_some()
+        let right = if flat { 116.0 } else { 36.0 }
+        let top = if flat { 64.0 } else { 48.0 }
+        let bottom = if flat { 52.0 } else { 24.0 }
+        let w = 580.0 - 36.0 - right
+        let h = p.h - top - bottom
+        let pg = Page {
+            x: p.x + 36.0 + 0.5 * w, y: p.y + top + 0.5 * h,
+            u: 0.5 * (bb.min.x + bb.max.x), v: 0.5 * (bb.min.y + bb.max.y),
+            scale: (w / (bb.max.x - bb.min.x).max(1e-9)).min(h / (bb.max.y - bb.min.y).max(1e-9)),
+        }
+        put(mut s, "<text x=\"~1\" y=\"~1\" font-family=\"ui-monospace, Menlo, monospace\" font-size=\"13\" font-weight=\"700\" fill=\"#475569\">", [p.x + 16.0, p.y + 26.0])
+        s.push("${p.label}</text>\n")
+
+        // Sharp edges, and the smooth ones where the surface turns away from the viewer.
+        for i in 0..side.len() {
+            let d = info.face_normals[i].dot(cam.fwd)
+            side[i] = if d > 1e-9 { 2 } else if d < -1e-9 { 0 } else if d.is_nan() { 4 } else { 1 }
+        }
+        edges.clear()
+        for e in info.feature_edges { edges.push(Seg { a: mesh.verts[e.0.to_u64()], b: mesh.verts[e.1.to_u64()] }) }
+        for e in info.smooth_edges {
+            let a = side[e.2.to_u64()]
+            let b = side[e.3.to_u64()]
+            if a != b && a < 4 && b < 4 { edges.push(Seg { a: mesh.verts[e.0.to_u64()], b: mesh.verts[e.1.to_u64()] }) }
+        }
+        clip_edges(mesh, cam, edges, mut seen, mut hidden)
+        if flat && hidden.len() > 0 {
+            s.push("<g stroke=\"#94a3b8\" stroke-width=\"0.85\" stroke-dasharray=\"4,3\" stroke-linecap=\"round\">")
+            push_segs(mut s, hidden, cam, pg)
+            s.push("</g>\n")
+        }
+        s.push("<g stroke=\"#0f172a\" stroke-width=\"1.35\" stroke-linecap=\"round\">")
+        push_segs(mut s, seen, cam, pg)
+        s.push("</g>\n")
+
+        if p.dims is .Some(dim) {
+            let x0 = pg.px(bb.min.x)
+            let x1 = pg.px(bb.max.x)
+            let y0 = pg.py(bb.max.y)
+            let y1 = pg.py(bb.min.y)
+            if x0.is_finite() {
+                let y = y1 + 24.0
+                let x = x1 + 24.0
+                put(mut s, DIMENSIONS_ACROSS, [x0, y1, x0, y + 5.0, x1, y1, x1, y + 5.0, x0, y, x1, y, 0.5 * (x0 + x1), y + 16.0, dim.0])
+                s.push("$sym</text>\n")
+                put(mut s, DIMENSIONS_UP, [x1, y0, x + 5.0, y0, x1, y1, x + 5.0, y1, x, y0, x, y1, x + 8.0, 0.5 * (y0 + y1) + 4.0, dim.1])
+                s.push("$sym</text>\n</g>\n")
+            }
+            callouts(mut s, cyls, opts.fit_callouts, cam, pg, p.x, p.y, 580.0)
+        }
+    }
+
+    let vol = if info.volume > 0.0 && info.volume < 0.01 { std.text.fmt_f64_sci(info.volume, 3).replace("e-0", "e-") } else { std.text.fmt_f64_fixed_ties_even(info.volume, 4) }
+    let name = title.replace("&", "&amp;").replace("<", "&lt;")
+    let state = if info.watertight { "WATERTIGHT (NM=0)" } else { "NON-MANIFOLD" }
+    s.push("""
+        <g font-family="ui-monospace, Menlo, monospace">
+        <rect x="615" y="795" width="555" height="75" fill="#ffffff" stroke="#1e293b" stroke-width="1.5"/>
+        <line x1="615" y1="825" x2="1170" y2="825" stroke="#1e293b" stroke-width="1"/>
+        <line x1="900" y1="825" x2="900" y2="870" stroke="#1e293b" stroke-width="1"/>
+        <text x="628" y="815" font-size="14" font-weight="700" fill="#0f172a">PART: $name</text>
+        <text x="1158" y="815" text-anchor="end" font-size="12" font-weight="700" fill="#2563eb">SCULTA v${sculta.VERSION} CAD</text>
+
+        """)
+    put(mut s, "<text x=\"628\" y=\"844\" font-size=\"11\" fill=\"#334155\">SIZE: ~3 x ~3 x ~3 ", [size.x, size.y, size.z])
+    s.push("""
+        $sym</text>
+        <text x="628" y="861" font-size="11" fill="#334155">VOL:  $vol $sym^3  |  GENUS: ${info.genus}</text>
+        <text x="912" y="844" font-size="11" fill="#334155">MESH: V=${mesh.verts.len()} F=${mesh.faces.len()}</text>
+        <text x="912" y="861" font-size="11" font-weight="700" fill="#059669">$state</text>
+        </g>
+        </svg>
+
+        """)
+    s
+}
+
+/// Write the drawing as SVG, dimensions in metres.
+pub fn write_blueprint_svg(mesh: sculta.mesh.PolyMesh, title: str, path: str) needs { std.sys.Fs } fails { sculta.Error } {
+    write_blueprint_svg_with_unit(mesh, title, path, .Meter)?
+}
+
+pub fn write_blueprint_svg_with_unit(mesh: sculta.mesh.PolyMesh, title: str, path: str, unit: sculta.units.Unit) needs { std.sys.Fs } fails { sculta.Error } {
+    write_blueprint_svg_with_options(mesh, title, path, unit, BlueprintOptions.default())?
+}
+
+pub fn write_blueprint_svg_with_options(mesh: sculta.mesh.PolyMesh, title: str, path: str, unit: sculta.units.Unit, opts: BlueprintOptions) needs { std.sys.Fs } fails { sculta.Error } {
+    sculta.export.save_file(path, render_blueprint_svg_string_with_options(mesh, title, unit, opts)?)?
+}

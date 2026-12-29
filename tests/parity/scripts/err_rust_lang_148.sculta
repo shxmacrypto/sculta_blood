@@ -1,0 +1,3 @@
+p_def = load("long_ramp.obj")
+p_yup = load("long_ramp.obj", yup=true)
+p_zup = load("long_ramp.obj", yup=false)

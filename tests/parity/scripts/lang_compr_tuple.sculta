@@ -1,0 +1,2 @@
+prof = [(0,0),(3,0),(3,1),(0,2)]
+a = extrude2d([(x*2,y) for (x,y) in prof], 0, 1)

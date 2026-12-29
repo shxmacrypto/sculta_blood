@@ -1,0 +1,1 @@
+a = nurbs_surface([[(0,0,0),(1,0,0)],[(0,1,0),(1,1,1)]], deg_u=1, deg_v=1, thickness=0.1, weights=[[1,1],[1,2]])

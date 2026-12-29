@@ -1,0 +1,4 @@
+#! --critique --report-disjoint
+a = box(1,1,1,z0=0)
+b = box(1,1,1,at=(5,0,0.5))
+c = box(1,1,1,at=(9,0,0.5))

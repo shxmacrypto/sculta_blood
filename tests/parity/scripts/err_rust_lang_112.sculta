@@ -1,0 +1,1 @@
+p = text3d("A你", height=1, depth=0.2)

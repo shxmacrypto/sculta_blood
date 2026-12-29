@@ -1,0 +1,34 @@
+outer = cyl("cup", 0.6, 1.4, 32, (0, 0, 0.7))
+# Build smooth C-handle on +X from z=0.35 to z=1.05 extending to x=1.05
+bm = bmesh.new()
+n_arc = 16
+n_ring = 12
+r_tube = 0.08
+# Elliptical half-loop centered at (0.55, 0, 0.70), rx=0.42 (reaches 0.55+0.42+0.08=1.05), rz=0.35
+rings = []
+for i in range(n_arc + 1):
+    t = -math.pi/2 + math.pi * (i / n_arc)
+    cx = 0.55 + 0.42 * math.cos(t)
+    cz = 0.70 + 0.35 * math.sin(t)
+    tx = -0.42 * math.sin(t)
+    tz = 0.35 * math.cos(t)
+    tangent = Vector((tx, 0.0, tz)).normalized()
+    normal = Vector((tz, 0.0, -tx)).normalized()
+    binormal = Vector((0.0, 1.0, 0.0))
+    ring = []
+    for j in range(n_ring):
+        a = 2 * math.pi * j / n_ring
+        pt = Vector((cx, 0.0, cz)) + normal * (r_tube * math.cos(a)) + binormal * (r_tube * math.sin(a))
+        ring.append(bm.verts.new(pt))
+    rings.append(ring)
+for i in range(n_arc):
+    for j in range(n_ring):
+        jn = (j + 1) % n_ring
+        bm.faces.new((rings[i][j], rings[i+1][j], rings[i+1][jn], rings[i][jn]))
+bm.faces.new(list(reversed(rings[0])))
+bm.faces.new(rings[-1])
+bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+handle = make_obj("handle", bm)
+body = bool_op(outer, handle, 'UNION')
+inner = cyl("cavity", 0.48, 1.4, 32, (0, 0, 0.14 + 0.7))
+bool_op(body, inner, 'DIFFERENCE')

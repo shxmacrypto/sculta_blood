@@ -1,0 +1,1 @@
+p = box(1,1,1) | bevel(all, 0.1, wdth=0.05)

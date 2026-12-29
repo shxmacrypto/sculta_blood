@@ -1,0 +1,10 @@
+#! --dialect compact
+new a box 2 2 1
+ext a top 0.5
+ins a top 0.2 0.1
+new b box 2 2 2 @ 5 0 0
+subdiv b 1
+new c box 2 2 2 @ 9 0 0
+shl c 0.2 closed
+ext c bottom 0.1
+ins c bottom 0.1

@@ -33,6 +33,7 @@ pub struct Texture {
     pub sampler: [u16; 4]
 }
 
+@derive(Eq)
 pub struct Material {
     pub name: str
     /// Display sRGB, then linear alpha.
@@ -103,4 +104,6 @@ pub struct PolyMesh {
     pub si_cert: (u64, u64)
     /// Geometry fingerprint at which the mesh was proven a closed oriented manifold (0, 0 = never).
     pub manifold_cert: (u64, u64)
+    /// Booleans behind this mesh that needed a shifted tool. See `sculta.boolean.take_tool_nudges`.
+    pub nudges: Vec<sculta.boolean.ToolNudge> = []
 }

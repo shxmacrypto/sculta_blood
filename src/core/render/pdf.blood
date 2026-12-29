@@ -1,0 +1,170 @@
+namespace sculta.render
+
+// The drawing goes to PDF through its own SVG: only the tags `blueprint.blood` writes are read.
+
+priv const PDF_W: f64 = 842.0
+priv const PDF_H: f64 = 595.0
+priv const PDF_MARGIN: f64 = 18.0
+
+priv fn attr(tag: str, name: str) -> Option<str> {
+    let key = " $name=\""
+    let at = (tag.find(key) catch { NotFound { .. } => return .None }) + key.len()
+    let end = tag.find_from("\"", at) catch { NotFound { .. } => return .None }
+    .Some(tag[at..end].clone())
+}
+
+/// An attribute of the tag, or else of the group around it.
+priv fn style(tag: str, group: str, name: str) -> Option<str> {
+    let own = attr(tag, name)
+    if own.is_some() { own } else { attr(group, name) }
+}
+
+priv fn parsed(s: Option<str>) -> f64 {
+    if s is .Some(v) { std.num.parse_f64(v) catch { _ => std.f64.NAN } } else { std.f64.NAN }
+}
+
+priv fn hex_digit(b: u8) -> u64 {
+    let c = b.to_u64()
+    if c >= 97 { c - 87 } else if c >= 65 { c - 55 } else { c - 48 }
+}
+
+/// Append `r g b op` for a `#rrggbb` color.
+priv fn push_color(mut s: str, hex: str, op: str) {
+    for i in 0..3 {
+        let v = hex_digit(hex.byte(1 + 2 * i)) * 16 + hex_digit(hex.byte(2 + 2 * i))
+        std.text.push_f64_ties_even(mut s, v.to_f64() / 255.0, 3)
+        s.push(" ")
+    }
+    s.push(op)
+}
+
+/// PDF text of an SVG label. The two symbols a drawing uses are octal codes of WinAnsi.
+priv fn pdf_text(s: str) -> str {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&")
+        .replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)").replace("Ø", "\\330").replace("×", "\\327")
+}
+
+priv fn painted(c: Option<str>) -> Option<str> {
+    if c is .Some(v) { if v.len() == 7 && v.starts_with("#") { return .Some(v.clone()) } }
+    .None
+}
+
+priv fn svg_to_pdf(svg: str) -> Vec<u8> {
+    let k = ((PDF_W - 2.0 * PDF_MARGIN) / 1200.0).min((PDF_H - 2.0 * PDF_MARGIN) / 900.0)
+    let ox = 0.5 * (PDF_W - 1200.0 * k)
+    let oy = PDF_H - 0.5 * (PDF_H - 900.0 * k)
+    let out = "1 1 1 rg 0 0 842 595 re f\n"
+    let group = ""
+    let pos: u64 = 0
+    loop {
+        let lt = svg.find_from("<", pos) catch { NotFound { .. } => break }
+        let gt = svg.find_from(">", lt) catch { NotFound { .. } => break }
+        let tag = svg[lt..gt].clone()
+        pos = gt + 1
+        if tag.starts_with("<g") {
+            group = tag
+            continue
+        }
+        if tag == "</g" {
+            group = ""
+            continue
+        }
+        if tag.starts_with("<text ") {
+            let end = svg.find_from("</text>", pos) catch { NotFound { .. } => break }
+            let label = svg[pos..end].trim()
+            pos = end + 7
+            if label.is_empty() { continue }
+            let fs = (parsed(style(tag, group, "font-size")) * k).clamp(5.0, 24.0)
+            // Helvetica letters are about half as wide as they are high.
+            let width = 0.0
+            for _ in label.chars() { width += 0.54 * fs }
+            let anchor = attr(tag, "text-anchor") ?? "start"
+            let shift = if anchor == "middle" { 0.5 * width } else if anchor == "end" { width } else { 0.0 }
+            out.push("BT ")
+            push_color(mut out, painted(style(tag, group, "fill")) ?? "#1a1a26", "rg")
+            put(mut out, " /F1 ~2 Tf ~2 ~2 Td (", [fs, ox + parsed(attr(tag, "x")) * k - shift, oy - parsed(attr(tag, "y")) * k])
+            out.push(pdf_text(label))
+            out.push(") Tj ET\n")
+            continue
+        }
+        let line = tag.starts_with("<line ")
+        let rect = tag.starts_with("<rect ")
+        let poly = tag.starts_with("<polyline ")
+        let circle = tag.starts_with("<circle ")
+        if !(line || rect || poly || circle) { continue }
+        if rect && attr(tag, "x").is_none() { continue }
+        let box: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+        if rect {
+            let w = parsed(attr(tag, "width")) * k
+            let h = parsed(attr(tag, "height")) * k
+            box = [ox + parsed(attr(tag, "x")) * k, oy - parsed(attr(tag, "y")) * k - h, w, h]
+            if painted(attr(tag, "fill")) is .Some(c) {
+                push_color(mut out, c, "rg")
+                put(mut out, " ~2 ~2 ~2 ~2 re f\n", box)
+            }
+        }
+        out.push(if style(tag, group, "stroke-dasharray").is_some() { "[3 2] 0 d " } else { "[] 0 d " })
+        push_color(mut out, painted(style(tag, group, "stroke")) ?? "#1a1a1a", "RG")
+        let sw = parsed(style(tag, group, "stroke-width"))
+        put(mut out, " ~2 w", [(if sw.is_nan() { 1.0 } else { sw }) * k])
+        if rect {
+            put(mut out, " ~2 ~2 ~2 ~2 re", box)
+        } else if line {
+            put(mut out, " ~2 ~2 m ~2 ~2 l", [
+                ox + parsed(attr(tag, "x1")) * k, oy - parsed(attr(tag, "y1")) * k,
+                ox + parsed(attr(tag, "x2")) * k, oy - parsed(attr(tag, "y2")) * k,
+            ])
+        } else if poly {
+            let op = " m"
+            for pair in (attr(tag, "points") ?? "").split(" ") {
+                let xy = std.text.split_once(pair, ",") catch { NotFound { .. } => continue }
+                put(mut out, " ~2 ~2", [ox + parsed(.Some(xy.before)) * k, oy - parsed(.Some(xy.after)) * k])
+                out.push(op)
+                op = " l"
+            }
+        } else {
+            let r = parsed(attr(tag, "r"))
+            for i in 0..37 {
+                let (sin, cos) = std.f64.sin_cos(2.0 * std.f64.PI * i.to_f64() / 36.0)
+                put(mut out, " ~2 ~2", [ox + (parsed(attr(tag, "cx")) + r * cos) * k, oy - (parsed(attr(tag, "cy")) + r * sin) * k])
+                out.push(if i == 0 { " m" } else { " l" })
+            }
+        }
+        out.push(" S\n")
+    }
+
+    let objects: [str; 5] = [
+        "<< /Type /Catalog /Pages 2 0 R >>\n",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>\n",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 842 595] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\n",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\n",
+        "<< /Length ${out.len()} >>\nstream\n",
+    ]
+    let pdf = std.bytes.Bytes.new()
+    pdf.push_bytes(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n")
+    let xref = "xref\n0 6\n0000000000 65535 f \n"
+    for i in 0..5 {
+        let at = "${pdf.len()}"
+        while at.len() < 10 { at = "0$at" }
+        xref.push("$at 00000 n \n")
+        pdf.push_str("${i + 1} 0 obj\n${objects[i]}")
+        if i == 4 {
+            pdf.push_str(out)
+            pdf.push_str("endstream\n")
+        }
+        pdf.push_str("endobj\n")
+    }
+    let start = pdf.len()
+    pdf.push_str(xref)
+    pdf.push_str("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n$start\n%%EOF\n")
+    std.bytes.Bytes.into_vec(pdf)
+}
+
+/// The SVG drawing as a one-page A4 landscape PDF.
+pub fn render_blueprint_pdf_bytes_with_options(mesh: sculta.mesh.PolyMesh, title: str, unit: sculta.units.Unit, opts: BlueprintOptions) -> Vec<u8> fails { sculta.Error } {
+    svg_to_pdf(render_blueprint_svg_string_with_options(mesh, title, unit, opts)?)
+}
+
+pub fn write_blueprint_pdf_with_options(mesh: sculta.mesh.PolyMesh, title: str, path: str, unit: sculta.units.Unit, opts: BlueprintOptions) needs { std.sys.Fs } fails { sculta.Error } {
+    sculta.export.save_file(path, render_blueprint_pdf_bytes_with_options(mesh, title, unit, opts)?)?
+}

@@ -1,0 +1,67 @@
+namespace sculta.primitives
+
+/// Rings per pitch kept for the trapezoid profile.
+pub const THREAD_RINGS_PER_PITCH: u64 = 8
+/// Upper bound on thread rings.
+pub const THREAD_MAX_RINGS: u64 = 2048
+
+/// Number of z rings `make_thread` uses.
+pub fn thread_ring_count(turns: f64) -> u64 {
+    clamp_count(std.f64.ceil(turns * THREAD_RINGS_PER_PITCH.to_f64()).to_u64(), 8, THREAD_MAX_RINGS)
+}
+
+/// Helical screw thread shaft along Z (z in [0, pitch * turns]) with a trapezoidal profile and
+/// runout tapers at both ends.
+pub fn make_thread(r_minor: f64, r_major: f64, pitch: f64, turns: f64, segs_per_turn: u64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if !r_minor.is_finite() || !r_major.is_finite() || r_minor <= 1e-5 || r_major <= r_minor + 1e-5 {
+        fail sculta.Error { msg: "thread requires finite 0 < r_minor < r_major" }
+    }
+    if !pitch.is_finite() || !turns.is_finite() || pitch <= 1e-5 || turns <= 0.25 {
+        fail sculta.Error { msg: "thread requires finite pitch > 0 and turns > 0.25" }
+    }
+    let height = pitch * turns
+    if !height.is_finite() || height > 1e9 || r_major > 1e9 { fail sculta.Error { msg: "thread dimensions exceed finite geometric bounds" } }
+    let segs = clamp_count(segs_per_turn, 12, 96)
+    let rings = thread_ring_count(turns)
+    let depth = r_major - r_minor
+    let m = sculta.mesh.PolyMesh.new()
+    for ir in 0..=rings {
+        let z = ir.to_f64() / rings.to_f64() * height
+        // Entry and exit fade over 0.35 pitch so the end caps stay exact circles.
+        let fade = (z / (0.35 * pitch)).clamp(0.0, 1.0).min(((height - z) / (0.35 * pitch)).clamp(0.0, 1.0))
+        for j in 0..segs {
+            let frac = j.to_f64() / segs.to_f64()
+            let phase = std.f64.rem_euclid(z / pitch - frac, 1.0)
+            let wave = if phase < 0.12 {
+                0.0
+            } else if phase < 0.44 {
+                (phase - 0.12) / 0.32
+            } else if phase < 0.56 {
+                1.0
+            } else if phase < 0.88 {
+                1.0 - (phase - 0.56) / 0.32
+            } else {
+                0.0
+            }
+            let r = r_minor + depth * wave * fade
+            let (s, c) = std.f64.sin_cos(2.0 * std.f64.PI * frac)
+            let _ = m.add_vert(sculta.math.v3(r * c, r * s, z))
+        }
+    }
+    let t = tag(mut m, "thread")
+    let none = sculta.mesh.NO_SURF
+    let w = segs.to_u32()
+    for ir in 0..rings {
+        for j in 0..segs {
+            let a = (ir * segs + j).to_u32()
+            let b = (ir * segs + (j + 1) % segs).to_u32()
+            let _ = face(mut m, [a, b, b + w, a + w], op_id, t, none)
+        }
+    }
+    let tb = tag(mut m, "bottom")
+    let _ = face(mut m, run(0, segs, 1, true), op_id, tb, none)
+    let tt = tag(mut m, "top")
+    let _ = face(mut m, run((rings * segs).to_u32(), segs, 1, false), op_id, tt, none)
+    let _ = m.ensure_outward_winding()
+    m
+}

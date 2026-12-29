@@ -1,0 +1,1 @@
+a = merge([box(1,1,1), box(1,1,1, at=(1,0,0))]) | repair()

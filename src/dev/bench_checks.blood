@@ -1,0 +1,55 @@
+namespace sculta.dev
+
+/// A closed torus of `n * k` quads.
+priv fn torus(n: u32, k: u32) -> sculta.mesh.PolyMesh {
+    let m = sculta.mesh.PolyMesh.new()
+    for i in 0..n {
+        let a = 6.283185307179586 * i.to_f64() / n.to_f64()
+        for j in 0..k {
+            let b = 6.283185307179586 * j.to_f64() / k.to_f64()
+            let r = 3.0 + b.cos()
+            let _ = m.add_vert(sculta.math.v3(r * a.cos(), r * a.sin(), b.sin()))
+        }
+    }
+    for i in 0..n {
+        for j in 0..k {
+            let i1 = (i + 1) % n
+            let j1 = (j + 1) % k
+            let _ = m.add_face([i * k + j, i1 * k + j, i1 * k + j1, i * k + j1], 1)
+        }
+    }
+    m
+}
+
+pub fn bench_invariants_100k_faces(mut b: std.perf.Bencher) -> u64 {
+    let m = torus(400, 250)
+    let acc: u64 = 0
+    while b.step() {
+        let inv = sculta.invariants.MeshInvariants.compute(m)
+        acc = acc.wrapping_add(inv.edges + inv.components)
+    }
+    acc
+}
+
+pub fn bench_features_torus_96x48(mut b: std.perf.Bencher) -> u64 {
+    let m = torus(96, 48)
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(sculta.features.extract_features(m).planes.len()) }
+    acc
+}
+
+pub fn bench_clearance_8k_faces(mut b: std.perf.Bencher) -> u64 {
+    let m = torus(128, 64)
+    let o = m.clone()
+    for i in 0..o.verts.len() { o.verts[i] = o.verts[i].add(sculta.math.v3(10.0, 0.0, 0.0)) }
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(sculta.spatial.clearance(m, o).min_distance.to_bits()) }
+    acc
+}
+
+pub fn bench_section_8k_faces(mut b: std.perf.Bencher) -> u64 {
+    let m = torus(128, 64)
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(sculta.spatial.section_z(m, 0.1).loops) }
+    acc
+}

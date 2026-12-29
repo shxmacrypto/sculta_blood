@@ -1,0 +1,5 @@
+horiz = box("horiz", 2.0, 1.0, 0.4, (0.0, 0.0, -0.8))
+vert = box("vert", 0.4, 1.0, 2.0, (-0.8, 0.0, 0.0))
+base = bool_op(horiz, vert, 'UNION')
+bool_op(base, cyl("h1", 0.25, 1.0, 24, (0.4, 0.0, -0.8)), 'DIFFERENCE')
+bool_op(base, cyl("h2", 0.25, 1.0, 24, (-0.8, 0.0, 0.4), rot=(0, math.pi/2, 0)), 'DIFFERENCE')

@@ -1,0 +1,2 @@
+units("mm")
+        flange = box(40, 20, 6) | cut(cyl(5, 10))

@@ -1,0 +1,487 @@
+namespace sculta.curves
+
+/// End caps of open tapered sweeps and tubes: flat, hemispherical on both ends, or only at the tip.
+@derive(Copy, Eq, Show)
+pub enum SweepCap { Flat, Round, RoundTip }
+
+/// Monotone cubic Hermite (PCHIP) scale factors across `n_rings` path stations.
+pub fn eval_pchip_scales(scales: [f64], n_rings: u64, closed: bool, what: str) -> Vec<f64> fails { sculta.Error } {
+    let m = scales.len()
+    if m == 0 { fail sculta.Error { msg: "$what: scales list must not be empty" } }
+    if m > 256 { fail sculta.Error { msg: "$what: scales list exceeds 256 entries" } }
+    for s in scales { if !s.is_finite() || s < 0.0 { fail sculta.Error { msg: "$what: scales must be finite non-negative numbers" } } }
+    let span = (if n_rings > 2 { n_rings - 1 } else { 1 }).to_f64()
+    let out: Vec<f64> = []
+    if m == n_rings {
+        for s in scales { out.push(s) }
+    } else if m == 1 {
+        for _ in 0..n_rings { out.push(scales[0]) }
+    } else if m == 2 {
+        for i in 0..n_rings { out.push((scales[0] + (scales[1] - scales[0]) * (i.to_f64() / span)).max(0.0)) }
+    } else {
+        let h = 1.0 / (m - 1).to_f64()
+        let d: Vec<f64> = []
+        for k in 0..m - 1 { d.push((scales[k + 1] - scales[k]) / h) }
+        let tang: Vec<f64> = Vec.filled(m, 0.0)
+        for k in 1..m - 1 { if d[k - 1] * d[k] > 0.0 { tang[k] = 2.0 / (1.0 / d[k - 1] + 1.0 / d[k]) } }
+        tang[0] = end_tangent(d[0], d[1])
+        tang[m - 1] = end_tangent(d[m - 2], d[m - 3])
+        for i in 0..n_rings {
+            let u = i.to_f64() / span
+            let at = std.f64.floor(u / h).to_u64()
+            let seg = if at > m - 2 { m - 2 } else { at }
+            let s = ((u - seg.to_f64() * h) / h).clamp(0.0, 1.0)
+            let s2 = s * s
+            let s3 = s2 * s
+            let v = (2.0 * s3 - 3.0 * s2 + 1.0) * scales[seg] + (s3 - 2.0 * s2 + s) * h * tang[seg]
+                + (-2.0 * s3 + 3.0 * s2) * scales[seg + 1] + (s3 - s2) * h * tang[seg + 1]
+            out.push(v.max(0.0))
+        }
+    }
+    if closed {
+        for s in out { if s <= 1e-6 { fail sculta.Error { msg: "$what: closed loop requires all profile scales > 0" } } }
+    } else {
+        let any = false
+        for s in out { if s > 1e-6 { any = true } }
+        if !any { fail sculta.Error { msg: "$what: at least one profile scale must be > 0" } }
+        for i in 1..n_rings {
+            if i + 1 < n_rings && out[i] <= 1e-6 {
+                fail sculta.Error { msg: "$what: interior profile scales must be > 0 (only open endpoints may taper to 0)" }
+            }
+        }
+    }
+    out
+}
+
+priv fn end_tangent(d0: f64, d1: f64) -> f64 {
+    let t = 1.5 * d0 - 0.5 * d1
+    if t * d0 <= 0.0 {
+        t = 0.0
+    } else if d0 * d1 <= 0.0 && t.abs() > 3.0 * d0.abs() {
+        t = 3.0 * d0
+    }
+    t
+}
+
+priv fn add_tagged(mut m: sculta.mesh.PolyMesh, vs: [u32], op_id: u32, tags: u32) {
+    let fi = m.add_face(vs, op_id)
+    m.faces[fi].tags = tags
+}
+
+/// Hemispherical dome onto an open sweep ring of `np` vertices starting at `first`.
+priv fn add_round_cap(mut m: sculta.mesh.PolyMesh, first: u32, np: u64, center: sculta.math.Vec3, out_dir: sculta.math.Vec3, at_start: bool, op_id: u32, name: str) {
+    if np < 3 { return }
+    let offsets: Vec<sculta.math.Vec3> = []
+    let sum = 0.0
+    for j in 0..np {
+        let o = m.verts[first.to_u64() + j].sub(center)
+        offsets.push(o)
+        sum += o.len()
+    }
+    let cap_r = sum / np.to_f64()
+    if !cap_r.is_finite() || cap_r <= 1e-9 { return }
+    let t = m.intern_tags([name.clone()])
+    let prev = first
+    for step in 1..4u64 {
+        let (sp, cp) = std.f64.sin_cos(std.f64.HALF_PI * (step.to_f64() / 4.0))
+        let next = m.verts.len().to_u32()
+        for o in offsets { let _ = m.add_vert(center.add_scaled(o, cp).add_scaled(out_dir, cap_r * sp)) }
+        for j in 0..np {
+            let a = j.to_u32()
+            let b = ((j + 1) % np).to_u32()
+            if at_start {
+                add_tagged(mut m, [next + a, prev + a, prev + b, next + b], op_id, t)
+            } else {
+                add_tagged(mut m, [prev + a, next + a, next + b, prev + b], op_id, t)
+            }
+        }
+        prev = next
+    }
+    let pole = m.add_vert(center.add_scaled(out_dir, cap_r))
+    for j in 0..np {
+        let a = prev + j.to_u32()
+        let b = prev + ((j + 1) % np).to_u32()
+        if at_start { add_tagged(mut m, [pole, a, b], op_id, t) } else { add_tagged(mut m, [a, pole, b], op_id, t) }
+    }
+}
+
+/// Rail sweep with linear taper (`scale_end`) and progressive twist (`twist_deg`).
+pub fn make_sweep_advanced(profile_2d: [(f64, f64)], path: [sculta.math.Vec3], scale_end: f64, twist_deg: f64, closed: bool, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    make_sweep_advanced_ex(profile_2d, path, scale_end, .None, twist_deg, closed, .None, SweepCap.Flat, op_id)?
+}
+
+pub fn make_sweep_advanced_with_up(profile_2d: [(f64, f64)], path: [sculta.math.Vec3], scale_end: f64, twist_deg: f64, closed: bool, up: Option<sculta.math.Vec3>, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    make_sweep_advanced_ex(profile_2d, path, scale_end, .None, twist_deg, closed, up, SweepCap.Flat, op_id)?
+}
+
+pub fn make_sweep_advanced_ex(profile_2d: [(f64, f64)], path: [sculta.math.Vec3], scale_end: f64, scales: Option<[f64]>, twist_deg: f64, closed: bool, up: Option<sculta.math.Vec3>, cap: SweepCap, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let np = profile_2d.len()
+    let n = path.len()
+    if np < 3 { fail sculta.Error { msg: "sweep requires >= 3 profile points" } }
+    if n < 2 { fail sculta.Error { msg: "sweep requires >= 2 path points" } }
+    if n > 256 { fail sculta.Error { msg: "sweep path exceeds 256 points" } }
+    for p in profile_2d { if !p.0.is_finite() || !p.1.is_finite() { fail sculta.Error { msg: "sweep profile contains non-finite coordinates" } } }
+    for p in path { if !p.is_finite() { fail sculta.Error { msg: "sweep path contains non-finite coordinates" } } }
+    let area = poly_area_2d(profile_2d)
+    if !area.is_finite() || area.abs() <= 1e-12 { fail sculta.Error { msg: "sweep requires a non-degenerate 2D profile with non-zero area" } }
+    let prof: Vec<(f64, f64)> = [profile_2d[if area < 0.0 { np - 1 - i } else { i }] for i in 0..np]
+    let ring_scales: Vec<f64> = []
+    if scales is .Some(list) {
+        ring_scales = eval_pchip_scales(list, n, closed, "sweep")?
+    } else {
+        if !scale_end.is_finite() || scale_end < 0.0 { fail sculta.Error { msg: "sweep scale_end must be finite and >= 0 (got $scale_end)" } }
+        let end = scale_end.min(100.0)
+        if closed && end <= 1e-6 { fail sculta.Error { msg: "sweep: closed loop requires scale_end > 0" } }
+        for i in 0..n { ring_scales.push((1.0 + (end - 1.0) * (i.to_f64() / (n - 1).to_f64())).max(0.0)) }
+    }
+    let start_apex = !closed && ring_scales[0] <= 1e-6
+    let end_apex = !closed && ring_scales[n - 1] <= 1e-6
+    if start_apex && end_apex && n < 3 { fail sculta.Error { msg: "sweep cannot taper both endpoints to 0 on a 2-point path" } }
+
+    let m = sculta.mesh.PolyMesh.new()
+    let twist = sculta.math.to_radians(twist_deg)
+    let starts = sculta.primitives.add_sweep_rings(mut m, path, closed, sculta.math.Z, up, "sweep", { i =>
+        if (i == 0 && start_apex) || (i == n - 1 && end_apex) {
+            [(0.0, 0.0)]
+        } else {
+            let sc = ring_scales[i]
+            let (st, ct) = std.f64.sin_cos(twist * (i.to_f64() / (n - 1).to_f64()))
+            [((p.0 * ct - p.1 * st) * sc, (p.0 * st + p.1 * ct) * sc) for p in prof]
+        }
+    })?
+    let t = m.intern_tags(["sweep"])
+    let segs = if closed { n } else { n - 1 }
+    for i in 0..segs {
+        let ni = (i + 1) % n
+        let a = starts[i]
+        let b = starts[ni]
+        let a_apex = starts[i + 1] - a == 1
+        let b_apex = starts[ni + 1] - b == 1
+        for j in 0..np {
+            let k = j.to_u32()
+            let l = ((j + 1) % np).to_u32()
+            if a_apex {
+                add_tagged(mut m, [a, b + k, b + l], op_id, t)
+            } else if b_apex {
+                add_tagged(mut m, [a + k, b, a + l], op_id, t)
+            } else {
+                add_tagged(mut m, [a + k, b + k, b + l, a + l], op_id, t)
+            }
+        }
+    }
+    if !closed {
+        if !start_apex {
+            if cap == SweepCap.Round {
+                add_round_cap(mut m, starts[0], np, path[0], path[0].sub(path[1]).normalized(), true, op_id, "cap_start")
+            } else {
+                let ts = m.intern_tags(["cap_start"])
+                add_tagged(mut m, [starts[0] + i.to_u32() for i in 0..np], op_id, ts)
+            }
+        }
+        if !end_apex {
+            if cap == SweepCap.Round || cap == SweepCap.RoundTip {
+                add_round_cap(mut m, starts[n - 1], np, path[n - 1], path[n - 1].sub(path[n - 2]).normalized(), false, op_id, "cap_end")
+            } else {
+                let te = m.intern_tags(["cap_end"])
+                add_tagged(mut m, [starts[n - 1] + (np - 1 - i).to_u32() for i in 0..np], op_id, te)
+            }
+        }
+    }
+    let _ = m.ensure_outward_winding()
+    sculta.primitives.tag_sweep_or_loft_planar_surfaces(mut m)
+    m
+}
+
+/// Check a tube's arguments and reduce its path to the points that matter at the scale of
+/// `radius`: repeats shrink to the first, and a path back at its start counts as closed.
+pub fn tidy_tube_path(points: [sculta.math.Vec3], radius: f64, closed: bool) -> (Vec<sculta.math.Vec3>, bool) fails { sculta.Error } {
+    if !radius.is_finite() || radius <= 1e-9 { fail sculta.Error { msg: "tube requires radius > 0 (got $radius)" } }
+    if points.len() < 2 { fail sculta.Error { msg: "tube requires at least 2 path points" } }
+    if points.len() > 256 { fail sculta.Error { msg: "tube path exceeds maximum of 256 points" } }
+    for i in 0..points.len() { if !points[i].is_finite() { fail sculta.Error { msg: "tube: path point $i is not finite" } } }
+    let reach = radius * 1e-6
+    let reach_sq = reach * reach
+    let path: Vec<sculta.math.Vec3> = []
+    for p in points {
+        if path.len() > 0 && p.sub(path[path.len() - 1]).len_sq() <= reach_sq { continue }
+        path.push(p)
+    }
+    let back = path.len() >= 3 && path[0].sub(path[path.len() - 1]).len_sq() <= reach_sq
+    if back { path.truncate(path.len() - 1) }
+    (path, closed || back)
+}
+
+/// `segments` points on a circle of `radius` about the origin, from angle 0.
+pub fn tube_ring(radius: f64, segments: u64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = Vec.with_capacity(segments)
+    for j in 0..segments {
+        let (s, c) = std.f64.sin_cos(std.f64.TAU * j.to_f64() / segments.to_f64())
+        out.push((radius * c, radius * s))
+    }
+    out
+}
+
+/// Fewest distinct points that make a tube.
+pub fn min_tube_points(closed: bool) -> u64 { if closed { 3 } else { 2 } }
+
+priv fn distinct_tube_path(points: [sculta.math.Vec3], radius: f64, closed_in: bool) -> (Vec<sculta.math.Vec3>, bool) fails { sculta.Error } {
+    let tidy = tidy_tube_path(points, radius, closed_in)?
+    let (path, closed) = move tidy
+    let n = path.len()
+    if n < min_tube_points(closed) {
+        fail sculta.Error { msg: "tube: path has only $n distinct point(s) after removing repeats (need 2, or 3 for a closed loop)" }
+    }
+    (path, closed)
+}
+
+/// Tapered or capped circular tube with `scale_end` (down to 0), PCHIP `scales` and dome caps.
+pub fn make_tube_tapered(points: [sculta.math.Vec3], radius: f64, ring_segs: u64, closed_in: bool, scale_end: f64, scales: Option<[f64]>, cap: SweepCap, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let tidy = distinct_tube_path(points, radius, closed_in)?
+    let (path, closed) = move tidy
+    let circle = tube_ring(radius, sculta.primitives.clamp_count(ring_segs, 6, 64))
+    make_sweep_advanced_ex(circle, path, scale_end, scales, 0.0, closed, .None, cap, op_id)?
+}
+
+priv fn mix(a: sculta.math.Vec3, x: f64, b: sculta.math.Vec3, y: f64) -> sculta.math.Vec3 { a.mul(x).add_scaled(b, y) }
+
+priv fn knot_dt(a: sculta.math.Vec3, b: sculta.math.Vec3) -> f64 { std.f64.sqrt(b.sub(a).len()).max(1e-6) }
+
+priv fn catmull_point(p0: sculta.math.Vec3, p1: sculta.math.Vec3, p2: sculta.math.Vec3, p3: sculta.math.Vec3, u: f64) -> sculta.math.Vec3 {
+    let t1 = knot_dt(p0, p1)
+    let t2 = t1 + knot_dt(p1, p2)
+    let t3 = t2 + knot_dt(p2, p3)
+    let t = t1 + u * (t2 - t1)
+    let a1 = mix(p0, (t1 - t) / t1, p1, t / t1)
+    let a2 = mix(p1, (t2 - t) / (t2 - t1), p2, (t - t1) / (t2 - t1))
+    let a3 = mix(p2, (t3 - t) / (t3 - t2), p3, (t - t2) / (t3 - t2))
+    let b1 = mix(a1, (t2 - t) / t2, a2, t / t2)
+    let b2 = mix(a2, (t3 - t) / (t3 - t1), a3, (t - t1) / (t3 - t1))
+    mix(b1, (t2 - t) / (t2 - t1), b2, (t - t1) / (t2 - t1))
+}
+
+/// Centripetal Catmull-Rom spline through `pts`.
+pub fn eval_catmull_rom_3d(pts: [sculta.math.Vec3], segs_per_span: u64, closed: bool) -> Vec<sculta.math.Vec3> fails { sculta.Error } {
+    let n = pts.len()
+    if n < 2 { fail sculta.Error { msg: "spline requires at least 2 points" } }
+    if n > 256 { fail sculta.Error { msg: "spline exceeds 256 control points" } }
+    for p in pts { if !p.is_finite() { fail sculta.Error { msg: "spline control points must be finite" } } }
+    let s = sculta.primitives.clamp_count(segs_per_span, 2, 64)
+    let out: Vec<sculta.math.Vec3> = []
+    if n == 2 {
+        for i in 0..=s {
+            let t = i.to_f64() / s.to_f64()
+            out.push(mix(pts[0], 1.0 - t, pts[1], t))
+        }
+        return out
+    }
+    let spans = if closed { n } else { n - 1 }
+    for i in 0..spans {
+        let p1 = pts[i]
+        let p2 = pts[(i + 1) % n]
+        let p0 = if closed { pts[(i + n - 1) % n] } else if i == 0 { mix(p1, 2.0, p2, -1.0) } else { pts[i - 1] }
+        let p3 = if closed { pts[(i + 2) % n] } else if i + 2 < n { pts[i + 2] } else { mix(p2, 2.0, p1, -1.0) }
+        let end = if !closed && i + 1 == spans { s } else { s - 1 }
+        for k in 0..=end { out.push(catmull_point(p0, p1, p2, p3, k.to_f64() / s.to_f64())) }
+    }
+    out
+}
+
+/// Superellipse profile `(|x|/a)^n + (|y|/b)^n = 1`.
+pub fn make_superellipse_2d(a: f64, b: f64, exp_n: f64, segs_in: u64) -> Vec<(f64, f64)> fails { sculta.Error } {
+    if !a.is_finite() || a <= 1e-9 || !b.is_finite() || b <= 1e-9 {
+        fail sculta.Error { msg: "superellipse: semi-axes must be finite and > 0 (got a=$a, b=$b)" }
+    }
+    if !exp_n.is_finite() || exp_n <= 0.1 || exp_n > 64.0 { fail sculta.Error { msg: "superellipse: exponent n must be in (0.1, 64] (got $exp_n)" } }
+    let segs = sculta.primitives.clamp_count(segs_in, 8, 256)
+    let p = 2.0 / exp_n
+    let out: Vec<(f64, f64)> = []
+    for i in 0..segs {
+        let (s, c) = std.f64.sin_cos(std.f64.TAU * i.to_f64() / segs.to_f64())
+        out.push((a * std.f64.copysign(1.0, c) * std.f64.pow(c.abs(), p), b * std.f64.copysign(1.0, s) * std.f64.pow(s.abs(), p)))
+    }
+    out
+}
+
+/// Almond profile of length `a` along X and width `b` along Y.
+pub fn make_lens_2d(a: f64, b: f64, segs: u64) -> Vec<(f64, f64)> fails { sculta.Error } {
+    if !a.is_finite() || a <= 1e-9 || !b.is_finite() || b <= 1e-9 {
+        fail sculta.Error { msg: "lens: length a and width b must be finite and > 0 (got a=$a, b=$b)" }
+    }
+    let hl = a * 0.5
+    let hw = b * 0.5
+    let half = sculta.primitives.clamp_count(segs / 2, 4, 128)
+    // The arc through (-hl, 0), (0, hw), (hl, 0).
+    let r = (hl * hl + hw * hw) / (2.0 * hw)
+    let cy = hw - r
+    let top = std.f64.asin((hl / r).clamp(-1.0, 1.0))
+    let out: Vec<(f64, f64)> = []
+    for i in 0..half {
+        let ang = -top + 2.0 * top * (i.to_f64() / half.to_f64())
+        out.push((r * std.f64.sin(ang), -(r * std.f64.cos(ang) + cy)))
+    }
+    for i in 0..half {
+        let ang = top - 2.0 * top * (i.to_f64() / half.to_f64())
+        out.push((r * std.f64.sin(ang), r * std.f64.cos(ang) + cy))
+    }
+    out
+}
+
+/// Sketch plane of an extrusion: (x, y) along Z, (x, z) along Y, or (y, z) along X.
+@derive(Copy, Eq, Show)
+pub enum SketchPlane { Xy, Xz, Yz }
+
+pub fn SketchPlane.parse(s: str) -> SketchPlane fails { sculta.Error } {
+    let name = std.text.ascii_lower_str(s.trim())
+    if name == "xy" { return SketchPlane.Xy }
+    if name == "xz" { return SketchPlane.Xz }
+    if name == "yz" { return SketchPlane.Yz }
+    fail sculta.Error { msg: "invalid plane '$name' (expected \"xy\", \"xz\", or \"yz\")" }
+}
+
+/// Turn an XY extrusion onto `plane`, keeping outward winding, cap tags and exact planes.
+pub fn orient_extrude_2d_plane(mut mesh: sculta.mesh.PolyMesh, plane: SketchPlane) {
+    if plane == SketchPlane.Xy { return }
+    let xz = plane == SketchPlane.Xz
+    for i in 0..mesh.verts.len() {
+        let v = mesh.verts[i]
+        mesh.verts[i] = if xz { sculta.math.v3(v.x, v.z, v.y) } else { sculta.math.v3(v.z, v.x, v.y) }
+    }
+    if xz {
+        // Swapping Y and Z mirrors: reverse the loops.
+        for fi in 0..mesh.faces.len() {
+            let a = mesh.faces[fi].start.to_u64()
+            let n = mesh.faces[fi].n.to_u64()
+            for k in 0..n / 2 {
+                let t = mesh.corners[a + k]
+                mesh.corners[a + k] = mesh.corners[a + n - 1 - k]
+                mesh.corners[a + n - 1 - k] = t
+            }
+        }
+    }
+    let _ = mesh.ensure_outward_winding()
+    mesh.surfaces.clear()
+    let low = mesh.intern_tags([(if xz { "front" } else { "left" }).clone()])
+    let high = mesh.intern_tags([(if xz { "back" } else { "right" }).clone()])
+    for fi in 0..mesh.faces.len() {
+        let n = mesh.face_normal(fi)
+        if mesh.has_tag(fi, "top") || mesh.has_tag(fi, "bottom") {
+            mesh.faces[fi].tags = if (if xz { n.y } else { n.x }) < 0.0 { low } else { high }
+        }
+        mesh.faces[fi].same_sense = true
+        if n.len_sq() > 0.5 {
+            let p0 = mesh.verts[mesh.corners[mesh.faces[fi].start.to_u64()].to_u64()]
+            mesh.faces[fi].surf = mesh.add_surface(sculta.analytic.Surface.plane(p0, n))
+        } else {
+            mesh.faces[fi].surf = sculta.mesh.NO_SURF
+        }
+    }
+}
+
+/// Round the corners of a polygon or open polyline with tangent arcs (`segs = 1` chamfers).
+/// Each input is (x, y, radius); radius 0 keeps the corner sharp.
+pub fn fillet_2d_per_corner(pts_in: [(f64, f64, f64)], segs_in: u64, closed: bool) -> Vec<(f64, f64)> fails { sculta.Error } {
+    let count = pts_in.len()
+    if count > 512 { fail sculta.Error { msg: "fillet2d input length ($count) exceeds limit (512)" } }
+    let pts: Vec<(f64, f64, f64)> = []
+    for p in pts_in {
+        let (x, y, r) = p
+        if !x.is_finite() || !y.is_finite() || !r.is_finite() { fail sculta.Error { msg: "fillet2d requires finite coordinates and radii" } }
+        if r < 0.0 { fail sculta.Error { msg: "fillet2d radius must be >= 0 (got $r)" } }
+        if pts.len() > 0 && std.f64.hypot(x - pts[pts.len() - 1].0, y - pts[pts.len() - 1].1) <= 1e-9 { continue }
+        pts.push(p)
+    }
+    if closed && pts.len() > 1 && std.f64.hypot(pts[0].0 - pts[pts.len() - 1].0, pts[0].1 - pts[pts.len() - 1].1) <= 1e-9 {
+        pts.truncate(pts.len() - 1)
+    }
+    let min_pts = if closed { 3u64 } else { 2u64 }
+    let n = pts.len()
+    if n < min_pts { fail sculta.Error { msg: "fillet2d requires at least $min_pts distinct 2D points (got $n)" } }
+    if !closed && n == 2 { return [(p.0, p.1) for p in pts] }
+    let segs = sculta.primitives.clamp_count(segs_in, 1, 64)
+    let d_req: Vec<f64> = Vec.filled(n, 0.0)
+    let half: Vec<f64> = Vec.filled(n, 0.0)
+    let u1s: Vec<(f64, f64)> = Vec.filled(n, (0.0, 0.0))
+    let u2s: Vec<(f64, f64)> = Vec.filled(n, (0.0, 0.0))
+    for i in 0..n {
+        if !closed && (i == 0 || i == n - 1) { continue }
+        let r = pts[i].2
+        if r <= 1e-9 { continue }
+        let prev = pts[(i + n - 1) % n]
+        let curr = pts[i]
+        let next = pts[(i + 1) % n]
+        let ax = prev.0 - curr.0
+        let ay = prev.1 - curr.1
+        let bx = next.0 - curr.0
+        let by = next.1 - curr.1
+        let l1 = std.f64.hypot(ax, ay)
+        let l2 = std.f64.hypot(bx, by)
+        if l1 <= 1e-9 || l2 <= 1e-9 { continue }
+        let u1 = (ax / l1, ay / l1)
+        let u2 = (bx / l2, by / l2)
+        if (u1.0 * u2.1 - u1.1 * u2.0).abs() <= 1e-9 { continue }
+        let h = 0.5 * std.f64.acos((u1.0 * u2.0 + u1.1 * u2.1).clamp(-1.0, 1.0))
+        let th = std.f64.tan(h)
+        if th <= 1e-9 { continue }
+        d_req[i] = r / th
+        half[i] = h
+        u1s[i] = u1
+        u2s[i] = u2
+    }
+    // Trim adjacent corners proportionally along shared edges so arcs never overlap.
+    let d_eff: Vec<f64> = d_req.clone()
+    for i in 0..(if closed { n } else { n - 1 }) {
+        let j = (i + 1) % n
+        let edge = std.f64.hypot(pts[j].0 - pts[i].0, pts[j].1 - pts[i].1)
+        let sum = d_req[i] + d_req[j]
+        let budget = edge * (1.0 - 1e-4)
+        if sum > budget && sum > 1e-12 {
+            let k = budget / sum
+            d_eff[i] = d_eff[i].min(d_req[i] * k)
+            d_eff[j] = d_eff[j].min(d_req[j] * k)
+        }
+    }
+    let out: Vec<(f64, f64)> = []
+    for i in 0..n {
+        let curr = (pts[i].0, pts[i].1)
+        let d = d_eff[i]
+        if d <= 1e-9 {
+            push_apart(mut out, curr)
+            continue
+        }
+        let u1 = u1s[i]
+        let u2 = u2s[i]
+        let r = d * std.f64.tan(half[i])
+        let bx = u1.0 + u2.0
+        let by = u1.1 + u2.1
+        let bl = std.f64.hypot(bx, by)
+        if r <= 1e-9 || bl <= 1e-12 {
+            push_apart(mut out, curr)
+            continue
+        }
+        let t1 = (curr.0 + u1.0 * d, curr.1 + u1.1 * d)
+        let t2 = (curr.0 + u2.0 * d, curr.1 + u2.1 * d)
+        let dist = std.f64.hypot(d, r)
+        let cx = curr.0 + bx / bl * dist
+        let cy = curr.1 + by / bl * dist
+        let a1 = std.f64.atan2(t1.1 - cy, t1.0 - cx)
+        let da = std.f64.atan2(t2.1 - cy, t2.0 - cx) - a1
+        while da <= -std.f64.PI { da += 2.0 * std.f64.PI }
+        while da > std.f64.PI { da -= 2.0 * std.f64.PI }
+        for k in 0..=segs {
+            let a = a1 + da * (k.to_f64() / segs.to_f64())
+            let p = if k == 0 { t1 } else if k == segs { t2 } else { (cx + r * std.f64.cos(a), cy + r * std.f64.sin(a)) }
+            push_apart(mut out, p)
+        }
+    }
+    if closed && out.len() > 1 && std.f64.hypot(out[0].0 - out[out.len() - 1].0, out[0].1 - out[out.len() - 1].1) <= 1e-9 {
+        out.truncate(out.len() - 1)
+    }
+    let made = out.len()
+    if made > 4096 { fail sculta.Error { msg: "fillet2d output length ($made) exceeds limit (4096)" } }
+    out
+}
+
+priv fn push_apart(mut out: Vec<(f64, f64)>, p: (f64, f64)) {
+    if out.len() > 0 && std.f64.hypot(p.0 - out[out.len() - 1].0, p.1 - out[out.len() - 1].1) <= 1e-9 { return }
+    out.push(p)
+}

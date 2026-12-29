@@ -1,0 +1,2 @@
+def d_shaft(r, flat_depth, h) = circle2d(r) | cut2d(rect2d(2*r, 2*r, at=(2*r - flat_depth, 0))) | extrude2d(0, h)
+a = d_shaft(3,1,10)

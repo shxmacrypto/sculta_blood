@@ -1,0 +1,4 @@
+def on_wall(az, el) = (1.965 * cos(rad(el)) * cos(rad(az)), 1.965 * cos(rad(el)) * sin(rad(az)), 1.965 * sin(rad(el)))
+_ball = sphere(2, segs=96, rings=48) | cut(sphere(1.93, segs=96, rings=48))
+_drill = sphere(0.16, segs=10, rings=6)
+float = _ball | cut(_drill, at=[on_wall(37, 22), on_wall(232, -41)])

@@ -1,0 +1,379 @@
+namespace sculta.ops
+
+@inline priv fn gap(a: (f64, f64), b: (f64, f64)) -> f64 { (a.0 - b.0).hypot(a.1 - b.1) }
+
+/// The outline without repeated points and without corners on straight runs.
+pub fn simplify_collinear(pts: [(f64, f64)], rel_eps: f64) -> Vec<(f64, f64)> {
+    let cur: Vec<(f64, f64)> = Vec.with_capacity(pts.len())
+    for p in pts {
+        if cur.len() == 0 || gap(p, cur[cur.len() - 1]) > 1e-12 { cur.push(p) }
+    }
+    if cur.len() > 1 && gap(cur[0], cur[cur.len() - 1]) <= 1e-12 { cur.truncate(cur.len() - 1) }
+    let changed = true
+    while changed && cur.len() >= 3 {
+        let n = cur.len()
+        let kept: Vec<(f64, f64)> = Vec.with_capacity(n)
+        for i in 0..n {
+            let (a, b, c) = (cur[(i + n - 1) % n], cur[i], cur[(i + 1) % n])
+            let (ux, uy) = (b.0 - a.0, b.1 - a.1)
+            let (vx, vy) = (c.0 - b.0, c.1 - b.1)
+            let (lu, lv) = (ux.hypot(uy), vx.hypot(vy))
+            let straight = (ux * vy - uy * vx).abs() <= rel_eps * lu * lv && ux * vx + uy * vy > 0.0
+            if lu >= 1e-12 && lv >= 1e-12 && !straight { kept.push(b) }
+        }
+        changed = kept.len() < n
+        cur = kept
+    }
+    cur
+}
+
+pub fn outline_crosses_itself(p: [(f64, f64)]) -> bool {
+    let n = p.len()
+    for i in 0..n {
+        for j in i + 2..n {
+            if i == 0 && j == n - 1 { continue }
+            if sculta.curves.segs_properly_intersect(p[i], p[(i + 1) % n], p[j], p[(j + 1) % n]) { return true }
+        }
+    }
+    false
+}
+
+priv fn outlines_cross(a: [(f64, f64)], b: [(f64, f64)]) -> bool {
+    for i in 0..a.len() {
+        for j in 0..b.len() {
+            if sculta.curves.segs_properly_intersect(a[i], a[(i + 1) % a.len()], b[j], b[(j + 1) % b.len()]) { return true }
+        }
+    }
+    false
+}
+
+/// `hole` lies inside `outer` without touching its edges.
+pub fn contains_outline(outer: [(f64, f64)], hole: [(f64, f64)]) -> bool {
+    if hole.len() == 0 || outer.len() < 3 { return false }
+    for p in hole {
+        if !sculta.curves.pt_in_poly_2d(p, outer) { return false }
+    }
+    !outlines_cross(outer, hole)
+}
+
+/// Two outlines share some area.
+pub fn outlines_overlap(a: [(f64, f64)], b: [(f64, f64)]) -> bool {
+    for p in a {
+        if sculta.curves.pt_in_poly_2d(p, b) { return true }
+    }
+    for p in b {
+        if sculta.curves.pt_in_poly_2d(p, a) { return true }
+    }
+    outlines_cross(a, b)
+}
+
+/// Smallest distance from `p` to the edges of `poly`.
+priv fn outline_distance(p: (f64, f64), poly: [(f64, f64)]) -> f64 {
+    let best = std.f64.INFINITY
+    for i in 0..poly.len() { best = best.min(sculta.curves.dist_to_segment_2d(p, poly[i], poly[(i + 1) % poly.len()])) }
+    best
+}
+
+/// Smallest distance between two outlines that do not cross.
+pub fn outline_clearance(a: [(f64, f64)], b: [(f64, f64)]) -> f64 {
+    let best = std.f64.INFINITY
+    for p in a { best = best.min(outline_distance(p, b)) }
+    for p in b { best = best.min(outline_distance(p, a)) }
+    best
+}
+
+/// Move every edge of an outline to its left by `dist`: into a counterclockwise outline, out of
+/// a clockwise one. Edges that vanish are dropped. `None` when nothing usable is left.
+pub fn offset_polygon(pts: [(f64, f64)], dist: f64) -> Option<Vec<(f64, f64)>> {
+    let n = pts.len()
+    if n < 3 { return .None }
+    // A point on every moved line, and its direction.
+    let lines: Vec<((f64, f64), (f64, f64))> = Vec.with_capacity(n)
+    for i in 0..n {
+        let (a, b) = (pts[i], pts[(i + 1) % n])
+        let len = gap(a, b)
+        if len < 1e-12 { continue }
+        let d = ((b.0 - a.0) / len, (b.1 - a.1) / len)
+        lines.push(((a.0 - d.1 * dist, a.1 + d.0 * dist), d))
+    }
+    let was = sculta.curves.poly_area_2d(pts)
+    for round in 0..n + 1 {
+        let m = lines.len()
+        if m < 3 { return .None }
+        let q: Vec<(f64, f64)> = Vec.with_capacity(m)
+        let drop = m
+        for i in 0..m {
+            let j = (i + 1) % m
+            let ((ox, oy), d1) = lines[i]
+            let ((px, py), d2) = lines[j]
+            let det = d1.0 * d2.1 - d1.1 * d2.0
+            if det.abs() < 1e-9 {
+                if d1.0 * d2.0 + d1.1 * d2.1 <= 0.0 { return .None }
+                drop = j
+                break
+            }
+            let t = ((px - ox) * d2.1 - (py - oy) * d2.0) / det
+            q.push((ox + t * d1.0, oy + t * d1.1))
+        }
+        if drop == m {
+            for i in 0..m {
+                let (a, b) = (q[(i + m - 1) % m], q[i])
+                let d = lines[i].1
+                if (b.0 - a.0) * d.0 + (b.1 - a.1) * d.1 <= 1e-9 {
+                    drop = i
+                    break
+                }
+            }
+        }
+        if drop < m {
+            let _ = lines.try_remove(drop)
+            continue
+        }
+        let turned: Vec<(f64, f64)> = Vec.from_fn(m) { i => q[(i + m - 1) % m] }
+        let out = simplify_collinear(turned, 1e-7)
+        if out.len() < 3 { return .None }
+        if outline_crosses_itself(out) { return resolve_crossed_offset(out, pts, dist) }
+        let area = sculta.curves.poly_area_2d(out)
+        if (was > 0.0 && area <= 1e-12) || (was < 0.0 && area >= -1e-12) { return .None }
+        return .Some(out)
+    }
+    .None
+}
+
+/// Repair a moved outline that crosses itself, keeping the wall thickness.
+///
+/// Where the solid is narrower than two walls, the moved walls pass through each other and pinch
+/// the outline into several loops. The largest loop that runs the same way as `source` is kept;
+/// the others stay solid material.
+priv fn resolve_crossed_offset(moved: [(f64, f64)], source: [(f64, f64)], dist: f64) -> Option<Vec<(f64, f64)>> {
+    let source_area = sculta.curves.poly_area_2d(source)
+    let sign = if source_area < 0.0 { -1.0 } else { 1.0 }
+    let .Some(loops) = loops_between_crossings(moved) else { return .None }
+    let best = 1e-12
+    let pick = loops.len()
+    for i in 0..loops.len() {
+        let area = sculta.curves.poly_area_2d(loops[i]) * sign
+        if area > best {
+            best = area
+            pick = i
+        }
+    }
+    if pick == loops.len() { return .None }
+    let kept = simplify_collinear(loops[pick], 1e-7)
+    if kept.len() < 3 || outline_crosses_itself(kept) { return .None }
+    // Moving left leads into a counterclockwise outline and out of a clockwise one.
+    let inside = (source_area > 0.0) == (dist > 0.0)
+    let wall = dist.abs() * (1.0 - 1e-7)
+    // Two outlines that do not cross are closest at a vertex of one of them.
+    for p in kept {
+        if sculta.curves.pt_in_poly_2d(p, source) != inside || outline_distance(p, source) < wall { return .None }
+    }
+    for p in source {
+        if outline_distance(p, kept) < wall { return .None }
+    }
+    .Some(kept)
+}
+
+/// Divide a closed polygon at its self-crossings into loops that do not cross themselves.
+/// `None` when it crosses itself more than 16 times per vertex.
+priv fn loops_between_crossings(poly: [(f64, f64)]) -> Option<Vec<Vec<(f64, f64)>>> {
+    let n = poly.len()
+    let points: Vec<(f64, f64)> = []
+    // Edge, position along it, crossing.
+    let stops: Vec<(u64, f64, u64)> = []
+    for i in 0..n {
+        let (a, b) = (poly[i], poly[(i + 1) % n])
+        for j in i + 2..n {
+            let (c, d) = (poly[j], poly[(j + 1) % n])
+            if (i == 0 && j == n - 1) || !sculta.curves.segs_properly_intersect(a, b, c, d) { continue }
+            if points.len() >= 16 * n { return .None }
+            let (abx, aby) = (b.0 - a.0, b.1 - a.1)
+            let (cdx, cdy) = (d.0 - c.0, d.1 - c.1)
+            let (acx, acy) = (c.0 - a.0, c.1 - a.1)
+            let det = abx * cdy - aby * cdx
+            let t = (acx * cdy - acy * cdx) / det
+            stops.push((i, t, points.len()))
+            stops.push((j, (acx * aby - acy * abx) / det, points.len()))
+            points.push((a.0 + abx * t, a.1 + aby * t))
+        }
+    }
+    stops.sort_by { x, y =>
+        if x.0 != y.0 { x.0.cmp(y.0) } else if x.1 != y.1 { if x.1 < y.1 { .Less } else { .Greater } } else { x.2.cmp(y.2) }
+    }
+    // Walk the polygon. When a crossing comes up for the second time, everything walked since the
+    // first time is a closed loop: cut it off and go on from the crossing.
+    let loops: Vec<Vec<(f64, f64)>> = []
+    let walked: Vec<(f64, f64)> = []
+    let open: Vec<(u64, u64)> = []
+    let s: u64 = 0
+    for i in 0..n {
+        walked.push(poly[i])
+        while s < stops.len() && stops[s].0 == i {
+            let x = stops[s].2
+            s += 1
+            let k = open.len()
+            while k > 0 && open[k - 1].1 != x { k -= 1 }
+            if k > 0 {
+                let at = open[k - 1].0
+                loops.push(walked.slice(at, walked.len()))
+                walked.truncate(at)
+                // Crossings met inside the loop belong to it, not to the rest of the walk.
+                open.truncate(k - 1)
+            }
+            open.push((walked.len(), x))
+            walked.push(points[x])
+        }
+    }
+    loops.push(walked)
+    .Some(loops)
+}
+
+/// Where each corner of a counterclockwise outline goes when its edges move inwards by one.
+/// Very sharp corners head for the centre instead.
+priv fn inset_directions(poly: [(f64, f64)]) -> Vec<(f64, f64)> {
+    let n = poly.len()
+    let (cx, cy) = middle(poly)
+    Vec.from_fn(n) { i =>
+        let (p, c, q) = (poly[(i + n - 1) % n], poly[i], poly[(i + 1) % n])
+        let l1 = gap(p, c).max(1e-9)
+        let l2 = gap(c, q).max(1e-9)
+        let (ax, ay) = (-(c.1 - p.1) / l1, (c.0 - p.0) / l1)
+        let (bx, by) = (-(q.1 - c.1) / l2, (q.0 - c.0) / l2)
+        let denom = 1.0 + ax * bx + ay * by
+        if denom > 0.1 {
+            ((ax + bx) / denom, (ay + by) / denom)
+        } else {
+            let l = gap((cx, cy), c).max(1e-9)
+            ((cx - c.0) / l, (cy - c.1) / l)
+        }
+    }
+}
+
+priv fn middle(poly: [(f64, f64)]) -> (f64, f64) {
+    let (x, y): (f64, f64) = (0.0, 0.0)
+    for p in poly {
+        x += p.0
+        y += p.1
+    }
+    (x / poly.len().to_f64(), y / poly.len().to_f64())
+}
+
+pub fn inset_outline(poly: [(f64, f64)], d: f64) -> Vec<(f64, f64)> {
+    if d <= 1e-9 { return [p for p in poly] }
+    let dirs = inset_directions(poly)
+    Vec.from_fn(poly.len()) { i => (poly[i].0 + dirs[i].0 * d, poly[i].1 + dirs[i].1 * d) }
+}
+
+/// A distance by which `inset_outline` can move the outline without edges turning round or
+/// opposite edges crossing.
+pub fn max_safe_inset(poly: [(f64, f64)]) -> f64 {
+    let n = poly.len()
+    if n < 3 { return 0.0 }
+    let dirs = inset_directions(poly)
+    let best = std.f64.INFINITY
+    // Every edge keeps a tenth of its length.
+    for i in 0..n {
+        let j = (i + 1) % n
+        let len = gap(poly[i], poly[j])
+        if len < 1e-12 { continue }
+        let (tx, ty) = ((poly[j].0 - poly[i].0) / len, (poly[j].1 - poly[i].1) / len)
+        let shrink = (dirs[i].0 * tx + dirs[i].1 * ty) - (dirs[j].0 * tx + dirs[j].1 * ty)
+        if shrink > 1e-9 { best = best.min(0.9 * len / shrink) }
+    }
+    if n <= 128 {
+        // Opposite walls approach each other at twice the speed.
+        for i in 0..n {
+            for e in 0..n {
+                if e == i || (e + 1) % n == i { continue }
+                let (a, b) = (poly[e], poly[(e + 1) % n])
+                let len = gap(a, b)
+                if len < 1e-12 { continue }
+                if dirs[i].0 * (-(b.1 - a.1) / len) + dirs[i].1 * ((b.0 - a.0) / len) >= -0.1 { continue }
+                best = best.min(0.45 * sculta.curves.dist_to_segment_2d(poly[i], a, b))
+            }
+        }
+    } else {
+        best = best.min(0.9 * outline_distance(middle(poly), poly))
+    }
+    if best.is_finite() { best.max(0.0) } else { 0.0 }
+}
+
+/// A solid with flat ends at `z0` and `z1` and vertical walls.
+pub struct Footprint {
+    pub z0: f64
+    pub z1: f64
+    /// Counterclockwise.
+    pub outer: Vec<(f64, f64)>
+    /// Clockwise.
+    pub holes: Vec<Vec<(f64, f64)>>
+}
+
+/// The outline of `m` seen from above when it is one upright prism with at most 32 holes. Its
+/// ends may be split into any number of faces.
+pub fn footprint_of(m: sculta.mesh.PolyMesh) -> Option<Footprint> {
+    let bb = m.aabb()
+    if !bb.is_valid() { return .None }
+    let (z0, z1) = (bb.min.z, bb.max.z)
+    let h = z1 - z0
+    if h < 1e-9 { return .None }
+    let tol = (1e-4 * h).max(1e-9)
+    let top: Vec<u64> = []
+    let bottoms: u64 = 0
+    for fi in 0..m.faces.len() {
+        let l = m.loop_of(fi)
+        if l.len() < 3 { return .None }
+        let (high, low): (u64, u64) = (0, 0)
+        for v in l {
+            let z = m.verts[v.to_u64()].z
+            if (z - z1).abs() < tol { high += 1 }
+            if (z - z0).abs() < tol { low += 1 }
+        }
+        let n = m.face_normal(fi)
+        let flat = n.len_sq() < 1e-12
+        if high == l.len() && (n.z > 0.99 || flat) {
+            top.push(fi)
+        } else if low == l.len() && (n.z < -0.99 || flat) {
+            bottoms += 1
+        } else if !(n.z.abs() < 0.02 || flat) || high + low < l.len() {
+            return .None
+        }
+    }
+    if top.len() == 0 || bottoms == 0 { return .None }
+
+    let nv = m.verts.len()
+    let next: Vec<u32> = Vec.filled(nv, NONE)
+    for e in rim_edges(m, top) {
+        let u = key_hi(e).to_u64()
+        if next[u] != NONE { return .None }
+        next[u] = key_lo(e)
+    }
+    let outer: Vec<(f64, f64)> = []
+    let holes: Vec<Vec<(f64, f64)>> = []
+    for s in 0..nv {
+        if next[s] == NONE { continue }
+        let ring: Vec<(f64, f64)> = []
+        let cur = s
+        loop {
+            let to = next[cur]
+            if to == NONE { return .None }
+            next[cur] = NONE
+            ring.push((m.verts[cur].x, m.verts[cur].y))
+            cur = to.to_u64()
+            if cur == s { break }
+        }
+        let clean = simplify_collinear(ring, 1e-7)
+        if clean.len() < 3 { return .None }
+        let area = sculta.curves.poly_area_2d(clean)
+        if area > 1e-12 {
+            // Several islands.
+            if outer.len() > 0 { return .None }
+            outer = clean
+        } else if area < -1e-12 {
+            holes.push(clean)
+        } else {
+            return .None
+        }
+    }
+    if holes.len() > 32 || outer.len() == 0 { return .None }
+    .Some(Footprint { z0, z1, outer, holes })
+}

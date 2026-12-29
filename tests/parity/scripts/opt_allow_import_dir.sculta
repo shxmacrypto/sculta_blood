@@ -1,0 +1,2 @@
+#! --allow-import-dir fixtures
+a = load("fixtures/cube_40mm.stl")

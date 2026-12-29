@@ -1,0 +1,489 @@
+/// Topology-preserving mesh healing: sanitize, weld, split T-junctions, prune non-manifold fins,
+/// fix winding and fill holes, keeping the sharp edges of the input.
+namespace sculta.repair
+
+@derive(Copy)
+pub struct RepairOptions {
+    /// Vertex weld tolerance; 0 means `1e-6` of the bounding-box diagonal.
+    pub weld_tol: f64 = 0.0
+    pub fill_holes: bool = true
+    /// Wind every connected component consistently and turn closed shells outward.
+    pub fix_winding: bool = true
+}
+
+pub fn RepairOptions.default() -> RepairOptions { RepairOptions {} }
+
+pub struct RepairReport {
+    pub welded_verts: u64 = 0
+    pub removed_degenerate_faces: u64 = 0
+    pub removed_duplicate_faces: u64 = 0
+    pub split_t_junctions: u64 = 0
+    pub pruned_non_manifold_faces: u64 = 0
+    pub flipped_faces: u64 = 0
+    pub holes_filled: u64 = 0
+    pub fill_triangles: u64 = 0
+    pub watertight_before: bool = false
+    pub watertight_after: bool = false
+    pub non_manifold_before: u64 = 0
+    pub non_manifold_after: u64 = 0
+    pub boundary_before: u64 = 0
+    pub boundary_after: u64 = 0
+}
+
+/// One line for an agent's observation notes.
+pub fn RepairReport.summary(r: RepairReport, name: str) -> str {
+    let wt = if r.watertight_after { "ok" } else { "OPEN" }
+    "repair($name): WT=$wt NM=${r.non_manifold_before}->${r.non_manifold_after} B=${r.boundary_before}->${r.boundary_after} (welded=${r.welded_verts} degen=${r.removed_degenerate_faces} dup=${r.removed_duplicate_faces} tjunc=${r.split_t_junctions} flipped=${r.flipped_faces} holes=${r.holes_filled} fill_tris=${r.fill_triangles})"
+}
+
+@inline priv fn undirected(a: u32, b: u32) -> u64 {
+    (std.num.min(a, b).to_u64() << 32) | std.num.max(a, b).to_u64()
+}
+
+priv fn area_of(verts: [sculta.math.Vec3], l: [u32]) -> f64 {
+    if l.len() < 3 { return 0.0 }
+    let p = verts[l[0].to_u64()]
+    let sum = sculta.math.ZERO
+    for i in 1..l.len() - 1 {
+        sum = sum.add(verts[l[i].to_u64()].sub(p).cross(verts[l[i + 1].to_u64()].sub(p)))
+    }
+    0.5 * sum.len()
+}
+
+/// Drop repeated neighbours, including across the end of the loop.
+priv fn clean_ring(l: [u32], mut out: Vec<u32>) {
+    out.clear()
+    for v in l {
+        if out.len() == 0 || out[out.len() - 1] != v { out.push(v) }
+    }
+    while out.len() >= 2 && out[0] == out[out.len() - 1] { out.truncate(out.len() - 1) }
+}
+
+priv fn push_loop(mut m: sculta.mesh.PolyMesh, l: [u32], f: sculta.mesh.Face) {
+    let g = f
+    g.start = m.corners.len().to_u32()
+    g.n = l.len().to_u32()
+    for v in l { m.corners.push(v) }
+    m.faces.push(g)
+}
+
+priv fn weld(verts: [sculta.math.Vec3], tol: f64, mut out: Vec<sculta.math.Vec3>, mut rep: RepairReport) -> Vec<u32> {
+    let inv = 1.0 / tol.max(1e-12)
+    let remap: Vec<u32> = Vec.filled(verts.len(), std.u32.MAX)
+    let grid: Map<(i64, i64, i64), Vec<u32>> = Map.new()
+    for vi in 0..verts.len() {
+        let p = verts[vi]
+        if !p.is_finite() { continue }
+        let gx = std.f64.round(p.x * inv).to_i64()
+        let gy = std.f64.round(p.y * inv).to_i64()
+        let gz = std.f64.round(p.z * inv).to_i64()
+        let found = std.u32.MAX
+        for k in 0..27i64 {
+            let key = (gx.wrapping_add(k / 9 - 1), gy.wrapping_add((k / 3) % 3 - 1), gz.wrapping_add(k % 3 - 1))
+            if grid.get_view(key) is .Some(bucket) {
+                for c in bucket {
+                    if out[c.to_u64()].sub(p).len() <= tol {
+                        found = c
+                        break
+                    }
+                }
+            }
+            if found != std.u32.MAX { break }
+        }
+        if found != std.u32.MAX {
+            rep.welded_verts += 1
+        } else {
+            found = out.len().to_u32()
+            out.push(p)
+            let key = (gx, gy, gz)
+            let bucket: Vec<u32> = grid.lookup(key) ?? []
+            bucket.push(found)
+            grid.insert(key, bucket)
+        }
+        remap[vi] = found
+    }
+    remap
+}
+
+/// Insert into open edges the open-boundary vertices lying on them.
+priv fn split_t_junctions(mut m: sculta.mesh.PolyMesh, tol: f64, mut rep: RepairReport) {
+    let adj = m.build_adjacency()
+    let on_boundary: Vec<bool> = Vec.filled(m.verts.len(), false)
+    for e in 0..adj.len() {
+        if adj.faces_of(e).len() == 1 {
+            on_boundary[adj.edges[e].0.to_u64()] = true
+            on_boundary[adj.edges[e].1.to_u64()] = true
+        }
+    }
+    let boundary: Vec<u32> = []
+    for i in 0..m.verts.len() { if on_boundary[i] { boundary.push(i.to_u32()) } }
+    if boundary.len() == 0 { return }
+    let faces = std.mem.take(mut m.faces)
+    let corners = std.mem.take(mut m.corners)
+    let updated: Vec<u32> = []
+    let ring: Vec<u32> = []
+    for f in faces {
+        let s = f.start.to_u64()
+        let n = f.n.to_u64()
+        updated.clear()
+        let changed = false
+        for i in 0..n {
+            let a = corners[s + i]
+            let b = corners[s + (i + 1) % n]
+            updated.push(a)
+            if !(adj.find(a.to_u64(), b.to_u64()) is .Some(e) && adj.faces_of(e).len() == 1) { continue }
+            let pa = m.verts[a.to_u64()]
+            let ab = m.verts[b.to_u64()].sub(pa)
+            let len2 = ab.len_sq()
+            if len2 < tol * tol { continue }
+            let splits: Vec<(f64, u32)> = []
+            for v in boundary {
+                if v == a || v == b { continue }
+                let p = m.verts[v.to_u64()]
+                let t = p.sub(pa).dot(ab) / len2
+                if t <= 1e-5 || t >= 1.0 - 1e-5 { continue }
+                if p.sub(pa.add_scaled(ab, t)).len() <= tol { splits.push((t, v)) }
+            }
+            splits.sort_by { x, y => if x.0 < y.0 || (x.0 == y.0 && x.1 < y.1) { std.Ordering.Less } else { std.Ordering.Greater } }
+            for sp in splits {
+                if updated[updated.len() - 1] != sp.1 {
+                    updated.push(sp.1)
+                    rep.split_t_junctions += 1
+                    changed = true
+                }
+            }
+        }
+        if changed {
+            clean_ring(updated, mut ring)
+            push_loop(mut m, ring, f)
+        } else {
+            push_loop(mut m, updated, f)
+        }
+    }
+}
+
+/// On edges with more than two faces, keep the two that belong best to the shell.
+priv fn prune_non_manifold(mut m: sculta.mesh.PolyMesh, mut rep: RepairReport) {
+    let adj = m.build_adjacency()
+    let drop: Vec<bool> = Vec.filled(m.faces.len(), false)
+    for e in 0..adj.len() {
+        if adj.faces_of(e).len() <= 2 { continue }
+        let live: Vec<(u64, f64, u64)> = []
+        for f in adj.faces_of(e) {
+            let fi = f.to_u64()
+            if !drop[fi] { live.push((0, area_of(m.verts, m.loop_of(fi)), fi)) }
+        }
+        if live.len() <= 2 { continue }
+        for i in 0..live.len() {
+            // Fewer free edges first (dangling fins have more), then the larger face.
+            let l = m.loop_of(live[i].2)
+            let free: u64 = 0
+            for k in 0..l.len() {
+                if adj.find(l[k].to_u64(), l[(k + 1) % l.len()].to_u64()) is .Some(j) {
+                    let alive: u64 = 0
+                    for g in adj.faces_of(j) { if !drop[g.to_u64()] { alive += 1 } }
+                    if alive <= 1 { free += 1 }
+                }
+            }
+            live[i].0 = free
+        }
+        // Stable insertion sort: the lists are tiny.
+        for i in 1..live.len() {
+            let x = live[i]
+            let j = i
+            while j > 0 && (x.0 < live[j - 1].0 || (x.0 == live[j - 1].0 && x.1 > live[j - 1].1)) {
+                live[j] = live[j - 1]
+                j -= 1
+            }
+            live[j] = x
+        }
+        for i in 2..live.len() {
+            drop[live[i].2] = true
+            rep.pruned_non_manifold_faces += 1
+        }
+    }
+    if rep.pruned_non_manifold_faces == 0 { return }
+    let kept: u64 = 0
+    for fi in 0..m.faces.len() {
+        if !drop[fi] {
+            m.faces[kept] = m.faces[fi]
+            kept += 1
+        }
+    }
+    m.faces.truncate(kept)
+}
+
+priv fn fix_winding(mut m: sculta.mesh.PolyMesh, mut rep: RepairReport) {
+    let plan = sculta.boundary.compute_best_effort_winding(m.corners, m.faces)
+    let tris: Vec<[u32; 3]> = []
+    for c in 0..plan.components.len() {
+        for fi in plan.components[c].faces {
+            if plan.flip[fi] {
+                m.reverse_face(fi)
+                rep.flipped_faces += 1
+            }
+        }
+        if !plan.components[c].closed { continue }
+        let vol = 0.0
+        for fi in plan.components[c].faces {
+            tris.clear()
+            m.triangulate_face_into(fi, mut tris)
+            for t in tris { vol += m.verts[t[0].to_u64()].dot(m.verts[t[1].to_u64()].cross(m.verts[t[2].to_u64()])) }
+        }
+        if vol < 0.0 {
+            for fi in plan.components[c].faces {
+                m.reverse_face(fi)
+                rep.flipped_faces += 1
+            }
+        }
+    }
+}
+
+priv fn fill_holes(mut m: sculta.mesh.PolyMesh, mut rep: RepairReport) {
+    let adj = m.build_adjacency()
+    // Edges that must not be used again by a cap.
+    let blocked: Set<u64> = Set.new()
+    for e in 0..adj.len() {
+        if adj.faces_of(e).len() >= 2 { let _ = blocked.insert(undirected(adj.edges[e].0, adj.edges[e].1)) }
+    }
+    // A cap walks each open half-edge backwards. Faces are walked in order, which decides the
+    // loop traced where two loops touch.
+    let next: Map<u32, Vec<u32>> = Map.new()
+    let starts: Vec<u32> = []
+    for fi in 0..m.faces.len() {
+        let l = m.loop_of(fi)
+        for i in 0..l.len() {
+            let u = l[i]
+            let v = l[(i + 1) % l.len()]
+            if adj.directed_count(u.to_u64(), v.to_u64()) == 1 && adj.directed_count(v.to_u64(), u.to_u64()) == 0 {
+                if !next.contains(v) { starts.push(v) }
+                let outs: Vec<u32> = next.lookup(v) ?? []
+                outs.push(u)
+                next.insert(v, outs)
+            }
+        }
+    }
+    starts.sort()
+    let used: Set<u64> = Set.new()
+    for start in starts {
+        let outs: Vec<u32> = next.lookup(start) ?? []
+        for first in outs {
+            if !used.insert((start.to_u64() << 32) | first.to_u64()) { continue }
+            let ring: Vec<u32> = [start]
+            let cur = first
+            let closed = false
+            for _ in 0..4096u64 {
+                if cur == start {
+                    closed = true
+                    break
+                }
+                ring.push(cur)
+                let moved = false
+                if next.get_view(cur) is .Some(cands) {
+                    for nv in cands {
+                        if used.insert((cur.to_u64() << 32) | nv.to_u64()) {
+                            cur = nv
+                            moved = true
+                            break
+                        }
+                    }
+                }
+                if !moved { break }
+            }
+            if !closed || ring.len() < 3 { continue }
+            let tris = ear_clip_hole(m.verts, ring, blocked)
+            if tris.len() == 0 { continue }
+            rep.holes_filled += 1
+            rep.fill_triangles += tris.len()
+            for t in tris {
+                let _ = blocked.insert(undirected(t[0], t[1]))
+                let _ = blocked.insert(undirected(t[1], t[2]))
+                let _ = blocked.insert(undirected(t[2], t[0]))
+                let _ = m.add_face_with_tag(t, 0, "repaired")
+            }
+        }
+    }
+}
+
+@inline priv fn turn(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 {
+    (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+}
+
+/// Ear-clip a boundary loop on its best-fit plane, avoiding diagonals that are already edges.
+priv fn ear_clip_hole(verts: [sculta.math.Vec3], ring: [u32], blocked: Set<u64>) -> Vec<[u32; 3]> {
+    let n = ring.len()
+    let tris: Vec<[u32; 3]> = Vec.with_capacity(n - 2)
+    if n == 3 {
+        tris.push([ring[0], ring[1], ring[2]])
+        return tris
+    }
+    let normal = sculta.math.ZERO
+    for i in 0..n {
+        let a = verts[ring[i].to_u64()]
+        let b = verts[ring[(i + 1) % n].to_u64()]
+        normal.x += (a.y - b.y) * (a.z + b.z)
+        normal.y += (a.z - b.z) * (a.x + b.x)
+        normal.z += (a.x - b.x) * (a.y + b.y)
+    }
+    if normal.len_sq() < 1e-18 {
+        for i in 1..n - 1 { tris.push([ring[0], ring[i], ring[i + 1]]) }
+        return tris
+    }
+    let unit = normal.normalized()
+    let u = unit.cross(if unit.x.abs() < 0.9 { sculta.math.X } else { sculta.math.Y }).normalized()
+    let v = unit.cross(u)
+    let rem: Vec<u32> = []
+    for x in ring { rem.push(x) }
+    let guard = n * n
+    while rem.len() > 3 && guard > 0 {
+        guard -= 1
+        let m = rem.len()
+        let best = m
+        let score = std.f64.INFINITY
+        for i in 0..m {
+            let prev = rem[(i + m - 1) % m]
+            let curr = rem[i]
+            let next = rem[(i + 1) % m]
+            let a = flat(verts[prev.to_u64()], u, v)
+            let b = flat(verts[curr.to_u64()], u, v)
+            let c = flat(verts[next.to_u64()], u, v)
+            if turn(a, b, c) <= 1e-12 || blocked.contains(undirected(prev, next)) { continue }
+            let inside = false
+            for j in rem {
+                if j == prev || j == curr || j == next { continue }
+                let p = flat(verts[j.to_u64()], u, v)
+                if turn(a, b, p) >= -1e-10 && turn(b, c, p) >= -1e-10 && turn(c, a, p) >= -1e-10 {
+                    inside = true
+                    break
+                }
+            }
+            if inside { continue }
+            // The shortest diagonal avoids slivers.
+            let diag = verts[next.to_u64()].sub(verts[prev.to_u64()]).len()
+            if diag < score {
+                score = diag
+                best = i
+            }
+        }
+        if best == m {
+            // Folded loop: any ear whose diagonal is free, else the second corner.
+            best = 1
+            for i in 0..m {
+                if !blocked.contains(undirected(rem[(i + m - 1) % m], rem[(i + 1) % m])) {
+                    best = i
+                    break
+                }
+            }
+        }
+        tris.push([rem[(best + m - 1) % m], rem[best], rem[(best + 1) % m]])
+        for k in best + 1..m { rem[k - 1] = rem[k] }
+        rem.truncate(m - 1)
+    }
+    if rem.len() == 3 { tris.push([rem[0], rem[1], rem[2]]) }
+    tris
+}
+
+@inline priv fn flat(p: sculta.math.Vec3, u: sculta.math.Vec3, v: sculta.math.Vec3) -> (f64, f64) { (p.dot(u), p.dot(v)) }
+
+/// Heal a dirty, open, inconsistently wound or cracked mesh while preserving sharp edges.
+pub fn repair_mesh(mesh: sculta.mesh.PolyMesh, opts: RepairOptions) -> (sculta.mesh.PolyMesh, RepairReport) {
+    let before = sculta.invariants.MeshInvariants.compute(mesh)
+    let rep = RepairReport {
+        watertight_before: before.watertight,
+        non_manifold_before: before.non_manifold_edges,
+        boundary_before: before.boundary_edges,
+    }
+    if mesh.verts.len() == 0 || mesh.faces.len() == 0 {
+        rep.watertight_after = before.watertight
+        rep.non_manifold_after = before.non_manifold_edges
+        rep.boundary_after = before.boundary_edges
+        return (mesh.clone(), rep)
+    }
+    let bb = mesh.aabb()
+    let diag = if bb.is_valid() { bb.size().len().max(1e-6) } else { 1.0 }
+    let tol = if opts.weld_tol > 0.0 && opts.weld_tol.is_finite() { opts.weld_tol } else { diag * 1e-6 }
+
+    let out = sculta.mesh.PolyMesh.new()
+    let remap = weld(mesh.verts, tol, mut out.verts, mut rep)
+    out.materials = mesh.materials.clone()
+    out.tagsets = mesh.tagsets.clone()
+    out.smooth_angle_deg = mesh.smooth_angle_deg
+    out.weighted_normals = mesh.weighted_normals
+
+    let area_eps = (diag * diag * 1e-14).max(1e-18)
+    let seen: Set<str> = Set.new()
+    let mapped: Vec<u32> = []
+    let ring: Vec<u32> = []
+    for fi in 0..mesh.faces.len() {
+        mapped.clear()
+        let valid = true
+        for v in mesh.loop_of(fi) {
+            if v.to_u64() >= remap.len() || remap[v.to_u64()] == std.u32.MAX {
+                valid = false
+                break
+            }
+            mapped.push(remap[v.to_u64()])
+        }
+        if !valid {
+            rep.removed_degenerate_faces += 1
+            continue
+        }
+        clean_ring(mapped, mut ring)
+        let sorted = ring.clone()
+        sorted.sort()
+        let distinct: u64 = 0
+        for i in 0..sorted.len() {
+            if i == 0 || sorted[i] != sorted[i - 1] { distinct += 1 }
+        }
+        if ring.len() < 3 || distinct < 3 || area_of(out.verts, ring) <= area_eps {
+            rep.removed_degenerate_faces += 1
+            continue
+        }
+        let key = ""
+        for v in sorted {
+            std.text.push_u64(mut key, v.to_u64())
+            key.push(",")
+        }
+        if !seen.insert(key) {
+            rep.removed_duplicate_faces += 1
+            continue
+        }
+        let f = mesh.faces[fi]
+        out.next_lineage += 1
+        push_loop(mut out, ring, sculta.mesh.Face { start: 0, n: 0, lineage: f.lineage, tags: f.tags, mat_id: f.mat_id })
+    }
+
+    split_t_junctions(mut out, (tol * 4.0).max(diag * 1e-5), mut rep)
+    prune_non_manifold(mut out, mut rep)
+    if opts.fix_winding && out.faces.len() > 0 { fix_winding(mut out, mut rep) }
+    if opts.fill_holes && out.faces.len() > 0 {
+        fill_holes(mut out, mut rep)
+        let post = sculta.invariants.MeshInvariants.compute(out)
+        if post.boundary_edges == 0 && post.signed_volume < 0.0 { out.flip_winding() }
+    }
+
+    // Keep only referenced vertices, in order of first use, with compact corners.
+    let fresh: Vec<u32> = Vec.filled(out.verts.len(), std.u32.MAX)
+    let verts: Vec<sculta.math.Vec3> = Vec.with_capacity(out.verts.len())
+    let corners: Vec<u32> = Vec.with_capacity(out.corners.len())
+    for fi in 0..out.faces.len() {
+        let start = corners.len().to_u32()
+        for v in out.loop_of(fi) {
+            let old = v.to_u64()
+            if fresh[old] == std.u32.MAX {
+                fresh[old] = verts.len().to_u32()
+                verts.push(out.verts[old])
+            }
+            corners.push(fresh[old])
+        }
+        out.faces[fi].start = start
+    }
+    out.verts = verts
+    out.corners = corners
+
+    let after = sculta.invariants.MeshInvariants.compute(out)
+    rep.watertight_after = after.watertight
+    rep.non_manifold_after = after.non_manifold_edges
+    rep.boundary_after = after.boundary_edges
+    (out, rep)
+}

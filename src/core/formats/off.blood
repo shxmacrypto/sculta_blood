@@ -1,0 +1,134 @@
+namespace sculta.formats
+
+/// The next line with content, its words in `spans`; `#` starts a comment.
+priv fn off_line(src: [u8], mut at: u64, mut spans: Vec<(u64, u64)>) -> bool {
+    while at < src.len() {
+        let (end, next) = line_at(src, at, false)
+        let stop = at
+        while stop < end && src[stop] != '#' { stop += 1 }
+        words(src, at, stop, ' ', mut spans)
+        at = next
+        if spans.len() > 0 { return true }
+    }
+    false
+}
+
+@inline priv fn word(src: [u8], spans: [(u64, u64)], i: u64) -> [u8] { src[spans[i].0..spans[i].1] }
+
+priv fn off_color(src: [u8], spans: [(u64, u64)], from: u64) -> Option<[f32; 4]> {
+    if from > spans.len() || spans.len() - from < 3 { return .None }
+    let r = parse_f64(word(src, spans, from)) ?? return .None
+    let g = parse_f64(word(src, spans, from + 1)) ?? return .None
+    let b = parse_f64(word(src, spans, from + 2)) ?? return .None
+    let a = if from + 3 < spans.len() { parse_f64(word(src, spans, from + 3)) ?? -1.0 } else { -1.0 }
+    if !r.is_finite() || !g.is_finite() || !b.is_finite() { return .None }
+    let scale = if r > 1.0 || g > 1.0 || b > 1.0 || a > 1.0 { 1.0 / 255.0 } else { 1.0 }
+    let alpha = if a < 0.0 || !a.is_finite() { 1.0 } else { a * scale }
+    .Some([
+        (r * scale).max(0.0).min(1.0).to_f32(),
+        (g * scale).max(0.0).min(1.0).to_f32(),
+        (b * scale).max(0.0).min(1.0).to_f32(),
+        alpha.max(0.0).min(1.0).to_f32(),
+    ])
+}
+
+/// Read a Geomview mesh: `OFF`, `COFF`, `NOFF`, `4OFF` or a bare count line.
+pub fn read_off_bytes(bytes: [u8]) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if bytes.len() > MAX_IMPORT_BYTES { fail sculta.Error { msg: "OFF exceeds max size ($MAX_IMPORT_BYTES bytes)" } }
+    let _ = utf8(bytes, "OFF")?
+    let at: u64 = 0
+    let spans: Vec<(u64, u64)> = []
+    if !off_line(bytes, mut at, mut spans) { fail sculta.Error { msg: "OFF file is empty" } }
+    let has_colors = false
+    let has_normals = false
+    let is_4d = false
+    let first = word(bytes, spans, 0)
+    let skip: u64 = 0
+    let n = first.len()
+    if n >= 3 && eq_lit(first[n - 3..], "OFF") {
+        for c in first[..n - 3] {
+            if c == 'C' { has_colors = true }
+            if c == 'N' { has_normals = true }
+            if c == '4' { is_4d = true }
+        }
+        if spans.len() >= 3 {
+            skip = 1
+        } else if !off_line(bytes, mut at, mut spans) {
+            fail sculta.Error { msg: "OFF missing vertex/face count line" }
+        }
+    }
+    if spans.len() < skip + 2 { fail sculta.Error { msg: "OFF count line must contain vertex and face counts" } }
+    let num_verts = need_u64(word(bytes, spans, skip), "OFF vertex count")?
+    let num_faces = need_u64(word(bytes, spans, skip + 1), "OFF face count")?
+    if num_verts > MAX_IMPORT_VERTS { fail sculta.Error { msg: "OFF exceeds max vertex budget ($MAX_IMPORT_VERTS)" } }
+    if num_faces > MAX_IMPORT_FACES { fail sculta.Error { msg: "OFF exceeds max face budget ($MAX_IMPORT_FACES)" } }
+
+    let room = std.num.min(num_verts, bytes.len() / 6 + 1)
+    let verts: Vec<sculta.math.Vec3> = Vec.with_capacity(room)
+    let colors: Vec<[f32; 4]> = []
+    let colored: Vec<bool> = []
+    let min_coords: u64 = if is_4d { 4 } else { 3 }
+    for _ in 0..num_verts {
+        if !off_line(bytes, mut at, mut spans) { fail sculta.Error { msg: "truncated OFF vertex list" } }
+        if spans.len() < min_coords { fail sculta.Error { msg: "OFF vertex line has fewer than 3 coordinates" } }
+        let x = need_f64(word(bytes, spans, 0), "OFF vertex x")?
+        let y = need_f64(word(bytes, spans, 1), "OFF vertex y")?
+        let z = need_f64(word(bytes, spans, 2), "OFF vertex z")?
+        let p = sculta.math.v3(x, y, z)
+        if is_4d {
+            let w = need_f64(word(bytes, spans, 3), "OFF vertex w")?
+            if w.is_finite() && w.abs() > 1e-12 { p = sculta.math.v3(x / w, y / w, z / w) }
+        }
+        if !p.is_finite() { fail sculta.Error { msg: "OFF contains non-finite vertex coordinate" } }
+        verts.push(p)
+        if has_colors {
+            let col = off_color(bytes, spans, min_coords + (if has_normals { 3 } else { 0 }))
+            colored.push(col.is_some())
+            colors.push(col ?? [1.0, 1.0, 1.0, 1.0])
+        }
+    }
+
+    let m = sculta.mesh.PolyMesh.new()
+    let tags = imported_tags(mut m)
+    let weld = Weld.new(verts.len())
+    let ring: Vec<u32> = []
+    let cols: Vec<[f32; 4]> = []
+    for _ in 0..num_faces {
+        if !off_line(bytes, mut at, mut spans) { fail sculta.Error { msg: "truncated OFF face list" } }
+        let k = need_u64(word(bytes, spans, 0), "OFF face vertex count")?
+        if k > spans.len() - 1 { fail sculta.Error { msg: "OFF face line missing vertex indices" } }
+        let fcol: Option<[f32; 4]> = off_color(bytes, spans, 1 + k)
+        ring.clear()
+        cols.clear()
+        for i in 1..1 + k {
+            let vi = need_u64(word(bytes, spans, i), "OFF face index")?
+            if vi >= verts.len() { fail sculta.Error { msg: "OFF face vertex index out of bounds" } }
+            let v = weld.vertex(mut m, verts[vi])
+            if ring.len() == 0 || ring[ring.len() - 1] != v {
+                ring.push(v)
+                if has_colors {
+                    if colored[vi] { cols.push(colors[vi]) }
+                } else if fcol is .Some(c) {
+                    cols.push(c)
+                }
+            }
+        }
+        push_ring(mut m, mut ring, mut cols, tags)
+    }
+    if m.faces.len() == 0 { fail sculta.Error { msg: "OFF contained no valid faces" } }
+    seal_corners(mut m)
+    ensure_outward(mut m)
+    m
+}
+
+/// Geomview OFF, `COFF` when the mesh has colours.
+pub fn write_off_bytes(m: sculta.mesh.PolyMesh) -> Vec<u8> fails { sculta.Error } {
+    if m.verts.len() == 0 || m.faces.len() == 0 { fail sculta.Error { msg: "cannot export empty mesh to OFF" } }
+    let colors = export_vertex_colors(m)
+    let out = std.bytes.Bytes.with_capacity(64 + m.verts.len() * 36 + m.corners.len() * 8)
+    line(mut out, if colors.is_some() { "COFF" } else { "OFF" })
+    line(mut out, "${m.verts.len()} ${m.faces.len()} 0")
+    push_vertex_rows(mut out, m, colors)
+    for fi in 0..m.faces.len() { push_ring_row(mut out, m.loop_of(fi)) }
+    std.bytes.Bytes.into_vec(move out)
+}

@@ -1,0 +1,3 @@
+new p box 1 1 1
+bev p all 0.8
+subdiv p 6

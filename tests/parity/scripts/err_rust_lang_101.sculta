@@ -1,0 +1,11 @@
+terrain = heightfield("relief.asc", base=0.0, z_scale=0.5)
+        grid_part = heightfield([[1, 2, 1], [2, 4, 2], [1, 2, 1]], cell=1.5, base=0.0)
+        rows = load_csv("dims.csv", header=true)
+        w_csv = rows[0][1]
+        h_csv = rows[0][2]
+        from_csv = box(w_csv, h_csv, 2)
+        w_json = load_json("cfg.json", key="enclosure.w")
+        d_json = load_json("cfg.json", key="enclosure.d")
+        h_json = load_json("cfg.json", key="enclosure.h")
+        holes = load_json("cfg.json", key="holes")
+        from_json = box(w_json, d_json, h_json) | cut(cyl(1.5, h_json + 2), at=holes)

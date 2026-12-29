@@ -1,0 +1,2 @@
+plate = box(4, 2, 0.4)
+plate | cut(cyl(0.5, 1))

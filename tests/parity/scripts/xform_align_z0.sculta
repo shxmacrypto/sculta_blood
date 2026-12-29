@@ -1,0 +1,1 @@
+a = sphere(1) | align_z0(2)

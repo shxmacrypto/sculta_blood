@@ -1,0 +1,12 @@
+outer_x = 42
+
+def ring_pts(n, r, z=0) = [(r * cos(2 * pi * i / n), r * sin(2 * pi * i / n), z) for i in range(n)]
+
+def bolt_flange(outer_r, inner_r=outer_r * 0.3, h=3, n_bolts=6) = cyl(outer_r, h, z0=0)
+  | cut(cyl(inner_r, h + 2, z0=-1))
+  | cut(cyl(outer_r * 0.08, h + 2, z0=-1), at=ring_pts(n_bolts, outer_r * 0.7))
+
+# Positional, keyword, and default arguments
+f1 = bolt_flange(15)
+f2 = bolt_flange(outer_r=12, n_bolts=4, h=5) | move(40, 0, 0)
+check_outer = box(outer_x, 1, 1, at=(0, 30, 0))

@@ -1,0 +1,307 @@
+namespace sculta.analytic
+
+/// Unit vector orthogonal to the unit vector `axis`, close to `preferred` when that is possible.
+pub fn ortho_ref_dir(axis: sculta.math.Vec3, preferred: Option<sculta.math.Vec3>) -> sculta.math.Vec3 {
+    if preferred is .Some(p) {
+        let proj = p.add_scaled(axis, -p.dot(axis))
+        if proj.len_sq() > 1e-18 { return proj.normalized() }
+    }
+    let fallback = if axis.x.abs() < 0.9 { sculta.math.X } else { sculta.math.Y }
+    fallback.cross(axis).normalized()
+}
+
+pub fn Surface.plane(origin: sculta.math.Vec3, normal: sculta.math.Vec3) -> Surface {
+    let axis = normal.normalized()
+    Surface { kind: .Plane, origin, axis, ref_dir: ortho_ref_dir(axis, .None) }
+}
+
+pub fn Surface.cylinder(origin: sculta.math.Vec3, axis: sculta.math.Vec3, radius: f64) -> Surface {
+    let a = axis.normalized()
+    Surface { kind: .Cylinder, origin, axis: a, ref_dir: ortho_ref_dir(a, .Some(sculta.math.X)), r0: radius }
+}
+
+/// `origin` is on the axis where the radius is `base_radius`; `axis` points to the larger end.
+pub fn Surface.cone(origin: sculta.math.Vec3, axis: sculta.math.Vec3, base_radius: f64, semi_angle: f64) -> Surface {
+    let a = axis.normalized()
+    Surface {
+        kind: .Cone, origin, axis: a, ref_dir: ortho_ref_dir(a, .Some(sculta.math.X)),
+        r0: base_radius.max(0.0), r1: semi_angle.max(1e-7).min(std.f64.HALF_PI - 1e-7),
+    }
+}
+
+pub fn Surface.sphere(center: sculta.math.Vec3, radius: f64) -> Surface {
+    Surface { kind: .Sphere, origin: center, axis: sculta.math.Z, ref_dir: sculta.math.X, r0: radius }
+}
+
+pub fn Surface.torus(center: sculta.math.Vec3, axis: sculta.math.Vec3, major_radius: f64, minor_radius: f64) -> Surface {
+    let a = axis.normalized()
+    Surface { kind: .Torus, origin: center, axis: a, ref_dir: ortho_ref_dir(a, .Some(sculta.math.X)), r0: major_radius, r1: minor_radius }
+}
+
+/// All parameters are finite and describe a real surface.
+pub fn Surface.is_valid(s: Surface) -> bool {
+    if !(s.origin.is_finite() && s.axis.is_finite() && s.ref_dir.is_finite() && s.r0.is_finite() && s.r1.is_finite()) { return false }
+    match s.kind {
+        .Plane => s.axis.len_sq() > 0.5 && s.ref_dir.len_sq() > 0.5,
+        .Cylinder => s.axis.len_sq() > 0.5 && s.r0 > 1e-9,
+        .Cone => s.axis.len_sq() > 0.5 && s.r0 >= 0.0 && s.r1 > 1e-7 && s.r1 < std.f64.HALF_PI - 1e-7,
+        .Sphere => s.r0 > 1e-9,
+        .Torus => s.r1 > 1e-9 && s.r0 > s.r1 + 1e-9,
+    }
+}
+
+/// Exact distance to the surface, negative inside.
+pub fn Surface.signed_distance(s: Surface, p: sculta.math.Vec3) -> f64 {
+    let d = p.sub(s.origin)
+    if s.kind == Kind.Sphere { return d.len() - s.r0 }
+    let z = d.dot(s.axis)
+    if s.kind == Kind.Plane { return z }
+    let radial = d.add_scaled(s.axis, -z).len()
+    match s.kind {
+        .Cone => {
+            let (sa, ca) = std.f64.sin_cos(s.r1)
+            (radial - s.r0) * ca - z * sa
+        }
+        .Torus => std.f64.hypot(radial - s.r0, z) - s.r1,
+        _ => radial - s.r0,
+    }
+}
+
+/// Outward unit normal of the surface itself at `p` (the gradient of `signed_distance`).
+pub fn Surface.unit_normal(s: Surface, p: sculta.math.Vec3) -> sculta.math.Vec3 {
+    if s.kind == Kind.Plane { return s.axis }
+    let d = p.sub(s.origin)
+    if s.kind == Kind.Sphere { return if d.len_sq() > 1e-24 { d.normalized() } else { s.axis } }
+    let radial = d.add_scaled(s.axis, -d.dot(s.axis))
+    let er = if radial.len_sq() > 1e-24 { radial.normalized() } else { s.ref_dir }
+    match s.kind {
+        .Cone => {
+            let (sa, ca) = std.f64.sin_cos(s.r1)
+            er.mul(ca).add_scaled(s.axis, -sa).normalized()
+        }
+        .Torus => {
+            let to_p = d.add_scaled(er, -s.r0)
+            if to_p.len_sq() > 1e-24 { to_p.normalized() } else { er }
+        }
+        _ => er,
+    }
+}
+
+/// Outward normal of the solid.
+pub fn Surface.oriented_normal(s: Surface, p: sculta.math.Vec3, same_sense: bool) -> sculta.math.Vec3 {
+    let n = s.unit_normal(p)
+    if same_sense { n } else { n.neg() }
+}
+
+/// Nearest point of the surface.
+pub fn Surface.project_point(s: Surface, p: sculta.math.Vec3) -> sculta.math.Vec3 {
+    p.add_scaled(s.unit_normal(p), -s.signed_distance(p))
+}
+
+pub fn Surface.translated(s: Surface, delta: sculta.math.Vec3) -> Surface { Surface { origin: s.origin.add(delta), ..s } }
+
+/// Rotate by a proper orthogonal matrix.
+pub fn Surface.rotated_mat3(s: Surface, m: [[f64; 3]; 3]) -> Surface {
+    let axis = s.axis.mul_mat3(m).normalized()
+    Surface { origin: s.origin.mul_mat3(m), axis, ref_dir: ortho_ref_dir(axis, .Some(s.ref_dir.mul_mat3(m))), ..s }
+}
+
+@inline priv fn times(p: sculta.math.Vec3, k: sculta.math.Vec3) -> sculta.math.Vec3 { sculta.math.v3(p.x * k.x, p.y * k.y, p.z * k.z) }
+
+/// Scale by component, reflections included. `.None` when the result is no longer one of the
+/// five kinds. The normal stays outward, so `Face.same_sense` does not change.
+pub fn Surface.scaled(s: Surface, k: sculta.math.Vec3) -> Option<Surface> {
+    let ax = k.x.abs()
+    let ay = k.y.abs()
+    let az = k.z.abs()
+    let top = ax.max(ay).max(az)
+    if !k.is_finite() || ax < 1e-12 || ay < 1e-12 || az < 1e-12 { return .None }
+    let tol = 1e-9 * top
+    let out = Surface { origin: times(s.origin, k), ..s }
+    if s.kind == Kind.Plane {
+        let n = sculta.math.v3(s.axis.x / k.x, s.axis.y / k.y, s.axis.z / k.z)
+        if n.len_sq() < 1e-24 { return .None }
+        out.axis = n.normalized()
+        out.ref_dir = ortho_ref_dir(out.axis, .Some(times(s.ref_dir, k)))
+        return .Some(out)
+    }
+    let radial = ax
+    let axial = ax
+    if (ax - ay).abs() > tol || (ay - az).abs() > tol {
+        // Only cylinders and cones may stretch, and only along a coordinate axis.
+        if s.kind == Kind.Sphere || s.kind == Kind.Torus { return .None }
+        if s.axis.x.abs() > 1.0 - 1e-9 && (ay - az).abs() <= tol {
+            radial = ay
+        } else if s.axis.y.abs() > 1.0 - 1e-9 && (ax - az).abs() <= tol {
+            axial = ay
+        } else if s.axis.z.abs() > 1.0 - 1e-9 && (ax - ay).abs() <= tol {
+            axial = az
+        } else {
+            return .None
+        }
+    }
+    out.axis = times(s.axis, k).normalized()
+    out.ref_dir = ortho_ref_dir(out.axis, .Some(times(s.ref_dir, k)))
+    out.r0 = s.r0 * radial
+    if s.kind == Kind.Torus {
+        out.r1 = s.r1 * radial
+    } else if s.kind == Kind.Cone && radial != axial {
+        out.r1 = std.f64.atan(std.f64.tan(s.r1) * (radial / axial))
+        if out.r1 < 1e-7 || out.r1 >= std.f64.HALF_PI - 1e-7 { return .None }
+    }
+    .Some(out)
+}
+
+/// Move the surface along its own normal. `.None` when a radius would vanish.
+pub fn Surface.offset(s: Surface, d: f64) -> Option<Surface> {
+    if !d.is_finite() { return .None }
+    match s.kind {
+        .Plane => .Some(s.translated(s.axis.mul(d))),
+        .Cylinder | .Sphere => if s.r0 + d > 1e-9 { .Some(Surface { r0: s.r0 + d, ..s }) } else { .None },
+        .Cone => {
+            let (sa, ca) = std.f64.sin_cos(s.r1)
+            let r = s.r0 + d / ca
+            if r >= 0.0 {
+                .Some(Surface { r0: r, ..s })
+            } else {
+                // The apex moved past the origin: start again from the new apex.
+                .Some(Surface { origin: s.origin.add_scaled(s.axis, -r * ca / sa), r0: 0.0, ..s })
+            }
+        }
+        .Torus => {
+            let r = s.r1 + d
+            if r > 1e-9 && s.r0 > r + 1e-9 { .Some(Surface { r1: r, ..s }) } else { .None }
+        }
+    }
+}
+
+/// `p' = pivot + rot * ((p - pivot) * sc) + shift`
+pub fn Surface.similarity_transformed(s: Surface, pivot: sculta.math.Vec3, sc: f64, rot: Option<[[f64; 3]; 3]>, shift: sculta.math.Vec3) -> Option<Surface> {
+    let .Some(r) = s.translated(pivot.neg()).scaled(sculta.math.Vec3.splat(sc)) else { return .None }
+    let turned = if rot is .Some(m) { r.rotated_mat3(m) } else { r }
+    .Some(turned.translated(pivot.add(shift)))
+}
+
+/// Both are planes facing the same way at the same place.
+pub fn Surface.same_oriented_plane(a: Surface, same_sense_a: bool, b: Surface, same_sense_b: bool, dist_tol: f64) -> bool {
+    if a.kind != Kind.Plane || b.kind != Kind.Plane { return false }
+    let cos = a.axis.dot(b.axis)
+    let facing = if same_sense_a == same_sense_b { cos } else { -cos }
+    facing > 1.0 - 1e-8 && b.origin.sub(a.origin).dot(a.axis).abs() <= dist_tol
+}
+
+/// Both are the same cylinder, sphere or torus with the same side out.
+pub fn Surface.same_oriented_quadric(a: Surface, same_sense_a: bool, b: Surface, same_sense_b: bool, dist_tol: f64) -> bool {
+    if same_sense_a != same_sense_b || a.kind != b.kind || (a.r0 - b.r0).abs() > dist_tol { return false }
+    let d = b.origin.sub(a.origin)
+    let parallel = a.axis.dot(b.axis).abs() > 1.0 - 1e-8
+    match a.kind {
+        .Cylinder => parallel && d.add_scaled(a.axis, -d.dot(a.axis)).len() <= dist_tol,
+        .Sphere => d.len() <= dist_tol,
+        .Torus => parallel && d.len() <= dist_tol && (a.r1 - b.r1).abs() <= dist_tol,
+        _ => false,
+    }
+}
+
+/// Solve `a x = b`. `.None` when the matrix is close to singular.
+pub fn solve_3x3(a: [[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {
+    let m = a
+    let v = b
+    for col in 0..3 {
+        let pivot = col
+        for r in col + 1..3 {
+            if m[r][col].abs() > m[pivot][col].abs() { pivot = r }
+        }
+        let big = m[pivot][col].abs()
+        if !big.is_finite() || big < 1e-12 { return .None }
+        if pivot != col {
+            let row = m[col]
+            m[col] = m[pivot]
+            m[pivot] = row
+            let t = v[col]
+            v[col] = v[pivot]
+            v[pivot] = t
+        }
+        for r in col + 1..3 {
+            let f = m[r][col] / m[col][col]
+            for k in col + 1..3 { m[r][k] -= f * m[col][k] }
+            v[r] -= f * v[col]
+        }
+    }
+    let z = v[2] / m[2][2]
+    let y = (v[1] - m[1][2] * z) / m[1][1]
+    let x = (v[0] - m[0][1] * y - m[0][2] * z) / m[0][0]
+    if x.is_finite() && y.is_finite() && z.is_finite() { .Some([x, y, z]) } else { .None }
+}
+
+/// The point near `seed` common to three surfaces, by Newton steps. `.None` when they do not
+/// meet cleanly within `max_disp`.
+pub fn snap_3_surfaces(s0: Surface, s1: Surface, s2: Surface, seed: sculta.math.Vec3, max_disp: f64) -> Option<sculta.math.Vec3> {
+    let p = seed
+    for _ in 0..10 {
+        let f0 = s0.signed_distance(p)
+        let f1 = s1.signed_distance(p)
+        let f2 = s2.signed_distance(p)
+        if f0.abs().max(f1.abs()).max(f2.abs()) < 1e-12 { break }
+        let g0 = s0.unit_normal(p)
+        let g1 = s1.unit_normal(p)
+        let g2 = s2.unit_normal(p)
+        if !(g0.dot(g1.cross(g2)).abs() >= 1e-6) { return .None }
+        let .Some(d) = solve_3x3([[g0.x, g0.y, g0.z], [g1.x, g1.y, g1.z], [g2.x, g2.y, g2.z]], [-f0, -f1, -f2]) else { return .None }
+        let step = sculta.math.v3(d[0], d[1], d[2])
+        let l = step.len()
+        if !(l <= max_disp * 4.0) { return .None }
+        p = p.add(step)
+        if p.sub(seed).len() > max_disp * 2.0 { return .None }
+        if l < 1e-13 { break }
+    }
+    let err = s0.signed_distance(p).abs().max(s1.signed_distance(p).abs()).max(s2.signed_distance(p).abs())
+    if err < 1e-10 && p.sub(seed).len() <= max_disp { .Some(p) } else { .None }
+}
+
+/// Largest distance of `p` to either surface.
+@inline priv fn off_both(sa: Surface, sb: Surface, p: sculta.math.Vec3) -> f64 { sa.signed_distance(p).abs().max(sb.signed_distance(p).abs()) }
+
+/// Move `seed` onto the curve common to two surfaces. Damped where they touch tangentially.
+pub fn project_2_surfaces(sa: Surface, sb: Surface, seed: sculta.math.Vec3, max_disp: f64) -> sculta.math.Vec3 {
+    let p = seed
+    for _ in 0..12 {
+        let fa = sa.signed_distance(p)
+        let fb = sb.signed_distance(p)
+        let err = fa.abs().max(fb.abs())
+        if err < 1e-12 { break }
+        let ga = sa.unit_normal(p)
+        let gb = sb.unit_normal(p)
+        let damp = if ga.cross(gb).len_sq() < 1e-6 { 1e-5 } else { 0.0 }
+        let aa = ga.dot(ga) + damp
+        let ab = ga.dot(gb)
+        let bb = gb.dot(gb) + damp
+        let det = aa * bb - ab * ab
+        if !det.is_finite() || det.abs() < 1e-18 { break }
+        let step = ga.mul((ab * fb - bb * fa) / det).add_scaled(gb, (ab * fa - aa * fb) / det)
+        let l = step.len()
+        if !l.is_finite() { break }
+        if l > max_disp { step = step.mul(max_disp / l) }
+        let next = p.add(step)
+        if next.sub(seed).len() > max_disp * 1.5 { break }
+        if off_both(sa, sb, next) <= err + 1e-13 {
+            p = next
+            if l < 1e-13 { break }
+        } else {
+            let half = p.add_scaled(step, 0.5)
+            if off_both(sa, sb, half) >= err { break }
+            p = half
+        }
+    }
+    p
+}
+
+/// Unit tangent at `p` of the curve common to two surfaces, on the side of `chord_hint`.
+/// Where the surfaces touch tangentially it is `chord_hint` itself.
+pub fn intersection_tangent(sa: Surface, sb: Surface, p: sculta.math.Vec3, chord_hint: sculta.math.Vec3) -> sculta.math.Vec3 {
+    let hint = if chord_hint.len_sq() > 1e-24 { chord_hint.normalized() } else { sculta.math.X }
+    let t = sa.unit_normal(p).cross(sb.unit_normal(p))
+    let l = t.len()
+    if l <= 1e-4 { return hint }
+    t.mul((if t.dot(hint) >= 0.0 { 1.0 } else { -1.0 }) / l)
+}

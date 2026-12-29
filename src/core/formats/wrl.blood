@@ -1,0 +1,424 @@
+namespace sculta.formats
+
+priv const LBRACE: u64 = 0
+priv const RBRACE: u64 = 1
+priv const LBRACKET: u64 = 2
+priv const RBRACKET: u64 = 3
+priv const WORD: u64 = 4
+priv const END: u64 = 5
+
+priv struct WrlPart {
+    used: Set<str> = Set.new()
+    names: Vec<str> = []
+}
+
+@derive(Copy)
+priv struct WrlTok {
+    kind: u64
+    a: u64
+    b: u64
+}
+
+priv struct Wrl {
+    toks: Vec<WrlTok>
+    pos: u64 = 0
+    yup: bool
+    parts: Vec<(str, sculta.mesh.PolyMesh)> = []
+    used: Set<str> = Set.new()
+    faces: u64 = 0
+    /// Tokens left to visit; re-reading nested children must not grow without bound.
+    work: u64
+}
+
+priv fn wrl_tokens(s: [u8]) -> Vec<WrlTok> {
+    let toks: Vec<WrlTok> = []
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let c = s[i]
+        if c == ' ' || c == 9 || c == 10 || c == 12 || c == 13 || c == ',' {
+            i += 1
+        } else if c == '#' {
+            while i < n && s[i] != 10 { i += 1 }
+        } else if c == '"' {
+            i += 1
+            let a = i
+            while i < n && s[i] != '"' { i += if s[i] == '\\' && i + 1 < n { 2 } else { 1 } }
+            toks.push(WrlTok { kind: WORD, a: a, b: i })
+            if i < n { i += 1 }
+        } else if c == '{' || c == '}' || c == '[' || c == ']' {
+            let kind = if c == '{' { LBRACE } else if c == '}' { RBRACE } else if c == '[' { LBRACKET } else { RBRACKET }
+            toks.push(WrlTok { kind: kind, a: i, b: i + 1 })
+            i += 1
+        } else {
+            let a = i
+            while i < n {
+                let d = s[i]
+                if d == ' ' || d == 9 || d == 10 || d == 12 || d == 13 || d == '{' || d == '}' || d == '[' || d == ']' || d == ',' || d == '#' || d == '"' { break }
+                i += 1
+            }
+            toks.push(WrlTok { kind: WORD, a: a, b: i })
+        }
+    }
+    toks
+}
+
+@inline priv fn peek(w: Wrl) -> u64 { if w.pos < w.toks.len() { w.toks[w.pos].kind } else { END } }
+
+priv fn take(mut w: Wrl) -> WrlTok fails { sculta.Error } {
+    if w.pos >= w.toks.len() { return WrlTok { kind: END, a: 0, b: 0 } }
+    if w.work == 0 { fail sculta.Error { msg: "VRML scene exceeds max nesting depth" } }
+    w.work -= 1
+    let t = w.toks[w.pos]
+    w.pos += 1
+    t
+}
+
+priv fn word_is(w: Wrl, src: [u8], lit: str) -> bool { peek(w) == WORD && eq_lit(src[w.toks[w.pos].a..w.toks[w.pos].b], lit) }
+
+priv fn next_num(mut w: Wrl, src: [u8]) -> Option<f64> {
+    if peek(w) != WORD { return .None }
+    let v = parse_finite(src[w.toks[w.pos].a..w.toks[w.pos].b]) ?? return .None
+    w.pos += 1
+    .Some(v)
+}
+
+priv fn next3(mut w: Wrl, src: [u8]) -> Option<sculta.math.Vec3> {
+    // All three are read even when one is missing, as each is tried on its own.
+    let x = next_num(mut w, src)
+    let y = next_num(mut w, src)
+    let z = next_num(mut w, src)
+    if x is .Some(a) && y is .Some(b) && z is .Some(c) { return .Some(sculta.math.v3(a, b, c)) }
+    .None
+}
+
+priv fn skip_balanced(mut w: Wrl, open: u64, close: u64) fails { sculta.Error } {
+    if peek(w) != open { return }
+    w.pos += 1
+    let depth: u64 = 1
+    while peek(w) != END {
+        let t = take(mut w)?
+        if t.kind == open {
+            depth += 1
+        } else if t.kind == close {
+            depth -= 1
+            if depth == 0 { break }
+        }
+    }
+}
+
+priv fn skip_block(mut w: Wrl) fails { sculta.Error } { skip_balanced(mut w, LBRACE, RBRACE)? }
+priv fn skip_list(mut w: Wrl) fails { sculta.Error } { skip_balanced(mut w, LBRACKET, RBRACKET)? }
+
+priv fn parse_nodes(mut w: Wrl, src: [u8], xf: [[f64; 4]; 4], depth: u64) fails { sculta.Error } {
+    if depth > 64 { fail sculta.Error { msg: "VRML scene exceeds max nesting depth" } }
+    let def: Option<str> = .None
+    while peek(w) != END {
+        let t = take(mut w)?
+        if t.kind == RBRACE || t.kind == RBRACKET { break }
+        if t.kind == LBRACE {
+            w.pos -= 1
+            skip_block(mut w)?
+            continue
+        }
+        if t.kind == LBRACKET {
+            w.pos -= 1
+            skip_list(mut w)?
+            continue
+        }
+        let s = src[t.a..t.b]
+        if eq_lit(s, "DEF") {
+            let name = take(mut w)?
+            if name.kind == WORD { def = .Some(text_of(src[name.a..name.b])) }
+        } else if eq_lit(s, "Transform") || eq_lit(s, "Group") {
+            def = .None
+            if peek(w) == LBRACE { parse_group(mut w, src, xf, depth + 1)? }
+        } else if eq_lit(s, "Shape") {
+            let name: str = def.clone() ?? "shape"
+            def = .None
+            if peek(w) == LBRACE { parse_shape(mut w, src, name, xf)? }
+        } else if eq_lit(s, "IndexedFaceSet") {
+            let name: str = def.clone() ?? "mesh"
+            def = .None
+            if peek(w) == LBRACE { parse_faceset(mut w, src, name, xf, .None)? }
+        } else {
+            def = .None
+        }
+    }
+}
+
+priv fn parse_group(mut w: Wrl, src: [u8], parent: [[f64; 4]; 4], depth: u64) fails { sculta.Error } {
+    w.pos += 1
+    let trans = sculta.math.ZERO
+    let axis = sculta.math.Z
+    let angle = 0.0
+    let scale = sculta.math.v3(1.0, 1.0, 1.0)
+    let children: Vec<u64> = []
+    while peek(w) != END {
+        let t = take(mut w)?
+        if t.kind == RBRACE { break }
+        if t.kind == LBRACE {
+            w.pos -= 1
+            skip_block(mut w)?
+        } else if t.kind == LBRACKET {
+            w.pos -= 1
+            skip_list(mut w)?
+        } else if t.kind == WORD {
+            let s = src[t.a..t.b]
+            if eq_lit(s, "translation") {
+                if next3(mut w, src) is .Some(v) { trans = v }
+            } else if eq_lit(s, "rotation") {
+                let v = next3(mut w, src)
+                let a = next_num(mut w, src)
+                if v is .Some(p) && a is .Some(r) {
+                    axis = p
+                    angle = r
+                }
+            } else if eq_lit(s, "scale") {
+                if next3(mut w, src) is .Some(v) { scale = v }
+            } else if eq_lit(s, "children") {
+                if peek(w) == LBRACKET {
+                    children.push(w.pos + 1)
+                    skip_list(mut w)?
+                } else if peek(w) == WORD {
+                    // A single child node without brackets.
+                    children.push(w.pos)
+                    if word_is(w, src, "DEF") { w.pos = std.num.min(w.pos + 2, w.toks.len()) }
+                    if peek(w) == WORD { w.pos += 1 }
+                    if peek(w) == LBRACE { skip_block(mut w)? }
+                }
+            }
+        }
+    }
+    let end = w.pos
+    let world = mat4_mul(parent, mat4_mul(mat4_translate(trans), mat4_mul(mat4_axis_angle(axis, angle), mat4_scale(scale))))
+    for start in children {
+        w.pos = start
+        parse_nodes(mut w, src, world, depth + 1)?
+    }
+    w.pos = end
+}
+
+priv fn parse_shape(mut w: Wrl, src: [u8], name: str, xf: [[f64; 4]; 4]) fails { sculta.Error } {
+    w.pos += 1
+    let color: Option<[f32; 4]> = .None
+    let faces_at: Option<u64> = .None
+    let depth: u64 = 1
+    while peek(w) != END {
+        let t = take(mut w)?
+        if t.kind == RBRACE {
+            depth -= 1
+            if depth == 0 { break }
+        } else if t.kind == LBRACE {
+            depth += 1
+        } else if t.kind == LBRACKET {
+            w.pos -= 1
+            skip_list(mut w)?
+        } else if t.kind == WORD && peek(w) == LBRACE && eq_lit(src[t.a..t.b], "Material") {
+            w.pos += 1
+            let c: [f32; 4] = [0.75, 0.78, 0.82, 1.0]
+            let got = false
+            while peek(w) != END {
+                let m = take(mut w)?
+                if m.kind == RBRACE { break }
+                if m.kind != WORD { continue }
+                let s = src[m.a..m.b]
+                if eq_lit(s, "diffuseColor") {
+                    if next3(mut w, src) is .Some(v) {
+                        c[0] = v.x.to_f32().max(0.0).min(1.0)
+                        c[1] = v.y.to_f32().max(0.0).min(1.0)
+                        c[2] = v.z.to_f32().max(0.0).min(1.0)
+                        got = true
+                    }
+                } else if eq_lit(s, "transparency") {
+                    if next_num(mut w, src) is .Some(v) { c[3] = (1.0 - v.to_f32()).max(0.0).min(1.0) }
+                }
+            }
+            if got { color = .Some(c) }
+        } else if t.kind == WORD && peek(w) == LBRACE && eq_lit(src[t.a..t.b], "IndexedFaceSet") {
+            faces_at = .Some(w.pos)
+            skip_block(mut w)?
+        }
+    }
+    let end = w.pos
+    if faces_at is .Some(at) {
+        w.pos = at
+        parse_faceset(mut w, src, name, xf, color)?
+    }
+    w.pos = end
+}
+
+/// The numbers of a `[ ... ]` list; anything else in it is skipped.
+priv fn number_list(mut w: Wrl, src: [u8], mut reals: Vec<f64>, mut ints: Vec<i64>, want_ints: bool) fails { sculta.Error } {
+    reals.clear()
+    ints.clear()
+    if peek(w) != LBRACKET { return }
+    w.pos += 1
+    while peek(w) != END {
+        let t = take(mut w)?
+        if t.kind == RBRACKET { break }
+        if t.kind != WORD { continue }
+        let s = src[t.a..t.b]
+        if want_ints {
+            if parse_i64(s) is .Some(v) { ints.push(v) }
+        } else if parse_finite(s) is .Some(v) {
+            reals.push(v)
+        }
+        if reals.len() > MAX_IMPORT_VERTS * 3 + 2 { fail sculta.Error { msg: "VRML exceeds max vertex budget ($MAX_IMPORT_VERTS)" } }
+    }
+}
+
+priv fn parse_faceset(mut w: Wrl, src: [u8], name: str, xf: [[f64; 4]; 4], color: Option<[f32; 4]>) fails { sculta.Error } {
+    w.pos += 1
+    let nums: Vec<f64> = []
+    let pts: Vec<f64> = []
+    let index: Vec<i64> = []
+    let unused: Vec<i64> = []
+    let depth: u64 = 1
+    while peek(w) != END {
+        let t = take(mut w)?
+        if t.kind == LBRACE {
+            depth += 1
+        } else if t.kind == RBRACE {
+            depth -= 1
+            if depth == 0 { break }
+        } else if t.kind == LBRACKET {
+            w.pos -= 1
+            skip_list(mut w)?
+        } else if t.kind == WORD {
+            let s = src[t.a..t.b]
+            if eq_lit(s, "point") {
+                number_list(mut w, src, mut pts, mut unused, false)?
+                if pts.len() / 3 > MAX_IMPORT_VERTS { fail sculta.Error { msg: "VRML exceeds max vertex budget ($MAX_IMPORT_VERTS)" } }
+            } else if eq_lit(s, "coordIndex") {
+                number_list(mut w, src, mut nums, mut index, true)?
+            }
+        }
+    }
+    let np = pts.len() / 3
+    if np == 0 || index.len() == 0 { return }
+    let flip = mat4_det3(xf) < 0.0
+    let m = sculta.mesh.PolyMesh.new()
+    if color is .Some(c) { add_material(mut m, name, c) }
+    let tags = imported_tags(mut m)
+    let weld = Weld.new(np)
+    let ring: Vec<u32> = []
+    for k in 0..index.len() + 1 {
+        let idx = if k < index.len() { index[k] } else { -1 }
+        if idx < 0 {
+            if ring.len() >= 3 {
+                if w.faces >= MAX_IMPORT_FACES { fail sculta.Error { msg: "VRML exceeds max face budget ($MAX_IMPORT_FACES)" } }
+                ring_close(mut ring)
+                if flip { reverse(mut ring) }
+                if ring.len() >= 3 {
+                    let _ = push_face(mut m, ring, tags)
+                    w.faces += 1
+                }
+            }
+            ring.clear()
+        } else {
+            let i = idx.to_u64()
+            if i >= np { fail sculta.Error { msg: "VRML coordIndex out of bounds" } }
+            let wp = mat4_apply(xf, sculta.math.v3(pts[i * 3], pts[i * 3 + 1], pts[i * 3 + 2]))
+            let zp = if w.yup { yup_to_zup(wp) } else { wp }
+            ring_push(mut ring, weld.vertex(mut m, zp))
+        }
+    }
+    if m.faces.len() > 0 {
+        ensure_outward(mut m)
+        let unique = push_unique_name(name, mut w.used)
+        w.parts.push((unique, m))
+    }
+}
+
+pub fn reverse(mut ring: Vec<u32>) {
+    let i: u64 = 0
+    let j = ring.len()
+    while i + 1 < j {
+        let t = ring[i]
+        ring[i] = ring[j - 1]
+        ring[j - 1] = t
+        i += 1
+        j -= 1
+    }
+}
+
+/// Read a VRML 2.0 file as named parts.
+pub fn read_wrl_parts(bytes: [u8], convert_yup: bool) -> Vec<(str, sculta.mesh.PolyMesh)> fails { sculta.Error } {
+    if bytes.len() > MAX_IMPORT_BYTES { fail sculta.Error { msg: "VRML exceeds max size ($MAX_IMPORT_BYTES bytes)" } }
+    let _ = utf8(bytes, "VRML")?
+    let toks = wrl_tokens(bytes)
+    let w = Wrl { work: toks.len() * 16 + 100000, toks: toks, yup: convert_yup }
+    parse_nodes(mut w, bytes, IDENTITY, 0)?
+    if w.parts.len() == 0 { fail sculta.Error { msg: "VRML contained no valid IndexedFaceSet geometry" } }
+    std.mem.replace(mut w.parts, [])
+}
+
+pub fn read_wrl_bytes(bytes: [u8]) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let parts = read_wrl_parts(bytes, true)?
+    merge_parts(move parts, "VRML contained no valid geometry")?
+}
+
+priv fn wrl_start() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    line(mut out, "#VRML V2.0 utf8")
+    line(mut out, "# Exported by sculta-core ${sculta.VERSION}")
+    out
+}
+
+priv fn wrl_part(mut out: std.bytes.Bytes, name: str, m: sculta.mesh.PolyMesh, yup: bool, mut used: Set<str>) {
+    let clean = ident(name)
+    if clean.len() > 0 && clean.byte(0) >= '0' && clean.byte(0) <= '9' { clean = "_$clean" }
+    let def = push_unique_name(clean, mut used)
+    let col = representative_color(m)
+    line(mut out, "DEF $def Shape {")
+    line(mut out, "  appearance Appearance {")
+    let clear = (1.0 - col[3]).max(0.0).min(1.0)
+    line(mut out, "    material Material { diffuseColor ${fixed32(col[0], 5)} ${fixed32(col[1], 5)} ${fixed32(col[2], 5)} transparency ${fixed32(clear, 5)} }")
+    line(mut out, "  }")
+    line(mut out, "  geometry IndexedFaceSet {")
+    line(mut out, "    solid TRUE")
+    line(mut out, "    coord Coordinate {")
+    out.push_str("      point [ ")
+    for vi in 0..m.verts.len() {
+        if vi > 0 { out.push_str(", ") }
+        let v = m.verts[vi]
+        push_point(mut out, if yup { zup_to_yup(v) } else { v }, " ")
+    }
+    line(mut out, " ]")
+    line(mut out, "    }")
+    out.push_str("    coordIndex [ ")
+    let first = true
+    for fi in 0..m.faces.len() {
+        for v in m.loop_of(fi) {
+            if !first { out.push_str(", ") }
+            first = false
+            out.push_u64(v.to_u64())
+        }
+        out.push_str(", -1")
+    }
+    line(mut out, " ]")
+    line(mut out, "  }")
+    line(mut out, "}")
+}
+
+pub fn write_scene_wrl_bytes(parts: [(str, sculta.mesh.PolyMesh)], yup: bool) -> Vec<u8> fails { sculta.Error } {
+    let out = wrl_start()
+    let used: Set<str> = Set.new()
+    let any = false
+    for i in 0..parts.len() {
+        if parts[i].1.verts.len() == 0 || parts[i].1.faces.len() == 0 { continue }
+        wrl_part(mut out, parts[i].0, parts[i].1, yup, mut used)
+        any = true
+    }
+    if !any { fail sculta.Error { msg: "cannot export empty scene to VRML" } }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn write_wrl_bytes(m: sculta.mesh.PolyMesh, yup: bool) -> Vec<u8> fails { sculta.Error } {
+    if m.verts.len() == 0 || m.faces.len() == 0 { fail sculta.Error { msg: "cannot export empty scene to VRML" } }
+    let out = wrl_start()
+    let used: Set<str> = Set.new()
+    wrl_part(mut out, "mesh", m, yup, mut used)
+    std.bytes.Bytes.into_vec(move out)
+}

@@ -1,0 +1,320 @@
+namespace sculta.primitives
+
+/// Curved primitives with fewer segments are tagged as flat faces.
+priv fn curved(segs: u64) -> bool { segs >= sculta.analytic.MIN_ANALYTIC_CURVED_SEGS }
+
+/// Axis-aligned box centred at the origin with dimensions (sx, sy, sz).
+pub fn make_box(sx: f64, sy: f64, sz: f64, op_id: u32) -> sculta.mesh.PolyMesh {
+    let m = make_box_raw(sx, sy, sz, op_id)
+    if m.faces.len() > 0 { m.add_certificates(true, true) }
+    m
+}
+
+/// `make_box` without the certificates, for pipelines that transform the box at once.
+pub fn make_box_raw(sx: f64, sy: f64, sz: f64, op_id: u32) -> sculta.mesh.PolyMesh {
+    let m = sculta.mesh.PolyMesh.new()
+    if !sx.is_finite() || !sy.is_finite() || !sz.is_finite() || sx <= 1e-9 || sy <= 1e-9 || sz <= 1e-9 { return m }
+    let h = sculta.math.v3(sx * 0.5, sy * 0.5, sz * 0.5)
+    for i in 0..8u64 {
+        let x = if i % 4 == 1 || i % 4 == 2 { h.x } else { -h.x }
+        let y = if i % 4 >= 2 { h.y } else { -h.y }
+        let _ = m.add_vert(sculta.math.v3(x, y, if i >= 4 { h.z } else { -h.z }))
+    }
+    let names = ["top", "bottom", "front", "back", "left", "right"]
+    let normals: [sculta.math.Vec3; 6] = [sculta.math.Z, sculta.math.Z.neg(), sculta.math.Y.neg(), sculta.math.Y, sculta.math.X.neg(), sculta.math.X]
+    let quads: [[u32; 4]; 6] = [[4, 5, 6, 7], [0, 3, 2, 1], [0, 1, 5, 4], [2, 3, 7, 6], [3, 0, 4, 7], [1, 2, 6, 5]]
+    for i in 0..6u64 {
+        let n = normals[i]
+        let surf = m.add_surface(sculta.analytic.Surface.plane(sculta.math.v3(n.x * h.x, n.y * h.y, n.z * h.z), n))
+        let t = tag(mut m, names[i])
+        let _ = face(mut m, quads[i], op_id, t, surf)
+    }
+    m
+}
+
+/// Regular N-sided prism (a cylinder when `segs` is large) along Z, centred at the origin.
+/// Vertices start at angle 0 (+X).
+pub fn make_cylinder(radius: f64, height: f64, segs: u64, op_id: u32) -> sculta.mesh.PolyMesh {
+    make_cone_with_max_segs(radius, radius, height, segs, 128, op_id)
+}
+
+pub fn make_cylinder_with_max_segs(radius: f64, height: f64, segs: u64, max_segs: u64, op_id: u32) -> sculta.mesh.PolyMesh {
+    make_cone_with_max_segs(radius, radius, height, segs, max_segs, op_id)
+}
+
+/// Fewest circle segments whose sagitta is at most `chord_tol`, with `requested` as floor and
+/// `max_segs` as ceiling. Returns (segments, whether the ceiling was hit).
+pub fn segs_for_chord_tol(radius: f64, chord_tol: f64, requested: u64, max_segs: u64) -> (u64, bool) {
+    let plain = (clamp_count(requested, 3, max_segs), false)
+    if !radius.is_finite() || !chord_tol.is_finite() || radius <= 1e-12 || chord_tol <= 0.0 { return plain }
+    if chord_tol >= radius { return plain }
+    let cos_half = (1.0 - chord_tol / radius).clamp(-1.0, 1.0 - 1e-15)
+    let half_ang = std.f64.acos(cos_half)
+    if half_ang <= 1e-12 { return (max_segs, true) }
+    let n_req = std.f64.ceil(std.f64.PI / half_ang).to_u64()
+    let want = if n_req > requested { n_req } else { requested }
+    (clamp_count(want, 3, max_segs), n_req > max_segs)
+}
+
+pub fn make_cylinder_raw(radius: f64, height: f64, segs: u64, op_id: u32) -> sculta.mesh.PolyMesh {
+    cone_impl(radius, radius, height, segs, 128, op_id, false)
+}
+
+/// Cone or frustum along Z, centred at the origin (z in [-h/2, +h/2]).
+pub fn make_cone(r_bot: f64, r_top: f64, height: f64, segs: u64, op_id: u32) -> sculta.mesh.PolyMesh {
+    make_cone_with_max_segs(r_bot, r_top, height, segs, 128, op_id)
+}
+
+pub fn make_cone_with_max_segs(r_bot: f64, r_top: f64, height: f64, segs: u64, max_segs: u64, op_id: u32) -> sculta.mesh.PolyMesh {
+    cone_impl(r_bot, r_top, height, segs, max_segs, op_id, true)
+}
+
+priv fn cone_impl(r_bot: f64, r_top: f64, height: f64, segs_in: u64, max_segs: u64, op_id: u32, certify: bool) -> sculta.mesh.PolyMesh {
+    let segs = clamp_count(segs_in, 3, clamp_count(max_segs, 3, MAX_CHORD_SEGS))
+    let hz = height * 0.5
+    let m = sculta.mesh.PolyMesh.new()
+    if !height.is_finite() || height <= 1e-9 || !r_bot.is_finite() || !r_top.is_finite()
+        || r_bot < 0.0 || r_top < 0.0 || (r_top <= 1e-9 && r_bot <= 1e-9) { return m }
+    let side = tag(mut m, "side")
+    let none = sculta.mesh.NO_SURF
+    if r_top <= 1e-9 || r_bot <= 1e-9 {
+        // A cone: apex first, then the base ring.
+        let up = r_top <= 1e-9
+        let r = if up { r_bot } else { r_top }
+        let apex_z = if up { hz } else { -hz }
+        let base_z = -apex_z
+        let apex = m.add_vert(sculta.math.v3(0.0, 0.0, apex_z))
+        let first = ring_of(mut m, segs, r, base_z)
+        let surf = none
+        if curved(segs) {
+            let axis = if up { sculta.math.Z.neg() } else { sculta.math.Z }
+            surf = m.add_surface(sculta.analytic.Surface.cone(sculta.math.v3(0.0, 0.0, apex_z), axis, 0.0, std.f64.atan(r / height)))
+        }
+        for i in 0..segs {
+            let a = first + i.to_u32()
+            let b = first + ((i + 1) % segs).to_u32()
+            let vs: [u32; 3] = if up { [a, b, apex] } else { [apex, b, a] }
+            let fi = face(mut m, vs, op_id, side, surf)
+            if surf == none { tag_plane(mut m, fi) }
+        }
+        let ring = run(first, segs, 1, up)
+        let t = tag(mut m, if up { "bottom" } else { "top" })
+        let fc = face(mut m, ring, op_id, t, none)
+        m.faces[fc].surf = plane_z(mut m, base_z, !up)
+    } else {
+        for i in 0..segs {
+            let (s, c) = std.f64.sin_cos(angle(i, segs))
+            let _ = m.add_vert(sculta.math.v3(r_bot * c, r_bot * s, -hz))
+            let _ = m.add_vert(sculta.math.v3(r_top * c, r_top * s, hz))
+        }
+        let surf = none
+        if curved(segs) {
+            let s = if (r_top - r_bot).abs() <= 1e-12 {
+                sculta.analytic.Surface.cylinder(sculta.math.ZERO, sculta.math.Z, r_bot)
+            } else if r_top > r_bot {
+                sculta.analytic.Surface.cone(sculta.math.v3(0.0, 0.0, -hz), sculta.math.Z, r_bot, std.f64.atan((r_top - r_bot) / height))
+            } else {
+                sculta.analytic.Surface.cone(sculta.math.v3(0.0, 0.0, hz), sculta.math.Z.neg(), r_top, std.f64.atan((r_bot - r_top) / height))
+            }
+            surf = m.add_surface(s)
+        }
+        for i in 0..segs {
+            let bi = (2 * i).to_u32()
+            let bj = (2 * ((i + 1) % segs)).to_u32()
+            let fi = face(mut m, [bi, bj, bj + 1, bi + 1], op_id, side, surf)
+            if surf == none { tag_plane(mut m, fi) }
+        }
+        let sb = plane_z(mut m, -hz, false)
+        let tb = tag(mut m, "bottom")
+        let _ = face(mut m, run(0, segs, 2, true), op_id, tb, sb)
+        let st = plane_z(mut m, hz, true)
+        let tt = tag(mut m, "top")
+        let _ = face(mut m, run(1, segs, 2, false), op_id, tt, st)
+    }
+    if certify { m.add_certificates(true, true) }
+    m
+}
+
+/// UV sphere centred at the origin.
+pub fn make_sphere(radius: f64, u_segs: u64, v_segs: u64, op_id: u32) -> sculta.mesh.PolyMesh {
+    make_sphere_with_max_segs(radius, u_segs, v_segs, 96, 48, op_id)
+}
+
+pub fn make_sphere_with_max_segs(radius: f64, u_in: u64, v_in: u64, max_u: u64, max_v: u64, op_id: u32) -> sculta.mesh.PolyMesh {
+    let m = sculta.mesh.PolyMesh.new()
+    if !radius.is_finite() || radius <= 1e-9 { return m }
+    let u = clamp_count(u_in, 4, clamp_count(max_u, 4, MAX_CHORD_SEGS))
+    let v = clamp_count(v_in, 3, clamp_count(max_v, 3, MAX_CHORD_SEGS / 2))
+    let rings = v - 1
+    let south = m.add_vert(sculta.math.v3(0.0, 0.0, -radius))
+    let north = m.add_vert(sculta.math.v3(0.0, 0.0, radius))
+    for iv in 1..v {
+        let (sp, cp) = std.f64.sin_cos(-std.f64.PI * 0.5 + std.f64.PI * iv.to_f64() / v.to_f64())
+        let r_cp = radius * cp
+        let z = radius * sp
+        for iu in 0..u {
+            let (st, ct) = std.f64.sin_cos(angle(iu, u))
+            let _ = m.add_vert(sculta.math.v3(r_cp * ct, r_cp * st, z))
+        }
+    }
+    let surf = sculta.mesh.NO_SURF
+    if curved(u) && v >= 8 { surf = m.add_surface(sculta.analytic.Surface.sphere(sculta.math.ZERO, radius)) }
+    let t = tag(mut m, "surface")
+    let w = u.to_u32()
+    for iu in 0..u {
+        let j = ((iu + 1) % u).to_u32()
+        let _ = face(mut m, [south, 2 + j, 2 + iu.to_u32()], op_id, t, surf)
+    }
+    for ir in 0..rings - 1 {
+        let r0 = 2 + (ir * u).to_u32()
+        let r1 = r0 + w
+        for iu in 0..u {
+            let i = iu.to_u32()
+            let j = ((iu + 1) % u).to_u32()
+            let _ = face(mut m, [r0 + i, r0 + j, r1 + j, r1 + i], op_id, t, surf)
+        }
+    }
+    let last = 2 + ((rings - 1) * u).to_u32()
+    for iu in 0..u {
+        let j = ((iu + 1) % u).to_u32()
+        let _ = face(mut m, [north, last + iu.to_u32(), last + j], op_id, t, surf)
+    }
+    if m.faces.len() >= 64 { m.add_certificates(true, true) }
+    m
+}
+
+/// Highest subdivision level of `make_icosphere`; higher requests are capped to it.
+pub const MAX_ICOSPHERE_SUBDIV: u64 = 5
+
+/// Triangles of an icosphere at level `subdiv` (not capped, saturating).
+pub fn icosphere_face_count(subdiv: u64) -> u64 {
+    let n: u64 = 20
+    for _ in 0..subdiv {
+        if n > std.u64.MAX / 4 { return std.u64.MAX }
+        n *= 4
+    }
+    n
+}
+
+priv fn mid_vert(mut m: sculta.mesh.PolyMesh, mut mids: Map<u64, u32>, a: u32, b: u32, radius: f64) -> u32 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    let key = lo.to_u64() << 32 | hi.to_u64()
+    if mids.lookup(key) is .Some(v) { return v }
+    let mid = m.verts[a.to_u64()].add(m.verts[b.to_u64()]).mul(0.5)
+    let v = m.add_vert(mid.normalized().mul(radius))
+    mids.insert(key, v)
+    v
+}
+
+/// Sphere of near-uniform triangles: an icosahedron whose triangles are split in four `subdiv`
+/// times, every vertex on the sphere.
+pub fn make_icosphere(radius: f64, subdiv_in: u64, op_id: u32) -> sculta.mesh.PolyMesh {
+    let m = sculta.mesh.PolyMesh.new()
+    if !radius.is_finite() || radius <= 1e-9 { return m }
+    let subdiv = if subdiv_in > MAX_ICOSPHERE_SUBDIV { MAX_ICOSPHERE_SUBDIV } else { subdiv_in }
+    // Corners of the icosahedron with edge length 2: cyclic permutations of (0, +-1, +-golden).
+    let g: f64 = 0.5 * (1.0 + std.f64.sqrt(5.0))
+    let signs: [(f64, f64); 4] = [(1.0, g), (-1.0, g), (1.0, -g), (-1.0, -g)]
+    let c: Vec<sculta.math.Vec3> = []
+    for i in 0..4u64 {
+        let (s, t) = signs[i]
+        c.push(sculta.math.v3(0.0, s, t))
+        c.push(sculta.math.v3(s, t, 0.0))
+        c.push(sculta.math.v3(t, 0.0, s))
+    }
+    for p in c { let _ = m.add_vert(p.normalized().mul(radius)) }
+    // Faces are exactly the corner triples at mutual distance 2.
+    let tris: Vec<u32> = []
+    for i in 0..12u64 {
+        for j in i + 1..12 {
+            for k in j + 1..12 {
+                if (c[i].sub(c[j]).len_sq() - 4.0).abs() < 1e-6 && (c[j].sub(c[k]).len_sq() - 4.0).abs() < 1e-6
+                    && (c[k].sub(c[i]).len_sq() - 4.0).abs() < 1e-6 {
+                    let out = c[i].dot(c[j].cross(c[k])) > 0.0
+                    tris.push(i.to_u32())
+                    tris.push((if out { j } else { k }).to_u32())
+                    tris.push((if out { k } else { j }).to_u32())
+                }
+            }
+        }
+    }
+    for _ in 0..subdiv {
+        // Only looked up, never iterated, so numbering follows the triangle order.
+        let mids: Map<u64, u32> = Map.new()
+        let finer: Vec<u32> = Vec.with_capacity(tris.len() * 4)
+        for t in 0..tris.len() / 3 {
+            let a = tris[t * 3]
+            let b = tris[t * 3 + 1]
+            let cc = tris[t * 3 + 2]
+            let ab = mid_vert(mut m, mut mids, a, b, radius)
+            let bc = mid_vert(mut m, mut mids, b, cc, radius)
+            let ca = mid_vert(mut m, mut mids, cc, a, radius)
+            for v in [a, ab, ca, ab, b, bc, ca, bc, cc, ab, bc, ca] { finer.push(v) }
+        }
+        tris = finer
+    }
+    let t = tag(mut m, "surface")
+    for i in 0..tris.len() / 3 {
+        let _ = face(mut m, [tris[i * 3], tris[i * 3 + 1], tris[i * 3 + 2]], op_id, t, sculta.mesh.NO_SURF)
+    }
+    let _ = m.ensure_outward_winding()
+    if subdiv >= 2 {
+        let surf = m.add_surface(sculta.analytic.Surface.sphere(sculta.math.ZERO, radius))
+        set_surface(mut m, 0, m.faces.len(), surf)
+    }
+    if m.faces.len() >= 64 { m.add_certificates(true, true) }
+    m
+}
+
+priv fn set_surface(mut m: sculta.mesh.PolyMesh, from: u64, to: u64, surf: u32) {
+    for i in from..to { m.faces[i].surf = surf }
+}
+
+/// A solid ring needs a positive inner radius: with equal radii the tube pinches on the axis, and
+/// with a larger minor radius it intersects itself.
+pub fn validate_torus_radii(major: f64, minor: f64) fails { sculta.Error } {
+    if !major.is_finite() || !minor.is_finite() || major <= 1e-9 || minor <= 1e-9 {
+        fail sculta.Error { msg: "torus requires positive major and minor radii (R=$major, r=$minor)" }
+    }
+    if minor >= major {
+        fail sculta.Error { msg: "torus minor radius (r=$minor) must be less than the major radius (R=$major)" }
+    }
+}
+
+/// Torus centred at the origin in the XY plane. Invalid radii give an empty mesh.
+pub fn make_torus(major_r: f64, minor_r: f64, major_segs: u64, minor_segs: u64, op_id: u32) -> sculta.mesh.PolyMesh {
+    make_torus_with_max_segs(major_r, minor_r, major_segs, minor_segs, 96, 48, op_id)
+}
+
+pub fn make_torus_with_max_segs(major_r: f64, minor_r: f64, major_in: u64, minor_in: u64, max_major: u64, max_minor: u64, op_id: u32) -> sculta.mesh.PolyMesh {
+    let m = sculta.mesh.PolyMesh.new()
+    if !major_r.is_finite() || !minor_r.is_finite() || major_r <= 1e-9 || minor_r <= 1e-9 || minor_r >= major_r { return m }
+    let big = clamp_count(major_in, 3, clamp_count(max_major, 3, MAX_CHORD_SEGS))
+    let small = clamp_count(minor_in, 3, clamp_count(max_minor, 3, MAX_CHORD_SEGS / 2))
+    for i in 0..big {
+        let (su, cu) = std.f64.sin_cos(angle(i, big))
+        for j in 0..small {
+            let (sv, cv) = std.f64.sin_cos(angle(j, small))
+            let r = major_r + minor_r * cv
+            let _ = m.add_vert(sculta.math.v3(r * cu, r * su, minor_r * sv))
+        }
+    }
+    let t = tag(mut m, "surface")
+    for i in 0..big {
+        let a = (i * small).to_u32()
+        let b = ((i + 1) % big * small).to_u32()
+        for j in 0..small {
+            let k = j.to_u32()
+            let n = ((j + 1) % small).to_u32()
+            let _ = face(mut m, [a + k, b + k, b + n, a + n], op_id, t, sculta.mesh.NO_SURF)
+        }
+    }
+    let _ = m.ensure_outward_winding()
+    if curved(big) && small >= 12 && major_r > minor_r + 1e-9 {
+        let surf = m.add_surface(sculta.analytic.Surface.torus(sculta.math.ZERO, sculta.math.Z, major_r, minor_r))
+        set_surface(mut m, 0, m.faces.len(), surf)
+    }
+    if m.faces.len() >= 64 { m.add_certificates(major_r > minor_r + 1e-9, true) }
+    m
+}

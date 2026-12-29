@@ -1,0 +1,204 @@
+namespace sculta.bridge
+
+// Join two closed vertex loops of one mesh with a band of quads.
+
+/// Work budget of the self-intersection check; a result it cannot clear is refused.
+const OVERLAP_BUDGET: u64 = 40_000_000
+
+pub struct BridgeResult {
+    /// The closed solid: the surviving input faces in order, then one quad per loop edge.
+    pub mesh: sculta.mesh.PolyMesh
+    /// Joined vertex pairs `[first loop, second loop]`, in the order of the first loop.
+    pub rails: Vec<[u32; 2]>
+}
+
+/// The face that runs along a directed edge and the corner where the edge starts.
+@derive(Copy)
+priv struct Owner { face: u64, corner: u64 }
+
+/// Join `loop_a` and `loop_b` and return the closed solid. Each loop lists its vertices in the
+/// direction of the face that fills it (or would fill it); filling faces are removed. Entry `i` of
+/// `loop_a` joins entry `(twist - i) mod n` of `loop_b`. A new quad takes the material of its
+/// neighbour on `loop_a`, and UVs and colours when the faces on both sides have them.
+pub fn bridge_loops(mesh: sculta.mesh.PolyMesh, loop_a: [u32], loop_b: [u32], twist: u64, op_id: u32) -> BridgeResult fails { sculta.Error } {
+    check_loops(mesh, loop_a, loop_b)?
+    let n = loop_a.len()
+    let rails: Vec<[u32; 2]> = Vec.with_capacity(n)
+    for i in 0..n { rails.push([loop_a[i], loop_b[(twist % n + n - i) % n]]) }
+
+    let cap_a = filling(mesh, loop_a)
+    let cap_b = filling(mesh, loop_b)
+    if cap_a.is_some() && cap_b.is_none() { fail sculta.Error { msg: "bridge: the first loop is filled by a face but the second is not" } }
+    if cap_a.is_none() && cap_b.is_some() { fail sculta.Error { msg: "bridge: the second loop is filled by a face but the first is not" } }
+    let survivors: Vec<u64> = []
+    for fi in 0..mesh.faces.len() {
+        if !(cap_a == .Some(fi) || cap_b == .Some(fi)) { survivors.push(fi) }
+    }
+    let owners = edge_owners(mesh, survivors.view_of())?
+
+    let out = mesh.clone()
+    out.clear_certs()
+    out.faces.clear()
+    out.corners.clear()
+    out.uvs.clear()
+    out.colors.clear()
+    let has_uvs = !mesh.uvs.is_empty()
+    let has_colors = !mesh.colors.is_empty()
+    // The input face whose smoothing policy each output face follows.
+    let policy_from: Vec<u64> = Vec.with_capacity(survivors.len() + n)
+    for fi in survivors {
+        let face = mesh.faces[fi]
+        let copy = face
+        copy.start = out.corners.len().to_u32()
+        for k in face.start.to_u64()..face.start.to_u64() + face.n.to_u64() {
+            out.corners.push(mesh.corners[k])
+            if has_uvs { out.uvs.push(mesh.uvs[k]) }
+            if has_colors { out.colors.push(mesh.colors[k]) }
+        }
+        out.faces.push(copy)
+        policy_from.push(fi)
+    }
+
+    let nan = std.f64.NAN.to_f32()
+    for i in 0..n {
+        let r0 = rails[i]
+        let r1 = rails[(i + 1) % n]
+        let a = facing_owner(owners, r0[0], r1[0])?
+        let b = facing_owner(owners, r1[1], r0[1])?
+        let quad = out.add_face_with_tag([r0[0], r1[0], r1[1], r0[1]], op_id, "bridge")
+        let side_a = mesh.faces[a.face]
+        let side_b = mesh.faces[b.face]
+        out.faces[quad].mat_id = side_a.mat_id
+        // Each neighbour runs along the shared edge the other way.
+        let at_a = side_a.start.to_u64()
+        let at_b = side_b.start.to_u64()
+        let ends: [u64; 4] = [
+            at_a + (a.corner + 1) % side_a.n.to_u64(),
+            at_a + a.corner,
+            at_b + (b.corner + 1) % side_b.n.to_u64(),
+            at_b + b.corner,
+        ]
+        if has_uvs {
+            let both = !mesh.uvs[at_a][0].is_nan() && !mesh.uvs[at_b][0].is_nan()
+            for k in ends { out.uvs.push(if both { mesh.uvs[k] } else { [nan, nan] }) }
+        }
+        if has_colors {
+            let both = !mesh.colors[at_a][0].is_nan() && !mesh.colors[at_b][0].is_nan()
+            for k in ends { out.colors.push(if both { mesh.colors[k] } else { [nan, nan, nan, nan] }) }
+        }
+        policy_from.push(a.face)
+    }
+    if !mesh.smooth_spans.is_empty() { out.set_smooth_spans(spans_from(mesh, policy_from.view_of())) }
+
+    if !sculta.invariants.MeshInvariants.compute(out).is_valid_solid() {
+        fail sculta.Error { msg: "bridge: the result is not a closed, valid solid" }
+    }
+    match sculta.boolean.check_self_intersections(out, OVERLAP_BUDGET) {
+        .Clear => BridgeResult { mesh: move out, rails },
+        .Overlap => fail sculta.Error { msg: "bridge: the band would pass through the solid or itself; try another twist" },
+        _ => fail sculta.Error { msg: "bridge: the mesh is too complex to prove free of self-intersection" },
+    }
+}
+
+priv fn check_loops(mesh: sculta.mesh.PolyMesh, loop_a: [u32], loop_b: [u32]) fails { sculta.Error } {
+    if loop_a.len() != loop_b.len() {
+        fail sculta.Error { msg: "bridge: the loops have ${loop_a.len()} and ${loop_b.len()} vertices; they must have the same number" }
+    }
+    if loop_a.len() < 3 { fail sculta.Error { msg: "bridge: a loop needs at least 3 vertices" } }
+    let nv = mesh.verts.len()
+    let on_loop: Vec<bool> = Vec.filled(nv, false)
+    let both: [[u32]; 2] = [loop_a, loop_b]
+    for side in 0..2 {
+        for v in both[side] {
+            let at = v.to_u64()
+            if at >= nv { fail sculta.Error { msg: "bridge: vertex $v does not exist" } }
+            if on_loop[at] { fail sculta.Error { msg: "bridge: vertex $v occurs twice in the loops" } }
+            on_loop[at] = true
+        }
+    }
+    for fi in 0..mesh.faces.len() {
+        for v in mesh.loop_of(fi) {
+            if v.to_u64() >= nv { fail sculta.Error { msg: "bridge: face $fi uses a vertex that does not exist" } }
+        }
+        let f = mesh.faces[fi]
+        let uvs: u64 = 0
+        let colors: u64 = 0
+        for k in f.start.to_u64()..f.start.to_u64() + f.n.to_u64() {
+            if k < mesh.uvs.len() && !mesh.uvs[k][0].is_nan() { uvs += 1 }
+            if k < mesh.colors.len() && !mesh.colors[k][0].is_nan() { colors += 1 }
+        }
+        let n = f.n.to_u64()
+        if (uvs != 0 && uvs != n) || (colors != 0 && colors != n) {
+            fail sculta.Error { msg: "bridge: face $fi has UVs or colours on only some corners" }
+        }
+    }
+}
+
+/// Whether face `l` is the loop `ring` starting at another corner.
+priv fn same_ring(l: [u32], ring: [u32]) -> bool {
+    let n = ring.len()
+    if l.len() != n { return false }
+    for shift in 0..n {
+        if l[shift] != ring[0] { continue }
+        for i in 1..n {
+            if l[(shift + i) % n] != ring[i] { return false }
+        }
+        return true
+    }
+    false
+}
+
+/// The one face with the directed loop `ring`; none when two faces share it.
+priv fn filling(mesh: sculta.mesh.PolyMesh, ring: [u32]) -> Option<u64> {
+    let found: Option<u64> = .None
+    for fi in 0..mesh.faces.len() {
+        if same_ring(mesh.loop_of(fi), ring) {
+            if found.is_some() { return .None }
+            found = .Some(fi)
+        }
+    }
+    found
+}
+
+priv fn edge_owners(mesh: sculta.mesh.PolyMesh, faces: [u64]) -> Map<(u32, u32), Owner> fails { sculta.Error } {
+    let owners: Map<(u32, u32), Owner> = Map.new()
+    for fi in faces {
+        let l = mesh.loop_of(fi)
+        for corner in 0..l.len() {
+            let from = l[corner]
+            let to = l[(corner + 1) % l.len()]
+            if owners.lookup((from, to)) is .Some(other) {
+                fail sculta.Error { msg: "bridge: faces ${other.face} and $fi both run from vertex $from to $to" }
+            }
+            owners.insert((from, to), Owner { face: fi, corner })
+        }
+    }
+    owners
+}
+
+/// The surviving face a new quad running `from -> to` shares this edge with.
+priv fn facing_owner(owners: Map<(u32, u32), Owner>, from: u32, to: u32) -> Owner fails { sculta.Error } {
+    if owners.contains((from, to)) {
+        fail sculta.Error { msg: "bridge: a face already runs from vertex $from to $to; is the loop reversed?" }
+    }
+    let .Some(owner) = owners.lookup((to, from)) else {
+        fail sculta.Error { msg: "bridge: no face borders the loop edge from vertex $from to $to" }
+    }
+    owner
+}
+
+/// Smoothing spans that give output face `i` the policy of input face `policy_from[i]`.
+priv fn spans_from(mesh: sculta.mesh.PolyMesh, policy_from: [u64]) -> Vec<sculta.mesh.SmoothSpan> {
+    let spans: Vec<sculta.mesh.SmoothSpan> = []
+    for i in 0..policy_from.len() {
+        let (angle, weighted) = mesh.face_smooth_policy(policy_from[i])
+        let joined = !spans.is_empty() && spans[spans.len() - 1].smooth_angle_deg == angle && spans[spans.len() - 1].weighted_normals == weighted
+        if joined {
+            let last = spans.len() - 1
+            spans[last].face_end = i + 1
+        } else {
+            spans.push(sculta.mesh.SmoothSpan { face_end: i + 1, smooth_angle_deg: angle, weighted_normals: weighted })
+        }
+    }
+    spans
+}

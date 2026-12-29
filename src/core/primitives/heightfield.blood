@@ -1,0 +1,133 @@
+namespace sculta.primitives
+
+/// Words of a line, split on spaces and tabs.
+priv fn words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in line.replace("\t", " ").split(" ") { if !part.trim().is_empty() { out.push(part.trim().clone()) } }
+    out
+}
+
+priv fn number(s: str) -> Option<f64> { (try std.num.parse_f64(s)).ok() }
+
+priv fn count(s: str) -> Option<u64> { (try std.num.parse_u64(s)).ok() }
+
+/// Parse an ESRI ASCII grid into (rows, cell size).
+pub fn parse_esri_ascii_grid(text: str) -> (Vec<Vec<f64>>, f64) fails { sculta.Error } {
+    let ncols: Option<u64> = .None
+    let nrows: Option<u64> = .None
+    let cellsize: f64 = 1.0
+    let nodata: Option<f64> = .None
+    let vals: Vec<f64> = []
+    let in_data = false
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let w = words(line)
+        if !in_data {
+            if w.len() >= 2 {
+                let key = std.text.ascii_lower_str(w[0])
+                let v = w[1].clone()
+                if key == "ncols" {
+                    let .Some(n) = count(v) else { fail sculta.Error { msg: "heightfield: invalid ncols '$v'" } }
+                    ncols = .Some(n)
+                    continue
+                }
+                if key == "nrows" {
+                    let .Some(n) = count(v) else { fail sculta.Error { msg: "heightfield: invalid nrows '$v'" } }
+                    nrows = .Some(n)
+                    continue
+                }
+                if key == "cellsize" {
+                    let .Some(n) = number(v) else { fail sculta.Error { msg: "heightfield: invalid cellsize '$v'" } }
+                    cellsize = n
+                    continue
+                }
+                if key == "nodata_value" {
+                    nodata = number(v)
+                    continue
+                }
+                if key == "xllcorner" || key == "yllcorner" || key == "xllcenter" || key == "yllcenter" { continue }
+            }
+            in_data = true
+        }
+        for tok in w {
+            let .Some(n) = number(tok) else { fail sculta.Error { msg: "heightfield: invalid elevation '$tok'" } }
+            if nodata is .Some(nd) && (n - nd).abs() < 1e-9 { n = 0.0 }
+            vals.push(n)
+        }
+    }
+    let .Some(nc) = ncols else { fail sculta.Error { msg: "heightfield: missing 'ncols' header" } }
+    let .Some(nr) = nrows else { fail sculta.Error { msg: "heightfield: missing 'nrows' header" } }
+    if nc < 2 || nr < 2 { fail sculta.Error { msg: "heightfield: grid must be at least 2x2 (got ${nr}x$nc)" } }
+    if nc > 65_536 || nr > 65_536 || nc * nr > 65_536 { fail sculta.Error { msg: "heightfield: grid ${nr}x$nc exceeds 65,536-point safety cap" } }
+    let need = nc * nr
+    let got = vals.len()
+    if got < need { fail sculta.Error { msg: "heightfield: expected $need values for ${nr}x$nc grid, got $got" } }
+    let rows: Vec<Vec<f64>> = []
+    for r in 0..nr { rows.push([vals[r * nc + c] for c in 0..nc]) }
+    (rows, cellsize)
+}
+
+/// Relief solid with vertical walls and a flat base at `base_z` from an elevation grid.
+pub fn make_heightfield_from_grid(heights: [Vec<f64>], cell_x: f64, cell_y: f64, base_z: f64, z_scale: f64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let nr = heights.len()
+    if nr < 2 { fail sculta.Error { msg: "heightfield requires at least 2 rows" } }
+    let nc = heights[0].len()
+    if nc < 2 { fail sculta.Error { msg: "heightfield requires at least 2 columns" } }
+    if nr * nc > 65_536 { fail sculta.Error { msg: "heightfield grid ${nr}x$nc exceeds 65,536 points" } }
+    if !cell_x.is_finite() || cell_x <= 1e-9 || !cell_y.is_finite() || cell_y <= 1e-9 { fail sculta.Error { msg: "heightfield cell size must be finite and > 0" } }
+    if !base_z.is_finite() || !z_scale.is_finite() { fail sculta.Error { msg: "heightfield base_z and z_scale must be finite" } }
+    let min_top: f64 = std.f64.INFINITY
+    for r in 0..nr {
+        let have = heights[r].len()
+        if have != nc { fail sculta.Error { msg: "heightfield row $r has $have entries, expected $nc" } }
+        for h in heights[r] {
+            if !h.is_finite() { fail sculta.Error { msg: "heightfield contains non-finite elevation" } }
+            min_top = min_top.min(h * z_scale)
+        }
+    }
+    let base = base_z.min(min_top - 1e-3 * cell_x.max(cell_y))
+    let m = sculta.mesh.PolyMesh.new()
+    let ox = -0.5 * (nc - 1).to_f64() * cell_x
+    let oy = -0.5 * (nr - 1).to_f64() * cell_y
+    for r in 0..nr {
+        let y = oy + (nr - 1 - r).to_f64() * cell_y
+        for c in 0..nc {
+            let x = ox + c.to_f64() * cell_x
+            let _ = m.add_vert(sculta.math.v3(x, y, heights[r][c] * z_scale))
+            let _ = m.add_vert(sculta.math.v3(x, y, base))
+        }
+    }
+    let t_top = tag(mut m, "top")
+    let t_bot = tag(mut m, "bottom")
+    let none = sculta.mesh.NO_SURF
+    let w = (2 * nc).to_u32()
+    for r in 0..nr - 1 {
+        for c in 0..nc - 1 {
+            // Top vertex of (r, c); the base one is one higher.
+            let a = (2 * (r * nc + c)).to_u32()
+            let _ = face(mut m, [a, a + w, a + w + 2], op_id, t_top, none)
+            let _ = face(mut m, [a, a + w + 2, a + 2], op_id, t_top, none)
+            let _ = face(mut m, [a + 1, a + w + 3, a + w + 1], op_id, t_bot, none)
+            let _ = face(mut m, [a + 1, a + 3, a + w + 3], op_id, t_bot, none)
+        }
+    }
+    let t_back = tag(mut m, "back")
+    let t_front = tag(mut m, "front")
+    let last = ((nr - 1) * 2 * nc).to_u32()
+    for c in 0..nc - 1 {
+        let a = (2 * c).to_u32()
+        let _ = face(mut m, [a, a + 2, a + 3, a + 1], op_id, t_back, none)
+        let _ = face(mut m, [last + a + 2, last + a, last + a + 1, last + a + 3], op_id, t_front, none)
+    }
+    let t_left = tag(mut m, "left")
+    let t_right = tag(mut m, "right")
+    let lc = (2 * (nc - 1)).to_u32()
+    for r in 0..nr - 1 {
+        let a = (r * 2 * nc).to_u32()
+        let _ = face(mut m, [a + w, a, a + 1, a + w + 1], op_id, t_left, none)
+        let _ = face(mut m, [a + lc, a + w + lc, a + w + lc + 1, a + lc + 1], op_id, t_right, none)
+    }
+    let _ = m.ensure_outward_winding()
+    m
+}

@@ -1,0 +1,266 @@
+namespace sculta.export
+
+/// A box centred on the origin with outward quads.
+fn box_mesh(sx: f64, sy: f64, sz: f64) -> sculta.mesh.PolyMesh {
+    let m = sculta.mesh.PolyMesh.new()
+    let (x, y, z) = (sx / 2.0, sy / 2.0, sz / 2.0)
+    for i in 0..8u64 {
+        let _ = m.add_vert(sculta.math.v3(if i & 1 != 0 { x } else { -x }, if i & 2 != 0 { y } else { -y }, if i & 4 != 0 { z } else { -z }))
+    }
+    let quads: [[u32; 4]; 6] = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]]
+    for q in quads {
+        let loop_of: Vec<u32> = [q[0], q[1], q[2], q[3]]
+        let _ = m.add_face(loop_of.view_of(), 0)
+    }
+    m
+}
+
+fn json_of(glb: [u8]) -> std.json.Value {
+    let len = glb[12].to_u64() | (glb[13].to_u64() << 8) | (glb[14].to_u64() << 16) | (glb[15].to_u64() << 24)
+    std.json.Value.parse_bytes(glb[20..20 + len]) catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+fn contains(bytes: [u8], needle: str) -> bool {
+    std.text.from_utf8_lossy(sculta.codecs.to_vec(bytes)).contains(needle)
+}
+
+fn text_of(bytes: Vec<u8>) -> str { std.text.from_utf8_lossy(bytes) }
+
+fn count_of(haystack: str, needle: str) -> u64 { haystack.split(needle).len() - 1 }
+
+/// The message of a failure, "" on success.
+fn failure(r: Result<Vec<u8>, sculta.Error>) -> str {
+    match r {
+        .Ok(_) => "",
+        .Err(e) => e.msg.clone(),
+    }
+}
+
+test "binary STL of a box has twelve triangles" {
+    let stl = write_stl_binary_bytes(box_mesh(100.0, 50.0, 20.0))?
+    assert((stl.len()) == (84 + 12 * 50))
+    assert((stl[80].to_u64()) == (12))
+    assert(contains(stl.view_of()[0..26], "sculta-core 0.4 binary STL"))
+}
+
+test "OBJ of a box keeps quads, eight vertices and six normals" {
+    let obj = text_of(write_obj_bytes(box_mesh(100.0, 50.0, 20.0))?)
+    assert(obj.starts_with("# Exported by sculta-core 0.4\n# up: Z\nv -50.000000 -25.000000 -10.000000\n"))
+    assert((count_of(obj, "\nv ")) == (8))
+    assert((count_of(obj, "\nvn ")) == (6))
+    assert((count_of(obj, "\nf ")) == (6))
+    assert((count_of(obj, "//")) == (24))
+    let up = text_of(write_obj_bytes_with_yup(box_mesh(2.0, 4.0, 6.0), true)?)
+    assert(up.contains("# up: Y\nv -1.000000 -3.000000 2.000000\n"))
+}
+
+test "scene OBJ offsets indices and skips empty meshes" {
+    let a = box_mesh(1.0, 1.0, 1.0)
+    let empty = sculta.mesh.PolyMesh.new()
+    let parts: Vec<(str, view sculta.mesh.PolyMesh)> = []
+    parts.push(("left wing", a))
+    parts.push(("nothing", empty))
+    parts.push(("", a))
+    let obj = text_of(write_scene_obj_bytes(parts.view_of())?)
+    assert(obj.contains("\no left_wing\n"))
+    assert(obj.contains("\no part\n"))
+    assert(!obj.contains("o nothing"))
+    assert(obj.contains("f 9//7 "))
+    let none: Vec<(str, view sculta.mesh.PolyMesh)> = []
+    assert((failure(try write_scene_obj_bytes(none.view_of()))) == ("cannot export empty scene to OBJ"))
+}
+
+test "3MF changes only its unit label" {
+    let m = box_mesh(100.0, 50.0, 20.0)
+    let metres = text_of(write_3mf_bytes_with_unit(m, .Meter)?)
+    let from = metres.find("<model ")?
+    let to = metres.find("</model>")?
+    let model = metres[from..to].clone()
+    assert(model.starts_with("<model unit=\"meter\""))
+    assert((count_of(model, "<vertex ")) == (8))
+    assert((count_of(model, "<triangle ")) == (12))
+    assert(model.contains(r#"<vertex x="-50.000000" y="-25.000000" z="-10.000000"/>"#))
+    let units: [sculta.units.Unit; 5] = [.Foot, .Inch, .Centimeter, .Millimeter, .Micrometer]
+    for u in units {
+        let other = text_of(write_3mf_bytes_with_unit(m, u)?)
+        let a = other.find("<model ")?
+        let b = other.find("</model>")?
+        assert((other[a..b].clone()) == (model.replace("unit=\"meter\"", "unit=\"${u.threemf_name()}\"")))
+    }
+    let entries = sculta.codecs.read_zip_entries(write_3mf_bytes(m)?.view_of(), 1000000)?
+    assert((entries.len()) == (3))
+    assert((entries[2].name) == ("3D/3dmodel.model"))
+}
+
+test "scene 3MF names and escapes each object" {
+    let a = box_mesh(1.0, 1.0, 1.0)
+    let parts: Vec<(str, view sculta.mesh.PolyMesh)> = []
+    parts.push(("a<\"b\">&", a))
+    parts.push(("c", a))
+    let t = text_of(write_scene_3mf_bytes_with_unit(parts.view_of(), .Millimeter)?)
+    assert(t.contains(r#"<object id="1" name="a&lt;&quot;b&quot;&gt;&amp;" type="model">"#))
+    assert(t.contains(r#"<item objectid="2"/>"#))
+}
+
+test "PLY, OFF and ASCII STL of a box" {
+    let m = box_mesh(2.0, 2.0, 2.0)
+    let ply = text_of(write_ply_ascii_bytes(m)?)
+    assert(ply.starts_with("ply\nformat ascii 1.0\ncomment Exported by sculta-core 0.7.0\nelement vertex 8\n"))
+    assert(ply.contains("element face 6\n"))
+    assert(!ply.contains("red"))
+    assert((write_ply_bytes(m)?.len()) == (ply.find("end_header\n")? + 11 - "ascii".len() + "binary_little_endian".len() + 8 * 12 + 6 * 17))
+    let off = text_of(write_off_bytes(m)?)
+    assert(off.starts_with("OFF\n8 6 0\n-1.000000 -1.000000 -1.000000\n"))
+    let ascii = text_of(write_stl_ascii_bytes(m, "my part!")?)
+    assert(ascii.starts_with("solid my_part_\n  facet normal "))
+    assert(ascii.ends_with("endsolid my_part_\n"))
+    assert((count_of(ascii, "endfacet")) == (12))
+}
+
+test "coloured meshes write vertex colours to PLY and OFF" {
+    let m = box_mesh(1.0, 1.0, 1.0)
+    let red = sculta.mesh.Material.default()
+    red.color = [1.0, 0.0, 0.0, 1.0]
+    m.materials.push(move red)
+    let off = text_of(write_off_bytes(m)?)
+    assert(off.starts_with("COFF\n"))
+    assert(off.contains(" 255 0 0 255\n"))
+    assert(text_of(write_ply_ascii_bytes(m)?).contains("property uchar alpha\n"))
+}
+
+test "empty meshes are refused by every writer" {
+    let e = sculta.mesh.PolyMesh.new()
+    assert((failure(try write_3mf_bytes(e))) == ("cannot export empty mesh to 3MF"))
+    assert((failure(try write_ply_bytes(e))) == ("cannot export empty mesh to PLY"))
+    assert((failure(try write_off_bytes(e))) == ("cannot export empty mesh to OFF"))
+    assert((failure(try write_stl_ascii_bytes(e, "x"))) == ("cannot export empty mesh to ASCII STL"))
+    assert((failure(try write_glb_bytes(e, true))) == ("cannot export empty mesh to GLB"))
+    assert((write_stl_binary_bytes(e)?.len()) == (84))
+}
+
+test "NaN, huge and degenerate coordinates do not trap" {
+    let m = box_mesh(1.0, 1.0, 1.0)
+    m.verts[0] = sculta.math.v3(std.f64.NAN, 1e30, -1e-30)
+    let obj = text_of(write_obj_bytes(m)?)
+    assert(obj.contains("v NaN 1000000000000000019884624838656.000000 -0.000000\n"))
+    let _ = write_stl_binary_bytes(m)?
+    let _ = write_3mf_bytes(m)?
+    let _ = write_off_bytes(m)?
+    let _ = write_glb_bytes(m, true)?
+}
+
+test "fixed-point fast path matches exact formatting" {
+    let values: [f64; 14] = [0.0, -0.0, 1.0, -1.5, 0.0000005, 0.0000015, -0.0000025, 123456.7890125, 999999999.999999, 1e9, 1e15, 0.1234565, -1e-12, 3.14159265358979]
+    for v in values {
+        let out = std.bytes.Bytes.new()
+        push_fixed6(mut out, v)
+        assert((std.text.from_utf8_lossy(out)) == (std.text.fmt_f64_fixed_ties_even(v, 6)))
+    }
+    let x = 0.000137
+    for i in 0..4000u64 {
+        let v = x * i.to_f64() * i.to_f64() - 1000.0
+        let out = std.bytes.Bytes.new()
+        push_fixed6(mut out, v)
+        assert((std.text.from_utf8_lossy(out)) == (std.text.fmt_f64_fixed_ties_even(v, 6)))
+    }
+}
+
+test "GLB positions are metres" {
+    let m = box_mesh(100.0, 50.0, 20.0)
+    let mm = text_of(write_glb_bytes_with_unit(m, true, .Millimeter)?)
+    assert(mm.contains("\"max\":[0.05,0.01,0.025]"))
+    assert(mm.contains("\"min\":[-0.05,-0.01,-0.025]"))
+    let inch = text_of(write_glb_bytes_with_unit(m, true, .Inch)?)
+    assert(inch.contains("\"max\":[1.27,0.254,0.635]"))
+}
+
+test "unitless formats keep model numbers and metres are the default" {
+    let m = box_mesh(64.0, 36.0, 12.0)
+    let formats: [str; 5] = ["3mf", "stl", "obj", "glb", ".PLY"]
+    for f in formats {
+        assert(export_mesh_bytes(m, f)? == export_mesh_bytes_with_unit(m, f, .Meter)?)
+    }
+    assert(export_mesh_bytes_with_unit(m, "stl", .Millimeter)? == export_mesh_bytes(m, "stl")?)
+    assert(export_mesh_bytes_with_unit(m, "obj", .Millimeter)? == export_mesh_bytes(m, "obj")?)
+}
+
+test "an FBX export names the GLB route" {
+    let m = box_mesh(1.0, 1.0, 1.0)
+    let msg = failure(try export_mesh_bytes(m, "fbx"))
+    assert(msg.starts_with("unsupported export extension '.fbx' (supported: .glb, .gltf"))
+    assert(msg.ends_with(". Closest supported format is .glb. For FBX, export .glb and convert it in Blender or another DCC tool."))
+    let other = failure(try export_mesh_bytes(m, "iges"))
+    assert(other.contains("(supported: .glb"))
+    assert(!other.contains("Blender"))
+    assert(failure(try export_mesh_bytes(m, "stll")).ends_with("Closest supported format is .stl."))
+    let bad = try validate_export_path("out/part.fbx", false)
+    assert(bad.is_err())
+    assert((try validate_export_path("out/part.GLB", false)).is_ok())
+    assert((try validate_export_path("scene.png", true)).is_ok())
+    assert((try validate_export_path("scene.png", false)).is_err())
+    assert((path_extension("a.b/c")) == (""))
+    assert((path_extension("a/.hidden")) == (""))
+}
+
+test "indexed triangles drop degenerate faces" {
+    let m = box_mesh(1.0, 1.0, 1.0)
+    let tri: Vec<u32> = [0, 0, 1]
+    let _ = m.add_face(tri.view_of(), 0)
+    let out = export_indexed_triangles(m)
+    assert((out.indices.len()) == (36))
+    assert((out.positions.len()) == (24))
+    assert((write_indexed_triangles_bytes(m) { p => p }?.len()) == (8 + 8 * 12 + 36 * 4))
+}
+
+test "a single part keeps the given name" {
+    let m = box_mesh(1.0, 1.0, 1.0)
+    let j = json_of(write_named_glb_bytes(m, true, .Meter, "first \"part\"")?.view_of())
+    let name = j.get("nodes")?.at(0)?.get("name")?
+    assert((name.as_str()) == (.Some("first \"part\"")))
+    assert((j.get("meshes")?.at(0)?.get("name")?.as_str()) == (.Some("first \"part\"")))
+}
+
+test "scene GLB scales node translations" {
+    let m = box_mesh(100.0, 50.0, 20.0)
+    let parts: Vec<NamedPart> = []
+    parts.push(NamedPart { name: "slab", mesh: m, translation: [1000.0, 0.0, 0.0] })
+    let text = text_of(write_scene_glb_bytes_with_unit(parts.view_of(), true, .Millimeter)?)
+    assert(text.contains("\"translation\":[1.0,0.0,"))
+}
+
+test "export settings move the pivot and stamp provenance" {
+    let m = box_mesh(2.0, 2.0, 2.0)
+    for i in 0..m.verts.len() { m.verts[i] = m.verts[i].add(sculta.math.v3(3.0, 4.0, 5.0)) }
+    let opts = sculta.export_opts.GlbOptions.new(true, .Meter)
+    let plain = text_of(sculta.export_opts.write_glb_bytes_opts_named(m, opts, "bolt")?)
+    assert(!plain.contains("\"translation\""))
+    assert(plain.contains("\"sculta_unit\":\"m\""))
+    assert(plain.contains("\"generator\":\"sculta-core 0.7.0\""))
+    let settings = sculta.export_opts.ExportSettings { pivot: .Base }
+    let based = sculta.export_opts.GlbOptions { yup: true, unit: .Meter, settings }
+    let glb = sculta.export_opts.write_glb_bytes_opts_named(m, based, "bolt")?
+    let j = json_of(glb.view_of())
+    assert((j.get("nodes")?.at(0)?.get("name")?.as_str()) == (.Some("bolt")))
+    assert(text_of(glb.clone()).contains("\"translation\":[3.0,4.0,-4.0]"))
+}
+
+test "provenance can be added to a finished file" {
+    let m = box_mesh(1.0, 1.0, 1.0)
+    let glb = write_named_glb_bytes(m, true, .Meter, "lid")?
+    let extras: Vec<(str, str)> = []
+    extras.push(("lid", "{\"k\":1}"))
+    let out = add_glb_provenance(glb.view_of(), .Millimeter, extras.view_of())?
+    assert((out.len() % 4) == (0))
+    let j = json_of(out.view_of())
+    assert((j.get("asset")?.get("extras")?.get("sculta_unit")?.as_str()) == (.Some("mm")))
+    assert((j.get("nodes")?.at(0)?.get("extras")?.get("k")?.as_u64()) == (.Some(1)))
+    assert((failure(try add_glb_provenance(glb.view_of()[0..10], .Meter, extras.view_of()))) == ("not a binary glTF file"))
+}
+
+test "scene smoothing default applies to untouched parts only" {
+    let m = box_mesh(1.0, 1.0, 1.0)
+    let settings = sculta.export_opts.ExportSettings { smooth_deg: .Some(0.0) }
+    assert((sculta.export_opts.effective_smoothing(m, settings)) == ((.None, true)))
+    m.smooth_angle_deg = .Some(60.0)
+    assert((sculta.export_opts.effective_smoothing(m, settings)) == ((.Some(60.0), true)))
+}

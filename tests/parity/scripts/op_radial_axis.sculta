@@ -1,0 +1,1 @@
+a = sphere(0.3,segs=10) | radial(n=8, radius=2, axis=x)

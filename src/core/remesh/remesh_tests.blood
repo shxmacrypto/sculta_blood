@@ -1,0 +1,130 @@
+namespace sculta.remesh
+
+priv fn box_mesh(x: f64, y: f64, z: f64) -> sculta.mesh.PolyMesh { sculta.deform.test_box(x, y, z) }
+
+priv fn near(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() < tol * std.f64.max(1.0, b.abs()) }
+
+priv fn solid(m: sculta.mesh.PolyMesh) -> bool {
+    sculta.invariants.MeshInvariants.compute(m).is_valid_solid()
+}
+
+/// A closed uv sphere of triangles and quads.
+priv fn sphere(r: f64, segs: u32, rings: u32) -> sculta.mesh.PolyMesh {
+    let m = sculta.mesh.PolyMesh.new()
+    m.verts.push(sculta.math.v3(0.0, 0.0, -r))
+    for k in 1..rings {
+        let phi = std.f64.PI * k.to_f64() / rings.to_f64()
+        for i in 0..segs {
+            let th = std.f64.TAU * i.to_f64() / segs.to_f64()
+            m.verts.push(sculta.math.v3(r * phi.sin() * th.cos(), r * phi.sin() * th.sin(), -r * phi.cos()))
+        }
+    }
+    let top = m.add_vert(sculta.math.v3(0.0, 0.0, r))
+    for i in 0..segs {
+        let j = (i + 1) % segs
+        let low: [u32; 3] = [0, 1 + j, 1 + i]
+        m.add_face(low, 1)
+        for k in 0..rings - 2 {
+            let a = 1 + k * segs
+            let quad: [u32; 4] = [a + i, a + j, a + segs + j, a + segs + i]
+            m.add_face(quad, 1)
+        }
+        let last = 1 + (rings - 2) * segs
+        let cap: [u32; 3] = [last + i, last + j, top]
+        m.add_face(cap, 1)
+    }
+    m
+}
+
+test "voxel remesh of a box matches the reference" {
+    let out = remesh_voxel(box_mesh(2.0, 2.0, 2.0), 0.25, 2)?
+    assert solid(out)
+    assert out.verts.len() == 386
+    assert out.faces.len() == 384
+    assert near(sculta.deform.triangle_volume(out), 7.999009538473056, 1e-9)
+    assert out.has_tag(0, "remesh")
+}
+
+test "automatic remesh matches the reference and repeats" {
+    let a = remesh_voxel(box_mesh(2.0, 2.0, 2.0), 0.0, 2)?
+    let b = remesh_voxel(box_mesh(2.0, 2.0, 2.0), 0.0, 2)?
+    assert a.faces.len() == 1536
+    assert near(sculta.deform.triangle_volume(a), 7.999768224507034, 1e-9)
+    assert a.verts == b.verts
+}
+
+priv fn remesh_message(m: sculta.mesh.PolyMesh, h: f64) -> str {
+    try {
+        remesh_voxel(m, h, 1)?
+        "ok"
+    } catch {
+        sculta.Error { msg } => msg,
+    }
+}
+
+test "remesh refusals and extreme sizes" {
+    assert remesh_message(sculta.mesh.PolyMesh.new(), 0.0) == "remesh: empty mesh"
+    assert remesh_message(box_mesh(1.0, 1.0, 1.0), -1.0) == "remesh: voxel_size must be finite and >= 0 (got -1); 0 selects automatic sizing"
+    assert remesh_message(box_mesh(1.0, 1.0, 1.0), std.f64.NAN) != "ok"
+    assert remesh_message(box_mesh(1.0, 1.0, 1.0), 1.0e9) != ""
+    assert remesh_message(box_mesh(1.0e6, 1.0e6, 1.0e6), 0.0) == "ok"
+}
+
+test "bisect keeps the lower half and caps it" {
+    let out = bisect_mesh(box_mesh(2.0, 2.0, 4.0), sculta.math.Z, 0.5, false, 2)?
+    assert solid(out)
+    assert out.verts.len() == 12
+    assert out.faces.len() == 20
+    assert near(out.signed_volume(), 10.0, 1e-9)
+}
+
+test "bisect through a slanted plane" {
+    let out = bisect_mesh(box_mesh(2.0, 2.0, 2.0), sculta.math.v3(1.0, 1.0, 1.0), 0.0, false, 2)?
+    assert solid(out)
+    assert out.faces.len() == 24
+    assert near(out.signed_volume(), 4.0, 1e-9)
+}
+
+test "bisect outside the mesh, on a face, and of an open sheet" {
+    let b = box_mesh(2.0, 2.0, 2.0)
+    assert bisect_mesh(b, sculta.math.Z, 5.0, false, 2)?.faces.len() == 6
+    assert bisect_mesh(b, sculta.math.Z, -5.0, false, 2)?.faces.len() == 0
+    assert bisect_mesh(b, sculta.math.Z, 1.0, false, 2)?.faces.len() == 6
+    let sheet = sculta.mesh.PolyMesh.new()
+    sheet.verts = [sculta.math.v3(0.0, 0.0, 0.0), sculta.math.v3(2.0, 0.0, 0.0), sculta.math.v3(2.0, 2.0, 0.0), sculta.math.v3(0.0, 2.0, 0.0)]
+    let q: [u32; 4] = [0, 1, 2, 3]
+    sheet.add_face(q, 1)
+    let cut = bisect_mesh(sheet, sculta.math.X, 1.0, false, 2)?
+    assert near(cut.aabb().max.x, 1.0, 1e-9)
+    assert sculta.invariants.MeshInvariants.compute(cut).boundary_edges > 0
+}
+
+test "decimate a sphere to a quarter" {
+    let s = sphere(1.0, 32, 16)
+    let out = decimate_mesh(s, 0.25, .None, 9)?
+    assert solid(out)
+    assert out.faces.len() == 240
+    assert out.signed_volume() > 0.9 * s.signed_volume()
+}
+
+test "decimate to an exact face count" {
+    let out = decimate_mesh(sphere(1.0, 16, 8), 0.25, .Some(100), 3)?
+    assert out.faces.len() == 100
+    assert solid(out)
+}
+
+priv fn decimate_message(m: sculta.mesh.PolyMesh, ratio: f64) -> str {
+    try {
+        decimate_mesh(m, ratio, .None, 1)?
+        "ok"
+    } catch {
+        sculta.Error { msg } => msg,
+    }
+}
+
+test "decimate refusals" {
+    assert decimate_message(sculta.mesh.PolyMesh.new(), 0.5) == "decimate: empty mesh"
+    assert decimate_message(box_mesh(1.0, 1.0, 1.0), 0.0) != "ok"
+    assert decimate_message(box_mesh(1.0, 1.0, 1.0), std.f64.NAN) != "ok"
+    assert decimate_message(box_mesh(1.0, 1.0, 1.0), 1.0) == "ok"
+}

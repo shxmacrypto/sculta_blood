@@ -1,0 +1,1 @@
+a = box(2,2,1) | mat("kirmizi", color=(1,0,0), faces="top") | bevel(vertical, 0.1)

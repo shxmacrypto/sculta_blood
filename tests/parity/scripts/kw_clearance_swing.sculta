@@ -1,0 +1,6 @@
+m = box(1,1,1)
+o = box(1,1,1, at=(5,0,0))
+assert swing_clear(moving=m, obstacle=o, pivot=(0,0,0), axis=z, angle=30, steps=4)
+assert swing_clear(part=m, other=o, at=(0,0,0), axis=z, max_deg=30)
+assert slide_clear(moving=m, obstacle=o, axis=x, distance=1)
+assert slide_clear(part=m, b=o, dir=(0,1,0), dist=1)

@@ -1,0 +1,122 @@
+namespace sculta.primitives
+
+test "box matches the reference" {
+    let m = make_box(2.0, 3.0, 4.0, 1)
+    assert matches(m, 8, 6, 24.0, 52.0)
+    assert count_tag(m, "top") == 1 && count_tag(m, "right") == 1
+    assert m.faces[0].lineage == 1 && m.faces[5].lineage == 6
+    assert m.surfaces.len() == 6
+}
+
+test "box refuses zero, negative, NaN and infinite sizes" {
+    assert make_box(0.0, 1.0, 1.0, 1).faces.len() == 0
+    assert make_box(-1.0, 1.0, 1.0, 1).faces.len() == 0
+    assert make_box(std.f64.NAN, 1.0, 1.0, 1).faces.len() == 0
+    assert make_box(std.f64.INFINITY, 1.0, 1.0, 1).faces.len() == 0
+}
+
+test "box at tiny and huge scales stays closed" {
+    assert closed(make_box(1e-6, 1e-6, 1e-6, 1))
+    assert closed(make_box(1e12, 1e12, 1e12, 1))
+}
+
+test "cylinders and prisms" {
+    let c = make_cylinder(1.0, 2.0, 32, 1)
+    assert matches(c, 64, 34, 6.242890304516106, 18.789084266699867)
+    assert count_tag(c, "side") == 32
+    assert c.surfaces.len() == 3
+    assert c.faces[0].surf == 0 && c.faces[32].surf == 1 && c.faces[33].surf == 2
+    let p = make_cylinder(1.0, 2.0, 6, 1)
+    assert matches(p, 12, 8, 5.196152422706631, 17.196152422706632)
+    assert p.surfaces.len() == 8
+}
+
+test "cylinder clamps segments" {
+    assert make_cylinder(1.0, 1.0, 1, 1).faces.len() == 5
+    assert make_cylinder(1.0, 1.0, 4000, 1).faces.len() == 130
+    assert make_cylinder_with_max_segs(1.0, 1.0, 4000, 4000, 1).faces.len() == 1026
+    assert make_cylinder(0.0, 1.0, 8, 1).faces.len() == 0
+    assert make_cylinder(1.0, 0.0, 8, 1).faces.len() == 0
+}
+
+test "cones both ways" {
+    assert matches(make_cone(1.0, 0.5, 2.0, 32, 1), 64, 34, 3.6416860109677285, 13.598305889149517)
+    let up = make_cone(1.0, 0.0, 2.0, 32, 1)
+    assert matches(up, 33, 33, 2.080963434838702, 10.128239395900383)
+    assert count_tag(up, "bottom") == 1
+    let down = make_cone(0.0, 1.0, 2.0, 32, 1)
+    assert matches(down, 33, 33, 2.080963434838702, 10.128239395900383)
+    assert count_tag(down, "top") == 1
+    assert closed(make_cone(1.0, 0.0, 2.0, 5, 1))
+    assert make_cone(-1.0, 1.0, 2.0, 8, 1).faces.len() == 0
+}
+
+test "sphere" {
+    let s = make_sphere(1.0, 32, 16, 1)
+    assert matches(s, 482, 512, 4.121941740785857, 12.465694088650572)
+    assert count_tag(s, "surface") == 512
+    assert s.surfaces.len() == 1
+    assert make_sphere(0.0, 8, 8, 1).faces.len() == 0
+    assert closed(make_sphere(1.0, 1, 1, 1))
+}
+
+test "torus" {
+    let t = make_torus(2.0, 0.5, 32, 16, 1)
+    assert matches(t, 512, 512, 9.556202758443817, 39.068024728478676)
+    assert make_torus(1.0, 1.0, 8, 8, 1).faces.len() == 0
+    let msg = ""
+    try { validate_torus_radii(1.0, 2.0)? } catch { sculta.Error { msg: why } => msg = why.clone() }
+    assert msg.contains("must be less than the major radius")
+}
+
+test "pipe" {
+    let p = make_pipe(2.0, 1.0, 3.0, 32, 1)?
+    assert matches(p, 128, 128, 28.093006370322502, 75.18654374337522)
+    assert count_tag(p, "bore") == 32 && count_tag(p, "side") == 32
+    assert closed(make_pipe(2.0, 1.0, 3.0, 5, 1)?)
+    let msg = ""
+    try { let _ = make_pipe(1.0, 2.0, 3.0, 32, 1)? } catch { sculta.Error { msg: why } => msg = why.clone() }
+    assert msg.starts_with("pipe requires 0 < r_in")
+}
+
+test "extrude" {
+    let e = make_extrude_2d([(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)], 0.0, 1.0, 1)?
+    assert matches(e, 8, 6, 4.0, 16.0)
+    assert count_tag(e, "side") == 4
+    // Clockwise input and reversed heights give the same solid.
+    let r = make_extrude_2d([(0.0, 0.0), (0.0, 2.0), (2.0, 2.0), (2.0, 0.0)], 1.0, 0.0, 1)?
+    assert matches(r, 8, 6, 4.0, 16.0)
+    let refused = 0u64
+    try { let _ = make_extrude_2d([(0.0, 0.0), (1.0, 0.0), (2.0, 0.0)], 0.0, 1.0, 1)? } catch { sculta.Error { .. } => refused += 1 }
+    try { let _ = make_extrude_2d([(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)], 1.0, 1.0, 1)? } catch { sculta.Error { .. } => refused += 1 }
+    assert refused == 2
+}
+
+test "extrude with a hole" {
+    let holes: Vec<Vec<(f64, f64)>> = [[(1.0, 1.0), (2.0, 1.0), (2.0, 2.0), (1.0, 2.0)]]
+    let m = sculta.curves.make_extrude_2d_with_holes([(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0)], holes, 0.0, 1.0, 1)?
+    assert matches(m, 16, 24, 15.0, 50.0)
+    assert count_tag(m, "hole") == 4 && count_tag(m, "top") == 8 && count_tag(m, "bottom") == 8
+}
+
+test "revolve a disc, a ring and an open outline" {
+    let k = make_revolve([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)], 32, 1)?
+    assert matches(k, 66, 96, 3.121445152258054, 12.51598728560798)
+    assert count_tag(k, "cap") == 64 && count_tag(k, "profile") == 32
+    let l = make_revolve([(1.0, 0.0), (2.0, 0.0), (2.0, 1.0), (1.0, 1.0), (1.0, 0.0)], 24, 1)?
+    assert matches(l, 96, 96, 9.317485623690764, 37.43074292706894)
+    let (o, warning) = make_revolve_with_warning([(1.0, 0.0), (2.0, 0.0), (2.0, 1.0)], 20, 1)?
+    assert matches(o, 62, 80, 12.360679774997912, 37.23611675321424)
+    assert warning is .Some(_)
+}
+
+test "revolve refuses bad profiles" {
+    let msgs: Vec<str> = []
+    try { let _ = make_revolve([(1.0, 0.0)], 8, 1)? } catch { sculta.Error { msg } => msgs.push(msg.clone()) }
+    try { let _ = make_revolve([(1.0, 0.0), (-1.0, 1.0)], 8, 1)? } catch { sculta.Error { msg } => msgs.push(msg.clone()) }
+    try { let _ = make_revolve([(1.0, 0.0), (1.0, std.f64.NAN)], 8, 1)? } catch { sculta.Error { msg } => msgs.push(msg.clone()) }
+    try { let _ = make_revolve([(1.0, 0.0), (1.0, 0.0)], 8, 1)? } catch { sculta.Error { msg } => msgs.push(msg.clone()) }
+    assert msgs.len() == 4
+    assert msgs[1].contains("negative radius")
+    assert msgs[3] == "revolve profile collapsed to fewer than 2 distinct points"
+}

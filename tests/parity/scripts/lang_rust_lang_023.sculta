@@ -1,0 +1,4 @@
+units("mm")
+m = 1.5
+p = gear(12, module=m, h=8, bore=3, z0=0)
+w = gear(36, module=m, h=8, bore=6, z0=0) | rot(0, 0, 180/36) | move(m*(12+36)/2, 0, 0)

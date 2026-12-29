@@ -1,0 +1,409 @@
+/// Writing the scene or one part to a file or to bytes, in the scene's unit.
+namespace sculta.scene
+
+priv const RAD_PER_DEG: f64 = 0.017453292519943295
+
+priv fn failed(e: sculta.Error) -> SceneError { .OpFailed { msg: e.msg.clone() } }
+
+priv fn unknown_scene_format(ext: str, known: [str]) -> SceneError {
+    .OpFailed { msg: sculta.export.unsupported_export_extension("scene export", ext, known) }
+}
+
+/// `x.PNG` and `..png` both name `png`.
+priv fn clean_ext(ext: str) -> str {
+    let from: u64 = 0
+    while from < ext.len() && ext.byte(from) == '.' { from += 1 }
+    ext[from..].lower()
+}
+
+/// Add a glTF 2.0 perspective camera to the exported scene.
+pub fn Scene.add_camera(mut s: Scene, move cam: SceneCamera) { s.now.cameras.push(cam) }
+
+/// Add a `KHR_lights_punctual` light to the exported scene.
+pub fn Scene.add_light(mut s: Scene, move light: SceneLight) { s.now.lights.push(light) }
+
+pub fn Scene.cameras(s: Scene) -> [SceneCamera] { s.now.cameras }
+
+pub fn Scene.lights(s: Scene) -> [SceneLight] { s.now.lights }
+
+/// glTF writer options of this scene: its unit and export settings.
+pub fn Scene.glb_options(s: Scene, yup: bool) -> sculta.export_opts.GlbOptions {
+    sculta.export_opts.GlbOptions.new(yup, s.now.unit).with_settings(s.now.export_settings.clone())
+}
+
+@inline priv fn to_yup(p: sculta.math.Vec3) -> sculta.math.Vec3 { sculta.math.v3(p.x, p.z, -p.y) }
+
+/// Rotation (x, y, z, w) that points the local -Z of a glTF camera or light from `pos` to `target`.
+priv fn look_rotation(pos: sculta.math.Vec3, target: sculta.math.Vec3, up: sculta.math.Vec3) -> [f64; 4] {
+    let fwd = to_yup(target).sub(to_yup(pos))
+    fwd = if fwd.dot(fwd) < 1e-12 { sculta.math.v3(0.0, 0.0, -1.0) } else { fwd.normalized() }
+    let z = fwd.neg()
+    let u = to_yup(up)
+    u = if u.dot(u) < 1e-12 || std.f64.abs(u.normalized().dot(z)) > 0.999 {
+        if std.f64.abs(z.y) < 0.9 { sculta.math.v3(0.0, 1.0, 0.0) } else { sculta.math.v3(0.0, 0.0, 1.0) }
+    } else { u.normalized() }
+    let x = u.cross(z).normalized()
+    let y = z.cross(x).normalized()
+    let tr = x.x + y.y + z.z
+    let q: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+    if tr > 0.0 {
+        let s = std.f64.sqrt(tr + 1.0) * 2.0
+        q = [(y.z - z.y) / s, (z.x - x.z) / s, (x.y - y.x) / s, 0.25 * s]
+    } else if x.x > y.y && x.x > z.z {
+        let s = std.f64.sqrt(1.0 + x.x - y.y - z.z) * 2.0
+        q = [0.25 * s, (y.x + x.y) / s, (z.x + x.z) / s, (y.z - z.y) / s]
+    } else if y.y > z.z {
+        let s = std.f64.sqrt(1.0 + y.y - x.x - z.z) * 2.0
+        q = [(y.x + x.y) / s, 0.25 * s, (z.y + y.z) / s, (z.x - x.z) / s]
+    } else {
+        let s = std.f64.sqrt(1.0 + z.z - x.x - y.y) * 2.0
+        q = [(z.x + x.z) / s, (z.y + y.z) / s, 0.25 * s, (x.y - y.x) / s]
+    }
+    let len = std.f64.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).max(1e-12)
+    [q[0] / len, q[1] / len, q[2] / len, q[3] / len]
+}
+
+/// The members of object `old` with those of `set` (name, JSON text) put in, names sorted.
+priv fn object_with(old: Option<view std.json.Value>, set: [(str, str)]) -> str {
+    let members: Vec<(str, str)> = []
+    if old is .Some(v) {
+        match v {
+            .Object { keys, values } => {
+                for i in 0..keys.len() { let _ = put(mut members, keys[i], values[i].encode()) }
+            },
+            _ => {},
+        }
+    }
+    for m in set { let _ = put(mut members, m.0, m.1.clone()) }
+    let out = "{"
+    for i in 0..members.len() {
+        if i > 0 { out.push(",") }
+        push_json_str(mut out, members[i].0)
+        out.push(":")
+        out.push(members[i].1)
+    }
+    out.push("}")
+    out
+}
+
+/// The items of array `old` followed by `more`.
+priv fn array_with(old: Option<view std.json.Value>, more: [str]) -> str {
+    let items: Vec<str> = []
+    if old is .Some(v) {
+        for i in 0..v.len() { items.push((v.at_view(i) ?? continue).encode()) }
+    }
+    for m in more { items.push(m.clone()) }
+    "[${std.text.join(items, ",")}]"
+}
+
+priv fn floats(xs: [f64]) -> str {
+    let out = "["
+    for i in 0..xs.len() {
+        if i > 0 { out.push(",") }
+        push_json_f64(mut out, xs[i])
+    }
+    out.push("]")
+    out
+}
+
+priv fn quoted(s: str) -> str {
+    let out = ""
+    push_json_str(mut out, s)
+    out
+}
+
+/// A camera or light node; `what` is its first member.
+priv fn placed_node(what: str, name: str, pos: sculta.math.Vec3, mpu: f64, turn: [f64; 4]) -> str {
+    let p = to_yup(pos).mul(mpu)
+    let at: [f64; 3] = [p.x, p.y, p.z]
+    "{$what,\"name\":${quoted(name)},\"rotation\":${floats(turn)},\"translation\":${floats(at)}}"
+}
+
+priv fn u32_at(b: [u8], at: u64) -> u64 {
+    b[at].to_u64() | (b[at + 1].to_u64() << 8) | (b[at + 2].to_u64() << 16) | (b[at + 3].to_u64() << 24)
+}
+
+/// Stamp `boolean_approximate`, the scene's cameras and its lights on a finished `.glb`.
+priv fn Scene.finish_glb(s: Scene, move glb: Vec<u8>) -> Vec<u8> fails { sculta.Error } {
+    if !s.now.boolean_approximate && s.now.cameras.is_empty() && s.now.lights.is_empty() { return glb }
+    if glb.len() < 20 || u32_at(glb, 0) != 0x46546c67 || u32_at(glb, 12) > glb.len() - 20 {
+        fail sculta.Error { msg: "not a binary glTF file" }
+    }
+    let end = 20 + u32_at(glb, 12)
+    let root = std.json.Value.parse_bytes(glb[20..end]) catch { std.json.Bad { .. } => fail sculta.Error { msg: "glTF JSON: invalid JSON" } }
+    let mpu = s.now.unit.meters_per_unit()
+    let set: Vec<(str, str)> = []
+    if s.now.boolean_approximate {
+        let asset = root.get_view("asset")
+        let extras: Option<view std.json.Value> = .None
+        if asset is .Some(a) { extras = a.get_view("extras") }
+        set.push(("asset", object_with(asset, [("extras", object_with(extras, [("boolean_approximate", "true")]))])))
+    }
+    let nodes: Vec<str> = []
+    if s.now.cameras.len() > 0 {
+        let known = root.get_view("cameras")
+        let first: u64 = if known is .Some(k) { k.len() } else { 0 }
+        let defs: Vec<str> = []
+        for c in s.now.cameras {
+            let lens = "{\"yfov\":"
+            push_json_f64(mut lens, c.fov_deg * RAD_PER_DEG)
+            if c.zfar is .Some(far) {
+                lens.push(",\"zfar\":")
+                push_json_f64(mut lens, (far * mpu).max(0.1))
+            }
+            lens.push(",\"znear\":")
+            push_json_f64(mut lens, (c.znear * mpu).max(1e-4))
+            nodes.push(placed_node("\"camera\":${first + defs.len()}", c.name, c.eye, mpu, look_rotation(c.eye, c.target, c.up)))
+            defs.push("{\"name\":${quoted(c.name)},\"perspective\":$lens},\"type\":\"perspective\"}")
+        }
+        set.push(("cameras", array_with(known, defs)))
+    }
+    if s.now.lights.len() > 0 {
+        let defs: Vec<str> = []
+        for l in s.now.lights {
+            let def = "{\"color\":${floats(l.color)},\"intensity\":"
+            push_json_f64(mut def, l.intensity)
+            def.push(",\"name\":${quoted(l.name)}")
+            if l.kind == .Spot {
+                def.push(",\"spot\":{\"innerConeAngle\":")
+                push_json_f64(mut def, l.inner_cone_deg * RAD_PER_DEG)
+                def.push(",\"outerConeAngle\":")
+                push_json_f64(mut def, l.outer_cone_deg * RAD_PER_DEG)
+                def.push("}")
+            }
+            def.push(",\"type\":\"${l.kind.as_str()}\"}")
+            nodes.push(placed_node(
+                "\"extensions\":{\"KHR_lights_punctual\":{\"light\":${defs.len()}}}", l.name, l.pos, mpu,
+                look_rotation(l.pos, l.target, sculta.math.v3(0.0, 0.0, 1.0)),
+            ))
+            defs.push(def)
+        }
+        set.push(("extensions", object_with(root.get_view("extensions"), [("KHR_lights_punctual", "{\"lights\":[${std.text.join(defs, ",")}]}")])))
+        // The writers never use this extension themselves.
+        set.push(("extensionsUsed", array_with(root.get_view("extensionsUsed"), ["\"KHR_lights_punctual\""])))
+    }
+    let all = root.get_view("nodes")
+    let first: u64 = if all is .Some(n) { n.len() } else { 0 }
+    if nodes.len() > 0 && first > 0 {
+        set.push(("nodes", array_with(all, nodes)))
+        if root.get_view("scenes") is .Some(scenes) && scenes.at_view(0) is .Some(top) {
+            let ids: Vec<str> = []
+            for i in 0..nodes.len() { ids.push("${first + i}") }
+            let listed: Vec<str> = [object_with(.Some(top), [("nodes", array_with(top.get_view("nodes"), ids))])]
+            for i in 1..scenes.len() { listed.push((scenes.at_view(i) ?? continue).encode()) }
+            set.push(("scenes", "[${std.text.join(listed, ",")}]"))
+        }
+    }
+    let json = object_with(.Some(root), set)
+    while json.len() % 4 != 0 { json.push(" ") }
+    let total = 20 + json.len() + glb.len() - end
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_bytes(glb[0..8])
+    out.push_u32_le(total.to_u32())
+    out.push_u32_le(json.len().to_u32())
+    out.push_str("JSON")
+    out.push_str(json)
+    out.push_bytes(glb[end..])
+    std.bytes.Bytes.into_vec(out)
+}
+
+/// `mesh` in the format of `ext`, in this scene's unit and with its export settings.
+pub fn Scene.export_mesh_bytes(s: Scene, mesh: sculta.mesh.PolyMesh, ext: str) -> Vec<u8> fails { sculta.Error } {
+    s.require_unperturbed_session() catch { e => fail sculta.Error { msg: e.text() } }
+    let kind = clean_ext(ext)
+    if kind != "glb" && kind != "gltf" { return sculta.export_opts.export_mesh_bytes_opts(mesh, ext, s.glb_options(true))? }
+    let glb = s.finish_glb(sculta.export_opts.export_mesh_bytes_opts(mesh, "glb", s.glb_options(true))?)?
+    if kind == "gltf" { sculta.formats.glb_to_gltf_bytes(glb)? } else { glb }
+}
+
+/// JSON `extras` of a part's node: is it a valid solid, how big, where its pivot is.
+priv fn Scene.node_extras(s: Scene, local: sculta.mesh.PolyMesh, inv: sculta.invariants.MeshInvariants, yup: bool) -> str {
+    let out = "{\"sculta\":{\"components\":${inv.components}"
+    if local.decal_anchors.len() > 0 {
+        let mpu = s.now.unit.meters_per_unit()
+        let list: Vec<str> = []
+        for i in 0..local.decal_anchors.len() { list.push(sculta.export.decal_json(local.decal_anchors[i], yup, mpu, "", false)) }
+        out.push(",\"decal_anchors\":[${std.text.join(list, ",")}]")
+    }
+    let pivot = local.pivot ?? s.now.export_settings.pivot
+    out.push(",\"non_manifold_edges\":${inv.non_manifold_edges},\"pivot\":${quoted(pivot.label())},\"size\":${floats(inv.size)}")
+    out.push(",\"tris\":${inv.tris},\"watertight\":${inv.watertight}}}")
+    out
+}
+
+/// The named part, instance node (`"s_0"`) or last part as `.glb` under its own name. A scene of
+/// instances alone is written as one mesh.
+pub fn Scene.export_part_glb_bytes(s: Scene, part: Option<str>) -> Vec<u8> fails { SceneError } {
+    let v = s.mesh_view(part)?
+    let named = if part.is_some() { part } else { s.last_part_name() }
+    let .Some(name) = named else { return s.export_mesh_bytes(v.mesh(), "glb") catch { e => fail failed(e) } }
+    let glb = sculta.export_opts.write_glb_bytes_opts_named(v.mesh(), s.glb_options(true), name) catch { e => fail failed(e) }
+    s.finish_glb(glb) catch { e => fail failed(e) }
+}
+
+/// Every part and instance as a glTF 2.0 `.glb` with one node each; equal shapes are stored once.
+pub fn Scene.export_scene_glb_bytes(s: Scene, yup: bool) -> Vec<u8> fails { SceneError } {
+    s.export_scene_glb_bytes_with_options(sculta.instancing.GlbSceneOptions { yup })?
+}
+
+pub fn Scene.export_scene_glb_bytes_with_options(s: Scene, opts: sculta.instancing.GlbSceneOptions) -> Vec<u8> fails { SceneError } {
+    s.require_unperturbed_session()?
+    // A part is written relative to its pivot and its node moved there. `made` holds the meshes
+    // that had to change for it; `made_of[i]` is the index of part i's, or the length for none.
+    let made: Vec<sculta.mesh.PolyMesh> = []
+    let made_of: Vec<u64> = []
+    let pivots: Vec<sculta.math.Vec3> = []
+    for p in s.now.parts {
+        match sculta.export_opts.prepare_part(s.mesh_by_id(p.1), s.now.export_settings) {
+            .Some((m, pivot)) => {
+                made_of.push(made.len())
+                made.push(m)
+                pivots.push(pivot)
+            },
+            .None => {
+                made_of.push(std.u64.MAX)
+                pivots.push(sculta.math.ZERO)
+            },
+        }
+    }
+    let nodes = s.placed_nodes()
+    let extras: Vec<(str, str)> = []
+    let decals: Vec<str> = []
+    // Sharing derives a node's place from the shape it shares, which would move the node off the
+    // pivot asked for. Explicit instances still share their mesh.
+    let share = opts.deduplicate && s.now.export_settings.pivot == .Origin
+    let mpu = s.now.unit.meters_per_unit()
+    for i in 0..s.now.parts.len() {
+        let e: view Entry = s.entries[s.now.parts[i].1.to_u64()]
+        if made_of[i] < made.len() {
+            nodes[i].mesh = made[made_of[i]]
+            nodes[i].key = s.entries.len() + i
+            nodes[i].trs = sculta.instancing.Trs.from_translation(pivots[i])
+        }
+        if e.mesh.pivot.is_some() || e.mesh.decal_anchors.len() > 0 { share = false }
+        extras.push((nodes[i].name.clone(), s.node_extras(nodes[i].mesh, e.inv, opts.yup)))
+        for k in 0..e.mesh.decal_anchors.len() {
+            decals.push(sculta.export.decal_json(e.mesh.decal_anchors[k], opts.yup, mpu, nodes[i].name, true))
+        }
+    }
+    let how = opts
+    how.deduplicate = share
+    let frames = [sculta.export.GroupFrame { path: g.0.clone(), trs: g.1 } for g in s.group_transforms()]
+    let glb = sculta.export.write_grouped_scene_glb(nodes, s.now.unit, how, frames) catch { e => fail failed(e) }
+    let stamped = sculta.export.add_glb_provenance_with_decals(glb, s.now.unit, extras, decals) catch { e => fail failed(e) }
+    s.finish_glb(stamped) catch { e => fail failed(e) }
+}
+
+/// Every part and instance under its name, in world coordinates.
+priv fn Scene.world_meshes(s: Scene) -> Vec<(str, sculta.mesh.PolyMesh)> fails { SceneError } {
+    let nodes = s.placed_nodes()
+    if nodes.is_empty() { fail SceneError.EmptyScene }
+    [(n.name.clone(), n.world_mesh()) for n in nodes]
+}
+
+/// Every part and instance in the format of `ext`.
+pub fn Scene.export_scene_bytes(s: Scene, ext: str) -> Vec<u8> fails { SceneError } {
+    s.require_unperturbed_session()?
+    let unit = s.now.unit
+    let kind = clean_ext(ext)
+    match kind {
+        "glb" => s.export_scene_glb_bytes(true)?,
+        "gltf" => {
+            let glb = s.export_scene_glb_bytes(true)?
+            sculta.formats.glb_to_gltf_bytes(glb) catch { e => fail failed(e) }
+        },
+        "obj" | "3mf" => {
+            let meshes = s.world_meshes()?
+            if kind == "obj" {
+                for i in 0..meshes.len() {
+                    let (angle, weighted) = sculta.export_opts.effective_smoothing(meshes[i].1, s.now.export_settings)
+                    meshes[i].1.smooth_angle_deg = angle
+                    meshes[i].1.weighted_normals = weighted
+                }
+            }
+            let parts: Vec<(str, view sculta.mesh.PolyMesh)> = []
+            for i in 0..meshes.len() { parts.push((meshes[i].0.clone(), meshes[i].1)) }
+            if kind == "obj" {
+                sculta.export.write_scene_obj_bytes(parts) catch { e => fail failed(e) }
+            } else {
+                sculta.export.write_scene_3mf_bytes_with_unit(parts, unit) catch { e => fail failed(e) }
+            }
+        },
+        "stl" | "ply" | "off" | "vox" => {
+            let all = s.scene_mesh_view()?
+            try {
+                match kind {
+                    "stl" => sculta.export.write_stl_binary_bytes(all.mesh())?,
+                    "ply" => sculta.export.write_ply_bytes(all.mesh())?,
+                    "off" => sculta.export.write_off_bytes(all.mesh())?,
+                    _ => sculta.formats.write_vox_bytes(all.mesh(), 32)?,
+                }
+            } catch { e => fail failed(e) }
+        },
+        "usda" | "usdz" | "dae" | "amf" | "x3d" | "wrl" | "dxf" => {
+            let meshes = s.world_meshes()?
+            try {
+                match kind {
+                    "usda" => sculta.formats.write_scene_usda_bytes_with_unit(meshes, unit, true)?,
+                    "usdz" => sculta.formats.write_scene_usdz_bytes_with_unit(meshes, unit, true)?,
+                    "dae" => sculta.formats.write_scene_dae_bytes_with_unit(meshes, unit, false)?,
+                    "amf" => sculta.formats.write_scene_amf_bytes_with_unit(meshes, unit)?,
+                    "x3d" => sculta.formats.write_scene_x3d_bytes(meshes, true)?,
+                    "wrl" => sculta.formats.write_scene_wrl_bytes(meshes, true)?,
+                    _ => sculta.formats.write_dxf_mesh_bytes(meshes)?,
+                }
+            } catch { e => fail failed(e) }
+        },
+        "step" | "stp" => {
+            let meshes = s.world_meshes()?
+            let nodes = s.placed_nodes()
+            let parts: Vec<(str, Option<str>, view sculta.mesh.PolyMesh)> = []
+            for i in 0..meshes.len() { parts.push((meshes[i].0.clone(), nodes[i].group.clone(), meshes[i].1)) }
+            sculta.step_brep.write_grouped_scene_step_bytes_with_unit(parts, unit) catch { e => fail failed(e) }
+        },
+        "png" => s.render_preview_scene_bytes(512)?,
+        "svg" => std.bytes.of_str(s.export_blueprint_svg_scene_string()?),
+        // `export_scene_path` writes a few more, but only to a file.
+        _ => fail unknown_scene_format(ext, [
+            "glb", "gltf", "obj", "stl", "3mf", "ply", "off", "usda", "usdz", "dae", "amf", "x3d", "wrl", "vox", "dxf",
+            "step", "stp", "png", "svg",
+        ]),
+    }
+}
+
+/// Write every part and instance to `path`, in the format of its extension. Returns the file size.
+pub fn Scene.export_scene_path(s: Scene, path: str) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { SceneError } {
+    s.require_unperturbed_session()?
+    let ext = sculta.export.path_extension(path).lower()
+    if ext == "blend" {
+        let glb = s.export_scene_glb_bytes(true)?
+        sculta.export.write_blend_from_glb_bytes(glb, path) catch { e => fail failed(e) }
+        return try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 }
+    }
+    let known = sculta.export.scene_file_formats()
+    // A blueprint PDF has its own command.
+    if ext == "pdf" || !known.contains(ext) { fail unknown_scene_format(ext, known) }
+    let bytes = s.export_scene_bytes(ext)?
+    let size = bytes.len()
+    sculta.export.save_file(path, bytes) catch { e => fail failed(e) }
+    size
+}
+
+/// Write the named part, or the last one, to `path`. Returns the numbers of the written mesh.
+pub fn Scene.export(s: Scene, path: str, part_opt: Option<str>) -> sculta.invariants.MeshInvariants needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { SceneError } {
+    let (v, inv) = s.mesh_view_with_invariants(part_opt)?
+    let named = if part_opt.is_some() { part_opt } else { s.last_part_name() }
+    let ext = sculta.export.path_extension(path).lower()
+    if named is .Some(name) {
+        if ext == "glb" || ext == "gltf" {
+            let bytes = s.export_part_glb_bytes(.Some(name))?
+            if ext == "gltf" { bytes = sculta.formats.glb_to_gltf_bytes(bytes) catch { e => fail failed(e) } }
+            sculta.export.save_file(path, bytes) catch { e => fail failed(e) }
+        } else {
+            sculta.export_opts.export_mesh_with_options_named(v.mesh(), path, s.glb_options(true), name) catch { e => fail failed(e) }
+        }
+    } else {
+        sculta.export_opts.export_mesh_with_options(v.mesh(), path, s.glb_options(true)) catch { e => fail failed(e) }
+    }
+    inv
+}

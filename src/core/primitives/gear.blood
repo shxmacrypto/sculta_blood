@@ -1,0 +1,240 @@
+namespace sculta.primitives
+
+priv fn polar(r: f64, a: f64) -> (f64, f64) {
+    let (s, c) = std.f64.sin_cos(a)
+    (r * c, r * s)
+}
+
+priv fn turned(p: (f64, f64), a: f64) -> (f64, f64) {
+    let (s, c) = std.f64.sin_cos(a)
+    (p.0 * c - p.1 * s, p.0 * s + p.1 * c)
+}
+
+priv fn inv_at(r: f64, rb: f64) -> f64 {
+    if r <= rb { return 0.0 }
+    let phi: f64 = std.f64.acos((rb / r).clamp(-1.0, 1.0))
+    std.f64.tan(phi) - phi
+}
+
+/// Involute spur gear along Z, `z` in [-height/2, height/2], tooth 0 on +X.
+pub fn make_gear(teeth: u64, module: f64, height: f64, pressure_angle_deg: f64, bore: f64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    make_gear_helical(teeth, module, height, pressure_angle_deg, bore, 0.0, .None, op_id)?
+}
+
+/// Spur gear, or helical gear when `helix_deg` is not zero.
+pub fn make_gear_helical(teeth: u64, module: f64, height: f64, pressure_angle_deg: f64, bore: f64, helix_deg: f64, helix_steps: Option<u64>, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if !helix_deg.is_finite() || helix_deg.abs() > 60.0 { fail sculta.Error { msg: "gear: helix angle must be finite and in -60..=60 degrees (got $helix_deg)" } }
+    if teeth < 4 || teeth > 200 { fail sculta.Error { msg: "gear: teeth must be in 4..=200 (got $teeth)" } }
+    if !module.is_finite() || module <= 1e-6 { fail sculta.Error { msg: "gear: module must be finite and > 0 (got $module)" } }
+    if !height.is_finite() || height <= 1e-6 { fail sculta.Error { msg: "gear: height must be finite and > 0 (got $height)" } }
+    if !pressure_angle_deg.is_finite() || pressure_angle_deg < 5.0 || pressure_angle_deg > 45.0 {
+        fail sculta.Error { msg: "gear: pressure_angle must be in 5..=45 degrees (got $pressure_angle_deg)" }
+    }
+    if !bore.is_finite() || bore < 0.0 { fail sculta.Error { msg: "gear: bore radius must be finite and >= 0 (got $bore)" } }
+
+    let z = teeth.to_f64()
+    let rp = module * z * 0.5
+    let ra = rp + module
+    let rf = (rp - 1.25 * module).max(0.1 * rp)
+    let alpha = sculta.math.to_radians(pressure_angle_deg)
+    let (_, ca) = std.f64.sin_cos(alpha)
+    let rb = rp * ca
+    if bore > 0.0 && bore >= rf - 1e-4 { fail sculta.Error { msg: "gear: bore radius (${fixed4(bore)}) must be smaller than root radius (${fixed4(rf)})" } }
+
+    let inv_p = std.f64.tan(alpha) - alpha
+    // About 0.04 * module of backlash keeps meshing teeth clear.
+    let half_tooth = (std.f64.PI / (2.0 * z)) - (0.04 * module) / (2.0 * rp)
+    let half_pitch = std.f64.PI / z
+    let max_half = half_pitch * 0.92
+    let min_tip = (half_pitch * 0.06).min(0.01)
+    let r_start = rb.max(rf)
+    // Lower the tip when the flanks would cross.
+    let r_tip = ra
+    if half_tooth + inv_p - inv_at(ra, rb) < min_tip {
+        let lo = r_start
+        let hi = ra
+        for _ in 0..24 {
+            let mid = 0.5 * (lo + hi)
+            if half_tooth + inv_p - inv_at(mid, rb) >= min_tip { lo = mid } else { hi = mid }
+        }
+        r_tip = lo
+    }
+    let root_step = rf < rb - 1e-6 * module
+    let n_flank: u64 = if teeth <= 64 { 4 } else { 3 }
+    let flank: Vec<(f64, f64)> = []
+    for j in 0..n_flank {
+        let r = r_start + (j.to_f64() / (n_flank - 1).to_f64()) * (r_tip - r_start)
+        flank.push((r, (half_tooth + inv_p - inv_at(r, rb)).clamp(min_tip, max_half)))
+    }
+    let root_ang = flank[0].1
+    let valley_mid = (half_pitch - root_ang) > 0.015
+    let tip_mid = flank[n_flank - 1].1 > 0.015
+
+    let profile: Vec<(f64, f64)> = []
+    for k in 0..teeth {
+        let tc = 2.0 * std.f64.PI * k.to_f64() / z
+        if valley_mid { profile.push(polar(rf, tc - half_pitch)) }
+        if root_step { profile.push(polar(rf, tc - root_ang)) }
+        for p in flank { profile.push(polar(p.0, tc - p.1)) }
+        if tip_mid { profile.push(polar(r_tip, tc)) }
+        for i in 0..n_flank {
+            let p = flank[n_flank - 1 - i]
+            profile.push(polar(p.0, tc + p.1))
+        }
+        if root_step { profile.push(polar(rf, tc + root_ang)) }
+    }
+
+    let hz = height * 0.5
+    let hole: Vec<(f64, f64)> = []
+    if bore > 0.0 {
+        for i in 0..32u64 { hole.push(polar(bore, 2.0 * std.f64.PI * i.to_f64() / 32.0)) }
+    }
+    if helix_deg.abs() <= 1e-9 {
+        if hole.len() == 0 { return make_extrude_2d(profile, -hz, hz, op_id)? }
+        let holes: Vec<Vec<(f64, f64)>> = [move hole]
+        return sculta.curves.make_extrude_2d_with_holes(profile, holes, -hz, hz, op_id)?
+    }
+
+    // Twist about Z keeps the middle plane on +X, so opposite hands mesh in phase.
+    let total = height * std.f64.tan(sculta.math.to_radians(helix_deg)) / rp
+    let auto = std.f64.ceil(total.abs() * 180.0 / std.f64.PI / 4.0)
+    let steps = clamp_count(helix_steps ?? clamp_count(auto.to_u64(), 4, 32), 2, 64)
+
+    let m = sculta.mesh.PolyMesh.new()
+    let n_out = profile.len().to_u32()
+    for layer in 0..=steps {
+        let u = layer.to_f64() / steps.to_f64()
+        for p in profile {
+            let q = turned(p, total * (u - 0.5))
+            let _ = m.add_vert(sculta.math.v3(q.0, q.1, -hz + height * u))
+        }
+    }
+    for layer in 0..steps.to_u32() {
+        let r0 = layer * n_out
+        let r1 = r0 + n_out
+        for i in 0..n_out {
+            let ni = (i + 1) % n_out
+            let _ = m.add_face_with_tag([r0 + i, r0 + ni, r1 + ni], op_id, "side")
+            let _ = m.add_face_with_tag([r0 + i, r1 + ni, r1 + i], op_id, "side")
+        }
+    }
+    let in_base = m.verts.len().to_u32()
+    let n_in = hole.len().to_u32()
+    if n_in > 0 {
+        for layer in 0..=steps {
+            let u = layer.to_f64() / steps.to_f64()
+            for p in hole {
+                let q = turned(p, total * (u - 0.5))
+                let _ = m.add_vert(sculta.math.v3(q.0, q.1, -hz + height * u))
+            }
+        }
+        // The bore wall faces inward.
+        for layer in 0..steps.to_u32() {
+            let r0 = in_base + layer * n_in
+            let r1 = r0 + n_in
+            for i in 0..n_in {
+                let ni = (i + 1) % n_in
+                let _ = m.add_face_with_tag([r0 + i, r1 + ni, r0 + ni], op_id, "bore")
+                let _ = m.add_face_with_tag([r0 + i, r1 + i, r1 + ni], op_id, "bore")
+            }
+        }
+    }
+    // The bore is counterclockwise; the cap triangulator wants holes clockwise.
+    let top_vert = steps.to_u32()
+    let caps: [(u32, bool)] = [(0, false), (top_vert, true)]
+    for cap in caps {
+        let ring: Vec<u32> = [cap.0 * n_out + i for i in 0..n_out]
+        let holes: Vec<(Vec<(f64, f64)>, Vec<u32>)> = []
+        if n_in > 0 {
+            let cw: Vec<(f64, f64)> = [hole[hole.len() - 1 - i] for i in 0..hole.len()]
+            let ids: Vec<u32> = [in_base + cap.0 * n_in + n_in - 1 - i for i in 0..n_in]
+            holes.push((move cw, move ids))
+        }
+        for t in sculta.curves.triangulate_polygon_with_holes_2d(profile, ring, holes) {
+            if cap.1 {
+                let _ = m.add_face_with_tag([t[0], t[1], t[2]], op_id, "top")
+            } else {
+                let _ = m.add_face_with_tag([t[0], t[2], t[1]], op_id, "bottom")
+            }
+        }
+    }
+    let _ = m.ensure_outward_winding()
+    m
+}
+
+/// Ring gear with teeth pointing inward and a solid rim.
+pub fn make_gear_internal(teeth: u64, module: f64, height: f64, pressure_angle_deg: f64, rim_thickness: f64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if teeth < 8 || teeth > 200 { fail sculta.Error { msg: "internal gear: teeth must be in 8..=200 (got $teeth)" } }
+    if !module.is_finite() || module <= 1e-6 || !height.is_finite() || height <= 1e-6 { fail sculta.Error { msg: "internal gear: module and height must be finite and > 0" } }
+    if !rim_thickness.is_finite() || rim_thickness <= 1e-4 { fail sculta.Error { msg: "internal gear: rim thickness must be > 0 (got $rim_thickness)" } }
+    let z = teeth.to_f64()
+    let rp = module * z * 0.5
+    let r_tip_in = (rp - module).max(0.2 * rp)
+    let r_root_out = rp + 1.25 * module
+    let r_outer = r_root_out + rim_thickness
+    let alpha = sculta.math.to_radians(pressure_angle_deg.clamp(5.0, 45.0))
+    let (_, ca) = std.f64.sin_cos(alpha)
+    let rb = rp * ca
+    let inv_p = std.f64.tan(alpha) - alpha
+    let half_space = (std.f64.PI / (2.0 * z)) + (0.04 * module) / (2.0 * rp)
+    let inner: Vec<(f64, f64)> = []
+    for k in 0..teeth {
+        let tc = 2.0 * std.f64.PI * k.to_f64() / z
+        for i in 0..6u64 {
+            let j = if i < 3 { i } else { 5 - i }
+            let r = r_tip_in + (j.to_f64() / 2.0) * (r_root_out - r_tip_in)
+            let ang = (half_space - inv_p + inv_at(r, rb)).clamp(0.005, std.f64.PI / z * 0.92)
+            inner.push(polar(r, if i < 3 { tc - ang } else { tc + ang }))
+        }
+    }
+    let outer_segs = clamp_count(teeth * 2, 32, 128)
+    let outer: Vec<(f64, f64)> = [polar(r_outer, 2.0 * std.f64.PI * i.to_f64() / outer_segs.to_f64()) for i in 0..outer_segs]
+    let holes: Vec<Vec<(f64, f64)>> = [move inner]
+    let hz = height * 0.5
+    sculta.curves.make_extrude_2d_with_holes(outer, holes, -hz, hz, op_id)?
+}
+
+/// Straight bevel gear: a spur gear whose top tapers toward the pitch cone apex.
+pub fn make_bevel_gear(teeth: u64, module: f64, cone_angle_deg: f64, face_width: f64, pressure_angle_deg: f64, bore: f64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if teeth < 6 || teeth > 120 { fail sculta.Error { msg: "bevel_gear: teeth must be in 6..=120 (got $teeth)" } }
+    if !cone_angle_deg.is_finite() || cone_angle_deg < 10.0 || cone_angle_deg > 80.0 { fail sculta.Error { msg: "bevel_gear: cone angle must be in 10..=80 deg (got $cone_angle_deg)" } }
+    if !module.is_finite() || module <= 1e-6 { fail sculta.Error { msg: "bevel_gear: module must be > 0" } }
+    let rp_back = module * teeth.to_f64() * 0.5
+    let (s, c) = std.f64.sin_cos(sculta.math.to_radians(cone_angle_deg))
+    let cone_dist = rp_back / s
+    let fw = face_width.clamp(0.1 * cone_dist, 0.45 * cone_dist)
+    let scale_front = ((cone_dist - fw) / cone_dist).clamp(0.35, 0.98)
+    let height = fw * c
+    let g = make_gear(teeth, module, height, pressure_angle_deg, bore, op_id)?
+    let hz = height * 0.5
+    for i in 0..g.verts.len() {
+        let v = g.verts[i]
+        // The bore stays cylindrical.
+        if bore <= 0.0 || std.f64.hypot(v.x, v.y) > bore + 1e-4 {
+            let k = 1.0 + (scale_front - 1.0) * ((v.z + hz) / height).clamp(0.0, 1.0)
+            g.verts[i] = sculta.math.v3(v.x * k, v.y * k, v.z)
+        }
+    }
+    g.surfaces.clear()
+    set_surface(mut g, 0, g.faces.len(), sculta.mesh.NO_SURF)
+    let _ = g.ensure_outward_winding()
+    g
+}
+
+/// Worm screw of `starts` threads matching `module`.
+pub fn make_worm(module: f64, starts: u64, length: f64, pitch_radius: f64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if !module.is_finite() || module <= 1e-6 { fail sculta.Error { msg: "worm: module must be finite and > 0 (got $module)" } }
+    if starts < 1 || starts > 4 { fail sculta.Error { msg: "worm: starts must be in 1..=4 (got $starts)" } }
+    if !length.is_finite() || length <= 1e-4 { fail sculta.Error { msg: "worm: length must be finite and > 0 (got $length)" } }
+    let rp = if pitch_radius > 0.0 { pitch_radius } else { 5.0 * module }
+    let axial_pitch = std.f64.PI * module * starts.to_f64()
+    make_thread((rp - 1.2 * module).max(0.25 * rp), rp + module, axial_pitch, (length / axial_pitch).max(0.5), 24, op_id)?
+}
+
+/// `v` with four decimals, as Rust's `{:.4}` prints it.
+priv fn fixed4(v: f64) -> str {
+    let scaled: u64 = std.f64.floor(v.abs() * 10000.0 + 0.5).to_u64()
+    let frac = "${scaled % 10000 + 10000}"
+    let sign = if v < 0.0 { "-" } else { "" }
+    "$sign${scaled / 10000}.${frac[1..5]}"
+}

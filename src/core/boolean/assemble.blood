@@ -1,0 +1,368 @@
+namespace sculta.boolean
+
+/// A face of the result, as points `corners[c0..c0 + n]`, cut from face `face` of operand `side`.
+@derive(Copy)
+pub struct OutFace { side: u32, face: u32, c0: u32, n: u32 }
+
+/// The first `kept` faces are source faces, or triangles of bent ones, left as they were.
+pub struct Built { faces: Vec<OutFace>, corners: Vec<u32>, kept: u64 }
+
+@inline priv fn keeps(op: BoolOp, side: u32, at: Place) -> bool {
+    if side == 0 {
+        match op {
+            .Union => at == .Outside || at == .Same
+            .Difference => at == .Outside || at == .Opposite
+            .Intersect => at == .Inside || at == .Same
+        }
+    } else {
+        at == (if op == .Union { Place.Outside } else { Place.Inside })
+    }
+}
+
+pub fn Built.add(mut o: Built, side: u32, face: u32, flip: bool, loop_points: [u32]) {
+    let c0 = o.corners.len().to_u32()
+    let n = loop_points.len()
+    for i in 0..n { o.corners.push(loop_points[if flip { n - 1 - i } else { i }]) }
+    o.faces.push(OutFace { side, face, c0, n: n.to_u32() })
+}
+
+/// Edges with one face in the arrangement. The face behind them never came near the other solid.
+pub fn Arr.lone_edges(k: Arr, mut pinned: Vec<bool>) -> KeyMap {
+    let lone = KeyMap.new(64)
+    for e in k.edges {
+        if e.h != NONE && k.half[e.h.to_u64()].next_e == NONE {
+            let a = k.weld[e.a.to_u64()]
+            let b = k.weld[e.b.to_u64()]
+            let _ = lone.add(edge_key(a, b))
+            pinned[a.to_u64()] = true
+            pinned[b.to_u64()] = true
+        }
+    }
+    lone
+}
+
+const DROPPED: u8 = 0
+const WHOLE: u8 = 1
+const PIECES: u8 = 2
+const REFILL: u8 = 3
+
+/// Up to two neighbours of a point along the outlines of the result.
+@derive(Copy)
+priv struct Bend { n: u32, a: u32, b: u32 }
+
+priv fn Bend.add(mut v: Bend, p: u32) {
+    if v.n == 0 { v.a = p } else if v.n == 1 { v.b = p }
+    v.n += 1
+}
+
+@inline priv fn is_kept(ok: [bool], pc: Piece, s: u64) -> bool { pc.adj[s] != NONE && ok[pc.adj[s].to_u64()] }
+
+/// Collect the faces to keep. With `simplify`, points and seams no longer needed disappear.
+/// Returns `false` when a simplified region cannot be filled.
+pub fn Arr.collect(k: Arr, a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op: BoolOp, place: [Place], simplify: bool, pinned: [bool], mut r: Region, mut out: Built) -> bool {
+    let nf = k.facets.len()
+    out.faces.clear()
+    out.corners.clear()
+    let ok = Vec.with_capacity<bool>(k.pieces.len())
+    for i in 0..k.pieces.len() { ok.push(keeps(op, k.facets[k.pieces[i].facet.to_u64()].side, place[nf + i])) }
+    let state = Vec.filled<u8>(nf, DROPPED)
+    let bends = Vec.filled<Bend>(if simplify { k.pos.len() } else { 0 }, Bend { n: 0, a: NONE, b: NONE })
+    let rim = KeyMap.new(if simplify { 4 * k.pieces.len() } else { 0 })
+    for fi in 0..nf {
+        let f = k.facets[fi]
+        if f.s0 == f.s1 {
+            if keeps(op, f.side, place[fi]) {
+                state[fi] = WHOLE
+                // The outline of a face kept as it is cannot lose points.
+                if simplify { for h in f.h0..f.h1 { bends[k.weld[k.half[h.to_u64()].org.to_u64()].to_u64()].n = 9 } }
+            }
+        } else {
+            for i in f.s0.to_u64()..f.s1.to_u64() {
+                if !ok[i] { continue }
+                let pc = k.pieces[i]
+                if state[fi] == DROPPED { state[fi] = PIECES }
+                if simplify {
+                    for s in 0..3 {
+                        if is_kept(ok, pc, s) {
+                            if pc.cut[s] { state[fi] = REFILL }
+                        } else {
+                            let a = pc.v[s]
+                            let b = pc.v[if s == 2 { 0 } else { s + 1 }]
+                            let n = rim.keys.len()
+                            if rim.add(edge_key(a, b)).to_u64() == n {
+                                bends[a.to_u64()].add(b)
+                                bends[b.to_u64()].add(a)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let gone = Vec.filled<bool>(if simplify { k.pos.len() } else { 0 }, false)
+    if simplify {
+        for v in 0..k.pos.len() {
+            let w = bends[v]
+            if w.n != 2 || pinned[v] || w.a == w.b { continue }
+            let p = k.pos[v]
+            let a = k.point(w.a)
+            let b = k.point(w.b)
+            if a.sub(p).dot(b.sub(p)) >= 0.0 || seg_dist_sq(p, a, b) > 4.0 * k.eps * k.eps { continue }
+            if rim.find(edge_key(w.a, w.b)) != NONE { continue }
+            gone[v] = true
+            let _ = rim.add(edge_key(w.a, w.b))
+            for (at, to) in [(w.a, w.b), (w.b, w.a)] {
+                let x = bends[at.to_u64()]
+                if x.a == v.to_u32() { x.a = to } else if x.b == v.to_u32() { x.b = to }
+                bends[at.to_u64()] = x
+            }
+        }
+        for fi in 0..nf {
+            let f = k.facets[fi]
+            if state[fi] < PIECES { continue }
+            let full = true
+            for i in f.s0.to_u64()..f.s1.to_u64() {
+                if !ok[i] {
+                    full = false
+                    continue
+                }
+                let pc = k.pieces[i]
+                for s in 0..3 { if gone[pc.v[s].to_u64()] { state[fi] = REFILL } }
+            }
+            // Back to the original outline: keep the original faces.
+            if full {
+                let same = true
+                for h in f.h0..f.h1 {
+                    let he = k.half[h.to_u64()]
+                    if gone[k.weld[he.org.to_u64()].to_u64()] { same = false }
+                    let e = k.edges[he.edge.to_u64()]
+                    for j in e.p0..e.p1 { if !gone[k.chain[j.to_u64()].to_u64()] { same = false } }
+                }
+                if same { state[fi] = WHOLE }
+            }
+        }
+    }
+    // Faces kept as they are, in their order. A bent face stays whole when all its triangles do.
+    let pts: Vec<u32> = []
+    let p: u64 = 0
+    while p < k.prims.len() {
+        let pr = k.prims[p]
+        let q = p
+        let all = true
+        let side = k.facets[pr.facet.to_u64()].side
+        while q < k.prims.len() && k.prims[q].face == pr.face && k.facets[k.prims[q].facet.to_u64()].side == side {
+            if state[k.prims[q].facet.to_u64()] != WHOLE { all = false }
+            q += 1
+        }
+        let flip = side == 1 && op == .Difference
+        for j in p..q {
+            let pj = k.prims[j]
+            if state[pj.facet.to_u64()] == WHOLE && !(all && j > p) {
+                pts.clear()
+                if q - p == 1 || !all {
+                    for i in pj.c0..pj.c0 + pj.n { pts.push(k.weld[k.corners[i.to_u64()].to_u64()]) }
+                } else if side == 0 {
+                    for v in a.loop_of(pr.face.to_u64()) { pts.push(k.weld[v.to_u64()]) }
+                } else {
+                    for v in b.loop_of(pr.face.to_u64()) { pts.push(k.weld[(v + k.nb0).to_u64()]) }
+                }
+                out.add(side, pr.face, flip, pts)
+            }
+        }
+        p = q
+    }
+    out.kept = out.faces.len()
+    let next = Vec.filled<u32>(if simplify { k.pos.len() } else { 0 }, NONE)
+    for fi in 0..nf {
+        let f = k.facets[fi]
+        if state[fi] < PIECES { continue }
+        let face = k.prims[f.rep.to_u64()].face
+        let flip = f.side == 1 && op == .Difference
+        if state[fi] == PIECES {
+            for i in f.s0.to_u64()..f.s1.to_u64() { if ok[i] { out.add(f.side, face, flip, k.pieces[i].v) } }
+            continue
+        }
+        r.outline.clear()
+        r.inner.clear()
+        for i in f.s0.to_u64()..f.s1.to_u64() {
+            if !ok[i] { continue }
+            let pc = k.pieces[i]
+            for s in 0..3 {
+                if is_kept(ok, pc, s) { continue }
+                let a = pc.v[s]
+                let b = pc.v[if s == 2 { 0 } else { s + 1 }]
+                if gone[a.to_u64()] { next[a.to_u64()] = b } else { r.outline.push((a, b)) }
+            }
+        }
+        for i in 0..r.outline.len() {
+            let (a, b) = r.outline[i]
+            let guard = k.pos.len()
+            while gone[b.to_u64()] && guard > 0 {
+                b = next[b.to_u64()]
+                if b == NONE { return false }
+                guard -= 1
+            }
+            r.outline[i] = (a, b)
+        }
+        if !r.fill(k, f) { return false }
+        for t in 0..r.inside.len() {
+            if r.inside[t] != NONE { out.add(f.side, face, flip, [point_of(r, 3 * t), point_of(r, 3 * t + 1), point_of(r, 3 * t + 2)]) }
+        }
+    }
+    true
+}
+
+/// Newell normal of an output face.
+priv fn out_normal(k: Arr, o: Built, f: OutFace) -> sculta.math.Vec3 {
+    loop_normal(k.pos, o.corners[f.c0.to_u64()..(f.c0 + f.n).to_u64()]).0.normalized()
+}
+
+/// Around an edge used by several solids: the faces by angle, starting with one that has solid
+/// behind it, so that neighbours bound solid and empty wedges in turn. Empty when they do not.
+priv fn wedge_order(k: Arr, o: Built, face_of: [u32], uses: [u32], lo: u32, hi: u32) -> Vec<u32> {
+    let d = k.point(hi).sub(k.point(lo)).normalized()
+    let r = sculta.math.ZERO
+    let fan: Vec<(f64, bool, u32)> = []
+    for h in uses {
+        let n = out_normal(k, o, o.faces[face_of[h.to_u64()].to_u64()])
+        let into = n.cross(if o.corners[h.to_u64()] == lo { d } else { d.neg() })
+        if into.len_sq() < 0.5 { return [] }
+        if fan.len() == 0 { r = into }
+        fan.push((std.f64.atan2(into.dot(d.cross(r)), into.dot(r)), d.cross(into).dot(n) < 0.0, h))
+    }
+    fan.sort_by { x, y => if x.0 < y.0 || (x.0 == y.0 && x.2 < y.2) { .Less } else if x.2 == y.2 { .Equal } else { .Greater } }
+    let m = fan.len()
+    let start: u64 = if fan[0].1 { 0 } else { 1 }
+    let order: Vec<u32> = []
+    for t in 0..m {
+        let a = fan[(start + t) % m]
+        let b = fan[(start + t + 1) % m]
+        let gap = b.0 - a.0
+        if gap < 0.0 { gap += std.f64.TAU }
+        if a.1 != (t % 2 == 0) || a.1 == b.1 || o.corners[a.2.to_u64()] == o.corners[b.2.to_u64()] || !(gap > 1e-9) { return [] }
+        order.push(a.2)
+    }
+    order
+}
+
+/// Check that every edge has one face on each side, and give solids that only touch along an edge or
+/// at a point their own copies of the shared points. Returns the number of bad edges, and
+/// grows `spot` around them.
+pub fn Arr.close_up(mut k: Arr, mut o: Built, lone: KeyMap, mut pinned: Vec<bool>, mut spot: sculta.math.Aabb) -> u64 {
+    let nh = o.corners.len()
+    let face_of = Vec.with_capacity<u32>(nh)
+    let after = Vec.with_capacity<u32>(nh)
+    for fi in 0..o.faces.len() {
+        let f = o.faces[fi]
+        for i in 0..f.n {
+            face_of.push(fi.to_u32())
+            after.push(if i + 1 == f.n { f.c0 } else { f.c0 + i + 1 })
+        }
+    }
+    let rim = KeyMap.new(nh / 2 + 8)
+    let head = Vec.with_capacity<u32>(nh / 2 + 8)
+    let link = Vec.with_capacity<u32>(nh)
+    for h in 0..nh {
+        let key = edge_key(o.corners[h], o.corners[after[h].to_u64()])
+        let e = rim.add(key).to_u64()
+        if e == head.len() { head.push(NONE) }
+        link.push(head[e])
+        head[e] = h.to_u32()
+    }
+    // Crossing a face's edge and stepping on once gives the next corner around the same point.
+    let turn = Vec.filled<u32>(nh, NONE)
+    let shared: Vec<Vec<u32>> = []
+    let bad: u64 = 0
+    let uses: Vec<u32> = []
+    for e in 0..head.len() {
+        let h = head[e].to_u64()
+        let g = link[h]
+        if g != NONE && link[g.to_u64()] == NONE && o.corners[h] != o.corners[g.to_u64()] {
+            turn[h] = after[g.to_u64()]
+            turn[g.to_u64()] = after[h]
+            continue
+        }
+        if g == NONE {
+            if lone.find(rim.keys[e]) == NONE {
+                bad += 1
+                spot.include(k.point(o.corners[h]).add(k.point(o.corners[after[h].to_u64()])).mul(0.5))
+            }
+            continue
+        }
+        uses.clear()
+        let i = head[e]
+        while i != NONE {
+            uses.push(i)
+            i = link[i.to_u64()]
+        }
+        let order = if uses.len() % 2 == 0 && uses.len() >= 4 {
+            wedge_order(k, o, face_of, uses, (rim.keys[e] >> 32).to_u32(), (rim.keys[e] & 0xFFFF_FFFF).to_u32())
+        } else { [] }
+        if order.len() == 0 {
+            bad += 1
+            spot.include(k.point(o.corners[h]).add(k.point(o.corners[after[h].to_u64()])).mul(0.5))
+        } else { shared.push(order)
+        }
+    }
+    if bad > 0 { return bad }
+    let ring = Vec.filled<u32>(nh, NONE)
+    let gaps = Vec.filled<bool>(shared.len(), false)
+    for attempt in 0..2 {
+        for i in 0..shared.len() {
+            let m = shared[i].len()
+            for t in 0..m / 2 {
+                let off: u64 = if gaps[i] { 1 } else { 0 }
+                let a = shared[i][2 * t + off].to_u64()
+                let b = shared[i][(2 * t + 1 + off) % m].to_u64()
+                turn[a] = after[b]
+                turn[b] = after[a]
+            }
+        }
+        for h in 0..nh { ring[h] = NONE }
+        for h in 0..nh {
+            let i = h
+            while ring[i] == NONE {
+                ring[i] = h.to_u32()
+                if turn[i] == NONE { break }
+                i = turn[i].to_u64()
+            }
+        }
+        if attempt == 1 || shared.len() == 0 { break }
+        // Copies of an edge that would still share both ends bound empty wedges instead.
+        let again = false
+        for i in 0..shared.len() {
+            let m = shared[i].len()
+            for t in 0..m / 2 {
+                for w in 0..t {
+                    let a = shared[i][2 * t].to_u64()
+                    let b = shared[i][2 * w].to_u64()
+                    if o.corners[a] != o.corners[b] { b = shared[i][2 * w + 1].to_u64() }
+                    if ring[a] == ring[b] && ring[after[a].to_u64()] == ring[after[b].to_u64()] {
+                        gaps[i] = true
+                        again = true
+                    }
+                }
+            }
+        }
+        if !again { break }
+    }
+    // One copy of a point per ring of faces around it.
+    let owner = Vec.filled<u32>(k.pos.len(), NONE)
+    let copies = KeyMap.new(8)
+    let copy_of: Vec<u32> = []
+    for h in 0..nh {
+        let v = o.corners[h].to_u64()
+        if pinned[v] { continue }
+        if owner[v] == NONE {
+            owner[v] = ring[h]
+        } else if owner[v] != ring[h] {
+            let c = copies.add(ring[h].to_u64()).to_u64()
+            if c == copy_of.len() {
+                copy_of.push(k.new_point(k.pos[v]))
+                pinned.push(false)
+            }
+            o.corners[h] = copy_of[c]
+        }
+    }
+    0
+}

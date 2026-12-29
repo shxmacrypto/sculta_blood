@@ -1,0 +1,1 @@
+a = box(2,2,2) | cut(cyl(0.5,4)) | mat("in", color=(0,1,0), tag="side")

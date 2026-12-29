@@ -1,0 +1,1001 @@
+namespace sculta.spatial
+
+/// Triangles of a mesh and their bounds, in parallel arrays.
+pub struct Tris {
+    pub v: Vec<[sculta.math.Vec3; 3]>
+    pub bb: Vec<sculta.math.Aabb>
+}
+
+@inline priv fn tri_bounds(a: sculta.math.Vec3, b: sculta.math.Vec3, c: sculta.math.Vec3) -> sculta.math.Aabb {
+    sculta.math.Aabb { min: a.min(b).min(c), max: a.max(b).max(c) }
+}
+
+fn Tris.new(n: u64) -> Tris { Tris { v: Vec.with_capacity(n), bb: Vec.with_capacity(n) } }
+
+fn Tris.push(mut t: Tris, a: sculta.math.Vec3, b: sculta.math.Vec3, c: sculta.math.Vec3) {
+    t.v.push([a, b, c])
+    t.bb.push(tri_bounds(a, b, c))
+}
+
+@inline fn Tris.len(t: Tris) -> u64 { t.v.len() }
+
+/// Append the triangles of face `fi`.
+fn add_face_tris(mut out: Tris, m: sculta.mesh.PolyMesh, fi: u64) {
+    let f = m.faces[fi]
+    if f.n == 3 {
+        let a = f.start.to_u64()
+        out.push(m.verts[m.corners[a].to_u64()], m.verts[m.corners[a + 1].to_u64()], m.verts[m.corners[a + 2].to_u64()])
+        return
+    }
+    let tris = m.triangulate_face(fi)
+    for t in tris { out.push(m.verts[t[0].to_u64()], m.verts[t[1].to_u64()], m.verts[t[2].to_u64()]) }
+}
+
+priv fn mesh_tris(m: sculta.mesh.PolyMesh) -> Tris {
+    let out = Tris.new(m.faces.len() * 2)
+    for fi in 0..m.faces.len() { add_face_tris(mut out, m, fi) }
+    out
+}
+
+priv fn build_bvh(t: Tris) -> sculta.bvh4.Bvh4 {
+    let bb: [sculta.math.Aabb] = t.bb
+    sculta.bvh4.Bvh4.build(bb.len(), { i => bb[i] }, { i => bb[i].min.add(bb[i].max) })
+}
+
+@inline priv fn gap(amin: f64, amax: f64, bmin: f64, bmax: f64) -> f64 { (amin - bmax).max(bmin - amax) }
+
+@inline priv fn aabb_dist_sq(a: sculta.math.Aabb, b: sculta.math.Aabb) -> f64 {
+    let dx = gap(a.min.x, a.max.x, b.min.x, b.max.x).max(0.0)
+    let dy = gap(a.min.y, a.max.y, b.min.y, b.max.y).max(0.0)
+    let dz = gap(a.min.z, a.max.z, b.min.z, b.max.z).max(0.0)
+    dx * dx + dy * dy + dz * dz
+}
+
+@inline priv fn point_box(p: sculta.math.Vec3) -> sculta.math.Aabb { sculta.math.Aabb { min: p, max: p } }
+
+/// Closest point on triangle `(a, b, c)` to point `p` (Ericson, Real-Time Collision Detection).
+pub fn closest_pt_on_tri(p: sculta.math.Vec3, a: sculta.math.Vec3, b: sculta.math.Vec3, c: sculta.math.Vec3) -> sculta.math.Vec3 {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0 && d2 <= 0.0 { return a }
+    let bp = p.sub(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0 && d4 <= d3 { return b }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 { return a.add_scaled(ab, d1 / (d1 - d3)) }
+    let cp = p.sub(c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0 && d5 <= d6 { return c }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 { return a.add_scaled(ac, d2 / (d2 - d6)) }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
+        return b.add_scaled(c.sub(b), (d4 - d3) / ((d4 - d3) + (d5 - d6)))
+    }
+    let denom = 1.0 / (va + vb + vc)
+    a.add_scaled(ab, vb * denom).add_scaled(ac, vc * denom)
+}
+
+/// Squared distance from `p` to triangle `t` and the barycentric weights of its nearest point,
+/// or `None` for a degenerate triangle.
+pub fn closest_barycentric_on_tri(p: sculta.math.Vec3, t: [sculta.math.Vec3; 3]) -> Option<(f64, [f64; 3])> {
+    let q = closest_pt_on_tri(p, t[0], t[1], t[2])
+    let e0 = t[1].sub(t[0])
+    let e1 = t[2].sub(t[0])
+    let e2 = q.sub(t[0])
+    let d00 = e0.dot(e0)
+    let d01 = e0.dot(e1)
+    let d11 = e1.dot(e1)
+    let den = d00 * d11 - d01 * d01
+    if !den.is_finite() || den.abs() <= 1e-300 { return .None }
+    let d20 = e2.dot(e0)
+    let d21 = e2.dot(e1)
+    let w1 = unit((d11 * d20 - d01 * d21) / den, 1.0)
+    let w2 = unit((d00 * d21 - d01 * d20) / den, 1.0 - w1)
+    .Some((q.sub(p).len_sq(), [1.0 - w1 - w2, w1, w2]))
+}
+
+/// `x` held in `0..hi`; NaN stays NaN and a `hi` rounded below 0 gives 0.
+@inline priv fn unit(x: f64, hi: f64) -> f64 { if x < 0.0 { 0.0 } else if x > hi { hi } else { x } }
+
+priv fn mix_corner_colors(w: [f64; 3], c: [[f32; 4]; 3]) -> [f32; 4] {
+    let out: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for k: u64 in 0..4 {
+        out[k] = (w[0] * c[0][k].to_f64() + w[1] * c[1][k].to_f64() + w[2] * c[2][k].to_f64()).to_f32()
+    }
+    out
+}
+
+/// The color at `p` of the triangle nearest to it, interpolated from its corner colors.
+pub fn nearest_corner_color(p: sculta.math.Vec3, tris: [([sculta.math.Vec3; 3], [[f32; 4]; 3])]) -> Option<[f32; 4]> {
+    let best = std.f64.INFINITY
+    let out: Option<[f32; 4]> = .None
+    for t in tris {
+        if closest_barycentric_on_tri(p, t.0) is .Some(hit) {
+            if out.is_none() || hit.0 < best {
+                best = hit.0
+                out = .Some(mix_corner_colors(hit.1, t.1))
+            }
+        }
+    }
+    out
+}
+
+/// The corner colors of a mesh, to read the color of its surface nearest to a point: how an
+/// operation that rebuilds the faces carries the colors over.
+pub struct CornerColorField {
+    tris: Tris
+    /// Empty entry 0 alpha is NaN: the face of that triangle has no color per corner.
+    colors: Vec<[[f32; 4]; 3]>
+    bvh: sculta.bvh4.Bvh4
+}
+
+priv fn face_colored(m: sculta.mesh.PolyMesh, fi: u64) -> bool {
+    if m.colors.len() != m.corners.len() { return false }
+    let f = m.faces[fi]
+    for c in f.start.to_u64()..f.start.to_u64() + f.n.to_u64() {
+        if m.colors[c][0].is_nan() { return false }
+    }
+    f.n > 0
+}
+
+/// `None` when no face of `mesh` has a color per corner.
+pub fn CornerColorField.of(mesh: sculta.mesh.PolyMesh) -> Option<CornerColorField> {
+    let any = false
+    for fi in 0..mesh.faces.len() {
+        if face_colored(mesh, fi) {
+            any = true
+            break
+        }
+    }
+    if !any { return .None }
+    let tris = Tris.new(mesh.faces.len() * 2)
+    let colors: Vec<[[f32; 4]; 3]> = []
+    let none: [f32; 4] = [std.f32.NAN, 0.0, 0.0, 0.0]
+    for fi in 0..mesh.faces.len() {
+        let colored = face_colored(mesh, fi)
+        let start = mesh.faces[fi].start.to_u64()
+        let ears = mesh.triangulate_face_corners(fi)
+        for t in ears {
+            let a = start + t[0].to_u64()
+            let b = start + t[1].to_u64()
+            let c = start + t[2].to_u64()
+            tris.push(mesh.verts[mesh.corners[a].to_u64()], mesh.verts[mesh.corners[b].to_u64()], mesh.verts[mesh.corners[c].to_u64()])
+            if colored {
+                colors.push([mesh.colors[a], mesh.colors[b], mesh.colors[c]])
+            } else {
+                colors.push([none, none, none])
+            }
+        }
+    }
+    let bvh = build_bvh(tris)
+    .Some(CornerColorField { tris, colors, bvh })
+}
+
+priv fn nearest_tri(t: Tris, bvh: sculta.bvh4.Bvh4, p: sculta.math.Vec3) -> Option<u64> {
+    let pbb = point_box(p)
+    let best_d2 = std.f64.INFINITY
+    let best: Option<u64> = .None
+    let _ = bvh.traverse_closest(pbb, mut best_d2, false, { leaf, mut cur =>
+        for ti in leaf {
+            let i = ti.to_u64()
+            if aabb_dist_sq(pbb, t.bb[i]) >= cur { continue }
+            let d2 = closest_pt_on_tri(p, t.v[i][0], t.v[i][1], t.v[i][2]).sub(p).len_sq()
+            if d2 < cur {
+                cur = d2
+                best = .Some(i)
+            }
+        }
+        false
+    })
+    best
+}
+
+/// The color at `p`, read on the triangle nearest to `inside` (a point just inside the face `p`
+/// belongs to).
+priv fn CornerColorField.color_near(s: CornerColorField, p: sculta.math.Vec3, inside: sculta.math.Vec3) -> Option<[f32; 4]> {
+    let .Some(ti) = nearest_tri(s.tris, s.bvh, inside) else { return .None }
+    let .Some(hit) = closest_barycentric_on_tri(p, s.tris.v[ti]) else { return .None }
+    if s.colors[ti][0][0].is_nan() { return .None }
+    .Some(mix_corner_colors(hit.1, s.colors[ti]))
+}
+
+/// Colors every face of `out` from this surface. A face nearest to faces without colors gets none.
+pub fn CornerColorField.paint(s: CornerColorField, mut out: sculta.mesh.PolyMesh) {
+    let none: [f32; 4] = [std.f32.NAN, std.f32.NAN, std.f32.NAN, std.f32.NAN]
+    out.colors = Vec.filled(out.corners.len(), none)
+    for fi in 0..out.faces.len() {
+        let f = out.faces[fi]
+        let a = f.start.to_u64()
+        let n = f.n.to_u64()
+        if n == 0 { continue }
+        let sum = sculta.math.ZERO
+        for c in a..a + n { sum = sum.add(out.verts[out.corners[c].to_u64()]) }
+        let centroid = sum.mul(1.0 / n.to_f64())
+        for c in a..a + n {
+            let p = out.verts[out.corners[c].to_u64()]
+            if s.color_near(p, p.add(centroid.sub(p).mul(0.01))) is .Some(color) {
+                out.colors[c] = color
+            } else {
+                for d in a..a + n { out.colors[d] = none }
+                break
+            }
+        }
+    }
+}
+
+/// Closest pair of points between segments `(p1, q1)` and `(p2, q2)`.
+priv fn closest_pts_seg_seg(p1: sculta.math.Vec3, q1: sculta.math.Vec3, p2: sculta.math.Vec3, q2: sculta.math.Vec3) -> (sculta.math.Vec3, sculta.math.Vec3) {
+    let d1 = q1.sub(p1)
+    let d2 = q2.sub(p2)
+    let r = p1.sub(p2)
+    let a = d1.len_sq()
+    let e = d2.len_sq()
+    let f = d2.dot(r)
+    let s = 0.0
+    let t = 0.0
+    if a <= 1e-14 {
+        if e > 1e-14 { t = unit(f / e, 1.0) }
+    } else {
+        let c = d1.dot(r)
+        if e <= 1e-14 {
+            s = unit(-c / a, 1.0)
+        } else {
+            let b = d1.dot(d2)
+            let denom = a * e - b * b
+            if denom.abs() > 1e-14 { s = unit((b * f - c * e) / denom, 1.0) }
+            t = (b * s + f) / e
+            if t < 0.0 {
+                t = 0.0
+                s = unit(-c / a, 1.0)
+            } else if t > 1.0 {
+                t = 1.0
+                s = unit((b - c) / a, 1.0)
+            }
+        }
+    }
+    (p1.add_scaled(d1, s), p2.add_scaled(d2, t))
+}
+
+/// Where a segment of `edges` pierces the interior of `face` crosswise: every vertex and edge
+/// pair can still be a positive distance apart there.
+priv fn piercing_point(edges: [sculta.math.Vec3; 3], face: [sculta.math.Vec3; 3]) -> Option<sculta.math.Vec3> {
+    let f0 = face[0]
+    let e0 = face[1].sub(f0)
+    let normal = e0.cross(face[2].sub(f0))
+    let h: [f64; 3] = [edges[0].sub(f0).dot(normal), edges[1].sub(f0).dot(normal), edges[2].sub(f0).dot(normal)]
+    if h[0].min(h[1]).min(h[2]) > 0.0 || h[0].max(h[1]).max(h[2]) < 0.0 { return .None }
+    let e1 = face[2].sub(face[1])
+    let e2 = f0.sub(face[2])
+    for i: u64 in 0..3 {
+        let j = (i + 1) % 3
+        let a = h[i]
+        let b = h[j]
+        if a == b || a.min(b) > 0.0 || a.max(b) < 0.0 { continue }
+        let p = edges[i].lerp(edges[j], a / (a - b))
+        if e0.cross(p.sub(f0)).dot(normal) >= 0.0 && e1.cross(p.sub(face[1])).dot(normal) >= 0.0
+            && e2.cross(p.sub(face[2])).dot(normal) >= 0.0 {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+/// A candidate pair: squared distance and the points on each side.
+@derive(Copy)
+priv struct Near { d2: f64, a: sculta.math.Vec3, b: sculta.math.Vec3 }
+
+/// The closest points of two triangles, when closer than `limit_d2`; else `d2 == limit_d2`.
+priv fn tri_tri_closest(
+    t1: [sculta.math.Vec3; 3],
+    bb1: sculta.math.Aabb,
+    t2: [sculta.math.Vec3; 3],
+    bb2: sculta.math.Aabb,
+    limit_d2: f64,
+) -> Near {
+    let best = Near { d2: limit_d2, a: t1[0], b: t2[0] }
+    // Vertex against triangle, both ways.
+    for p in t1 {
+        if aabb_dist_sq(point_box(p), bb2) >= best.d2 { continue }
+        let q = closest_pt_on_tri(p, t2[0], t2[1], t2[2])
+        let d2 = p.sub(q).len_sq()
+        if d2 < best.d2 {
+            best = Near { d2, a: p, b: q }
+            if d2 == 0.0 { return best }
+        }
+    }
+    for q in t2 {
+        if aabb_dist_sq(point_box(q), bb1) >= best.d2 { continue }
+        let p = closest_pt_on_tri(q, t1[0], t1[1], t1[2])
+        let d2 = p.sub(q).len_sq()
+        if d2 < best.d2 {
+            best = Near { d2, a: p, b: q }
+            if d2 == 0.0 { return best }
+        }
+    }
+    // Edge against edge.
+    for i: u64 in 0..3 {
+        let a0 = t1[i]
+        let a1 = t1[(i + 1) % 3]
+        let e1 = sculta.math.Aabb { min: a0.min(a1), max: a0.max(a1) }
+        if aabb_dist_sq(e1, bb2) >= best.d2 { continue }
+        for j: u64 in 0..3 {
+            let b0 = t2[j]
+            let b1 = t2[(j + 1) % 3]
+            if aabb_dist_sq(e1, sculta.math.Aabb { min: b0.min(b1), max: b0.max(b1) }) >= best.d2 { continue }
+            let pair = closest_pts_seg_seg(a0, a1, b0, b1)
+            let d2 = pair.0.sub(pair.1).len_sq()
+            if d2 < best.d2 {
+                best = Near { d2, a: pair.0, b: pair.1 }
+                if d2 == 0.0 { return best }
+            }
+        }
+    }
+    best
+}
+
+/// Winding number: is `p` inside the closed surface `tris`?
+pub fn point_inside_triangles(tris: [[sculta.math.Vec3; 3]], p: sculta.math.Vec3) -> bool {
+    let sum = 0.0
+    for t in tris {
+        let a = t[0].sub(p)
+        let b = t[1].sub(p)
+        let c = t[2].sub(p)
+        let la = a.len()
+        let lb = b.len()
+        let lc = c.len()
+        let det = a.dot(b.cross(c))
+        let denom = la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb
+        sum += 2.0 * std.f64.atan2(det, denom)
+    }
+    (sum / (4.0 * std.f64.PI)).abs() > 0.5
+}
+
+/// Refine `best` with every pair of triangle `i` of `a` and the listed triangles of `b`.
+/// Returns true once the distance is exactly zero.
+priv fn visit_pairs(a: Tris, i: u64, b: Tris, bi: u64, mut best: Near) -> bool {
+    let lb = aabb_dist_sq(a.bb[i], b.bb[bi])
+    if lb >= best.d2 { return false }
+    if lb == 0.0 {
+        let hit = match piercing_point(a.v[i], b.v[bi]) {
+            .Some(p) => Option.Some(p),
+            .None => piercing_point(b.v[bi], a.v[i]),
+        }
+        if hit is .Some(p) {
+            best = Near { d2: 0.0, a: p, b: p }
+            return true
+        }
+    }
+    let cand = tri_tri_closest(a.v[i], a.bb[i], b.v[bi], b.bb[bi], best.d2)
+    if cand.d2 < best.d2 { best = cand }
+    best.d2 == 0.0
+}
+
+/// Closest surfaces of `a` and `b`. Searching stops above `max_d2` or below `stop_d2`.
+priv fn closest_surfaces(a: Tris, b: Tris, bounds_b: sculta.math.Aabb, max_d2: f64, stop_d2: f64) -> Near {
+    let best = Near { d2: max_d2, a: sculta.math.ZERO, b: sculta.math.ZERO }
+    if a.len() == 0 || b.len() == 0 {
+        best.d2 = std.f64.INFINITY
+        return best
+    }
+    if a.len() <= 8 || b.len() <= 24 {
+        for i in 0..a.len() {
+            if aabb_dist_sq(a.bb[i], bounds_b) >= best.d2 { continue }
+            for bi in 0..b.len() {
+                if visit_pairs(a, i, b, bi, mut best) || best.d2 < stop_d2 { return best }
+            }
+        }
+        return best
+    }
+    let bvh = build_bvh(b)
+    // Nearest triangles of `a` first, so that the bound tightens at once.
+    let order: Vec<(f64, u32)> = Vec.with_capacity(a.len())
+    for i in 0..a.len() { order.push((aabb_dist_sq(a.bb[i], bounds_b), i.to_u32())) }
+    order.sort_by { x, y => match sculta.invariants.total_cmp(x.0, y.0) { .Equal => x.1.cmp(y.1), o => o } }
+    for entry in order {
+        if entry.0 >= best.d2 { break }
+        let i = entry.1.to_u64()
+        let bound = best.d2
+        let done = bvh.traverse_closest(a.bb[i], mut bound, false, { leaf, mut cur =>
+            for bi in leaf {
+                let stop = visit_pairs(a, i, b, bi.to_u64(), mut best)
+                cur = best.d2
+                if stop || best.d2 < stop_d2 { return true }
+            }
+            false
+        })
+        if done { break }
+    }
+    best
+}
+
+/// One point of each connected component used by a face.
+priv fn component_reps(m: sculta.mesh.PolyMesh) -> Vec<sculta.math.Vec3> {
+    let parents = sculta.invariants.dsu_new(m.verts.len())
+    for fi in 0..m.faces.len() {
+        let l = m.loop_of(fi)
+        if l.len() > 1 {
+            for k in 0..l.len() - 1 { sculta.invariants.dsu_union(mut parents, l[k], l[k + 1]) }
+        }
+    }
+    let checked: Vec<bool> = Vec.filled(parents.len(), false)
+    let reps: Vec<sculta.math.Vec3> = []
+    for fi in 0..m.faces.len() {
+        let l = m.loop_of(fi)
+        if l.len() == 0 { continue }
+        let id = sculta.invariants.dsu_find(mut parents, l[0]).to_u64()
+        if !checked[id] {
+            checked[id] = true
+            reps.push(m.verts[l[0].to_u64()])
+        }
+    }
+    reps
+}
+
+/// With disjoint surfaces, containment is constant on each connected component.
+priv fn any_contained(reps: [sculta.math.Vec3], other: Tris, bounds: sculta.math.Aabb) -> bool {
+    for p in reps {
+        if bounds.overlaps(point_box(p), 0.0) && point_inside_triangles(other.v, p) { return true }
+    }
+    false
+}
+
+/// An inward-side witness point where an edge of `edges` strictly pierces the interior of `face`;
+/// coplanar and boundary grazes such as a flush pin in a bore do not count.
+priv fn piercing_witness(edges: [sculta.math.Vec3; 3], face: [sculta.math.Vec3; 3], eps: f64, nudge: f64) -> Option<sculta.math.Vec3> {
+    let normal = face[1].sub(face[0]).cross(face[2].sub(face[0]))
+    let nlen = normal.len()
+    if nlen < 1e-14 { return .None }
+    let n_hat = normal.mul(1.0 / nlen)
+    let h: [f64; 3] = [edges[0].sub(face[0]).dot(n_hat), edges[1].sub(face[0]).dot(n_hat), edges[2].sub(face[0]).dot(n_hat)]
+    for i: u64 in 0..3 {
+        let j = (i + 1) % 3
+        let a = h[i]
+        let b = h[j]
+        if a.min(b) > -eps || a.max(b) < eps { continue }
+        let p = edges[i].lerp(edges[j], a / (a - b))
+        let inside = true
+        for k: u64 in 0..3 {
+            let e = face[(k + 1) % 3].sub(face[k])
+            let elen = e.len()
+            if !(elen > 1e-14 && e.cross(p.sub(face[k])).dot(n_hat) > eps * elen) {
+                inside = false
+                break
+            }
+        }
+        if inside {
+            // Step from `p` along the piercing edge into the inward half-space of `face`.
+            let inward = if a < 0.0 { edges[i] } else { edges[j] }
+            let dir = inward.sub(p)
+            let dlen = dir.len()
+            if dlen > 1e-12 { return .Some(p.add_scaled(dir, nudge.min(0.5 * dlen) / dlen)) }
+        }
+    }
+    .None
+}
+
+/// A mesh prepared for contact tests.
+pub struct ContactAccel {
+    pub aabb: sculta.math.Aabb
+    tris: Tris
+    bvh: sculta.bvh4.Bvh4
+    reps: Vec<sculta.math.Vec3>
+}
+
+pub fn ContactAccel.build(mesh: sculta.mesh.PolyMesh, aabb: sculta.math.Aabb) -> ContactAccel {
+    let tris = mesh_tris(mesh)
+    let bvh = build_bvh(tris)
+    ContactAccel { aabb, tris, bvh, reps: component_reps(mesh) }
+}
+
+priv fn strictly_inside(p: sculta.math.Vec3, s: ContactAccel, min_clear_sq: f64) -> bool {
+    if !s.aabb.overlaps(point_box(p), 0.0) { return false }
+    // The surface distance rejects flush contacts before the winding number is summed.
+    let limit = min_clear_sq
+    let near = s.bvh.traverse_closest(point_box(p), mut limit, true, { leaf, mut _cur =>
+        for ti in leaf {
+            let i = ti.to_u64()
+            if aabb_dist_sq(point_box(p), s.tris.bb[i]) > min_clear_sq { continue }
+            let q = closest_pt_on_tri(p, s.tris.v[i][0], s.tris.v[i][1], s.tris.v[i][2])
+            if p.sub(q).len_sq() <= min_clear_sq { return true }
+        }
+        false
+    })
+    !near && point_inside_triangles(s.tris.v, p)
+}
+
+/// Is some inward-nudged face centroid of `src` inside `dst`? Catches full containment.
+priv fn centroid_inside(src: ContactAccel, dst: ContactAccel, nudge: f64, min_clear_sq: f64) -> bool {
+    for i in 0..src.tris.len() {
+        if aabb_dist_sq(src.tris.bb[i], dst.aabb) > 0.0 { continue }
+        let t = src.tris.v[i]
+        let c = t[0].add(t[1]).add(t[2]).mul(1.0 / 3.0)
+        let n = t[1].sub(t[0]).cross(t[2].sub(t[0]))
+        let nl = n.len()
+        if nl < 1e-14 { continue }
+        if strictly_inside(c.add_scaled(n, -(nudge / nl)), dst, min_clear_sq) { return true }
+    }
+    false
+}
+
+priv fn has_deep_penetration(a: ContactAccel, b: ContactAccel, scale: f64) -> bool {
+    let eps = (1e-4 * scale).max(1e-9)
+    let nudge = (2e-4 * scale).max(1e-7)
+    let min_clear_sq = (eps * 0.25) * (eps * 0.25)
+    let cands: Vec<u32> = Vec.with_capacity(32)
+    for i in 0..a.tris.len() {
+        if aabb_dist_sq(a.tris.bb[i], b.aabb) > 0.0 { continue }
+        b.bvh.query_aabb(a.tris.bb[i], 0.0, mut cands)
+        for bi in cands {
+            let j = bi.to_u64()
+            if aabb_dist_sq(a.tris.bb[i], b.tris.bb[j]) > 0.0 { continue }
+            if piercing_witness(a.tris.v[i], b.tris.v[j], eps, nudge) is .Some(q) {
+                if strictly_inside(q, b, min_clear_sq) { return true }
+            }
+            if piercing_witness(b.tris.v[j], a.tris.v[i], eps, nudge) is .Some(q) {
+                if strictly_inside(q, a, min_clear_sq) { return true }
+            }
+        }
+    }
+    centroid_inside(a, b, nudge, min_clear_sq) || centroid_inside(b, a, nudge, min_clear_sq)
+}
+
+priv fn aabb_gap(a: sculta.math.Aabb, b: sculta.math.Aabb) -> [f64; 3] {
+    [gap(a.min.x, a.max.x, b.min.x, b.max.x), gap(a.min.y, a.max.y, b.min.y, b.max.y), gap(a.min.z, a.max.z, b.min.z, b.max.z)]
+}
+
+/// Do the bounds overlap by more than `eps` along every axis? Parts that do not only touch.
+priv fn overlaps_by(a: sculta.math.Aabb, b: sculta.math.Aabb, eps: f64) -> bool {
+    let g = aabb_gap(a, b)
+    -g[0] > eps && -g[1] > eps && -g[2] > eps
+}
+
+@derive(Copy, Eq, Show)
+pub struct ClearanceReport {
+    pub min_distance: f64
+    pub intersecting: bool
+    pub flush_contact: bool
+    pub closest_a: [f64; 3]
+    pub closest_b: [f64; 3]
+    pub aabb_gap: [f64; 3]
+}
+
+priv fn push_fixed(mut s: str, v: [f64; 3], d: u64) {
+    s.push("[")
+    s.push(std.text.fmt_f64_fixed_ties_even(v[0], d))
+    s.push(",")
+    s.push(std.text.fmt_f64_fixed_ties_even(v[1], d))
+    s.push(",")
+    s.push(std.text.fmt_f64_fixed_ties_even(v[2], d))
+    s.push("]")
+}
+
+/// The text after `clearance(a, b)[ tag]: `.
+priv fn verdict(mut s: str, r: ClearanceReport, detail: str) {
+    if r.intersecting || r.flush_contact {
+        s.push(if r.intersecting { "INTERSECTING" } else { "CONTACT" })
+        s.push(" (min_dist=0.0000$detail, aabb_gap=")
+        push_fixed(mut s, r.aabb_gap, 3)
+        s.push(")")
+    } else {
+        s.push("CLEAR min_dist=${std.text.fmt_f64_fixed_ties_even(r.min_distance, 4)}$detail closest_a=")
+        push_fixed(mut s, r.closest_a, 3)
+        s.push(" closest_b=")
+        push_fixed(mut s, r.closest_b, 3)
+    }
+}
+
+pub fn ClearanceReport.summary(r: ClearanceReport, a_name: str, b_name: str) -> str {
+    let s = "clearance($a_name, $b_name): "
+    verdict(mut s, r, "")
+    s
+}
+
+priv fn arr(v: sculta.math.Vec3) -> [f64; 3] { [v.x, v.y, v.z] }
+
+/// Minimum surface distance, telling flush contact from volumetric intersection.
+pub fn clearance(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh) -> ClearanceReport {
+    let bba = a.aabb()
+    let bbb = b.aabb()
+    let tris_a = mesh_tris(a)
+    let tris_b = mesh_tris(b)
+    let near = closest_surfaces(tris_a, tris_b, bbb, std.f64.INFINITY, 0.0)
+    let scale = bba.size().len().max(bbb.size().len()).max(1e-12)
+    let contact_eps = 1e-12 * scale
+    let solid = overlaps_by(bba, bbb, 1e-4 * scale)
+    let touching = near.d2 < contact_eps * contact_eps
+    let contained = !touching && near.d2.is_finite() && solid
+        && (any_contained(component_reps(a), tris_b, bbb) || any_contained(component_reps(b), tris_a, bba))
+    let intersecting = contained
+    let flush = false
+    if !contained && touching {
+        // Bounds that barely overlap along an axis: a flush mating contact.
+        if solid && has_deep_penetration(ContactAccel.build(a, bba), ContactAccel.build(b, bbb), scale) {
+            intersecting = true
+        } else {
+            flush = true
+        }
+    }
+    ClearanceReport {
+        min_distance: if intersecting || flush { 0.0 } else { near.d2.sqrt() },
+        intersecting, flush_contact: flush, closest_a: arr(near.a), closest_b: arr(near.b),
+        aabb_gap: aabb_gap(bba, bbb),
+    }
+}
+
+/// Whether exact analytic cylinders or mesh triangles produced a clearance.
+@derive(Copy, Eq, Show)
+pub enum ClearanceSource { Analytic, Mesh }
+
+pub fn ClearanceSource.as_str(s: ClearanceSource) -> str {
+    match s { .Analytic => "analytic", .Mesh => "mesh" }
+}
+
+pub struct AnalyticClearanceReport {
+    pub source: ClearanceSource
+    pub min_distance: f64
+    pub intersecting: bool
+    pub flush_contact: bool
+    /// `|R_bore - R_shaft|`; the next four are set for an analytic result only.
+    pub radius_diff: Option<f64> = .None
+    pub axis_offset: Option<f64> = .None
+    pub bore_radius: Option<f64> = .None
+    pub shaft_radius: Option<f64> = .None
+    pub closest_a: [f64; 3]
+    pub closest_b: [f64; 3]
+    pub aabb_gap: [f64; 3]
+}
+
+pub fn AnalyticClearanceReport.summary(r: AnalyticClearanceReport, a_name: str, b_name: str) -> str {
+    let detail = ""
+    if r.radius_diff is .Some(rd) {
+        if r.axis_offset is .Some(ao) {
+            detail = " radius_diff=${std.text.fmt_f64_fixed_ties_even(rd, 4)} axis_offset=${std.text.fmt_f64_fixed_ties_even(ao, 4)}"
+        }
+    }
+    let s = "clearance($a_name, $b_name) [${r.source.as_str()}]: "
+    let plain = ClearanceReport {
+        min_distance: r.min_distance, intersecting: r.intersecting, flush_contact: r.flush_contact,
+        closest_a: r.closest_a, closest_b: r.closest_b, aabb_gap: r.aabb_gap,
+    }
+    verdict(mut s, plain, detail)
+    s
+}
+
+/// A bore or shaft read from the analytic surfaces.
+priv struct Cyl {
+    origin: sculta.math.Vec3
+    axis: sculta.math.Vec3
+    radius: f64
+    is_bore: bool
+    t_min: f64
+    t_max: f64
+    faces: Vec<u64>
+    /// Apothem of the polygon that stands for the circle.
+    inner_poly_r: f64
+}
+
+priv fn analytic_cylinders(m: sculta.mesh.PolyMesh) -> Vec<Cyl> {
+    let out: Vec<Cyl> = []
+    if m.surfaces.len() == 0 || m.faces.len() == 0 { return out }
+    let diag = m.aabb().size().len().max(1e-9)
+    let groups = sculta.features.group_cylinder_faces(m, { fi => m.faces[fi].n >= 3 }, (1e-4 * diag).max(1e-7))
+    for g in groups {
+        let radius = g.surf.r0
+        if !radius.is_finite() || radius <= 1e-9 { continue }
+        let axis = sculta.features.canonical_axis(g.surf.axis)
+        let origin = g.surf.origin
+        let .Some(span) = sculta.features.cylinder_axial_span(m, g.faces, origin, axis, radius, diag) else { continue }
+        let length = span.1 - span.0
+        if !length.is_finite() || length <= 1e-9 { continue }
+        let inner = radius
+        for fi in g.faces {
+            let l = m.loop_of(fi)
+            for i in 0..l.len() {
+                let p0 = m.verts[l[i].to_u64()]
+                let p1 = m.verts[l[(i + 1) % l.len()].to_u64()]
+                if (p1.dot(axis) - p0.dot(axis)).abs() <= 1e-4 * diag {
+                    let d = p0.add(p1).mul(0.5).sub(origin)
+                    let mr = d.add_scaled(axis, -d.dot(axis)).len()
+                    if mr > 1e-9 && mr < inner { inner = mr }
+                }
+            }
+        }
+        out.push(Cyl {
+            origin, axis, radius, is_bore: !g.same_sense, t_min: span.0, t_max: span.1,
+            faces: g.faces.clone(), inner_poly_r: inner,
+        })
+    }
+    out
+}
+
+/// Is another concentric cylinder between the two radii, over the same span?
+priv fn shielded(cyls: [Cyl], skip: u64, axis: sculta.math.Vec3, origin: sculta.math.Vec3, t0: f64, t1: f64, r_lo: f64, r_hi: f64) -> bool {
+    let eps = 1e-6 * r_hi.max(1.0)
+    for i in 0..cyls.len() {
+        if i == skip || cyls[i].axis.dot(axis).abs() < 1.0 - 1e-5 { continue }
+        if cyls[i].t_max.min(t1) - cyls[i].t_min.max(t0) <= 1e-9 { continue }
+        let d = cyls[i].origin.sub(origin)
+        if d.add_scaled(axis, -d.dot(axis)).len() < r_hi && cyls[i].radius > r_lo + eps && cyls[i].radius < r_hi - eps {
+            return true
+        }
+    }
+    false
+}
+
+priv struct Fit {
+    bore_radius: f64
+    shaft_radius: f64
+    radius_diff: f64
+    axis_offset: f64
+    signed_gap: f64
+    on_bore: sculta.math.Vec3
+    on_shaft: sculta.math.Vec3
+    bore_on_a: bool
+    bore: u64
+    shaft: u64
+}
+
+/// Keep in `best` the tightest bore/shaft pair of `bores` against `shafts`.
+priv fn consider(bores: [Cyl], shafts: [Cyl], bore_on_a: bool, mut best: Option<Fit>) {
+    for bi in 0..bores.len() {
+        if !bores[bi].is_bore { continue }
+        for si in 0..shafts.len() {
+            if shafts[si].is_bore { continue }
+            let u = bores[bi].axis
+            let align = u.dot(shafts[si].axis)
+            if align.abs() < 1.0 - 1e-5 { continue }
+            // Shaft bounds re-read along the bore's axis.
+            let st0 = if align >= 0.0 { shafts[si].t_min } else { -shafts[si].t_max }
+            let st1 = if align >= 0.0 { shafts[si].t_max } else { -shafts[si].t_min }
+            let t0 = bores[bi].t_min.max(st0)
+            let t1 = bores[bi].t_max.min(st1)
+            if t1 - t0 <= 1e-9 { continue }
+            let delta = shafts[si].origin.sub(bores[bi].origin)
+            let offset = delta.add_scaled(u, -delta.dot(u)).len()
+            let br = bores[bi].radius
+            let sr = shafts[si].radius
+            if offset >= br { continue }
+            let r_lo = br.min(sr)
+            let r_hi = br.max(sr)
+            if shielded(bores, bi, u, bores[bi].origin, t0, t1, r_lo, r_hi)
+                || shielded(shafts, si, u, bores[bi].origin, t0, t1, r_lo, r_hi) {
+                continue
+            }
+            let signed_gap = br - sr - offset
+            if best is .Some(prev) {
+                if !(signed_gap < prev.signed_gap) { continue }
+            }
+            let t_mid = 0.5 * (t0 + t1)
+            let c_bore = bores[bi].origin.add_scaled(u, t_mid - bores[bi].origin.dot(u))
+            let c_shaft = shafts[si].origin.add_scaled(u, t_mid - shafts[si].origin.dot(u))
+            let radial = if offset > 1e-12 { c_shaft.sub(c_bore).normalized() } else { sculta.analytic.ortho_ref_dir(u, .None) }
+            best = .Some(Fit {
+                bore_radius: br, shaft_radius: sr, radius_diff: (br - sr).abs(), axis_offset: offset, signed_gap,
+                on_bore: c_bore.add_scaled(radial, br), on_shaft: c_shaft.add_scaled(radial, sr),
+                bore_on_a, bore: bi, shaft: si,
+            })
+        }
+    }
+}
+
+/// Minimum distance between the two meshes, leaving out the matched cylindrical walls.
+priv fn non_coaxial_min(bore: sculta.mesh.PolyMesh, bore_faces: [u64], shaft: sculta.mesh.PolyMesh, shaft_faces: [u64]) -> Near {
+    let a = mesh_tris(bore)
+    let wa = wall_mask(bore, bore_faces)
+    let b = mesh_tris(shaft)
+    let wb = wall_mask(shaft, shaft_faces)
+    let best = Near { d2: std.f64.INFINITY, a: sculta.math.ZERO, b: sculta.math.ZERO }
+    for i in 0..a.len() {
+        for j in 0..b.len() {
+            if wa[i] && wb[j] { continue }
+            if aabb_dist_sq(a.bb[i], b.bb[j]) >= best.d2 { continue }
+            let cand = tri_tri_closest(a.v[i], a.bb[i], b.v[j], b.bb[j], best.d2)
+            if cand.d2 < best.d2 { best = cand }
+        }
+    }
+    best
+}
+
+/// Per triangle of `mesh_tris(m)`: does it belong to one of `faces`?
+priv fn wall_mask(m: sculta.mesh.PolyMesh, faces: [u64]) -> Vec<bool> {
+    let tagged: Vec<bool> = Vec.filled(m.faces.len(), false)
+    for fi in faces { if fi < tagged.len() { tagged[fi] = true } }
+    let out: Vec<bool> = Vec.with_capacity(m.faces.len() * 2)
+    let scratch = Tris.new(8)
+    for fi in 0..m.faces.len() {
+        let before = scratch.len()
+        add_face_tris(mut scratch, m, fi)
+        for _ in before..scratch.len() { out.push(tagged[fi]) }
+    }
+    out
+}
+
+/// Coaxial analytic clearance of two meshes: `R_bore - R_shaft - axis_offset`, independent of
+/// the tessellation, for matching parallel and overlapping cylinders; else [`clearance`].
+pub fn clearance_analytic(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh) -> AnalyticClearanceReport {
+    let cyls_a = analytic_cylinders(a)
+    let cyls_b = analytic_cylinders(b)
+    let best: Option<Fit> = .None
+    consider(cyls_a, cyls_b, true, mut best)
+    consider(cyls_b, cyls_a, false, mut best)
+    let .Some(fit) = best else {
+        let r = clearance(a, b)
+        return AnalyticClearanceReport {
+            source: .Mesh, min_distance: r.min_distance, intersecting: r.intersecting,
+            flush_contact: r.flush_contact, closest_a: r.closest_a, closest_b: r.closest_b, aabb_gap: r.aabb_gap,
+        }
+    }
+    let scale = fit.bore_radius.max(fit.shaft_radius).max(1e-12)
+    let contact_eps = 1e-12 * scale
+    let out = AnalyticClearanceReport {
+        source: .Analytic,
+        min_distance: if fit.signed_gap > contact_eps { fit.signed_gap } else { 0.0 },
+        intersecting: fit.signed_gap < -contact_eps,
+        flush_contact: fit.signed_gap >= -contact_eps && fit.signed_gap <= contact_eps,
+        radius_diff: .Some(fit.radius_diff), axis_offset: .Some(fit.axis_offset),
+        bore_radius: .Some(fit.bore_radius), shaft_radius: .Some(fit.shaft_radius),
+        closest_a: arr(if fit.bore_on_a { fit.on_bore } else { fit.on_shaft }),
+        closest_b: arr(if fit.bore_on_a { fit.on_shaft } else { fit.on_bore }),
+        aabb_gap: aabb_gap(a.aabb(), b.aabb()),
+    }
+    if out.intersecting { return out }
+    // The radial fit is clear: also check the rest of both parts (a blind floor, a collar). To
+    // avoid false interference from coarse polygon bores, the matched shaft wall is first pulled
+    // inside the bore's apothem, keeping every axial coordinate.
+    let shaft_cyls: [Cyl] = if fit.bore_on_a { cyls_b } else { cyls_a }
+    let bore_cyls: [Cyl] = if fit.bore_on_a { cyls_a } else { cyls_b }
+    let shaft = if fit.bore_on_a { b.clone() } else { a.clone() }
+    let chord = bore_cyls[fit.bore].inner_poly_r - fit.axis_offset
+    let safe_r = (chord - 2.0 * fit.signed_gap.max(0.0)).min(chord * 0.99)
+    if fit.shaft_radius > safe_r && chord > 1e-6 * scale {
+        let target = safe_r.max(0.5 * chord).max(1e-6 * scale)
+        let factor = std.f64.clamp(target / fit.shaft_radius, 0.01, 0.999)
+        let u = shaft_cyls[fit.shaft].axis
+        let o = shaft_cyls[fit.shaft].origin
+        let r_tol = fit.shaft_radius + 1e-4 * scale
+        for i in 0..shaft.verts.len() {
+            let d = shaft.verts[i].sub(o)
+            let axial = u.mul(d.dot(u))
+            let radial = d.sub(axial)
+            let rl = radial.len()
+            if rl > 1e-12 && rl <= r_tol { shaft.verts[i] = o.add(axial).add_scaled(radial, factor) }
+        }
+    }
+    if fit.bore_on_a {
+        fold_whole(mut out, clearance(a, shaft), a, bore_cyls[fit.bore].faces, shaft, shaft_cyls[fit.shaft].faces, true)
+    } else {
+        fold_whole(mut out, clearance(shaft, b), b, bore_cyls[fit.bore].faces, shaft, shaft_cyls[fit.shaft].faces, false)
+    }
+    out
+}
+
+priv fn fold_whole(
+    mut out: AnalyticClearanceReport,
+    whole: ClearanceReport,
+    bore: sculta.mesh.PolyMesh,
+    bore_faces: [u64],
+    shaft: sculta.mesh.PolyMesh,
+    shaft_faces: [u64],
+    bore_on_a: bool,
+) {
+    if whole.intersecting || whole.flush_contact {
+        out.intersecting = whole.intersecting
+        out.flush_contact = !whole.intersecting
+        out.min_distance = 0.0
+        out.closest_a = whole.closest_a
+        out.closest_b = whole.closest_b
+    } else if whole.min_distance < out.min_distance {
+        let near = non_coaxial_min(bore, bore_faces, shaft, shaft_faces)
+        if near.d2.is_finite() && near.d2.sqrt() < out.min_distance {
+            out.min_distance = near.d2.sqrt()
+            out.closest_a = arr(if bore_on_a { near.a } else { near.b })
+            out.closest_b = arr(if bore_on_a { near.b } else { near.a })
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ContactKind { Intersecting, FlushContact, NearGap, Disjoint }
+
+pub fn ContactKind.as_str(k: ContactKind) -> str {
+    match k {
+        .Intersecting => "INTERSECTING",
+        .FlushContact => "CONTACT",
+        .NearGap => "NEAR_GAP",
+        .Disjoint => "DISJOINT",
+    }
+}
+
+@derive(Eq, Show)
+pub struct PartContact {
+    pub a: str
+    pub b: str
+    pub kind: ContactKind
+    pub min_distance: f64
+}
+
+/// Two parts touch when their surfaces are within this distance, and are a near gap within
+/// `grazing_max`.
+priv fn contact_eps_of(a: sculta.math.Aabb, b: sculta.math.Aabb) -> f64 {
+    let scale = a.size().len().max(b.size().len()).max(1e-12)
+    (1e-5 * scale).min(1e-5)
+}
+
+/// Classify two prepared parts: near gap below `grazing_ratio * pair_diagonal`, or below
+/// `abs_tolerance` in model units when given. Without `need_disjoint_dist` the distance of a
+/// disjoint pair is only a lower bound.
+pub fn classify_contact_with_accel(
+    a: sculta.mesh.PolyMesh,
+    acc_a: ContactAccel,
+    b: sculta.mesh.PolyMesh,
+    acc_b: ContactAccel,
+    grazing_ratio: f64,
+    abs_tolerance: Option<f64>,
+    need_disjoint_dist: bool,
+) -> (ContactKind, f64) {
+    let bba = acc_a.aabb
+    let bbb = acc_b.aabb
+    if !bba.is_valid() || !bbb.is_valid() { return (.Disjoint, std.f64.INFINITY) }
+    let both = bba
+    both.include(bbb.min)
+    both.include(bbb.max)
+    let scale = both.size().len().max(1e-9)
+    let grazing_max = if abs_tolerance is .Some(t) { t.max(1e-12) } else { grazing_ratio * scale }
+    let bb_d2 = aabb_dist_sq(bba, bbb)
+    if bb_d2 > grazing_max * grazing_max { return (.Disjoint, bb_d2.sqrt()) }
+    let eps = contact_eps_of(bba, bbb)
+    let max_d2 = std.f64.INFINITY
+    if !need_disjoint_dist {
+        let bound = (grazing_max * grazing_max).max(eps * eps)
+        if bound.is_finite() { max_d2 = std.f64.from_bits(bound.to_bits() + 2) }
+    }
+    let d2 = closest_surfaces(acc_a.tris, acc_b.tris, bbb, max_d2, eps * eps).d2
+    let intersecting = d2 < eps * eps
+        || (d2.is_finite() && bba.overlaps(bbb, 0.0)
+            && (any_contained(acc_a.reps, acc_b.tris, bbb) || any_contained(acc_b.reps, acc_a.tris, bba)))
+    if !intersecting {
+        let dist = d2.sqrt()
+        return (if dist > 0.0 && dist < grazing_max { ContactKind.NearGap } else { ContactKind.Disjoint }, dist)
+    }
+    // Bounds overlapping by no more than this along an axis only touch along a plane.
+    if !overlaps_by(bba, bbb, 1e-4 * scale) { return (.FlushContact, 0.0) }
+    (if has_deep_penetration(acc_a, acc_b, scale) { ContactKind.Intersecting } else { ContactKind.FlushContact }, 0.0)
+}
+
+/// Kind of contact between `a` and `b` and the distance between their surfaces.
+pub fn classify_contact(
+    a: sculta.mesh.PolyMesh,
+    b: sculta.mesh.PolyMesh,
+    grazing_ratio: f64,
+    abs_tolerance: Option<f64>,
+) -> (ContactKind, f64) {
+    let acc_a = ContactAccel.build(a, a.aabb())
+    let acc_b = ContactAccel.build(b, b.aabb())
+    classify_contact_with_accel(a, acc_a, b, acc_b, grazing_ratio, abs_tolerance, true)
+}
+
+/// Whether the parts form one graph of touching or overlapping pairs, and how many groups.
+pub fn is_assembly_connected(parts: [(str, sculta.mesh.PolyMesh)], tol: Option<f64>) -> (bool, u64) {
+    let n = parts.len()
+    if n <= 1 { return (true, n) }
+    let acc: Vec<ContactAccel> = Vec.with_capacity(n)
+    for i in 0..n { acc.push(ContactAccel.build(parts[i].1, parts[i].1.aabb())) }
+    let parents = sculta.invariants.dsu_new(n)
+    for i in 0..n {
+        for j in i + 1..n {
+            let (kind, _) = classify_contact_with_accel(parts[i].1, acc[i], parts[j].1, acc[j], 0.001, tol, false)
+            if kind is .FlushContact | .Intersecting {
+                sculta.invariants.dsu_union(mut parents, i.to_u32(), j.to_u32())
+            }
+        }
+    }
+    let roots: u64 = 0
+    for i in 0..n { if sculta.invariants.dsu_find(mut parents, i.to_u32()) == i.to_u32() { roots += 1 } }
+    (roots == 1, roots)
+}

@@ -1,0 +1,3 @@
+def post(r, h=2) = cyl(r, h, z0=0)
+a = post(0.5) | move(0,0,0)
+b = post(1, h=4) | move(5,0,0)

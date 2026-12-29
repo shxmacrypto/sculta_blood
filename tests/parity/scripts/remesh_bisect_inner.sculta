@@ -1,0 +1,1 @@
+a = box(2,2,2) | bisect((0,0,1), 0.5, clear_inner=true)

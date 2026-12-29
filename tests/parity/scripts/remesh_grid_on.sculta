@@ -1,0 +1,1 @@
+a = box(4,4,1) | grid_on(faces=top, du=1, dv=1, w=0.1, d=0.1)

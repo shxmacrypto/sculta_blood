@@ -1,0 +1,1 @@
+a = box(2 if True else 1, 2 if false else 3, PI)

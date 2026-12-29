@@ -1,0 +1,2 @@
+pts = [(x, y, 0) for x in [0,2,4] for y in [0,2]]
+a = cyl(0.3, 1, at=pts)

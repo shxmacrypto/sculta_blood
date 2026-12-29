@@ -1,0 +1,90 @@
+namespace sculta.formats
+
+priv fn json_bad(e: std.json.Bad) -> sculta.Error { sculta.Error { msg: "glTF JSON parse: ${std.json.Bad.format(e)}" } }
+
+/// Fail unless `json` is one well formed JSON value.
+priv fn check_json(json: [u8]) fails { sculta.Error } {
+    try {
+        let p = std.json.Pull.new(json)
+        p.skip_value()?
+    } catch {
+        e => fail json_bad(e),
+    }
+}
+
+/// A self-contained `.gltf` document from `.glb` bytes: the binary chunk becomes a data URI.
+pub fn glb_to_gltf_bytes(glb: [u8]) -> Vec<u8> fails { sculta.Error } {
+    if glb.len() < 20 || !eq_lit(glb[0..4], "glTF") { fail sculta.Error { msg: "invalid GLB header while building .gltf" } }
+    let off: u64 = 12
+    let json_at: (u64, u64) = (0, 0)
+    let bin_at: (u64, u64) = (0, 0)
+    let has_json = false
+    while glb.len() - off >= 8 {
+        let len = u32_at(glb, off)
+        let kind = u32_at(glb, off + 4)
+        off += 8
+        if len > glb.len() - off { fail sculta.Error { msg: "truncated GLB chunk while building .gltf" } }
+        if kind == 0x4E4F534A {
+            json_at = (off, off + len)
+            has_json = true
+        } else if kind == 0x004E4942 {
+            bin_at = (off, off + len)
+        }
+        off += len
+    }
+    if !has_json { fail sculta.Error { msg: "GLB missing JSON chunk" } }
+    let json = glb[json_at.0..json_at.1]
+    check_json(json)?
+    let bin = glb[bin_at.0..bin_at.1]
+    let out = std.bytes.Bytes.with_capacity(json.len() + bin.len() * 4 / 3 + 128)
+    let (a, b) = trimmed(json, 0, json.len())
+    let spliced = false
+    if bin.len() > 0 {
+        let found: Option<(u64, u64)> = first_buffer(json)
+        if found is .Some(span) {
+            let (start, end) = span
+            out.push_bytes(json[a..start])
+            out.push_str("{\"byteLength\":")
+            out.push_u64(bin.len())
+            out.push_str(",\"uri\":\"data:application/octet-stream;base64,")
+            out.push_str(sculta.codecs.base64_encode(bin))
+            out.push_byte('"')
+            push_other_fields(mut out, json[start..end])?
+            out.push_byte('}')
+            out.push_bytes(json[end..b])
+            spliced = true
+        }
+    }
+    if !spliced { out.push_bytes(json[a..b]) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The byte span of `buffers[0]` when it is an object.
+priv fn first_buffer(json: [u8]) -> Option<(u64, u64)> {
+    try {
+        let root = std.json.Cursor.new(json)
+        let first = root.field("buffers")?.index(0)?
+        let raw = first.raw()?
+        if raw.len() == 0 || raw[0] != '{' { return .None }
+        let start = first.offset()
+        while start < json.len() && json[start] != '{' { start += 1 }
+        return .Some((start, start + raw.len()))
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+}
+
+priv fn push_other_fields(mut out: std.bytes.Bytes, object: [u8]) fails { sculta.Error } {
+    try {
+        let c = std.json.Cursor.new(object)
+        while c.next_field()? is .Some(f) {
+            if f.key_eq("uri") || f.key_eq("byteLength") { continue }
+            out.push_str(",\"")
+            out.push_bytes(f.key_raw)
+            out.push_str("\":")
+            out.push_bytes(f.value.raw()?)
+        }
+    } catch {
+        e => fail json_bad(e),
+    }
+}

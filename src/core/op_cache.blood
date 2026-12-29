@@ -1,0 +1,382 @@
+/// Finished operations, remembered so that evaluating a mostly unchanged script again is cheap.
+///
+/// Keys describe the inputs completely, so an entry can become useless but never wrong, and nothing
+/// has to be invalidated. Face operation ids need care: they come from a counter that keeps
+/// running, so the same script gets other ids each time. Only equality, order and "is zero" matter
+/// to an operation. The key therefore holds ids by order of first appearance plus their ranking, and
+/// a stored result keeps what it takes to move its ids into the current numbering.
+///
+/// Through the scene: describe every input with an `OpKeyBuilder`, then `scene.op_key(builder)`;
+/// `scene.cached_op(key)` answers a hit completely; otherwise `scene.op_mark()`, run the operation,
+/// `scene.store_op(key, mark, result)`.
+namespace sculta.op_cache
+
+/// An input with more distinct operation ids than this is not worth keying.
+pub const MAX_DISTINCT_IDS: u64 = 512
+const MAX_CONTACTS: u64 = 4096
+
+@inline @overflow(wrap)
+priv fn stir(h: u64, x: u64, k: u64) -> u64 { ((h << 23 | h >> 41) ^ x) * k }
+
+@overflow(wrap)
+priv fn settle(h: u64) -> u64 {
+    let k = (h ^ (h >> 33)) * 0xFF51_AFD7_ED55_8CCD
+    k = (k ^ (k >> 33)) * 0xC4CE_B9FE_1A85_EC53
+    k ^ (k >> 33)
+}
+
+/// Collects everything the result of an operation depends on, in a fixed order. An input that
+/// cannot be described calls `reject`: then there is no key and the operation simply runs.
+pub struct OpKeyBuilder {
+    a: u64
+    b: u64
+    ids: Vec<u32>
+    slot_of: Map<u32, u32>
+    /// Neighbouring faces mostly share an id, which saves the lookup.
+    last_id: u32 = 0
+    last_slot: u32 = std.u32.MAX
+    rejected: bool = false
+}
+
+pub fn OpKeyBuilder.new() -> OpKeyBuilder {
+    OpKeyBuilder { a: 0x243F_6A88_85A3_08D3, b: 0x1319_8A2E_0370_7344, ids: [], slot_of: Map.new() }
+}
+
+@inline pub fn OpKeyBuilder.word(mut k: OpKeyBuilder, x: u64) {
+    k.a = stir(k.a, x, 0x9E37_79B9_7F4A_7C15)
+    k.b = stir(k.b, x << 31 | x >> 33, 0xC2B2_AE3D_27D4_EB4F)
+}
+
+/// Exact bits of a number.
+@inline pub fn OpKeyBuilder.float(mut k: OpKeyBuilder, x: f64) { k.word(x.to_bits()) }
+
+/// A string together with its length.
+pub fn OpKeyBuilder.text(mut k: OpKeyBuilder, s: str) {
+    k.word(s.len())
+    let w: u64 = 0
+    for i in 0..s.len() {
+        w = w << 8 | s.byte(i).to_u64()
+        if i % 8 == 7 {
+            k.word(w)
+            w = 0
+        }
+    }
+    if s.len() % 8 != 0 { k.word(w) }
+}
+
+/// A small value by its text.
+pub fn OpKeyBuilder.debug<T: std.Show>(mut k: OpKeyBuilder, value: T) { k.text(std.text.show(value)) }
+
+pub fn OpKeyBuilder.reject(mut k: OpKeyBuilder) { k.rejected = true }
+
+/// False once an input was rejected, so callers can stop early.
+pub fn OpKeyBuilder.is_usable(k: OpKeyBuilder) -> bool { !k.rejected }
+
+priv fn OpKeyBuilder.opt_float(mut k: OpKeyBuilder, x: Option<f64>) {
+    k.word(if x.is_some() { 1 } else { 0 })
+    k.float(x ?? 0.0)
+}
+
+@inline priv fn OpKeyBuilder.point(mut k: OpKeyBuilder, p: sculta.math.Vec3) {
+    k.float(p.x)
+    k.float(p.y)
+    k.float(p.z)
+}
+
+@inline priv fn OpKeyBuilder.floats32(mut k: OpKeyBuilder, a: f32, b: f32) {
+    k.word(a.to_bits().to_u64() | b.to_bits().to_u64() << 32)
+}
+
+/// Position of `id` in order of first appearance across all inputs so far.
+@inline priv fn OpKeyBuilder.op_slot(mut k: OpKeyBuilder, id: u32) -> u32 {
+    if k.last_slot != std.u32.MAX && k.last_id == id { k.last_slot } else { k.find_slot(id) }
+}
+
+priv fn OpKeyBuilder.find_slot(mut k: OpKeyBuilder, id: u32) -> u32 {
+    let next = k.ids.len().to_u32()
+    let slot = k.slot_of.lookup(id) ?? next
+    if slot == next {
+        if k.ids.len() == MAX_DISTINCT_IDS {
+            k.rejected = true
+            return next
+        }
+        k.slot_of.insert(id, next)
+        k.ids.push(id)
+    }
+    k.last_id = id
+    k.last_slot = slot
+    slot
+}
+
+/// Everything a mesh holds. A mesh with embedded textures rejects the key.
+pub fn OpKeyBuilder.mesh(mut k: OpKeyBuilder, m: sculta.mesh.PolyMesh) {
+    for i in 0..m.materials.len() {
+        if m.materials[i].base_color_tex.is_some() || m.materials[i].emissive_tex.is_some() { k.rejected = true }
+    }
+    if k.rejected { return }
+    k.opt_float(m.smooth_angle_deg)
+    k.word(if m.weighted_normals { 1 } else { 0 })
+    k.word(m.placement_count)
+    k.word(m.next_lineage)
+    k.word(m.si_cert.0)
+    k.word(m.si_cert.1)
+    k.word(m.manifold_cert.0)
+    k.word(m.manifold_cert.1)
+    match m.pivot {
+        .None => k.word(0),
+        .Some(.Origin) => k.word(1),
+        .Some(.Center) => k.word(2),
+        .Some(.Base) => k.word(3),
+        .Some(.Point { p }) => {
+            k.word(4)
+            k.point(p)
+        },
+    }
+    match m.tangent_mode {
+        .None => k.word(0),
+        .Some(.Mikk) => k.word(1),
+        .Some(.Radial { origin, axis }) => {
+            k.word(2)
+            k.point(origin)
+            k.point(axis)
+        },
+    }
+    k.word(m.decal_anchors.len())
+    for i in 0..m.decal_anchors.len() {
+        k.text(m.decal_anchors[i].name)
+        k.point(m.decal_anchors[i].origin)
+        k.point(m.decal_anchors[i].normal)
+        k.point(m.decal_anchors[i].up)
+        for x in m.decal_anchors[i].size { k.float(x) }
+        k.word(if m.decal_anchors[i].mode.is_some() { 1 } else { 0 })
+        k.text(m.decal_anchors[i].mode ?? "")
+    }
+    k.word(m.smooth_spans.len())
+    for s in m.smooth_spans {
+        k.word(s.face_end)
+        k.opt_float(s.smooth_angle_deg)
+        k.word(if s.weighted_normals { 1 } else { 0 })
+    }
+    k.word(m.intents.len())
+    for i in 0..m.intents.len() { k.text(m.intents[i]) }
+    k.word(m.materials.len())
+    for i in 0..m.materials.len() {
+        let mat: view sculta.mesh.Material = m.materials[i]
+        k.text(mat.name)
+        k.floats32(mat.color[0], mat.color[1])
+        k.floats32(mat.color[2], mat.color[3])
+        k.floats32(mat.metallic, mat.roughness)
+        k.floats32(mat.emissive[0], mat.emissive[1])
+        k.floats32(mat.emissive[2], mat.emissive_strength)
+        k.floats32(mat.transmission, mat.ior)
+        k.word(if mat.double_sided { 1 } else { 0 })
+    }
+    k.word(m.surfaces.len())
+    for s in m.surfaces {
+        k.word(match s.kind { .Plane => 0, .Cylinder => 1, .Cone => 2, .Sphere => 3, .Torus => 4 })
+        k.point(s.origin)
+        k.point(s.axis)
+        k.point(s.ref_dir)
+        k.float(s.r0)
+        k.float(s.r1)
+    }
+    k.word(m.tagsets.len())
+    for i in 0..m.tagsets.len() {
+        k.word(m.tagsets[i].names.len())
+        for j in 0..m.tagsets[i].names.len() { k.text(m.tagsets[i].names[j]) }
+    }
+    k.word(m.verts.len())
+    for p in m.verts { k.point(p) }
+    k.word(m.corners.len())
+    for c in m.corners { k.word(c.to_u64()) }
+    k.word(m.uvs.len())
+    for uv in m.uvs { k.floats32(uv[0], uv[1]) }
+    k.word(m.colors.len())
+    for c in m.colors {
+        k.floats32(c[0], c[1])
+        k.floats32(c[2], c[3])
+    }
+    k.word(m.faces.len())
+    for f in m.faces {
+        k.word(f.start.to_u64() | f.n.to_u64() << 32)
+        k.word(f.tags.to_u64() | f.surf.to_u64() << 32)
+        k.word(k.op_slot(f.op_id).to_u64() | f.mat_id.to_u64() << 32 | (if f.same_sense { 1 } else { 0 }) << 48)
+        k.word(f.lineage)
+    }
+}
+
+/// Identity of an operation applied to particular inputs.
+pub struct OpKey {
+    pub hash: (u64, u64)
+    ids: Vec<u32>
+    pub counter: u32
+}
+
+/// Close the key against the operation counter as it stands before the operation runs.
+pub fn OpKeyBuilder.finish(move k: OpKeyBuilder, counter: u32) -> Option<OpKey> {
+    if k.rejected { return .None }
+    let sorted = k.ids.clone()
+    sorted.sort()
+    let rank_of: Map<u32, u64> = Map.new()
+    for i in 0..sorted.len() { rank_of.insert(sorted[i], i) }
+    k.word(k.ids.len())
+    for i in 0..k.ids.len() {
+        let id = k.ids[i]
+        k.word((rank_of.lookup(id) ?? 0) | (if id == 0 { 1 } else { 0 }) << 32)
+        // An operation draws its own ids from just above the counter, so an input id up there may
+        // meet one of them. Its distance settles whether it does.
+        k.word(if id > counter { (id - counter).to_u64() } else { 0 })
+    }
+    .Some(OpKey { hash: (settle(k.a ^ k.b >> 29), settle(k.b ^ k.a << 7)), ids: std.mem.take(mut k.ids), counter })
+}
+
+/// What an operation gives: the mesh, certificates known for it, and overlap verdicts.
+pub struct OpResult {
+    pub mesh: sculta.mesh.PolyMesh
+    pub certs: Option<(bool, bool)> = .None
+    pub checks: sculta.scene.Checks
+}
+
+/// A finished operation in the id numbering of the run that made it.
+struct StoredOp {
+    hash: (u64, u64)
+    result: OpResult
+    notes: Vec<str>
+    ids: Vec<u32>
+    counter: u32
+    advance: u32
+    size: u64
+    used_at: u64
+}
+
+/// The store: finished operations up to a budget of bytes, and contact checks of pairs of parts.
+pub struct OpCache {
+    pub enabled: bool = false
+    budget: u64 = 0
+    size: u64 = 0
+    clock: u64 = 0
+    ops: Vec<StoredOp>
+    contacts: Map<(u64, u64), (sculta.spatial.ContactKind, f64)>
+}
+
+pub fn OpCache.off() -> OpCache { OpCache { ops: [], contacts: Map.new() } }
+
+pub fn OpCache.new(budget: u64) -> OpCache { OpCache { enabled: true, budget, ops: [], contacts: Map.new() } }
+
+pub fn OpCache.len(c: OpCache) -> u64 { c.ops.len() }
+
+/// Whether a result of this size is worth keeping at all.
+pub fn OpCache.accepts(c: OpCache, size: u64) -> bool { size <= c.budget / 2 }
+
+/// Remember `result`, made from the inputs of `key` with the counter now at `counter_after`. A
+/// result with a face id neither new nor from an input is dropped: that id could not be translated.
+pub fn OpCache.put_op(mut c: OpCache, move key: OpKey, counter_after: u32, notes: [str], result: OpResult) {
+    if counter_after < key.counter { return }
+    let size = sculta.scene.mesh_bytes(result.mesh) + key.ids.len() * 4 + 256
+    for i in 0..notes.len() { size += notes[i].len() }
+    if !c.accepts(size) { return }
+    let last: u32 = 0
+    let first = true
+    for f in result.mesh.faces {
+        if first || f.op_id != last {
+            if f.op_id <= key.counter && !key.ids.contains(f.op_id) { return }
+            last = f.op_id
+            first = false
+        }
+    }
+    c.clock += 1
+    for i in 0..c.ops.len() {
+        if c.ops[i].hash == key.hash {
+            c.drop_op(i)
+            break
+        }
+    }
+    c.size += size
+    let kept: Vec<str> = []
+    for i in 0..notes.len() { kept.push(notes[i].clone()) }
+    c.ops.push(StoredOp {
+        hash: key.hash, result: OpResult { mesh: result.mesh.clone(), certs: result.certs, checks: result.checks },
+        notes: kept, counter: key.counter, advance: counter_after - key.counter, ids: std.mem.take(mut key.ids),
+        size, used_at: c.clock,
+    })
+    // The least recently used go first.
+    while c.size > c.budget {
+        let oldest: u64 = 0
+        for i in 1..c.ops.len() {
+            if c.ops[i].used_at < c.ops[oldest].used_at { oldest = i }
+        }
+        c.drop_op(oldest)
+    }
+}
+
+priv fn OpCache.drop_op(mut c: OpCache, i: u64) {
+    c.size -= c.ops[i].size
+    let _ = try c.ops.swap_remove(i)
+}
+
+/// The remembered result in the numbering of `key`, and the counter after it. Its notes go to `notes`.
+pub fn OpCache.replay(mut c: OpCache, key: OpKey, mut notes: Vec<str>) -> Option<(OpResult, u32)> {
+    c.clock += 1
+    for i in 0..c.ops.len() {
+        if c.ops[i].hash != key.hash { continue }
+        c.ops[i].used_at = c.clock
+        let op: view StoredOp = c.ops[i]
+        if op.ids.len() != key.ids.len() || key.counter > std.u32.MAX - op.advance { return .None }
+        let mesh = op.result.mesh.clone()
+        let from: u32 = 0
+        let to: u32 = 0
+        let first = true
+        for f in 0..mesh.faces.len() {
+            let old = mesh.faces[f].op_id
+            if first || old != from {
+                first = false
+                from = old
+                if old > op.counter {
+                    to = key.counter + (old - op.counter)
+                } else {
+                    let at: u64 = 0
+                    while at < op.ids.len() && op.ids[at] != old { at += 1 }
+                    if at == op.ids.len() { return .None }
+                    to = key.ids[at]
+                }
+            }
+            mesh.faces[f].op_id = to
+        }
+        for n in 0..op.notes.len() { notes.push(op.notes[n].clone()) }
+        return .Some((OpResult { mesh, certs: op.result.certs, checks: op.result.checks }, key.counter + op.advance))
+    }
+    .None
+}
+
+/// Key of one contact check. The parts are described by their content keys.
+pub fn contact_key(a: (u64, u64), b: (u64, u64), grazing_ratio: f64, tolerance: Option<f64>) -> (u64, u64) {
+    let k = OpKeyBuilder.new()
+    k.word(a.0)
+    k.word(a.1)
+    k.word(b.0)
+    k.word(b.1)
+    k.float(grazing_ratio)
+    k.opt_float(tolerance)
+    (settle(k.a), settle(k.b))
+}
+
+pub fn OpCache.contact(c: OpCache, key: (u64, u64)) -> Option<(sculta.spatial.ContactKind, f64)> { c.contacts.lookup(key) }
+
+pub fn OpCache.put_contact(mut c: OpCache, key: (u64, u64), found: (sculta.spatial.ContactKind, f64)) {
+    if c.contacts.len() >= MAX_CONTACTS && !c.contacts.contains(key) { c.contacts.clear() }
+    c.contacts.insert(key, found)
+}
+
+/// Content identity of a part together with the arguments its validation depends on.
+pub fn part_key(m: sculta.mesh.PolyMesh, strict: bool, certs: Option<(bool, bool)>, checks: sculta.scene.Checks, stamped: bool) -> Option<(u64, u64)> {
+    let k = OpKeyBuilder.new()
+    let (si, mf) = certs ?? (false, false)
+    for flag in [strict, certs.is_some(), si, mf, stamped] { k.word(if flag { 1 } else { 0 }) }
+    for v in [checks.overlap, checks.self_ix] {
+        k.word(match v { .None => 0, .Some(.Clear) => 1, .Some(.Overlap) => 2, .Some(.Unverified) => 3 })
+    }
+    k.mesh(m)
+    // Part content only compares ids with each other, so there is no counter to relate them to.
+    let .Some(key) = k.finish(std.u32.MAX) else { return .None }
+    .Some(key.hash)
+}

@@ -1,0 +1,131 @@
+namespace sculta.sketch2d
+
+@derive(Copy)
+pub enum BoolOp2d { Union, Difference, Intersection }
+
+/// Corner join style of `offset_2d`.
+@derive(Copy)
+pub enum JoinStyle2d { Miter, Round }
+
+pub fn JoinStyle2d.parse(s: str) -> JoinStyle2d fails { sculta.Error } {
+    let name = std.text.ascii_lower_str(s.trim())
+    if name == "miter" || name == "sharp" { return JoinStyle2d.Miter }
+    if name == "round" || name == "arc" { return JoinStyle2d.Round }
+    fail sculta.Error { msg: "offset2d: unknown join '$name' (expected \"miter\" or \"round\")" }
+}
+
+/// Signed area of a closed polygon, positive counterclockwise.
+pub fn signed_area_2d(poly: [(f64, f64)]) -> f64 {
+    let n = poly.len()
+    if n < 3 { return 0.0 }
+    let a: f64 = 0.0
+    for i in 0..n {
+        let p = poly[i]
+        let q = poly[(i + 1) % n]
+        a += p.0 * q.1 - q.0 * p.1
+    }
+    0.5 * a
+}
+
+/// Drop non-finite and consecutive duplicate vertices of a closed polygon.
+pub fn clean_loop_2d(pts: [(f64, f64)]) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    for p in pts {
+        if !p.0.is_finite() || !p.1.is_finite() { continue }
+        if out.len() > 0 {
+            let q = out[out.len() - 1]
+            if std.f64.hypot(p.0 - q.0, p.1 - q.1) < 1e-9 { continue }
+        }
+        out.push(p)
+    }
+    while out.len() >= 2 {
+        let a = out[0]
+        let b = out[out.len() - 1]
+        if std.f64.hypot(a.0 - b.0, a.1 - b.1) >= 1e-9 { break }
+        out.truncate(out.len() - 1)
+    }
+    out
+}
+
+/// Even-odd test against one closed loop.
+pub fn point_in_loop_2d(p: (f64, f64), poly: [(f64, f64)]) -> bool {
+    let inside = false
+    let n = poly.len()
+    for i in 0..n {
+        let a = poly[i]
+        let b = poly[(i + n - 1) % n]
+        if (a.1 > p.1) != (b.1 > p.1) {
+            if p.0 < (b.0 - a.0) * (p.1 - a.1) / (b.1 - a.1) + a.0 { inside = !inside }
+        }
+    }
+    inside
+}
+
+/// Even-odd test against a faces_in of outer contours and holes.
+pub fn point_in_region_2d(p: (f64, f64), loops: [Vec<(f64, f64)>]) -> bool {
+    let inside = false
+    for l in loops { if point_in_loop_2d(p, l) { inside = !inside } }
+    inside
+}
+
+priv fn point(c: (f64, f64), rx: f64, ry: f64, a: f64) -> (f64, f64) {
+    let (s, co) = std.f64.sin_cos(a)
+    (c.0 + rx * co, c.1 + ry * s)
+}
+
+priv fn finite(p: (f64, f64)) -> bool { p.0.is_finite() && p.1.is_finite() }
+
+/// Rectangle of `w` by `h` around `center`, with corner radius `radius`.
+pub fn rect_2d(w: f64, h: f64, center: (f64, f64), radius: f64, segs: u64) -> Vec<(f64, f64)> fails { sculta.Error } {
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 { fail sculta.Error { msg: "rect2d: w and h must be > 0 (got w=$w, h=$h)" } }
+    if !finite(center) { fail sculta.Error { msg: "rect2d: center must be finite" } }
+    if !radius.is_finite() || radius < 0.0 { fail sculta.Error { msg: "rect2d: radius must be >= 0 (got $radius)" } }
+    let hw = 0.5 * w
+    let hh = 0.5 * h
+    let base: Vec<(f64, f64)> = [(center.0 - hw, center.1 - hh), (center.0 + hw, center.1 - hh), (center.0 + hw, center.1 + hh), (center.0 - hw, center.1 + hh)]
+    if radius <= 1e-9 { return base }
+    fillet_2d(base, radius, sculta.primitives.clamp_count(segs, 2, 256))?
+}
+
+priv fn ring(c: (f64, f64), rx: f64, ry: f64, n: u64) -> Vec<(f64, f64)> {
+    [point(c, rx, ry, 2.0 * std.f64.PI * i.to_f64() / n.to_f64()) for i in 0..n]
+}
+
+pub fn circle_2d(r: f64, center: (f64, f64), segs: u64) -> Vec<(f64, f64)> fails { sculta.Error } {
+    if !r.is_finite() || r <= 0.0 { fail sculta.Error { msg: "circle2d: r must be > 0 (got $r)" } }
+    if !finite(center) { fail sculta.Error { msg: "circle2d: center must be finite" } }
+    ring(center, r, r, sculta.primitives.clamp_count(segs, 3, sculta.primitives.MAX_CHORD_SEGS))
+}
+
+pub fn ellipse_2d(rx: f64, ry: f64, center: (f64, f64), segs: u64) -> Vec<(f64, f64)> fails { sculta.Error } {
+    if !rx.is_finite() || !ry.is_finite() || rx <= 0.0 || ry <= 0.0 { fail sculta.Error { msg: "ellipse2d: rx and ry must be > 0 (got rx=$rx, ry=$ry)" } }
+    if !finite(center) { fail sculta.Error { msg: "ellipse2d: center must be finite" } }
+    ring(center, rx, ry, sculta.primitives.clamp_count(segs, 6, sculta.primitives.MAX_CHORD_SEGS))
+}
+
+/// Stadium slot along X with overall length `length`.
+pub fn slot_2d(length: f64, width: f64, center: (f64, f64), segs: u64) -> Vec<(f64, f64)> fails { sculta.Error } {
+    if !length.is_finite() || !width.is_finite() || length <= 0.0 || width <= 0.0 { fail sculta.Error { msg: "slot2d: length and width must be > 0 (got length=$length, width=$width)" } }
+    if length + 1e-9 < width { fail sculta.Error { msg: "slot2d: overall length ($length) must be >= width ($width)" } }
+    if !finite(center) { fail sculta.Error { msg: "slot2d: center must be finite" } }
+    let r = 0.5 * width
+    let half = 0.5 * (length - width).max(0.0)
+    if half <= 1e-9 { return circle_2d(r, center, (if segs > 12 { segs } else { 12 }) * 2)? }
+    let steps = sculta.primitives.clamp_count(segs, 4, 64)
+    let pts: Vec<(f64, f64)> = []
+    for side in 0..2u64 {
+        let from = if side == 0 { -0.5 * std.f64.PI } else { 0.5 * std.f64.PI }
+        let c = (if side == 0 { center.0 + half } else { center.0 - half }, center.1)
+        for i in 0..=steps { pts.push(point(c, r, r, from + std.f64.PI * i.to_f64() / steps.to_f64())) }
+    }
+    clean_loop_2d(pts)
+}
+
+/// Regular polygon inscribed in a circle of radius `r`.
+pub fn regpoly_2d(sides: u64, r: f64, center: (f64, f64), rot_deg: f64) -> Vec<(f64, f64)> fails { sculta.Error } {
+    if sides < 3 || sides > 256 { fail sculta.Error { msg: "regpoly2d: sides must be in 3..=256 (got $sides)" } }
+    if !r.is_finite() || r <= 0.0 { fail sculta.Error { msg: "regpoly2d: r must be > 0 (got $r)" } }
+    if !finite(center) || !rot_deg.is_finite() { fail sculta.Error { msg: "regpoly2d: center and rot must be finite" } }
+    let rot = sculta.math.to_radians(rot_deg)
+    [point(center, r, r, rot + 2.0 * std.f64.PI * i.to_f64() / sides.to_f64()) for i in 0..sides]
+}

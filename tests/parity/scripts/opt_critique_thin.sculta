@@ -1,0 +1,2 @@
+#! --critique --profile print --unit mm
+a = box(20,20,0.1,z0=0)
