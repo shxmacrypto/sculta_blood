@@ -1,0 +1,128 @@
+namespace sculta.bvh4
+
+/// Small deterministic generator for tests.
+priv fn next(mut s: u64) -> f64 {
+    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (s >> 11).to_f64() / 9007199254740992.0
+}
+
+priv fn random_boxes(n: u64, seed: u64) -> Vec<sculta.math.Aabb> {
+    let s = seed
+    let out: Vec<sculta.math.Aabb> = []
+    for _ in 0..n {
+        let p = sculta.math.v3(next(mut s) * 10.0, next(mut s) * 10.0, next(mut s) * 10.0)
+        let e = sculta.math.v3(next(mut s), next(mut s), next(mut s))
+        out.push(sculta.math.Aabb { min: p, max: p.add(e) })
+    }
+    out
+}
+
+test "rounding goes outward and keeps exact values" {
+    let exact: [f64; 5] = [0.0, 1.5, -2.25, std.f64.INFINITY, std.f64.NEG_INFINITY]
+    for v in exact {
+        assert f64_to_f32_up(v).to_f64() == v
+        assert f64_to_f32_down(v).to_f64() == v
+    }
+    let odd: [f64; 6] = [1.0e-300, -1.0e-300, 0.1, -0.1, 1.0e60, -1.0e60]
+    for v in odd {
+        assert f64_to_f32_up(v).to_f64() > v
+        assert f64_to_f32_down(v).to_f64() < v
+    }
+}
+
+test "box queries match a full scan" {
+    for n in [1u64, 3, 4, 5, 17, 64, 65, 500] {
+        let boxes = random_boxes(n, n + 7)
+        let bvh = Bvh4.from_boxes(boxes)
+        assert bvh.indices.len() == n
+        let seen = Vec.filled<bool>(n, false)
+        for i in bvh.indices { seen[i.to_u64()] = true }
+        for s in seen { assert s }
+        let out: Vec<u32> = []
+        for q in random_boxes(20, 99) {
+            bvh.query_aabb(q, 0.1, mut out)
+            for i in 0..n {
+                if boxes[i].overlaps(q, 0.1) { assert out.contains(i.to_u32()) }
+            }
+        }
+    }
+}
+
+test "closest box search matches a full scan" {
+    let boxes = random_boxes(300, 5)
+    let bvh = Bvh4.from_boxes(boxes)
+    for q in random_boxes(30, 17) {
+        let want = std.f64.INFINITY
+        for b in boxes { want = want.min(gap_sq(q, b)) }
+        let best = std.f64.INFINITY
+        let _ = bvh.traverse_closest(q, mut best, false, { leaf, mut d =>
+            for i in leaf { d = d.min(gap_sq(q, boxes[i.to_u64()])) }
+            false
+        })
+        assert best == want
+    }
+}
+
+test "closest pair of two sets matches a full scan" {
+    let a = random_boxes(120, 3)
+    let b = random_boxes(90, 4)
+    for i in 0..b.len() { b[i].min.x += 14.0; b[i].max.x += 14.0 }
+    let want = std.f64.INFINITY
+    for x in a { for y in b { want = want.min(gap_sq(x, y)) } }
+    let best = std.f64.INFINITY
+    let _ = Bvh4.from_boxes(a).traverse_closest_pair(Bvh4.from_boxes(b), mut best, { la, lb, mut d =>
+        for i in la { for j in lb { d = d.min(gap_sq(a[i.to_u64()], b[j.to_u64()])) } }
+        false
+    })
+    assert best == want && want > 0.0
+}
+
+test "nearest ray hit matches a full scan" {
+    let boxes = random_boxes(400, 11)
+    let bvh = Bvh4.from_boxes(boxes)
+    let s: u64 = 21
+    let hits: u64 = 0
+    for _ in 0..60 {
+        let o = sculta.math.v3(next(mut s) * 10.0, next(mut s) * 10.0, -5.0)
+        let d = sculta.math.v3(next(mut s) - 0.5, next(mut s) - 0.5, 1.0).normalized()
+        let want = std.f64.INFINITY
+        for b in boxes { want = want.min(ray_enter(o, d, b, std.f64.INFINITY, 0.0)) }
+        let best = std.f64.INFINITY
+        bvh.traverse_ray_ordered(o, d, 0.0, mut best, { leaf, mut t => for i in leaf { t = t.min(ray_enter(o, d, boxes[i.to_u64()], t, 0.0)) } })
+        assert best == want
+        if best < std.f64.INFINITY { hits += 1 }
+    }
+    assert hits > 20
+}
+
+test "axis rays reach every box in line and stop on request" {
+    let boxes = random_boxes(200, 31)
+    let bvh = Bvh4.from_boxes(boxes)
+    let o = boxes[7].min.add(boxes[7].max).mul(0.5)
+    for axis in 0..3 {
+        for positive in [true, false] {
+            let seen: Vec<u32> = []
+            assert bvh.traverse_axis_ray(o, axis, positive, 0.0, { leaf => for i in leaf { seen.push(i) }; true })
+            assert seen.contains(7)
+        }
+    }
+    let calls: u64 = 0
+    assert !bvh.traverse_axis_ray(o, 0, true, 0.0, { leaf => calls += leaf.len(); false })
+    assert calls >= 1 && calls <= 4
+}
+
+test "empty, equal and non-finite input" {
+    let none = Bvh4.empty()
+    let out: Vec<u32> = [9]
+    none.query_aabb(sculta.math.Aabb { min: sculta.math.ZERO, max: sculta.math.ZERO }, 1.0, mut out)
+    assert out.len() == 0 && none.is_empty()
+    let same = Vec.filled<sculta.math.Aabb>(1000, sculta.math.Aabb { min: sculta.math.ZERO, max: sculta.math.X })
+    let bvh = Bvh4.from_boxes(same)
+    bvh.query_aabb(same[0], 0.0, mut out)
+    assert out.len() == 1000
+    bvh.query_aabb(same[0], std.f64.NAN, mut out)
+    assert out.len() == 0
+    let odd = Bvh4.build(9, { i => same[i] }, { _ => sculta.math.v3(std.f64.NAN, 0.0, 0.0) })
+    odd.query_aabb(same[0], 0.0, mut out)
+    assert out.len() == 9
+}
