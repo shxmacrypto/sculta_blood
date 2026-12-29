@@ -41,7 +41,15 @@ priv fn sorted_by_position(vs: [sculta.math.Vec3]) -> Vec<u32> {
     if !scale.is_finite() { scale = 0.0 }
     let keys: Vec<u64> = Vec.with_capacity(n)
     for i in 0..n {
-        let b = if vs[i].x > lo { ((vs[i].x - lo) * scale).to_u32() } else { 0 }
+        // Infinities and NaNs go to the end their sign puts them at; the run sort orders them.
+        let x = vs[i].x
+        let b: u32 = if !x.is_finite() {
+            if (std.f64.to_bits(x) >> 63) == 1 { 0 } else { std.u32.MAX }
+        } else if x > lo {
+            ((x - lo) * scale).to_u32()
+        } else {
+            0
+        }
         keys.push((b.to_u64() << 32) | i)
     }
     keys.sort()
@@ -120,10 +128,18 @@ pub fn weld_remap(vs: [sculta.math.Vec3], tol: f64) -> WeldRemap {
                     }
                 }
             }
-        } else if p.is_finite() {
-            // Zero tolerance: only identical positions merge, and those are neighbours.
+        } else if p.is_finite() && tol >= 0.0 {
+            // Zero, underflowing or overflowing tolerance: sweep back while x is in reach.
             let k = kept.len()
-            if k > 0 && p.sub(kept[k - 1]).len_sq() <= tol_sq { found = k }
+            while k > 0 {
+                let q = kept[k - 1]
+                if p.x - q.x > tol { break }
+                if p.sub(q).len_sq() <= tol_sq {
+                    found = k
+                    break
+                }
+                k -= 1
+            }
         }
         if found > 0 {
             remap[i] = (found - 1).to_u32()
