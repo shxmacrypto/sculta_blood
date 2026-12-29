@@ -1,0 +1,261 @@
+/// `sculta convert`.
+namespace sculta.cli
+
+priv struct ConvertArgs {
+    opts: sculta.convert.ConvertOptions
+    from_raw: Option<str> = .None
+    to: Option<sculta.convert.Format> = .None
+    dialect: sculta.lang.Dialect = .Pipe
+    as_json: bool = false
+    outputs: Vec<str>
+    positionals: Vec<str>
+}
+
+priv fn format_named(name: str) -> sculta.convert.Format needs { std.sys.Stdio } fails { Exit } {
+    try { sculta.convert.Format.from_extension(name)? } catch { sculta.Error { msg } => die(2, msg)? }
+}
+
+priv fn up_argument(args: [str], i: u64) -> sculta.convert.UpAxis needs { std.sys.Stdio } fails { Exit } {
+    let val = value_of(args, i, "${args[i]} requires value (auto|y|z)")?
+    try { sculta.convert.UpAxis.parse(val)? } catch { sculta.Error { msg } => die(2, msg)? }
+}
+
+priv fn parse_convert_args(args: [str]) -> ConvertArgs needs { std.sys.Stdio } fails { Exit } {
+    let a = ConvertArgs { opts: sculta.convert.ConvertOptions.new(), outputs: [], positionals: [] }
+    let options_ended = false
+    let i: u64 = 1
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        let step: u64 = 2
+        if arg == "--" && !options_ended {
+            options_ended = true
+            step = 1
+        } else if options_ended {
+            a.positionals.push(move arg)
+            step = 1
+        } else {
+            match arg.clone() {
+                "--from" => {
+                    let val = value_of(args, i, "--from requires a format (glb|gltf|obj|stl|3mf|ply|off|usda|usdz|dae|amf|x3d|wrl|fbx|vox|dxf|svg|blend|sculta)")?
+                    let name: str = val.trim().clone()
+                    while name.starts_with(".") { name = name[1..].clone() }
+                    a.from_raw = .Some(sculta.formats.lower_str(name))
+                },
+                "--to" => {
+                    let val = value_of(args, i, "--to requires a format (glb|gltf|obj|stl|3mf|ply|off|usda|usdz|dae|amf|x3d|wrl|vox|dxf|step|svg|png|blend|fbx)")?
+                    a.to = .Some(format_named(val)?)
+                },
+                "--dialect" | "-d" => a.dialect = dialect_named(value_of(args, i, "--dialect requires value (pipe|compact)")?)?,
+                "--from-unit" => {
+                    let val = value_of(args, i, "--from-unit requires value (m|cm|mm|um|in|ft)")?
+                    a.opts.from_unit = .Some(unit_named(val)?)
+                },
+                "--to-unit" | "--unit" | "-u" => {
+                    let val = value_of(args, i, "$arg requires value (m|cm|mm|um|in|ft)")?
+                    a.opts.to_unit = .Some(unit_named(val)?)
+                },
+                "--from-up" => a.opts.from_up = up_argument(args, i)?,
+                "--to-up" => a.opts.to_up = up_argument(args, i)?,
+                "--merge" => {
+                    a.opts.parts = .Merge
+                    step = 1
+                },
+                "--repair" => {
+                    a.opts.repair = true
+                    step = 1
+                },
+                "--ascii" => {
+                    a.opts.encoding = .Ascii
+                    step = 1
+                },
+                "--binary" => {
+                    a.opts.encoding = .Binary
+                    step = 1
+                },
+                "--extrude" => {
+                    let d = number_after(args, i) ?? std.f64.NAN
+                    if !std.f64.is_finite(d) || std.f64.abs(d) <= 1e-9 {
+                        die<u8>(2, "--extrude requires a non-zero finite thickness (e.g. 5.0)")?
+                    }
+                    a.opts.extrude_depth = d
+                },
+                "--section" => {
+                    let z = number_after(args, i) ?? std.f64.NAN
+                    if !std.f64.is_finite(z) { die<u8>(2, "--section requires a finite Z elevation (e.g. 0.0)")? }
+                    a.opts.section_z = .Some(z)
+                },
+                "--voxel-res" => {
+                    let val = value_of(args, i, "--voxel-res requires an integer in 4..=128")?
+                    let res = (try std.num.parse_u64(val)).ok() ?? 0
+                    if res < 4 || res > 128 { die<u8>(2, "invalid --voxel-res '$val': expected integer in 4..=128")? }
+                    a.opts.voxel_res = res
+                },
+                "--pivot" => {
+                    let val = value_of(args, i, "--pivot requires value (origin|center|base)")?
+                    a.opts.export_settings.pivot = pivot_named(val)?
+                },
+                "--smooth" => {
+                    let deg = number_after(args, i) ?? -1.0
+                    if !std.f64.is_finite(deg) || deg < 0.0 {
+                        die<u8>(2, "--smooth requires an angle in degrees (e.g. 35; 0 = flat)")?
+                    }
+                    a.opts.export_settings.smooth_deg = .Some(std.num.min(deg, 180.0))
+                },
+                "--size" => a.opts.render_size = size_value(value_of(args, i, "--size requires pixel integer")?)?,
+                "--view" => a.opts.render_view = value_of(args, i, "--view requires value (quad|front|back|right|left|top|iso)")?,
+                "--out" | "-o" => {
+                    let val = value_of(args, i, "--out requires path")?
+                    for part in val.split(",") {
+                        let p = part.trim()
+                        if p.is_empty() { die<u8>(2, "--out list contains an empty path ('$val')")? }
+                        a.outputs.push(p.clone())
+                    }
+                },
+                "--json" => {
+                    a.as_json = true
+                    step = 1
+                },
+                _ => {
+                    if arg.starts_with("-") { die<u8>(2, "unknown flag '$arg' for `sculta convert`. Run `sculta help convert`.")? }
+                    a.positionals.push(move arg)
+                    step = 1
+                },
+            }
+        }
+        i += step
+    }
+    a
+}
+
+priv fn env_limit(name: str) -> Option<u64> needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(raw) {
+        let n = (try std.num.parse_u64(raw.trim())).ok() ?? 0
+        if n > 0 { return .Some(n) }
+    }
+    .None
+}
+
+priv fn number_after(args: [str], i: u64) -> Option<f64> {
+    if i + 1 >= args.len() { return .None }
+    (try std.num.parse_f64(args[i + 1])).ok()
+}
+
+@cold
+priv fn fail_convert<T>(msg: str, as_json: bool) -> T needs { std.sys.Stdio } fails { Exit } {
+    if as_json {
+        let _ = out_line("{\"error\":${quoted(msg)},\"ok\":false}")?
+    } else {
+        err_line("ERR: $msg")
+    }
+    fail Exit { code: 1 }
+}
+
+priv fn load_input(a: ConvertArgs, input: str, is_script: bool, from: Option<sculta.convert.Format>) -> sculta.convert.LoadedConversion needs { std.sys.Host } fails { sculta.Error } {
+    if !is_script {
+        // The converter words a missing file differently from the system.
+        let _ = try { std.sys.Fs.stat(input)? } catch {
+            std.sys.IoError { kind, .. } => fail sculta.Error { msg: "I/O error on '$input': ${os_reason(kind)}" },
+        }
+        return sculta.convert.load_scene_from_file(input, from, a.opts)?
+    }
+    let src = try { read_text(input)? } catch {
+        sculta.Error { msg } => fail sculta.Error { msg: "I/O error on '$input': $msg" }
+    }
+    let scene = sculta.scene.Scene.new()
+    scene.strict_manifold = false
+    apply_env_faces(mut scene)
+    if a.opts.from_unit is .Some(unit) { scene.now.unit = unit }
+    try { let _ = sculta.lang.eval_script_typed(mut scene, a.dialect, src)? } catch {
+        e => fail sculta.Error { msg: "import failed: ${e.text()}" }
+    }
+    sculta.convert.LoadedConversion.from_scene(scene, "sculta", a.opts)?
+}
+
+/// The report as JSON with its keys in order; `extra` holds more `"key":value` pairs.
+priv fn report_json(r: sculta.convert.ConvertReport, extra: str) -> str {
+    let out = "{\"input_format\":${quoted(r.input_format)},\"output_format\":${quoted(r.output_format)},\"source_unit\":${quoted(r.source_unit)},\"target_unit\":${quoted(r.target_unit)},\"source_up\":${quoted(r.source_up)},\"target_up\":${quoted(r.target_up)},\"parts\":${r.parts},\"part_names\":"
+    push_list(mut out, r.part_names)
+    out.push(",\"verts\":${r.verts},\"faces\":${r.faces},\"tris\":${r.tris},\"watertight\":${r.watertight},\"non_manifold_edges\":${r.non_manifold_edges},\"boundary_edges\":${r.boundary_edges},\"size\":[")
+    for i in 0..r.size.len() {
+        if i > 0 { out.push(",") }
+        push_num(mut out, r.size[i])
+    }
+    out.push("],\"bytes_written\":${r.bytes_written},\"warnings\":")
+    push_list(mut out, r.warnings)
+    out.push(extra)
+    out.push("}")
+    sorted_json(out)
+}
+
+priv fn convert(args: [str]) -> u8 needs { std.sys.Host } fails { Exit } {
+    let a = parse_convert_args(args)?
+    if a.positionals.is_empty() { die<u8>(2, "`sculta convert` requires an input file and at least one output path")? }
+    if a.positionals.len() > 2 {
+        die<u8>(2, "unexpected extra positional argument '${a.positionals[2]}' (use --out/-o for multiple outputs)")?
+    }
+    let input: str = a.positionals[0].clone()
+    let outputs: Vec<str> = a.outputs.clone()
+    if a.positionals.len() == 2 { outputs.push(a.positionals[1].clone()) }
+    if outputs.is_empty() { die<u8>(2, "`sculta convert` requires an output path (positional or --out/-o)")? }
+
+    let is_script = if a.from_raw is .Some(raw) { raw == "sculta" } else { extension(input) == "sculta" }
+    let from: Option<sculta.convert.Format> = .None
+    if !is_script && a.from_raw is .Some(raw) { from = .Some(format_named(raw)?) }
+
+    // Validate all output formats up front before replacing any file.
+    let formats: Vec<sculta.convert.Format> = []
+    for out in outputs {
+        let format: sculta.convert.Format = .Glb
+        if a.to is .Some(f) {
+            format = f
+        } else {
+            format = try { sculta.convert.Format.from_path(out)? } catch { sculta.Error { msg } => fail_convert(msg, a.as_json)? }
+        }
+        if !format.can_export() {
+            fail_convert<u8>("format '.${format.extension()}' cannot be exported in this build", a.as_json)?
+        }
+        formats.push(format)
+    }
+
+    let limits = a.opts.limits
+    if env_limit("SCULTA_MAX_IMPORT_BYTES") is .Some(n) { limits.max_bytes = n }
+    if env_limit("SCULTA_MAX_FACES") is .Some(n) { limits.max_faces = n }
+    a.opts.limits = limits
+
+    let t0 = std.sys.Clock.now()
+    let loaded = try { load_input(a, input, is_script, from)? } catch { sculta.Error { msg } => fail_convert(msg, a.as_json)? }
+    let reports: Vec<sculta.convert.ConvertReport> = []
+    for i in 0..outputs.len() {
+        reports.push(try { sculta.convert.export_loaded_to_file(loaded, outputs[i], .Some(formats[i]), a.opts)? } catch {
+            sculta.Error { msg } => fail_convert(msg, a.as_json)?
+        })
+    }
+    let elapsed_ms = ms_since(t0)
+
+    if a.as_json {
+        let elapsed = ""
+        push_num(mut elapsed, elapsed_ms)
+        if reports.len() == 1 {
+            let _ = out_line(report_json(reports[0], ",\"ok\":true,\"elapsed_ms\":$elapsed,\"input\":${quoted(input)},\"output\":${quoted(outputs[0])}"))?
+        } else {
+            let list = ""
+            for i in 0..reports.len() {
+                if i > 0 { list.push(",") }
+                list.push(report_json(reports[i], ",\"output\":${quoted(outputs[i])}"))
+            }
+            let _ = out_line("{\"elapsed_ms\":$elapsed,\"input\":${quoted(input)},\"ok\":true,\"outputs\":[$list]}")?
+        }
+        return 0
+    }
+    for i in 0..reports.len() {
+        let line = convert_line(reports[i], outputs[i], if i == 0 { "OK [${fixed2(elapsed_ms)}ms]" } else { "  " })
+        let _ = out_line(line)?
+    }
+    for w in loaded.warnings { err_line("WARN: $w") }
+    0
+}
+
+priv fn convert_line(r: sculta.convert.ConvertReport, path: str, prefix: str) -> str {
+    let wt = if r.watertight { "ok" } else { "OPEN" }
+    "$prefix ${r.input_format} -> ${r.output_format} (${r.source_unit} -> ${r.target_unit}, up ${r.source_up} -> ${r.target_up}) parts=${r.parts} V=${r.verts} F=${r.faces} WT=$wt NM=${r.non_manifold_edges} B=${r.boundary_edges} size=[${fixed2(r.size[0])},${fixed2(r.size[1])},${fixed2(r.size[2])}] -> $path (${r.bytes_written} B)"
+}

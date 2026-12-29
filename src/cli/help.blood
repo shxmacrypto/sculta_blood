@@ -1,0 +1,79 @@
+/// Usage and help texts, byte for byte those of the Rust program.
+namespace sculta.cli
+
+const SCRIPT_OPTIONS: str = "[--dialect|-d pipe|compact] [--unit|-u UNIT] [--chord-tol LEN] [--strict|--no-strict] [--no-fs] [--allow-import-dir|--fs-root DIR] [--json] [--critique] [--profile general|mechanical|print|visual] [--raw-box] [--contact-tolerance LEN] [--report-disjoint] [--scene] [--pivot origin|center|base] [--smooth DEG]"
+const PREVIEW_OPTIONS: str = "[--size PX] [--view quad|front|back|right|left|top|iso] [--mode shaded|section|wire|scale] [--aa]"
+const DRAW_OPTIONS: str = "[--callouts] [--fit SPEC]"
+const IMAGE: str = "PNG"
+
+/// The usage line of a command, or `None` when there is no such command.
+pub fn command_usage(cmd: str) -> Option<str> {
+    let options: str = match cmd {
+        "eval" | "lint" => "$SCRIPT_OPTIONS [--out|-o FILE] [--render $IMAGE] [--draw SVG] $DRAW_OPTIONS $PREVIEW_OPTIONS [file|-]",
+        "render" => "$SCRIPT_OPTIONS (--out|-o|--render) $IMAGE [--draw SVG] $DRAW_OPTIONS [$PREVIEW_OPTIONS | --camera FILE] [file|-]",
+        "draw" => "$SCRIPT_OPTIONS (--out|-o|--draw) SVG $DRAW_OPTIONS [--render $IMAGE] $PREVIEW_OPTIONS [file|-]",
+        "inspect" => "[--unit|-u m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|gltf|obj|stl|3mf|ply|off|usda|usdz|dae|amf|x3d|wrl|fbx|vox|dxf|svg)>",
+        "convert" => "[--from FMT] [--to FMT] [--dialect|-d pipe|compact] [--from-unit UNIT] [--to-unit|--unit|-u UNIT] [--from-up auto|y|z] [--to-up auto|y|z] [--merge] [--repair] [--ascii|--binary] [--extrude DEPTH] [--section Z] [--voxel-res N] [--pivot origin|center|base] [--smooth DEG] [--size PX] [--view quad|front|back|right|left|top|iso] [--json] [--out|-o FILE]... <input> [output]",
+        "ledger" => "[--json] [--schema-tokens N] [--skill-file FILE]... [--transcript FILE]... [--vision-tokens-per-image N] [session.jsonl|-]",
+        "spec" => "[--dialect|-d pipe|compact] [[--topic|-t] TOPIC] [--gbnf]",
+        "doctor" => "[--json]",
+        "mcp" => "[--root DIR]... [--log FILE] [--no-fs] [--max-faces N] [--max-import-bytes N]",
+        "serve" => "[--bind 127.0.0.1:8080] [--workers 4]",
+        "version" => return .Some("sculta version | sculta --version | sculta -V"),
+        _ => return .None,
+    }
+    .Some("sculta $cmd $options")
+}
+
+/// The whole help page. (The Rust source indents these lines; its line continuations drop it.)
+pub fn help_text() -> str {
+    let usage = ""
+    for cmd in ["eval", "lint", "render", "draw", "inspect", "convert", "ledger", "spec", "doctor", "version"] {
+        if !usage.is_empty() { usage.push("\n") }
+        usage.push("  ")
+        usage.push(command_usage(cmd) ?? "")
+    }
+    "sculta ${sculta.VERSION} — headless 3D modelling for scripts and coding agents
+
+USAGE:
+$usage
+  sculta help [subcommand]
+  sculta --help
+
+KEY OPTIONS:
+--scene               Export/render/draw ALL named parts together
+(default without --scene exports ONLY the last-modified part)
+--out, -o FILE        Write a mesh or PNG. Repeat or separate paths with commas for eval and lint.
+--render PNG          Render studio preview (combine with --scene for full assembly)
+--view VIEW           Preview angle: quad|front|back|right|left|top|iso (default: quad)
+--mode MODE           Preview mode: shaded|section|wire|scale (default: shaded)
+--aa                  Enable 2x supersampled antialiasing on PNG previews
+--size PX             Preview image size in pixels (default: 512)
+--camera FILE         Render one JSON camera frame (eye, target, up, width, height,
+and ortho_height or fov_y_degrees)
+--draw SVG            Emit 3-view orthographic blueprint SVG (combine with --scene for full assembly)
+--callouts            Opt-in Ø bore and bolt-circle callouts on SVG blueprints
+--fit SPEC            Attach designer-supplied fit designation (e.g. H7 or 20=H7; repeatable, implies --callouts)
+--unit, -u UNIT       Model unit: m|cm|mm|um|in|ft (default: m)
+--chord-tol LEN       Max radial chord error for circular features in model units (#880)
+--strict, --no-strict Reject non-manifold results and Booleans that needed a shifted tool (default: strict)
+--critique            Run deterministic craftsmanship lint & assembly contact checks
+--contact-tolerance L Absolute NEAR_GAP window in model units
+(default: 3e-4 * each pair's bounding-box diagonal, 5e-4 with --profile mechanical|print)
+--report-disjoint     List every pair of separate parts with the distance between them
+--json                Emit machine-readable JSON observation to stdout
+--pivot MODE          glTF node origin for every part: origin|center|base (default: origin)
+--smooth DEG          Default auto-smooth angle for parts that never call smooth()/flat() (0 = flat)
+
+EXAMPLES:
+sculta eval --scene --out scene.glb --render preview.png scene.sculta
+sculta convert part.3mf part.glb
+sculta convert --from-unit in --to-unit mm --from-up y model.obj -o model.stl,preview.png
+sculta spec --topic patterns   # also: deform, curves, uv, remesh, scene, stdlib, limits
+
+EXIT CODES:
+0  Success
+1  Script, I/O, or export error
+2  Invalid CLI usage or flag
+3  Strict manifold/invariant check failed"
+}

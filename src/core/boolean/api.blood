@@ -117,8 +117,9 @@ priv fn failure_hint(box_a: sculta.math.Aabb, box_b: sculta.math.Aabb, spot: scu
 }
 
 /// Result of a boolean, whether every edge of it is closed, and how many of its first faces are
-/// copies of faces of `a`. `foreign`: untouched faces of `b` follow somewhere.
-pub struct Outcome { mesh: sculta.mesh.PolyMesh, clean: bool, copied: u64 = 0, foreign: bool = false }
+/// copies of faces of `a`. `foreign`: untouched faces of `b` follow somewhere. `regions`: the flat region
+/// each of the last faces helps to fill.
+pub struct Outcome { mesh: sculta.mesh.PolyMesh, clean: bool, copied: u64 = 0, foreign: bool = false, regions: Vec<u32> = [] }
 
 /// `a` or `b` as it is.
 priv fn unchanged(m: sculta.mesh.PolyMesh, is_a: bool) -> Outcome { Outcome { mesh: m.clone(), clean: true, copied: if is_a { m.faces.len() } else { 0 }, foreign: !is_a } }
@@ -147,15 +148,15 @@ priv fn combine(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op: BoolOp, b_
         }
         return r
     }
-    let solid_a = Solid.new(a)
-    let solid_b = Solid.new(b)
+    let solid_a = Solid.new()
+    let solid_b = Solid.new()
     let reach = box_a.min.min(box_b.min).neg().max(box_a.max.max(box_b.max))
     let ulps = 1.5e-14 * reach.x.max(reach.y).max(reach.z)
     let best = Pass { mesh: sculta.mesh.PolyMesh.new(), bad: NEVER + 1, spot: sculta.math.Aabb.empty(), copied: 0, foreign: false }
     let steps: [f64; 5] = [1e-11, 1e-10, 1e-9, 1e-8, 1e-7]
     for s in steps {
         let r = run_pass(a, b, mut solid_a, mut solid_b, box_a, box_b, op, b_name, op_id, (s * scale).max(ulps))
-        if r.bad == 0 { return Outcome { mesh: std.mem.replace(mut r.mesh, sculta.mesh.PolyMesh.new()), clean: true, copied: r.copied, foreign: r.foreign } }
+        if r.bad == 0 { return Outcome { mesh: std.mem.replace(mut r.mesh, sculta.mesh.PolyMesh.new()), clean: true, copied: r.copied, foreign: r.foreign, regions: std.mem.replace(mut r.regions, []) } }
         if r.bad < best.bad { best = r }
     }
     retry_shifted(a, b, mut solid_a, box_a, box_b, op, b_name, op_id, scale, ulps, move best)
@@ -173,7 +174,7 @@ priv fn combine(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op: BoolOp, b_
     let parts = if op == .Union { face_parts(a).1 + face_parts(b).1 } else { 0 }
     for i in 0..NUDGES {
         let (tool, moved) = shifted_tool(b, i, unit)
-        let solid_b = Solid.new(tool)
+        let solid_b = Solid.new()
         let r = run_pass(a, tool, mut solid_a, mut solid_b, box_a, tool.aabb(), op, b_name, op_id, (1e-11 * scale).max(ulps))
         event.attempt = i
         event.displacement = moved
@@ -194,7 +195,7 @@ priv fn combine(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op: BoolOp, b_
                 r.mesh = sculta.mesh.PolyMesh.new()
             }
             r.mesh.nudges.push(event)
-            return Outcome { mesh: std.mem.replace(mut r.mesh, sculta.mesh.PolyMesh.new()), clean: true, copied: r.copied, foreign: r.foreign }
+            return Outcome { mesh: std.mem.replace(mut r.mesh, sculta.mesh.PolyMesh.new()), clean: true, copied: r.copied, foreign: r.foreign, regions: std.mem.replace(mut r.regions, []) }
         }
         if r.bad < best.bad {
             best = r
