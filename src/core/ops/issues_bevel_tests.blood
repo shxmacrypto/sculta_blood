@@ -182,3 +182,11 @@ test "a bevel cuts the corner off a side made of several faces" {
         }
     }
 }
+
+test "a bevel on a cut torus is solid or refused" {
+    let t = cut(sculta.primitives.make_torus(0.69, 0.39, 32, 16, 1), at(sculta.primitives.make_torus(0.7, 0.2, 32, 16, 2), -0.89, -1.57, -0.02))?
+    match try bevel_edges(t, .All, 0.1, 1, 4) {
+        .Ok(m) => { assert is_solid(m) },
+        .Err(e) => { assert e.msg.contains("would leave an open surface") },
+    }
+}

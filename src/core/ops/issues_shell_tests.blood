@@ -174,3 +174,38 @@ test "faces that look every way have no direction to extrude in" {
         assert refusal(try extrude_faces(m, .Sides, 0.1, .None, 5)) == "extrude: selected faces have zero average normal"
     }
 }
+
+/// A rounded triangle that turns over between the levels.
+priv fn twisted(r: f64, sub: u64) -> Vec<(f64, Vec<(f64, f64)>)> {
+    let out: Vec<(f64, Vec<(f64, f64)>)> = []
+    let steps = 3 * sub
+    for k in 0..=steps {
+        let (level, part) = (k / sub, (k % sub).to_f64() / sub.to_f64())
+        let w = 0.5 - 0.5 * (std.f64.PI * part).cos()
+        let blend = if level % 2 == 0 { 1.0 - 2.0 * w } else { 2.0 * w - 1.0 }
+        let ring: Vec<(f64, f64)> = Vec.from_fn(48) { i =>
+            let phi = 2.0 * std.f64.PI * i.to_f64() / 48.0
+            let rho = r * (1.0 + 0.22 * (3.0 * phi).cos() * blend)
+            let (s, c) = std.f64.sin_cos(phi)
+            (rho * c, rho * s)
+        }
+        out.push((0.1 * (level.to_f64() + part), ring))
+    }
+    out
+}
+
+test "twisted lofts shell cleanly" {
+    for sub in [1u64, 2] {
+        let loft = sculta.primitives.make_loft(twisted(0.065, sub), 48, 10)?
+        let m = shell_solid(loft, 0.01, true, 11)?
+        assert is_solid(m) && counts(m).ends_with("g=0")
+    }
+}
+
+test "smoothing settings survive subdivision and decimation" {
+    let ball = sculta.primitives.make_sphere(1.0, 24, 16, 1)
+    assert ball.smooth_angle_deg.is_some()
+    assert subsurf_catmull_clark_creased(ball, 1, .Some(35.0), 7).smooth_angle_deg == ball.smooth_angle_deg
+    assert decimate_mesh(ball, 0.5, .None, 7)?.smooth_angle_deg == ball.smooth_angle_deg
+    assert decimate_mesh(ball, 0.5, .None, 7)?.weighted_normals == ball.weighted_normals
+}
