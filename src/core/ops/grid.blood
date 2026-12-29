@@ -1,0 +1,179 @@
+namespace sculta.ops
+
+/// Bars on faces: mullions, louvres, or cutters for panel joints.
+@derive(Copy)
+pub struct FaceGridOptions {
+    /// Spacing along the level axis of a face; `.None` leaves those bars out.
+    pub du: Option<f64>
+    /// Spacing up the slope.
+    pub dv: Option<f64>
+    pub width: f64
+    pub depth: f64
+    /// The grids of all faces line up with this point.
+    pub origin: sculta.math.Vec3
+    /// 1 puts the bars on the face, 0 half into it, -1 all of it.
+    pub offset: f64
+}
+
+pub fn FaceGridOptions.default() -> FaceGridOptions {
+    FaceGridOptions { du: .Some(1.0), dv: .Some(1.0), width: 0.05, depth: 0.1, origin: sculta.math.ZERO, offset: 1.0 }
+}
+
+/// Groups of the faces `chosen` that lie in one plane and are joined by edges.
+priv fn flat_groups(m: sculta.mesh.PolyMesh, chosen: [u64], tol: f64) -> Vec<Vec<u64>> {
+    let table = sculta.selector.EdgeTable.of(m, .Some(chosen))
+    let done: Vec<bool> = Vec.filled(m.faces.len(), false)
+    let out: Vec<Vec<u64>> = []
+    for seed in chosen {
+        if done[seed] { continue }
+        done[seed] = true
+        let n = m.face_normal(seed)
+        if n.len_sq() < 0.5 || m.faces[seed].n < 3 { continue }
+        let o = m.verts[m.loop_of(seed)[0].to_u64()]
+        let group: Vec<u64> = [seed]
+        let head: u64 = 0
+        while head < group.len() {
+            let l = m.loop_of(group[head])
+            head += 1
+            for i in 0..l.len() {
+                for e in uses_of(table, l[i], l[if i + 1 < l.len() { i + 1 } else { 0 }]) {
+                    let next = e.face.to_u64()
+                    if done[next] || m.face_normal(next).dot(n) < 1.0 - 1e-4 { continue }
+                    let flat = true
+                    for v in m.loop_of(next) { flat = flat && m.verts[v.to_u64()].sub(o).dot(n).abs() <= tol }
+                    if !flat { continue }
+                    done[next] = true
+                    group.push(next)
+                }
+            }
+        }
+        out.push(group)
+    }
+    out
+}
+
+/// Directed edges of `faces` that no opposite edge cancels, sorted, one entry per use.
+priv fn open_edges(m: sculta.mesh.PolyMesh, faces: [u64]) -> Vec<u64> {
+    let keys: Vec<u64> = []
+    for fi in faces {
+        let l = m.loop_of(fi)
+        for i in 0..l.len() { keys.push(pack(l[i], l[if i + 1 < l.len() { i + 1 } else { 0 }])) }
+    }
+    keys.sort()
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < keys.len() {
+        let k = keys[i]
+        let j = i
+        while j < keys.len() && keys[j] == k { j += 1 }
+        let back = pack(key_lo(k), key_hi(k))
+        let at = lower(keys, back)
+        let against: u64 = 0
+        while at + against < keys.len() && keys[at + against] == back { against += 1 }
+        for r in against..j - i { out.push(k) }
+        i = j
+    }
+    out
+}
+
+/// Closed loops of the sorted directed `edges`, in the plane given by `pts`. Where loops touch, take
+/// the first edge after the one that arrived, turning counter-clockwise.
+priv fn plane_loops(edges: [u64], at: (u32) -> (f64, f64)) -> Vec<Vec<(f64, f64)>> {
+    let out: Vec<Vec<(f64, f64)>> = []
+    let used: Vec<bool> = Vec.filled(edges.len(), false)
+    for first in 0..edges.len() {
+        let ring: Vec<(f64, f64)> = []
+        let cur = first
+        loop {
+            if used[cur] { break }
+            used[cur] = true
+            let (u, v) = (key_hi(edges[cur]), key_lo(edges[cur]))
+            let (pu, pv) = (at(u), at(v))
+            ring.push(pu)
+            if v == key_hi(edges[first]) {
+                if ring.len() >= 3 { out.push(ring) }
+                break
+            }
+            let arrived = (pu.1 - pv.1).atan2(pu.0 - pv.0)
+            let least_turn = std.f64.INFINITY
+            let k = lower(edges, pack(v, 0))
+            while k < edges.len() && key_hi(edges[k]) == v {
+                if !used[k] {
+                    let pw = at(key_lo(edges[k]))
+                    let turn = (pw.1 - pv.1).atan2(pw.0 - pv.0) - arrived
+                    if turn <= 0.0 { turn += 2.0 * std.f64.PI }
+                    if turn <= 0.0 { turn += 2.0 * std.f64.PI }
+                    if turn < least_turn {
+                        least_turn = turn
+                        cur = k
+                    }
+                }
+                k += 1
+            }
+        }
+    }
+    out
+}
+
+priv fn check_spacing(label: str, s: Option<f64>) fails { sculta.Error } {
+    let .Some(x) = s else { return }
+    if !x.is_finite() || x <= 1e-6 { fail refuse("grid_on: spacing '$label' must be finite and > 0 (got ${fmt_num(x)})") }
+}
+
+/// Build a grid of bars on every flat group of the selected faces, cut to its outline and holes.
+pub fn grid_on_faces(m: sculta.mesh.PolyMesh, selector: sculta.selector.FaceSelector, opts: FaceGridOptions, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if m.faces.len() == 0 || m.verts.len() == 0 { fail refuse("grid_on: target mesh is empty") }
+    if !opts.depth.is_finite() || opts.depth <= 1e-6 { fail refuse("grid_on: bar depth 'd' must be finite and > 0 (got ${fmt_num(opts.depth)})") }
+    if !opts.width.is_finite() || opts.width <= 1e-6 { fail refuse("grid_on: bar width 'w' must be finite and > 0 (got ${fmt_num(opts.width)})") }
+    if !opts.origin.is_finite() { fail refuse("grid_on: origin must have finite coordinates") }
+    if !opts.offset.is_finite() { fail refuse("grid_on: offset must be finite (got ${fmt_num(opts.offset)})") }
+    if opts.du.is_none() && opts.dv.is_none() { fail refuse("grid_on: specify at least one spacing ('du' and/or 'dv')") }
+    let chosen = selector.select(m)
+    if chosen.len() == 0 { fail refuse("grid_on: face selector matched 0 faces") }
+    let groups = flat_groups(m, chosen, (1e-4 * m.aabb().size().len().max(1.0)).max(1e-7))
+    if groups.len() == 0 { fail refuse("grid_on: selected faces have no valid planar geometry") }
+    check_spacing("du", opts.du)?
+    check_spacing("dv", opts.dv)?
+
+    let off = opts.offset.clamp(-1.0, 1.0)
+    let out = sculta.mesh.PolyMesh.new()
+    for g in 0..groups.len() {
+        let sum = sculta.math.ZERO
+        let mid = sculta.math.ZERO
+        let count: u64 = 0
+        for fi in groups[g] {
+            sum = sum.add(m.face_normal(fi).mul(m.face_area(fi)))
+            for v in m.loop_of(fi) { mid = mid.add(m.verts[v.to_u64()]) }
+            count += m.faces[fi].n.to_u64()
+        }
+        let n = sum.normalized()
+        if n.len_sq() < 0.5 { continue }
+        let steep = n.z.abs() < 0.99
+        let axis = if steep { sculta.math.Z } else { sculta.math.X }
+        // For a steep face v points up the slope, for a level one u points along x.
+        let main = axis.sub(n.mul(n.dot(axis))).normalized()
+        let u = if steep { main.cross(n).normalized() } else { main }
+        let v = if steep { main } else { n.cross(u).normalized() }
+        let o = opts.origin.sub(n.mul(opts.origin.sub(mid.div(count.to_f64())).dot(n)))
+        let loops = plane_loops(open_edges(m, groups[g])) { w =>
+            let rel = m.verts[w.to_u64()].sub(o)
+            (rel.dot(u), rel.dot(v))
+        }
+        if loops.len() == 0 { continue }
+        let outline = sculta.sketch2d.clip_grid_on_region_2d(loops, opts.du, opts.dv, opts.width)?
+        if outline.len() == 0 { continue }
+        let bars = sculta.sketch2d.extrude_region_2d(outline, (off - 1.0) * 0.5 * opts.depth, (off + 1.0) * 0.5 * opts.depth, nth_op(op_id, g))?
+        for i in 0..bars.verts.len() {
+            let p = bars.verts[i]
+            bars.verts[i] = o.add(u.mul(p.x)).add(v.mul(p.y)).add(n.mul(p.z))
+        }
+        let ids = tags_plus_all(mut bars, "grid")
+        for i in 0..bars.faces.len() { bars.faces[i].tags = ids[bars.faces[i].tags.to_u64()] }
+        if out.faces.len() == 0 { out = bars } else { out.append_mesh(bars) }
+    }
+    if out.faces.len() == 0 { fail refuse("grid_on: no grid bars intersected the selected face(s) (adjust 'du'/'dv' or 'origin')") }
+    out
+}
+
+@overflow(wrap)
+priv fn nth_op(op_id: u32, i: u64) -> u32 { op_id + i.to_u32() }

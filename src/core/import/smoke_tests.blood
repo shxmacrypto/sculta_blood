@@ -1,0 +1,32 @@
+namespace sculta.import
+
+priv fn tetra() -> str { "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 3 2\nf 1 2 4\nf 2 3 4\nf 3 1 4\n" }
+
+test "smoke obj round trips through every writer and reader" {
+    let m = read_obj_bytes(std.bytes.of_str(tetra()))?
+    assert m.faces.len() == 4
+    assert m.signed_volume() > 0.16
+    let parts: Vec<(str, sculta.mesh.PolyMesh)> = [("a", m.clone())]
+    check("stl", sculta.formats.write_stl_ascii_bytes(m, "a")?, 4)?
+    check("ply", sculta.formats.write_ply_bytes(m)?, 4)?
+    check("off", sculta.formats.write_off_bytes(m)?, 4)?
+    check("usda", sculta.formats.write_usda_bytes_with_unit(m, .Meter, false)?, 4)?
+    check("usdz", sculta.formats.write_usdz_bytes_with_unit(m, .Meter, false)?, 4)?
+    check("dae", sculta.formats.write_dae_bytes_with_unit(m, .Meter, false)?, 4)?
+    check("amf", sculta.formats.write_amf_bytes_with_unit(m, .Meter)?, 4)?
+    check("x3d", sculta.formats.write_x3d_bytes(m, false)?, 4)?
+    check("wrl", sculta.formats.write_wrl_bytes(m, false)?, 4)?
+    let section = sculta.formats.write_dxf_section_bytes(m, 0.25)?
+    assert sculta.formats.read_dxf_extruded(section, 1.0)?.faces.len() > 0
+    let svg = sculta.formats.write_svg_section_bytes(m, 0.25)?
+    assert sculta.formats.read_svg_extruded(svg, 1.0)?.faces.len() > 0
+    assert parts.len() == 1
+}
+
+priv fn check(ext: str, data: Vec<u8>, faces: u64) fails { sculta.Error } {
+    let back = import_mesh_bytes_with_opts(data, ext, .Some(false))?
+    let v = back.signed_volume()
+    if back.faces.len() != faces || (v - 1.0 / 6.0).abs() > 1.0e-4 {
+        fail sculta.Error { msg: "$ext: faces ${back.faces.len()} volume $v" }
+    }
+}

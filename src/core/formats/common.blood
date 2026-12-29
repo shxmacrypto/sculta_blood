@@ -102,7 +102,7 @@ pub fn lower_str(s: str) -> str {
 
 /// Owned text of a byte span. Invalid UTF-8 becomes U+FFFD.
 pub fn text_of(s: [u8]) -> str {
-    std.text.from_utf8_slice(s) catch { _ => std.text.from_utf8_lossy(s) }
+    std.text.from_utf8_slice(s) catch { std.Malformed => std.text.from_utf8_lossy(s) }
 }
 
 /// The span as text, or `Error` with `what` in front.
@@ -111,7 +111,7 @@ pub fn utf8(s: [u8], what: str) -> str fails { sculta.Error } {
 }
 
 pub fn parse_f64(s: [u8]) -> Option<f64> {
-    .Some(std.num.parse_f64_bytes(s) catch { _ => return .None })
+    .Some(std.num.parse_f64_bytes(s) catch { std.Malformed => return .None })
 }
 
 pub fn parse_finite(s: [u8]) -> Option<f64> {
@@ -120,7 +120,7 @@ pub fn parse_finite(s: [u8]) -> Option<f64> {
 }
 
 pub fn parse_i64(s: [u8]) -> Option<i64> {
-    .Some(std.num.parse_i64_bytes(s) catch { _ => return .None })
+    .Some(std.num.parse_i64_bytes(s) catch { std.Malformed => return .None, std.Overflow => return .None })
 }
 
 pub fn parse_u64(s: [u8]) -> Option<u64> {

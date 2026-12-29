@@ -1,0 +1,162 @@
+namespace sculta.boolean
+
+/// The outward wall of one analytic cylinder of a mesh.
+@derive(Copy)
+priv struct Wall { faces: u64, lo: f64, hi: f64, chord: f64 }
+
+/// Into how many pieces to split the edges around wall `w` of cylinder `s`, so that a shallow cut by
+/// `tool` cannot fall between the flats and the true radius. 0 when the wall is fine as it is.
+priv fn split_for(w: Wall, s: sculta.analytic.Surface, axis: sculta.math.Vec3, tool: sculta.mesh.PolyMesh, tool_box: sculta.math.Aabb) -> u64 {
+    let r = s.r0
+    let half = 0.5 * w.chord
+    if w.faces < 6 || !(w.hi - w.lo).is_finite() || w.hi <= w.lo + 1e-9 || half <= 1e-9 || half >= r { return 0 }
+    // How far the middle of a flat lies below the true surface.
+    let sagitta = r - (r * r - half * half).sqrt()
+    let p = s.origin.add(axis.mul(w.lo))
+    let q = s.origin.add(axis.mul(w.hi))
+    let ext = sculta.math.Vec3.splat(r)
+    if sagitta <= 1e-9 * r || !tool_box.overlaps(sculta.math.Aabb { min: p.min(q).sub(ext), max: p.max(q).add(ext) }, 1e-6) { return 0 }
+    let d = axis_distance(tool, p, q)
+    let depth = r - d
+    // Only when the tool goes about as deep as the flats, or less, can the turn of the polygon
+    // decide whether they meet.
+    if !d.is_finite() || d >= r - 1e-7 * r || sagitta < 0.75 * depth { return 0 }
+    let present = 2.0 * std.f64.asin(half / r)
+    let need = 2.0 * std.f64.acos(((d + 0.5 * depth) / r).max(0.0).min(1.0 - 1e-9))
+    if need > 1e-6 { std.num.clamp((present / need).ceil(), 2.0, 16.0).to_u64() } else { 0 }
+}
+
+/// Distance from the triangles of `m` to the segment `p`, `q`, sampled along the segment.
+priv fn axis_distance(m: sculta.mesh.PolyMesh, p: sculta.math.Vec3, q: sculta.math.Vec3) -> f64 {
+    let d = q.sub(p)
+    let l2 = d.len_sq()
+    let best = std.f64.INFINITY
+    let buf: Vec<[u32; 3]> = []
+    for fi in 0..m.faces.len() {
+        buf.clear()
+        m.triangulate_face_into(fi, mut buf)
+        for t in buf {
+            let v: [sculta.math.Vec3; 3] = [m.verts[t[0].to_u64()], m.verts[t[1].to_u64()], m.verts[t[2].to_u64()]]
+            for k in 0u64..20 {
+                if k >= 17 && l2 <= 1e-24 { break }
+                let s = if k < 17 { k.to_f64() / 16.0 } else { (v[k - 17].sub(p).dot(d) / l2).max(0.0).min(1.0) }
+                let x = p.add(d.mul(s))
+                best = best.min(sculta.spatial.closest_pt_on_tri(x, v[0], v[1], v[2]).sub(x).len_sq())
+            }
+        }
+    }
+    best.sqrt()
+}
+
+/// Copy of `a` whose coarse outer cylinders have more flats where `b` cuts them shallowly, so that
+/// the cut succeeds whatever the turn of the polygon. `None` when nothing needs it.
+priv fn refine_cylinders(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh) -> Option<sculta.mesh.PolyMesh> {
+    let any = false
+    for s in a.surfaces { if s.kind == .Cylinder { any = true } }
+    if !any || a.faces.len() == 0 || b.faces.len() == 0 { return .None }
+    let walls = Vec.filled<Wall>(a.surfaces.len(), Wall { faces: 0, lo: std.f64.INFINITY, hi: std.f64.NEG_INFINITY, chord: 0.0 })
+    for fi in 0..a.faces.len() {
+        let f = a.faces[fi]
+        if f.surf == sculta.mesh.NO_SURF || !f.same_sense { continue }
+        let s = a.surfaces[f.surf.to_u64()]
+        if s.kind != .Cylinder || !s.r0.is_finite() || s.r0 <= 1e-6 || s.axis.len_sq() < 0.5 { continue }
+        let axis = s.axis.normalized()
+        let w = walls[f.surf.to_u64()]
+        w.faces += 1
+        let l = a.loop_of(fi)
+        for i in 0..l.len() {
+            let p = a.verts[l[i].to_u64()]
+            let q = a.verts[l[if i + 1 == l.len() { 0 } else { i + 1 }].to_u64()]
+            let t = p.sub(s.origin).dot(axis)
+            w.lo = w.lo.min(t)
+            w.hi = w.hi.max(t)
+            if (q.sub(s.origin).dot(axis) - t).abs() <= 1e-4 * s.r0 { w.chord = w.chord.max(q.sub(p).len()) }
+        }
+        walls[f.surf.to_u64()] = w
+    }
+    let box = b.aabb()
+    let out: Option<sculta.mesh.PolyMesh> = .None
+    for i in 0..walls.len() {
+        if walls[i].faces < 6 { continue }
+        let s = a.surfaces[i]
+        let axis = s.axis.normalized()
+        let pieces = split_for(walls[i], s, axis, b, box)
+        if pieces > 0 {
+            let next = if out is .Some(m) { split_wall(m, i.to_u32(), s, axis, pieces) } else { split_wall(a, i.to_u32(), s, axis, pieces) }
+            out = .Some(next)
+        }
+    }
+    let .Some(m) = out else { return .None }
+    if sculta.invariants.MeshInvariants.compute(m).is_valid_solid() { .Some(m) } else { .None }
+}
+
+/// Split the edges around the outer wall of surface `sid` into `pieces`, onto the true radius.
+priv fn split_wall(m: sculta.mesh.PolyMesh, sid: u32, s: sculta.analytic.Surface, axis: sculta.math.Vec3, pieces: u64) -> sculta.mesh.PolyMesh {
+    let out = shell_of(m)
+    out.verts = m.verts.clone()
+    let rim = KeyMap.new(64)
+    // New points of edge `e`, from its lower to its higher vertex, start at `first[e]`.
+    let first: Vec<u32> = []
+    for fi in 0..m.faces.len() {
+        if m.faces[fi].surf != sid || !m.faces[fi].same_sense { continue }
+        let l = m.loop_of(fi)
+        for i in 0..l.len() {
+            let u = l[i]
+            let v = l[if i + 1 == l.len() { 0 } else { i + 1 }]
+            let p = m.verts[(if u < v { u } else { v }).to_u64()]
+            let q = m.verts[(if u < v { v } else { u }).to_u64()]
+            let tp = p.sub(s.origin).dot(axis)
+            let tq = q.sub(s.origin).dot(axis)
+            if u == v || (tp - tq).abs() > 1e-4 * s.r0 || rim.add(edge_key(u, v)).to_u64() < first.len() { continue }
+            first.push(out.verts.len().to_u32())
+            let c = s.origin.add(axis.mul(0.5 * (tp + tq)))
+            let r0 = p.sub(c).normalized()
+            let r1 = q.sub(c).normalized()
+            let ang = std.f64.acos(r0.dot(r1).max(-1.0).min(1.0))
+            for k in 1..pieces {
+                let x = k.to_f64() / pieces.to_f64()
+                let w0 = if ang > 1e-8 { std.f64.sin((1.0 - x) * ang) } else { 1.0 - x }
+                let w1 = if ang > 1e-8 { std.f64.sin(x * ang) } else { x }
+                out.verts.push(c.add(r0.mul(w0).add(r1.mul(w1)).normalized().mul(s.r0)))
+            }
+        }
+    }
+    let ring: Vec<u32> = []
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        let l = m.loop_of(fi)
+        // Corner `i` of the face is `ring[at[i]]`.
+        ring.clear()
+        let at: Vec<u64> = []
+        let split: Vec<bool> = []
+        for i in 0..l.len() {
+            let u = l[i]
+            let v = l[if i + 1 == l.len() { 0 } else { i + 1 }]
+            at.push(ring.len())
+            ring.push(u)
+            let e = rim.find(edge_key(u, v))
+            split.push(e != NONE)
+            if e != NONE { for k in 1..pieces { ring.push(first[e.to_u64()] + (if u < v { k - 1 } else { pieces - 1 - k }).to_u32()) } }
+        }
+        let odd: u64 = if l.len() == 4 && split[0] && split[2] { 0 } else { 1 }
+        if f.surf == sid && f.same_sense && l.len() == 4 && split[odd] && split[odd + 2 & 3] {
+            // A flat of the wall becomes a strip.
+            let n = ring.len()
+            let lo = at[odd]
+            let hi = at[odd + 2] + pieces
+            for k in 0..pieces { push_ring(mut out, f, [ring[lo + k], ring[(lo + k + 1) % n], ring[(hi - k - 1) % n], ring[(hi - k) % n]]) }
+        } else {
+            push_ring(mut out, f, ring)
+        }
+    }
+    out
+}
+
+/// Add a face with the attributes of `like`.
+priv fn push_ring(mut m: sculta.mesh.PolyMesh, like: sculta.mesh.Face, points: [u32]) {
+    let f = like
+    f.start = m.corners.len().to_u32()
+    f.n = points.len().to_u32()
+    for v in points { m.corners.push(v) }
+    m.faces.push(f)
+}

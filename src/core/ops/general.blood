@@ -202,6 +202,28 @@ priv fn sector_direction(uin: sculta.math.Vec3, uout: sculta.math.Vec3, first: s
     unit_or_zero(sum)
 }
 
+/// The faces of a corner across from the one bevelled edge, which leaves `fan[s]`, count from
+/// `s + 2`. When they lie in one plane and the corner points outward there, the place of the face
+/// with the widest angle; else 0. `turn` is the turn from their last edge to the first; a fan runs clockwise.
+priv fn flat_corner(m: sculta.mesh.PolyMesh, normals: [sculta.math.Vec3], fan: [Spoke], s: u64, turn: sculta.math.Vec3) -> u64 {
+    let d = fan.len()
+    let n = normals[fan[(s + 2) % d].face.to_u64()]
+    if !(turn.dot(n) > 1e-3) { return 0 }
+    let best: u64 = 0
+    let least_cos: f64 = 2.0
+    for k in 2..d {
+        let f = fan[(s + k) % d]
+        if !(normals[f.face.to_u64()].dot(n) > 1.0 - 1e-9) { return 0 }
+        let p = m.verts[m.corners[f.corner.to_u64()].to_u64()]
+        let cos = unit_beyond(m.verts[f.prev.to_u64()].sub(p)).dot(unit_beyond(m.verts[f.next.to_u64()].sub(p)))
+        if cos < least_cos {
+            least_cos = cos
+            best = k
+        }
+    }
+    best
+}
+
 /// Bevel any edges of a polyhedron.
 ///
 /// Around every vertex with two or more bevelled edges, the faces form groups between them. The
@@ -275,6 +297,15 @@ priv fn bevel_sectors(m: sculta.mesh.PolyMesh, edges: [u64], width: f64, segment
             if d == 3 {
                 c.straight.insert(edge_key(vr, vl))
                 maps[fan[(s + 2) % 3].corner.to_u64()] = (vr, vl)
+                continue
+            }
+            let split = flat_corner(m, normals, fan, s, ul.cross(ur))
+            if split > 0 {
+                // One flat side in several faces: cut the corner off it as if it were one face.
+                c.straight.insert(edge_key(vr, vl))
+                for k in 2..d {
+                    maps[fan[(s + k) % d].corner.to_u64()] = if k < split { (vr, NONE) } else if k == split { (vr, vl) } else { (vl, NONE) }
+                }
                 continue
             }
             let vm = moved_vert(mut c, p, sculta.math.ZERO, sculta.math.ZERO)

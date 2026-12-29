@@ -60,7 +60,7 @@ test "an edge bevel shrinks to just short of contact" {
 
 test "vertex cuts shrink to just short of contact" {
     let block = sculta.primitives.make_box(2.0, 5.0, 7.0, 1)
-    set_uvs(mut block) { f, p => (p.x + p.z, p.y) }
+    set_uvs(mut block) { _f, p => (p.x + p.z, p.y) }
     set_colors(mut block)
     assert error_of(try bevel_vertices(block, [0, 1], 70.0, .Percent, .None, 2)).starts_with("bevel_vertices_profile: requested 70 exceeds contact limit ")
     let (out, sizes) = bevel_vertices(block, [0, 1], 70.0, .Percent, .Some(1e-4), 2)?
@@ -130,7 +130,7 @@ test "strip quads take the nearer face and stop charts at a seam" {
 
 test "the middle quad of a strip spans both faces of a continuous edge" {
     let b = cube(2.0)
-    set_uvs(mut b) { f, p => (p.x + p.y, p.z) }
+    set_uvs(mut b) { _f, p => (p.x + p.y, p.z) }
     let got = VertexCapCharts.new(b)?.strip_samples(1, 5, [quad(strip(b, 1)?, 6)])?
     assert got[0].face == 2 && got[0].colors.len() == 0
     let us: Vec<f64> = [uv[0].to_f64() for uv in got[0].uvs]
@@ -145,20 +145,20 @@ test "corner UVs merge within one island only" {
     set_uvs(mut b) { f, p => if f == 2 && p == sculta.math.v3(1.0, -1.0, 1.0) { (0.0001, 0.0001) } else if f == 5 && p == sculta.math.v3(1.0, -1.0, 1.0) { (0.00021, 0.0) } else { (0.0, 0.0) } }
     let charts = VertexCapCharts.new(b)?
     let given = [uv_corner(10, 0, [0.0, 1.0]), uv_corner(10, 2, [1.0, 0.0]), uv_corner(10, 5, [0.25, 0.75]), uv_corner(11, 0, [0.1, 0.2])]
-    let k = given.clone()
+    let k = given
     charts.merge_corner_uvs(mut k)?
     assert k[0].uv == [0.5, 0.5] && k[1].uv == [0.5, 0.5] && k[2].uv == [0.25, 0.75] && k[3].uv == [0.1, 0.2]
 
-    let k = given.clone()
+    let k = given
     k[1].src_vert = 4
     assert error_of(try charts.merge_corner_uvs(mut k)) == "merge_corner_uvs: output vertex 10 comes from both vertex 5 and 4"
-    let k = given.clone()
+    let k = given
     k[1].uv[0] = std.f64.NAN.to_f32()
     assert error_of(try charts.merge_corner_uvs(mut k)) == "merge_corner_uvs: corner 1 has a non-finite UV"
-    let k = given.clone()
+    let k = given
     k[1].src_face = 6
     assert error_of(try charts.merge_corner_uvs(mut k)) == "merge_corner_uvs: source face 6 does not exist"
-    let k = given.clone()
+    let k = given
     k[1].src_face = 1
     assert error_of(try charts.merge_corner_uvs(mut k)) == "merge_corner_uvs: source face 1 does not contain vertex 5"
 }
@@ -196,7 +196,7 @@ priv struct Pair { cube: sculta.mesh.PolyMesh, out: sculta.mesh.PolyMesh }
 priv fn junction(segs: u64, offset: f64, shape: f64) -> Pair fails { sculta.Error } {
     let b = cube(2.0)
     paint(mut b) { f => f }
-    set_uvs(mut b) { f, p => (p.x + p.z, p.y) }
+    set_uvs(mut b) { _f, p => (p.x + p.z, p.y) }
     let out = bevel_edge_pairs_profiled(b, CORNER_EDGES, offset, .Offset, segs, shape, .None, 2)?.0
     assert solid(out)
     Pair { cube: b, out }

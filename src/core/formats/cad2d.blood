@@ -51,7 +51,7 @@ priv fn dxf_3dface(mut out: std.bytes.Bytes, layer: str, p: [sculta.math.Vec3; 4
 }
 
 /// ASCII R12 DXF with one layer per part.
-pub fn write_dxf_mesh_bytes(parts: [(str, sculta.mesh.PolyMesh)]) -> Vec<u8> fails { sculta.Error } {
+pub fn write_dxf_mesh_bytes(parts: [(str, view sculta.mesh.PolyMesh)]) -> Vec<u8> fails { sculta.Error } {
     let out = std.bytes.Bytes.with_capacity(4096)
     line(mut out, "0\nSECTION\n2\nHEADER\n9\n$$ACADVER\n1\nAC1009\n0\nENDSEC")
     line(mut out, "0\nSECTION\n2\nENTITIES")
@@ -315,7 +315,7 @@ priv fn dedup_loop(pts: [(f64, f64)]) -> Vec<(f64, f64)> {
 }
 
 @inline priv fn drop_last(mut v: Vec<(f64, f64)>) {
-    let _ = v.pop() catch { _ => return }
+    let _ = v.pop() catch { std.NotFound => return }
 }
 
 priv fn oriented(p: [(f64, f64)], ccw: bool) -> Vec<(f64, f64)> {
@@ -999,7 +999,7 @@ pub fn read_svg_extruded(bytes: [u8], depth: f64) -> sculta.mesh.PolyMesh fails 
         let tag = x.local()
         if x.is_end {
             if (tag == "g" || tag == "svg") && stack.len() > 1 {
-                let _ = stack.pop() catch { _ => SVG_ID }
+                let _ = stack.pop() catch { std.NotFound => SVG_ID }
             }
             continue
         }

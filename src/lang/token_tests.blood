@@ -1,0 +1,59 @@
+namespace sculta.lang
+
+priv fn token_error(src: str) -> str {
+    match try tokenize(src) {
+        .Ok(_) => ""
+        .Err(e) => e.msg.clone()
+    }
+}
+
+test "numbers print like the reference" {
+    assert num_text(3.0) == "3"
+    assert num_text(-0.0) == "-0"
+    assert num_text(0.1) == "0.1"
+    assert num_text(1.5e-7) == "0.00000015"
+    assert num_text(1e21) == "1000000000000000000000"
+    assert num_text(1234.5) == "1234.5"
+    assert num_text(-2.25) == "-2.25"
+    assert num_text(100.0) == "100"
+    assert num_text_f32(0.1f32) == "0.1"
+    assert fixed(2.5, 0) == "2"
+    assert fixed(1.23456789, 4) == "1.2346"
+}
+
+test "floor division and remainder follow Python" {
+    let .Some(a) = floored_div_rem(1.0, 0.1) else { return }
+    assert a.0 == 9.0
+    let .Some(b) = floored_div_rem(-7.0, 2.0) else { return }
+    assert b.0 == -4.0 && b.1 == 1.0
+    assert floored_div_rem(1.0, 0.0) is .None
+}
+
+test "edit distance" {
+    assert edit_distance("cyl", "cyl") == 0
+    assert edit_distance("bevell", "bevel") == 1
+    assert edit_distance("", "abc") == 3
+    assert edit_distance("kitten", "sitting") == 3
+}
+
+test "tokens carry their line, and a leading pipe continues the statement" {
+    let s = tokenize("a = box(1, 2.5e1)\n  # note\n | cut(b)\nc = \"x y\"; d")?
+    let lines: u64 = 0
+    for t in s.toks { if t.t is .Newline { lines += 1 } }
+    assert lines == 2
+    assert s.word(0) == "a"
+    assert s.toks[6].num == 25.0
+    assert s.line(8) == 3
+}
+
+test "tokenizer errors" {
+    assert token_error("a = \"open\nb") == "line 1: unterminated string literal"
+    assert token_error("a = 1\nb = 1e999") == "line 2: non-finite number '1e999' (out of range)"
+    assert token_error("a = 1.2.3") == "line 1: invalid number '1.2.3'"
+    assert token_error("a = !b") == "line 1: unexpected character '!' (use 'not' for negation or '!=' for inequality)"
+    assert token_error("// x").contains("start comments with '#'")
+    assert token_error("a = 1\nfor i in range(3):\n  b") .starts_with("line 2: Sculta-Pipe has no 'for' statement.")
+    assert token_error("if a:").starts_with("line 1: Sculta-Pipe has no imperative 'if' block")
+    assert token_error("a: 1") == "line 1: unexpected character ':'"
+    assert token_error("a = é") == "line 1: unexpected character 'é'"
+}

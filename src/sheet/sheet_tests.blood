@@ -1,0 +1,170 @@
+namespace sculta.sheet
+
+priv fn near(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() < tol }
+
+priv fn u_bracket() -> SheetPart {
+    SheetPart {
+        name: "u_bracket",
+        width: 60.0,
+        depth: 30.0,
+        thickness: 2.0,
+        bend_radius: 2.0,
+        material: .Some("alu5052"),
+        flanges: [
+            BendFlange { edge: .East, length: 20.0 },
+            BendFlange { edge: .West, length: 20.0, angle_deg: -90.0 },
+        ],
+        holes: [SheetHole { x: -10.0, y: 0.0, diameter: 5.0 }, SheetHole { x: 10.0, y: 0.0, diameter: 5.0 }],
+    }
+}
+
+priv fn plate(w: f64, d: f64, t: f64, r: f64) -> SheetPart {
+    SheetPart { name: "p", width: w, depth: d, thickness: t, bend_radius: r, flanges: [], holes: [] }
+}
+
+priv fn refusal(part: SheetPart) -> str {
+    try {
+        let _ = unfold(part)?
+        "ok"
+    } catch {
+        sculta.Error { msg } => msg
+    }
+}
+
+test "bend math matches the standard formulas" {
+    let mat = lookup_material("alu5052")?
+    assert near(mat.default_k_factor, 0.40, 1e-9)
+    assert list_materials().len() >= 6
+    assert lookup_material("  ALU5052 ")?.id == "alu5052"
+    // BA = (pi/2)*(2+0.4*2), OSSB = 4, BD = 8 - BA
+    let c = compute_bend(2.0, 2.0, 90.0, 0.40)?
+    assert near(c.bend_allowance, std.f64.PI * 0.5 * 2.8, 1e-6)
+    assert near(c.outside_setback, 4.0, 1e-6)
+    assert near(c.bend_deduction, 8.0 - std.f64.PI * 0.5 * 2.8, 1e-6)
+    assert compute_bend(2.0, 2.0, -90.0, 0.40)?.angle_deg == 90.0
+}
+
+test "bend refuses bad numbers" {
+    let nan: f64 = 0.0f64 / 0.0
+    let inf = std.f64.INFINITY
+    let bad: [(f64, f64, f64, f64)] = [
+        (0.0, 2.0, 90.0, 0.4), (nan, 2.0, 90.0, 0.4), (inf, 2.0, 90.0, 0.4), (-1.0, 2.0, 90.0, 0.4),
+        (2.0, 0.0, 90.0, 0.4), (2.0, nan, 90.0, 0.4), (2.0, 2.0, 0.0, 0.4), (2.0, 2.0, 179.5, 0.4),
+        (2.0, 2.0, nan, 0.4), (2.0, 2.0, 90.0, 0.049), (2.0, 2.0, 90.0, 0.951), (2.0, 2.0, 90.0, nan),
+    ]
+    for i in 0..bad.len() {
+        let (t, r, a, k) = bad[i]
+        assert (try compute_bend(t, r, a, k)).is_err()
+    }
+    assert (try compute_bend(1e9, 1e9, 179.0, 0.95)).is_ok()
+    assert (try compute_bend(2e-6, 2e-6, 0.002, 0.05)).is_ok()
+}
+
+test "unfold gives the flat size and both bend directions" {
+    let part = u_bracket()
+    let flat = unfold(part)?
+    let bd = compute_bend(2.0, 2.0, 90.0, 0.40)?.bend_deduction
+    assert near(flat.flat_width, 60.0 + 2.0 * (20.0 - bd), 1e-6)
+    assert flat.flat_depth == 30.0
+    assert flat.bend_lines.len() == 2
+    assert flat.bend_lines[0].direction == .Up
+    assert flat.bend_lines[1].direction == .Down
+    let dxf = flat.to_r12_dxf()
+    for word in ["AC1009", "$$ACADVER", "\nCUT\n", "\nHOLE\n", "\nBEND_UP\n", "\nBEND_DOWN\n"] {
+        assert dxf.contains(word)
+    }
+}
+
+test "unfold of a bare plate is its rectangle" {
+    let flat = unfold(plate(10.0, 4.0, 1.0, 1.0))?
+    // As in Rust, the closing point repeats the first: only neighbours are deduplicated.
+    assert flat.outer_contour.len() == 5
+    assert near(flat.cut_perimeter, 28.0, 1e-12)
+    assert flat.k_factor == 0.42
+}
+
+test "a part is refused with the sentence of what is wrong" {
+    assert refusal(plate(0.0, 1.0, 1.0, 1.0)) == "invalid sheet parameter: width and depth must be > 0"
+    assert refusal(plate(1.0, 1.0, 0.0f64 / 0.0, 1.0)) == "invalid sheet parameter: thickness must be > 0"
+    assert refusal(plate(1.0, 1.0, 1.0, 0.0)) == "invalid sheet parameter: bend_radius must be > 0"
+    let short = plate(10.0, 10.0, 1.0, 1.0)
+    short.flanges.push(BendFlange { edge: .East, length: 1.0 })
+    assert refusal(short) == "invalid sheet parameter: flange on East length 1.000 must exceed outside setback 2.000"
+    let holed = plate(10.0, 10.0, 1.0, 1.0)
+    holed.holes.push(SheetHole { x: 0.0, y: 0.0, diameter: -1.0 })
+    assert refusal(holed) == "invalid sheet parameter: hole diameter must be > 0"
+    let wood = plate(10.0, 10.0, 1.0, 1.0)
+    wood.material = .Some("wood")
+    assert refusal(wood) == "unknown sheet material 'wood'"
+}
+
+test "a spec reads from JSON and reports like serde" {
+    let part = SheetPart.parse("{\"name\":\"a\",\"width\":10,\"depth\":8,\"thickness\":1,\"bend_radius\":1,\"flanges\":[{\"edge\":\"north\",\"length\":5}]}")?
+    assert part.flanges.len() == 1
+    assert part.flanges[0].angle_deg == 90.0
+    assert part.material.is_none()
+    let got = try SheetPart.parse("{}")
+    let msg = match got { .Ok(_) => "ok", .Err(e) => e.msg.clone() }
+    assert msg == "missing field `name` at line 1 column 2"
+}
+
+test "numbers print as Rust prints them" {
+    let rows: [(f64, str); 7] = [(1.0, "1.0"), (0.00001, "0.00001"), (0.000002, "2e-6"), (1e16, "1e+16"), (1e15, "1000000000000000.0"), (-0.0, "-0.0"), (4.461061568097506, "4.461061568097506")]
+    for row in rows {
+        let out = std.bytes.Bytes.new()
+        sculta.sheet.json.push_f64(mut out, row.0)
+        assert sculta.sheet.json.into_str(move out) == row.1
+    }
+    assert sculta.sheet.json.display(1e-7) == "0.0000001"
+    assert sculta.sheet.json.display(1e20) == "100000000000000000000"
+    assert sculta.sheet.json.display(90.0) == "90"
+}
+
+test "a single flange solid is closed with its two bend cylinders" {
+    for angle in [30.0f64, 90.0, -90.0, 150.0] {
+        for swap in [false, true] {
+            let m = bent_flange(FlangeGeom { edge_pos: 10.0, sign: 1.0, span_min: -5.0, span_max: 5.0, thickness: 1.0, r_in: 1.0, length: 12.0, angle_deg: angle, swap_xy: swap }, 2)
+            let inv = sculta.invariants.MeshInvariants.compute(m)
+            assert inv.watertight
+            assert inv.consistent_winding
+            assert inv.volume > 80.0
+            assert m.surfaces.len() > 4
+        }
+    }
+}
+
+// Needs the real boolean module.
+test "fold builds a watertight analytic solid" {
+    let folded = fold(u_bracket())?
+    assert folded.watertight
+    assert folded.volume_mm3 > 1000.0
+    assert folded.analytic_cylinders >= 6
+}
+
+// Needs the real STEP writer.
+test "the folded solid exports to STEP" {
+    let step = fold(u_bracket())?.to_step_bytes()?
+    let text = std.text.from_utf8_slice(step)?
+    assert text.contains("MANIFOLD_SOLID_BREP")
+    assert text.contains("CYLINDRICAL_SURFACE")
+}
+
+test "a plate too narrow for its bends does not fold" {
+    let part = plate(6.0, 20.0, 2.0, 2.0)
+    part.flanges.push(BendFlange { edge: .East, length: 10.0 })
+    part.flanges.push(BendFlange { edge: .West, length: 10.0 })
+    assert (try fold(part)).is_err()
+}
+
+test "the mcp answers its three methods" {
+    provide { std.sys.MemFs } {
+        let first = mcp_reply("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}") ?? ""
+        assert first.starts_with("{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":{\"capabilities\"")
+        assert mcp_reply("{\"method\":\"notifications/initialized\"}").is_none()
+        assert mcp_reply("not json").is_none()
+        assert (mcp_reply("{\"id\":\"x\",\"method\":\"nope\"}") ?? "").contains("-32601")
+        let bad = mcp_reply("{\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"zzz\"}}") ?? ""
+        assert bad.contains("unknown tool 'zzz'")
+        assert bad.contains("\"isError\":true")
+    }
+}

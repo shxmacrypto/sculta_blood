@@ -135,7 +135,7 @@ priv fn stl_coord(s: [u8], spans: [(u64, u64)], i: u64, axis: str) -> f64 fails 
 }
 
 priv fn ascii_stl(bytes: [u8], limits: Limits) -> sculta.mesh.PolyMesh fails { sculta.Error } {
-    let _ = std.text.from_utf8_slice(bytes) catch { std.Malformed => fail sculta.Error { msg: "STL is neither valid binary nor UTF-8 ASCII" } }
+    std.bytes.validate_utf8(bytes) catch { std.Malformed => fail sculta.Error { msg: "STL is neither valid binary nor UTF-8 ASCII" } }
     let m = sculta.mesh.PolyMesh.new()
     let tags = sculta.formats.imported_tags(mut m)
     let weld = sculta.formats.Weld.new(64)

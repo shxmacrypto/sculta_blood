@@ -1,0 +1,95 @@
+namespace sculta.scene
+
+priv fn at(x: f64) -> sculta.instancing.Trs { sculta.instancing.Trs.from_translation(sculta.math.v3(x, 0.0, 0.0)) }
+
+test "scene groups: paths are cleaned and removing the group clears them" {
+    let s = Scene.new()
+    let _ = s.add_box("a", 1.0, 1.0, 1.0, sculta.math.ZERO)?
+    s.set_part_group("a", "/arm// left /")?
+    assert s.part_group("a") == .Some(group_path("/arm// left /"))
+    assert group_path("arm/left") == "arm/left" && group_path("//").is_empty()
+    s.set_part_group("a", "")?
+    assert s.part_group("a").is_none()
+    assert (try s.set_part_group("nope", "x")).is_err()
+    assert (try s.set_group_pivot(" / ", .Base)).is_err()
+    assert (try s.set_group_pivot("arm", .Point { p: sculta.math.v3(1e300, 0.0, 0.0) })).is_err()
+}
+
+test "scene groups: undo and rollback restore groups" {
+    let s = Scene.new()
+    let _ = s.add_box("a", 1.0, 1.0, 1.0, sculta.math.ZERO)?
+    s.set_part_group("a", "arm")?
+    s.checkpoint("v")
+    s.set_part_group("a", "leg")?
+    s.rollback("v")?
+    assert s.part_group("a") == .Some("arm")
+    s.remove_part("a")?
+    assert s.part_group("a").is_none()
+}
+
+test "scene groups: a group pivot moves its frame" {
+    let s = Scene.new()
+    let _ = s.add_box("a", 2.0, 2.0, 2.0, sculta.math.v3(5.0, 0.0, 1.0))?
+    s.set_part_group("a", "arm")?
+    s.set_group_pivot("arm", .Base)?
+    let t = s.group_transforms()
+    assert t.len() == 1 && t[0].0 == "arm" && t[0].1.translation == [5.0, 0.0, 0.0]
+}
+
+test "scene instances: views are in world space and the prototype stays" {
+    let s = Scene.new()
+    let proto = sculta.primitives.make_box(2.0, 2.0, 2.0, 0)
+    assert s.add_instances("a", proto.clone(), [sculta.instancing.IDENTITY], .None)? == 1
+    let moved = at(5.0)
+    moved.scale = [-2.0, 1.0, 1.0]
+    assert s.add_instances("b", proto, [moved], .None)? == 1
+    {
+        let (_, inv) = s.mesh_view_with_invariants(.None)?
+        assert inv.bbox_min == [-1.0, -1.0, -1.0] && inv.bbox_max == [7.0, 1.0, 1.0] && inv.signed_volume == 24.0
+    }
+    let _ = drop_key(mut s.now.instances, "a")
+    let (_, inv) = s.mesh_view_with_invariants(.None)?
+    assert inv.signed_volume == 16.0 && inv.bbox_min == [3.0, -1.0, -1.0]
+    assert s.mesh_by_id(s.now.instances[0].1[0].mesh).verts.len() == 8
+}
+
+test "scene instances: nodes are found by name, and names may not clash" {
+    let s = Scene.new()
+    let proto = sculta.primitives.make_box(1.0, 1.0, 1.0, 0)
+    let _ = s.add_instances("peg", proto.clone(), [at(0.0), at(3.0)], .Some("row"))?
+    assert s.total_instance_count() == 2
+    assert s.resolve_instance_mesh("peg_1") is .Some(m) && m.aabb().max.x == 3.5
+    for name in ["peg_2", "peg_01", "peg", "peg_", "_1", "x_1", "peg_-1", "peg_99999999999999999999999"] { assert s.resolve_instance_mesh(name).is_none() }
+    assert (try s.add_box("peg_1", 1.0, 1.0, 1.0, sculta.math.ZERO)) is .Err(e) && e.text().contains("has the name of a node of instance set 'peg'")
+    let _ = s.add_box("rod_0", 1.0, 1.0, 1.0, sculta.math.ZERO)?
+    assert (try s.add_instances("rod", proto.clone(), [at(0.0), at(3.0)], .None)) is .Err(e) && e.text().contains("a node 'rod_0', which is already a part")
+    assert (try s.add_instances("peg_0", proto.clone(), [at(0.0)], .None)) is .Err(e) && e.text().contains("already in instance set 'peg'")
+    assert (try s.add_instances("none", proto.clone(), [], .None)) is .Err(e) && e.text() == "operation failed: inst 'none' requires at least 1 transform"
+    // Replacing a set with one of another size is no clash.
+    assert s.add_instances("peg", proto, [at(1.0)], .None)? == 1
+    assert s.resolve_instance_mesh("peg").is_some()
+    assert s.get_invariants_or_instance("peg")?.volume == 1.0
+}
+
+test "scene instances: a strict scene checks the prototype and undo brings a set back" {
+    let s = Scene.new()
+    s.strict_manifold = true
+    assert (try s.add_instances("bad", t_crossed(), [at(0.0)], .None)) is .Err(e) && e.text().contains("self-intersecting surface on instance prototype")
+    s.push_undo()
+    let _ = s.add_instances("ok", sculta.primitives.make_box(1.0, 1.0, 1.0, 0), [at(0.0)], .None)?
+    s.undo()?
+    assert s.total_instance_count() == 0
+}
+
+test "scene instances: mapping vertices makes every node a part" {
+    let s = Scene.new()
+    let _ = s.add_box("a_0", 1.0, 1.0, 1.0, sculta.math.ZERO)?
+    s.set_part_group("a_0", "g")?
+    let _ = s.add_instances("b", sculta.primitives.make_box(1.0, 1.0, 1.0, 0), [at(3.0), at(6.0)], .None)?
+    s.set_unit(.Inch)
+    let out = s.map_world_vertices { p => p.mul(2.0) }
+    assert out.part_names() == ["a_0", "b_0", "b_1"]
+    assert out.get_part("b_1")?.aabb().max.x == 13.0
+    assert out.part_group("a_0") == .Some("g") && out.unit() == .Inch && out.last_part_name() == .Some("a_0")
+    assert out.total_instance_count() == 0
+}

@@ -1,0 +1,174 @@
+namespace sculta.boolean
+
+/// The triangles of a mesh under edge collapse, refusing collapses that would make two of them
+/// intersect. Pairs are judged as in `check_self_intersections` for the original mesh.
+pub struct CollapseIndex {
+    frame: Frame
+    /// Triangles in the unit frame; only those `usable` count.
+    tris: Vec<Tri>
+    verts: Vec<[u32; 3]>
+    usable: Vec<bool>
+    removed: Vec<bool>
+    live: u64
+    built_live: u64
+    /// Box tree in heap order: node `n` has the children `2n + 1` and `2n + 2`, leaves come last.
+    boxes: Vec<sculta.math.Aabb>
+    /// Leaf `k` holds the faces `order[starts[k]..starts[k + 1]]`.
+    order: Vec<u32>
+    starts: Vec<u32>
+    leaf_of: Vec<u32>
+}
+
+const LEAF_FACES: u64 = 4
+const NO_TRI: Tri = Tri { v: [sculta.math.ZERO, sculta.math.ZERO, sculta.math.ZERO], normal: sculta.math.ZERO, w: 0.0, box: sculta.math.Aabb { min: sculta.math.ZERO, max: sculta.math.ZERO } }
+
+/// `None` when the bounds span no unit frame.
+pub fn CollapseIndex.new(box: sculta.math.Aabb, points: [sculta.math.Vec3], triangles: [[u32; 3]]) -> Option<CollapseIndex> {
+    let .Some(frame) = Frame.of(box, .None) else { return .None }
+    let n = triangles.len()
+    let c = CollapseIndex {
+        frame, tris: Vec.with_capacity(n), verts: Vec.with_capacity(n), usable: Vec.with_capacity(n), removed: Vec.filled(n, false),
+        live: n, built_live: 0, boxes: [], order: [], starts: [], leaf_of: Vec.filled<u32>(n, 0),
+    }
+    for t in triangles {
+        let x = tri_of(frame.point(points[t[0].to_u64()]), frame.point(points[t[1].to_u64()]), frame.point(points[t[2].to_u64()]))
+        c.tris.push(x ?? NO_TRI)
+        c.verts.push(t)
+        c.usable.push(x.is_some())
+    }
+    c.rebuild()
+    .Some(c)
+}
+
+/// Spread the low 20 bits of `x` to every third bit.
+@inline priv fn spread(x: u64) -> u64 {
+    let v = x & 0xF_FFFF
+    v = (v | v << 32) & 0x1F_0000_0000_FFFF
+    v = (v | v << 16) & 0x1F_0000_FF00_00FF
+    v = (v | v << 8) & 0x100F_00F0_0F00_F00F
+    v = (v | v << 4) & 0x10C3_0C30_C30C_30C3
+    (v | v << 2) & 0x1249_2492_4924_9249
+}
+
+@inline priv fn grid20(x: f64) -> u64 { ((x + 4.0) * 131072.0).max(0.0).min(1048575.0).to_u64() }
+
+/// Lay the remaining faces out along a space-filling curve and cut that into leaves. Faces without
+/// an area get a leaf too: a collapse can give them one.
+pub fn CollapseIndex.rebuild(mut c: CollapseIndex) {
+    let keys: Vec<(u64, u32)> = Vec.with_capacity(c.live)
+    for i in 0..c.tris.len() {
+        if !c.removed[i] {
+            let v = c.tris[i].v
+            let m = v[0].add(v[1]).add(v[2])
+            keys.push((spread(grid20(m.x)) | spread(grid20(m.y)) << 1 | spread(grid20(m.z)) << 2, i.to_u32()))
+        }
+    }
+    keys.sort_unstable()
+    let leaves: u64 = 1
+    while leaves * LEAF_FACES < keys.len() { leaves *= 2 }
+    c.order.clear()
+    c.starts.clear()
+    for (_, i) in keys { c.order.push(i) }
+    for k in 0..leaves + 1 { c.starts.push((k * keys.len() / leaves).to_u32()) }
+    for k in 0..leaves { for i in c.starts[k]..c.starts[k + 1] { c.leaf_of[c.order[i.to_u64()].to_u64()] = k.to_u32() } }
+    c.boxes = Vec.filled(2 * leaves - 1, sculta.math.Aabb.empty())
+    let node = c.boxes.len()
+    while node > 0 {
+        node -= 1
+        c.boxes[node] = c.node_box(node)
+    }
+    c.built_live = c.live
+}
+
+/// Bounds of a node from the level below it.
+pub fn CollapseIndex.node_box(c: CollapseIndex, node: u64) -> sculta.math.Aabb {
+    let inner = c.starts.len() - 2
+    if node < inner {
+        let a = c.boxes[2 * node + 1]
+        let b = c.boxes[2 * node + 2]
+        return sculta.math.Aabb { min: a.min.min(b.min), max: a.max.max(b.max) }
+    }
+    let out = sculta.math.Aabb.empty()
+    for i in c.starts[node - inner]..c.starts[node - inner + 1] {
+        let f = c.order[i.to_u64()].to_u64()
+        if c.usable[f] {
+            out.include(c.tris[f].box.min)
+            out.include(c.tris[f].box.max)
+        }
+    }
+    out
+}
+
+pub fn CollapseIndex.refit(mut c: CollapseIndex, face: u64) {
+    let node = c.starts.len() - 2 + c.leaf_of[face].to_u64()
+    loop {
+        let b = c.node_box(node)
+        if b == c.boxes[node] { return }
+        c.boxes[node] = b
+        if node == 0 { return }
+        node = (node - 1) / 2
+    }
+}
+
+@inline priv fn has(t: [u32; 3], v: u32) -> bool { t[0] == v || t[1] == v || t[2] == v }
+
+/// Merge vertex `v` into `u` at `at` unless two faces would then intersect; tells whether it did.
+/// `points` are the positions before, and `ids` with `incident` every remaining face at `u` or `v`.
+pub fn CollapseIndex.try_collapse(mut c: CollapseIndex, u: u32, v: u32, at: sculta.math.Vec3, points: [sculta.math.Vec3], ids: [u64], incident: [[u32; 3]]) -> bool {
+    // The moved faces share `u`, so they cannot count as intersecting each other.
+    let moved: Vec<(u64, [u32; 3], Tri)> = Vec.with_capacity(ids.len())
+    for i in 0..ids.len() {
+        let old = incident[i]
+        if has(old, u) && has(old, v) { continue }
+        let p: [sculta.math.Vec3; 3] = [at, at, at]
+        let now = old
+        for k in 0..3 {
+            if old[k] == v { now[k] = u } else if old[k] != u { p[k] = points[old[k].to_u64()] }
+        }
+        let .Some(t) = tri_of(c.frame.point(p[0]), c.frame.point(p[1]), c.frame.point(p[2])) else { return false }
+        moved.push((ids[i], now, t))
+    }
+    for (id, now, t) in moved { if c.hits_other(id, now, t, u, v) { return false } }
+    for i in 0..ids.len() {
+        let id = ids[i]
+        if has(incident[i], u) && has(incident[i], v) && !c.removed[id] {
+            c.removed[id] = true
+            c.usable[id] = false
+            c.live -= 1
+            c.refit(id)
+        }
+    }
+    for (id, now, t) in moved {
+        c.tris[id] = t
+        c.verts[id] = now
+        c.usable[id] = true
+        c.refit(id)
+    }
+    if 2 * c.live < c.built_live { c.rebuild() }
+    true
+}
+
+/// Whether face `id`, now `t`, intersects a face that touches neither `u` nor `v`.
+pub fn CollapseIndex.hits_other(c: CollapseIndex, id: u64, now: [u32; 3], t: Tri, u: u32, v: u32) -> bool {
+    let inner = c.starts.len() - 2
+    let stack: [u64; 72] = [0; 72]
+    let n: u64 = 1
+    while n > 0 {
+        n -= 1
+        let node = stack[n]
+        if !c.boxes[node].overlaps(t.box, 2.0 * BOX_EPS) { continue }
+        if node < inner {
+            stack[n] = 2 * node + 2
+            stack[n + 1] = 2 * node + 1
+            n += 2
+            continue
+        }
+        for i in c.starts[node - inner]..c.starts[node - inner + 1] {
+            let o = c.order[i.to_u64()].to_u64()
+            if !c.usable[o] || has(c.verts[o], u) || has(c.verts[o], v) { continue }
+            // The answer for nearly coplanar pairs depends on the order: lower number first.
+            if if id < o { pair_crosses(now, t, c.verts[o], c.tris[o]) } else { pair_crosses(c.verts[o], c.tris[o], now, t) } { return true }
+        }
+    }
+    false
+}
