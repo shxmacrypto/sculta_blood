@@ -1,6 +1,6 @@
 namespace sculta.scene
 
-priv fn json_of(glb: [u8]) -> str {
+fn json_of(glb: [u8]) -> str {
     let n = glb[12].to_u64() | glb[13].to_u64() << 8 | glb[14].to_u64() << 16 | glb[15].to_u64() << 24
     std.text.from_utf8_slice(glb[20..20 + n]) catch { std.Malformed { .. } => "not text" }
 }
