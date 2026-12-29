@@ -4,6 +4,7 @@ namespace sculta.sketch2d
 pub enum BoolOp2d { Union, Difference, Intersection }
 
 /// Corner join style of `offset_2d`.
+@derive(Copy)
 pub enum JoinStyle2d { Miter, Round }
 
 pub fn JoinStyle2d.parse(s: str) -> JoinStyle2d fails { sculta.Error } {
