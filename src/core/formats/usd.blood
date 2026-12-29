@@ -1,0 +1,614 @@
+namespace sculta.formats
+
+// ---- writer ----
+
+priv fn usd_ident(raw: str, mut used: Set<str>) -> str {
+    let out = ident(raw)
+    if out.len() > 0 && out.byte(0) >= '0' && out.byte(0) <= '9' { out = "_$out" }
+    if out.is_empty() { out = "Mesh" }
+    push_unique_name(out, mut used)
+}
+
+priv fn meters_text(u: sculta.units.Unit) -> str {
+    match u { .Micrometer => "0.000001", .Millimeter => "0.001", .Centimeter => "0.01", .Meter => "1", .Inch => "0.0254", .Foot => "0.3048" }
+}
+
+priv fn linear(c: f32) -> str { fixed32(sculta.export.srgb_to_linear(c), 5) }
+
+priv fn unit_clamp(x: f32) -> f32 { x.max(0.0).min(1.0) }
+
+priv fn usda_material(mut out: std.bytes.Bytes, idx: u64, m: sculta.mesh.PolyMesh) {
+    let mat = sculta.mesh.Material.default()
+    if m.materials.len() > 0 {
+        mat = m.materials[0].clone()
+    } else {
+        mat.color = representative_color(m)
+    }
+    let c = mat.color
+    let e = mat.emissive
+    line(mut out, "        def Material \"Mat_$idx\"")
+    line(mut out, "        {")
+    line(mut out, "            token outputs:surface.connect = </ScultaScene/Materials/Mat_$idx/Shader.outputs:surface>")
+    line(mut out, "            def Shader \"Shader\"")
+    line(mut out, "            {")
+    line(mut out, "                uniform token info:id = \"UsdPreviewSurface\"")
+    line(mut out, "                color3f inputs:diffuseColor = (${linear(c[0])}, ${linear(c[1])}, ${linear(c[2])})")
+    line(mut out, "                color3f inputs:emissiveColor = (${linear(e[0])}, ${linear(e[1])}, ${linear(e[2])})")
+    line(mut out, "                float inputs:metallic = ${fixed32(unit_clamp(mat.metallic), 5)}")
+    line(mut out, "                float inputs:roughness = ${fixed32(unit_clamp(mat.roughness), 5)}")
+    line(mut out, "                float inputs:opacity = ${fixed32(unit_clamp(c[3]), 5)}")
+    line(mut out, "                float inputs:ior = ${fixed32(mat.ior, 5)}")
+    line(mut out, "                token outputs:surface")
+    line(mut out, "            }")
+    line(mut out, "        }")
+}
+
+priv fn usda_mesh(mut out: std.bytes.Bytes, idx: u64, name: str, m: sculta.mesh.PolyMesh, yup: bool) {
+    let col = representative_color(m)
+    line(mut out, "    def Mesh \"$name\" (")
+    line(mut out, "        prepend apiSchemas = [\"MaterialBindingAPI\"]")
+    line(mut out, "    )")
+    line(mut out, "    {")
+    line(mut out, "        uniform token subdivisionScheme = \"none\"")
+    line(mut out, "        rel material:binding = </ScultaScene/Materials/Mat_$idx>")
+    line(mut out, "        color3f[] primvars:displayColor = [(${linear(col[0])}, ${linear(col[1])}, ${linear(col[2])})]")
+    out.push_str("        int[] faceVertexCounts = [")
+    for fi in 0..m.faces.len() {
+        if fi > 0 { out.push_str(", ") }
+        out.push_u64(m.faces[fi].n.to_u64())
+    }
+    line(mut out, "]")
+    out.push_str("        int[] faceVertexIndices = [")
+    let first = true
+    for fi in 0..m.faces.len() {
+        for v in m.loop_of(fi) {
+            if !first { out.push_str(", ") }
+            first = false
+            out.push_u64(v.to_u64())
+        }
+    }
+    line(mut out, "]")
+    out.push_str("        point3f[] points = [")
+    for vi in 0..m.verts.len() {
+        if vi > 0 { out.push_str(", ") }
+        let v = m.verts[vi]
+        out.push_byte('(')
+        push_point(mut out, if yup { zup_to_yup(v) } else { v }, ", ")
+        out.push_byte(')')
+    }
+    line(mut out, "]")
+    line(mut out, "    }")
+}
+
+priv fn usda_header(mut out: std.bytes.Bytes, unit: sculta.units.Unit, yup: bool) {
+    line(mut out, "#usda 1.0")
+    line(mut out, "(")
+    line(mut out, "    defaultPrim = \"ScultaScene\"")
+    line(mut out, "    doc = \"Exported by sculta-core ${sculta.VERSION}\"")
+    line(mut out, "    metersPerUnit = ${meters_text(unit)}")
+    line(mut out, "    upAxis = \"${if yup { "Y" } else { "Z" }}\"")
+    line(mut out, ")")
+    line(mut out, "")
+    line(mut out, "def Xform \"ScultaScene\"")
+    line(mut out, "{")
+    line(mut out, "    def Scope \"Materials\"")
+    line(mut out, "    {")
+}
+
+/// OpenUSD ASCII of the parts that have geometry.
+pub fn write_scene_usda_bytes_with_unit(parts: [(str, sculta.mesh.PolyMesh)], unit: sculta.units.Unit, yup: bool) -> Vec<u8> fails { sculta.Error } {
+    let keep: Vec<u64> = []
+    for i in 0..parts.len() {
+        if parts[i].1.verts.len() > 0 && parts[i].1.faces.len() > 0 { keep.push(i) }
+    }
+    if keep.len() == 0 { fail sculta.Error { msg: "cannot export empty scene to USDA" } }
+    let out = std.bytes.Bytes.with_capacity(2048)
+    usda_header(mut out, unit, yup)
+    for k in 0..keep.len() { usda_material(mut out, k, parts[keep[k]].1) }
+    line(mut out, "    }")
+    let used: Set<str> = Set.new()
+    for k in 0..keep.len() {
+        let name = usd_ident(parts[keep[k]].0, mut used)
+        usda_mesh(mut out, k, name, parts[keep[k]].1, yup)
+    }
+    line(mut out, "}")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn write_usda_bytes_with_unit(m: sculta.mesh.PolyMesh, unit: sculta.units.Unit, yup: bool) -> Vec<u8> fails { sculta.Error } {
+    if m.verts.len() == 0 || m.faces.len() == 0 { fail sculta.Error { msg: "cannot export empty scene to USDA" } }
+    let out = std.bytes.Bytes.with_capacity(2048)
+    usda_header(mut out, unit, yup)
+    usda_material(mut out, 0, m)
+    line(mut out, "    }")
+    usda_mesh(mut out, 0, "mesh", m, yup)
+    line(mut out, "}")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// A USDZ package: one stored layer on a 64 byte boundary.
+priv fn usdz_of(move usda: Vec<u8>) -> Vec<u8> {
+    let entries: Vec<sculta.codecs.ZipEntry> = []
+    entries.push(sculta.codecs.ZipEntry { name: "scene.usda", data: usda })
+    sculta.codecs.write_zip_aligned_stored(entries, 64)
+}
+
+pub fn write_scene_usdz_bytes_with_unit(parts: [(str, sculta.mesh.PolyMesh)], unit: sculta.units.Unit, yup: bool) -> Vec<u8> fails { sculta.Error } {
+    usdz_of(write_scene_usda_bytes_with_unit(parts, unit, yup)?)
+}
+
+pub fn write_usdz_bytes_with_unit(m: sculta.mesh.PolyMesh, unit: sculta.units.Unit, yup: bool) -> Vec<u8> fails { sculta.Error } {
+    usdz_of(write_usda_bytes_with_unit(m, unit, yup)?)
+}
+
+// ---- reader ----
+
+priv const NO_MATCH: u32 = 0xFFFF_FFFF
+
+priv fn strip_comments(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    let in_str = false
+    let escaped = false
+    let in_comment = false
+    for c in s {
+        if in_comment {
+            if c == 10 {
+                in_comment = false
+                out.push(c)
+            }
+        } else if in_str {
+            out.push(c)
+            if escaped {
+                escaped = false
+            } else if c == '\\' {
+                escaped = true
+            } else if c == '"' {
+                in_str = false
+            }
+        } else if c == '#' {
+            in_comment = true
+        } else {
+            if c == '"' { in_str = true }
+            out.push(c)
+        }
+    }
+    out
+}
+
+/// For every `{`, `[` and `(` outside strings, the position of its partner. One pass, so a file of
+/// unmatched openers stays linear.
+priv fn partners(s: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(s.len(), NO_MATCH)
+    let braces: Vec<u32> = []
+    let squares: Vec<u32> = []
+    let rounds: Vec<u32> = []
+    let in_str = false
+    let escaped = false
+    for i in 0..s.len() {
+        let c = s[i]
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if c == '\\' {
+                escaped = true
+            } else if c == '"' {
+                in_str = false
+            }
+        } else if c == '"' {
+            in_str = true
+        } else if c == '{' {
+            braces.push(i.to_u32())
+        } else if c == '[' {
+            squares.push(i.to_u32())
+        } else if c == '(' {
+            rounds.push(i.to_u32())
+        } else if c == '}' {
+            close_partner(mut braces, mut out, i)
+        } else if c == ']' {
+            close_partner(mut squares, mut out, i)
+        } else if c == ')' {
+            close_partner(mut rounds, mut out, i)
+        }
+    }
+    out
+}
+
+priv fn close_partner(mut open: Vec<u32>, mut out: Vec<u32>, at: u64) {
+    if open.len() == 0 { return }
+    let o = open[open.len() - 1].to_u64()
+    open.truncate(open.len() - 1)
+    out[o] = at.to_u32()
+}
+
+/// A prim's own statements, with the partner table of its brackets.
+priv struct Own {
+    text: Vec<u8>
+    pair: Vec<u32>
+}
+
+priv struct Child {
+    kind: (u64, u64)
+    name: (u64, u64)
+    body: (u64, u64)
+}
+
+priv struct Usd {
+    src: Vec<u8>
+    pair: Vec<u32>
+    /// Positions of every `{`, ascending.
+    opens: Vec<u32>
+    yup: bool = true
+    parts: Vec<(str, sculta.mesh.PolyMesh)> = []
+    used: Set<str> = Set.new()
+    faces: u64 = 0
+    work: u64 = 0
+}
+
+priv fn next_open(u: Usd, from: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = u.opens.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if u.opens[mid].to_u64() < from {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < u.opens.len() { u.opens[lo].to_u64() } else { u.src.len() }
+}
+
+priv fn split(mut u: Usd, from: u64, to: u64, mut children: Vec<Child>) -> Own fails { sculta.Error } {
+    u.work += to - from
+    if u.work > (u.src.len() + 1024) * 96 { fail sculta.Error { msg: "USDA prim hierarchy exceeds max nesting depth" } }
+    let text: Vec<u8> = []
+    let s: [u8] = u.src
+    let i = from
+    while i < to {
+        let kw = (starts_kw(s, i, to, "def ") || starts_kw(s, i, to, "over ")) && (i == from || is_space(s[i - 1]) || s[i - 1] == ';')
+        if kw {
+            let brace = next_open(u, i)
+            if brace < to && u.pair[brace] != NO_MATCH && u.pair[brace].to_u64() < to {
+                let close = u.pair[brace].to_u64()
+                let (a, b) = trimmed(s, i, brace)
+                let q1 = a
+                while q1 < b && s[q1] != '"' { q1 += 1 }
+                let kind: (u64, u64) = (0, 0)
+                let name: (u64, u64) = (0, 0)
+                if q1 < b {
+                    let q2 = q1 + 1
+                    while q2 < b && s[q2] != '"' { q2 += 1 }
+                    if q2 < b { name = (q1 + 1, q2) }
+                    // The second word before the name is the prim type.
+                    let j = a
+                    while j < q1 && !is_space(s[j]) { j += 1 }
+                    while j < q1 && is_space(s[j]) { j += 1 }
+                    let k = j
+                    while k < q1 && !is_space(s[k]) { k += 1 }
+                    kind = (j, k)
+                }
+                children.push(Child { kind: kind, name: name, body: (brace + 1, close) })
+                i = close + 1
+                continue
+            }
+        }
+        text.push(s[i])
+        i += 1
+    }
+    let pair = partners(text)
+    Own { text: text, pair: pair }
+}
+
+priv fn starts_kw(s: [u8], i: u64, to: u64, kw: str) -> bool { i + kw.len() <= to && eq_lit(s[i..i + kw.len()], kw) }
+
+/// Where the value of `key = value` starts.
+priv fn attr_value(o: Own, key: [u8], mut from: u64) -> Option<u64> {
+    let s: [u8] = o.text
+    let n = key.len()
+    while n > 0 && from + n <= s.len() {
+        if s[from] != key[0] || !same(s[from..from + n], key) {
+            from += 1
+            continue
+        }
+        let pos = from
+        from += n
+        if pos > 0 && !(is_space(s[pos - 1]) || s[pos - 1] == ':' || s[pos - 1] == ';') { continue }
+        let j = pos + n
+        while j < s.len() && is_space(s[j]) { j += 1 }
+        if j >= s.len() || s[j] != '=' { continue }
+        j += 1
+        while j < s.len() && is_space(s[j]) { j += 1 }
+        return .Some(j)
+    }
+    .None
+}
+
+priv fn same(a: [u8], b: [u8]) -> bool {
+    for i in 0..b.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// The inside of the first `key = <open> ... <close>`.
+priv fn group_attr(o: Own, key: [u8], open: u8) -> Option<(u64, u64)> {
+    let from: u64 = 0
+    loop {
+        let v = attr_value(o, key, mut from) ?? return .None
+        if v < o.text.len() && o.text[v] == open && o.pair[v] != NO_MATCH {
+            return .Some((v + 1, o.pair[v].to_u64()))
+        }
+        continue()
+    }
+}
+
+priv fn scalar_attr(o: Own, key: [u8]) -> Option<f64> {
+    let from: u64 = 0
+    loop {
+        let v = attr_value(o, key, mut from) ?? return .None
+        let e = v
+        while e < o.text.len() && !(is_space(o.text[e]) || o.text[e] == ';' || o.text[e] == ',' || o.text[e] == ')') { e += 1 }
+        if parse_finite(o.text[v..e]) is .Some(x) { return .Some(x) }
+        continue()
+    }
+}
+
+/// Every finite number of `s`; anything that is not part of a number separates.
+priv fn numbers(s: [u8]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if !number_char(s[i]) {
+            i += 1
+            continue
+        }
+        let a = i
+        while i < s.len() && number_char(s[i]) { i += 1 }
+        if parse_finite(s[a..i]) is .Some(v) { out.push(v) }
+    }
+    out
+}
+
+@inline priv fn number_char(c: u8) -> bool { c >= '0' && c <= '9' || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E' }
+
+priv fn paren_numbers(o: Own, key: [u8]) -> Option<Vec<f64>> {
+    let (a, b) = group_attr(o, key, '(') ?? return .None
+    .Some(numbers(o.text[a..b]))
+}
+
+priv fn bracket_numbers(o: Own, key: str) -> Option<Vec<f64>> {
+    let (a, b) = group_attr(o, std.bytes.of_str(key), '[') ?? return .None
+    .Some(numbers(o.text[a..b]))
+}
+
+priv fn op_is(op: [u8], name: str) -> bool {
+    let n = name.len()
+    op.len() >= n && eq_lit(op[..n], name) && (op.len() == n || op[n] == ':')
+}
+
+priv fn rotation(axis: sculta.math.Vec3, deg: f64) -> [[f64; 4]; 4] { mat4_axis_angle(axis, sculta.math.to_radians(deg)) }
+
+priv fn xform_op(o: Own, op: [u8]) -> Option<[[f64; 4]; 4]> {
+    if op_is(op, "xformOp:transform") {
+        let n = paren_numbers(o, op) ?? return .None
+        if n.len() != 16 { return .None }
+        let m = IDENTITY
+        for r in 0..4 {
+            for c in 0..4 { m[c][r] = n[r * 4 + c] }
+        }
+        return .Some(m)
+    }
+    if op_is(op, "xformOp:rotateX") || op_is(op, "xformOp:rotateY") || op_is(op, "xformOp:rotateZ") {
+        let deg = scalar_attr(o, op) ?? return .None
+        let which = op[15]
+        let axis = if which == 'X' { sculta.math.X } else if which == 'Y' { sculta.math.Y } else { sculta.math.Z }
+        return .Some(rotation(axis, deg))
+    }
+    let translate = op_is(op, "xformOp:translate")
+    let rotate = op_is(op, "xformOp:rotateXYZ")
+    if !translate && !rotate && !op_is(op, "xformOp:scale") { return .None }
+    let n = paren_numbers(o, op) ?? return .None
+    if n.len() < 3 { return .None }
+    let v = sculta.math.v3(n[0], n[1], n[2])
+    if translate { return .Some(mat4_translate(v)) }
+    if rotate { return .Some(mat4_mul(rotation(sculta.math.Z, v.z), mat4_mul(rotation(sculta.math.Y, v.y), rotation(sculta.math.X, v.x)))) }
+    .Some(mat4_scale(v))
+}
+
+priv fn local_xform(o: Own) -> [[f64; 4]; 4] {
+    let m = IDENTITY
+    if group_attr(o, std.bytes.of_str("xformOpOrder"), '[') is .Some(span) {
+        let (a, b) = span
+        let i = a
+        let ops: u64 = 0
+        while i < b && ops < 256 {
+            if o.text[i] != '"' {
+                i += 1
+                continue
+            }
+            let j = i + 1
+            while j < b && o.text[j] != '"' { j += 1 }
+            if j >= b { break }
+            let (x, y) = trimmed(o.text, i + 1, j)
+            if xform_op(o, o.text[x..y]) is .Some(step) { m = mat4_mul(m, step) }
+            ops += 1
+            i = j + 1
+        }
+        return m
+    }
+    if xform_op(o, std.bytes.of_str("xformOp:transform")) is .Some(t) { return t }
+    let order: [str; 6] = ["xformOp:translate", "xformOp:rotateXYZ", "xformOp:rotateZ", "xformOp:rotateY", "xformOp:rotateX", "xformOp:scale"]
+    for name in order {
+        if xform_op(o, std.bytes.of_str(name)) is .Some(step) { m = mat4_mul(m, step) }
+    }
+    m
+}
+
+priv fn skipped_kind(s: [u8]) -> bool { eq_lit(s, "Material") || eq_lit(s, "Shader") }
+
+priv fn usd_mesh(mut u: Usd, o: Own, name: str, xf: [[f64; 4]; 4]) fails { sculta.Error } {
+    let pts = bracket_numbers(o, "points") ?? return
+    let counts = bracket_numbers(o, "faceVertexCounts") ?? return
+    let index = bracket_numbers(o, "faceVertexIndices") ?? return
+    let np = pts.len() / 3
+    if np > MAX_IMPORT_VERTS { fail sculta.Error { msg: "USDA exceeds max vertex budget ($MAX_IMPORT_VERTS)" } }
+    let flip = mat4_det3(xf) < 0.0
+    let points: Vec<sculta.math.Vec3> = Vec.with_capacity(np)
+    for i in 0..np {
+        let wp = mat4_apply(xf, sculta.math.v3(pts[i * 3], pts[i * 3 + 1], pts[i * 3 + 2]))
+        points.push(if u.yup { yup_to_zup(wp) } else { wp })
+    }
+    let m = sculta.mesh.PolyMesh.new()
+    if bracket_numbers(o, "primvars:displayColor") is .Some(c) && c.len() >= 3 {
+        let alpha: f32 = 1.0
+        if bracket_numbers(o, "primvars:displayOpacity") is .Some(a) && a.len() > 0 { alpha = a[0].to_f32().max(0.0).min(1.0) }
+        let label: str = if name.is_empty() { "usd_mat" } else { name.clone() }
+        add_material(mut m, label, sculta.export.linear_rgba_to_srgb([c[0].to_f32(), c[1].to_f32(), c[2].to_f32(), alpha]))
+    }
+    let tags = imported_tags(mut m)
+    let weld = Weld.new(np)
+    let ring: Vec<u32> = []
+    let cursor: u64 = 0
+    for cf in counts {
+        if cf < 3.0 {
+            cursor = std.num.min(cursor + cf.max(0.0).to_u64(), index.len())
+            continue
+        }
+        let cnt = cf.to_u64()
+        if cursor > index.len() || cnt > index.len() - cursor { fail sculta.Error { msg: "USDA faceVertexIndices truncated" } }
+        if u.faces >= MAX_IMPORT_FACES { fail sculta.Error { msg: "USDA exceeds max face budget ($MAX_IMPORT_FACES)" } }
+        ring.clear()
+        for i in cursor..cursor + cnt {
+            if index[i] < 0.0 { fail sculta.Error { msg: "USDA negative face vertex index" } }
+            let vi = index[i].to_u64()
+            if vi >= np { fail sculta.Error { msg: "USDA face vertex index out of bounds" } }
+            ring_push(mut ring, weld.vertex(mut m, points[vi]))
+        }
+        cursor += cnt
+        ring_close(mut ring)
+        if flip { reverse(mut ring) }
+        if ring.len() >= 3 {
+            let _ = push_face(mut m, ring, tags)
+            u.faces += 1
+        }
+    }
+    if m.faces.len() > 0 {
+        ensure_outward(mut m)
+        let unique = push_unique_name(name, mut u.used)
+        u.parts.push((unique, m))
+    }
+}
+
+priv fn usd_block(mut u: Usd, from: u64, to: u64, parent: [[f64; 4]; 4], depth: u64) fails { sculta.Error } {
+    if depth > 64 { fail sculta.Error { msg: "USDA prim hierarchy exceeds max nesting depth" } }
+    let children: Vec<Child> = []
+    let own = split(mut u, from, to, mut children)?
+    let world = mat4_mul(parent, local_xform(own))
+    for i in 0..children.len() { usd_child(mut u, children[i], world, depth)? }
+}
+
+priv fn usd_child(mut u: Usd, child: Child, world: [[f64; 4]; 4], depth: u64) fails { sculta.Error } {
+    let (ka, kb) = child.kind
+    let (ba, bb) = child.body
+    if eq_lit(u.src[ka..kb], "Mesh") {
+        let nested: Vec<Child> = []
+        let own = split(mut u, ba, bb, mut nested)?
+        let xf = mat4_mul(world, local_xform(own))
+        let (na, nb) = child.name
+        let name = text_of(u.src[na..nb])
+        usd_mesh(mut u, own, name, xf)?
+        for i in 0..nested.len() {
+            let (a, b) = nested[i].kind
+            if skipped_kind(u.src[a..b]) { continue }
+            if eq_lit(u.src[a..b], "Mesh") {
+                if depth + 1 > 64 { fail sculta.Error { msg: "USDA prim hierarchy exceeds max nesting depth" } }
+                usd_child(mut u, nested[i], xf, depth + 1)?
+            } else {
+                let (c, d) = nested[i].body
+                usd_block(mut u, c, d, xf, depth + 1)?
+            }
+        }
+    } else if !skipped_kind(u.src[ka..kb]) {
+        usd_block(mut u, ba, bb, world, depth + 1)?
+    }
+}
+
+priv fn find_text(s: [u8], from: u64, to: u64, lit: str) -> u64 {
+    let i = from
+    while i + lit.len() <= to {
+        if s[i] == lit.byte(0) && eq_lit(s[i..i + lit.len()], lit) { return i }
+        i += 1
+    }
+    to
+}
+
+/// An OpenUSD ASCII layer: its unit, whether it is Y-up, and its meshes, turned Z-up.
+pub fn read_usda_parts(bytes: [u8]) -> (sculta.units.Unit, bool, Vec<(str, sculta.mesh.PolyMesh)>) fails { sculta.Error } {
+    if bytes.len() > MAX_IMPORT_BYTES { fail sculta.Error { msg: "USDA exceeds max size ($MAX_IMPORT_BYTES bytes)" } }
+    let _ = utf8(bytes, "USDA")?
+    let start: u64 = 0
+    while start + 3 <= bytes.len() && bytes[start] == 0xEF && bytes[start + 1] == 0xBB && bytes[start + 2] == 0xBF { start += 3 }
+    while start < bytes.len() && space_len(bytes, start) > 0 { start += space_len(bytes, start) }
+    if start + 5 > bytes.len() || !eq_lit(bytes[start..start + 5], "#usda") { fail sculta.Error { msg: "USDA file must start with '#usda'" } }
+    let src = strip_comments(bytes[start..])
+    let pair = partners(src)
+    let opens: Vec<u32> = []
+    for i in 0..src.len() {
+        if src[i] == '{' { opens.push(i.to_u32()) }
+    }
+
+    // The layer metadata `( ... )` before the first prim.
+    let unit: sculta.units.Unit = .Centimeter
+    let yup = true
+    let first_def = find_text(src, 0, src.len(), "def ")
+    let lp: u64 = 0
+    while lp < first_def && src[lp] != '(' { lp += 1 }
+    if lp < first_def && pair[lp] != NO_MATCH {
+        let rp = pair[lp].to_u64()
+        let at = find_text(src, lp + 1, rp, "metersPerUnit")
+        while at < rp && src[at] != '=' { at += 1 }
+        if at < rp {
+            let n = numbers(src[at + 1..rp])
+            if n.len() > 0 && n[0] > 0.0 { unit = unit_from_meters(n[0]) }
+        }
+        let up = find_text(src, lp + 1, rp, "upAxis")
+        while up < rp && src[up] != '"' { up += 1 }
+        if up < rp {
+            let e = up + 1
+            while e < rp && src[e] != '"' { e += 1 }
+            if e < rp { yup = !eq_nocase(src[up + 1..e], "z") }
+        }
+    }
+
+    let total = src.len()
+    let u = Usd { src: src, pair: pair, opens: opens, yup: yup }
+    usd_block(mut u, 0, total, IDENTITY, 0)?
+    if u.parts.len() == 0 { fail sculta.Error { msg: "USDA contained no valid Mesh prims" } }
+    (unit, yup, std.mem.replace(mut u.parts, []))
+}
+
+pub fn read_usda_bytes(bytes: [u8]) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let (_, _, parts) = read_usda_parts(bytes)?
+    merge_parts(move parts, "USDA contained no valid Mesh prims")?
+}
+
+/// A USDZ package holding an ASCII layer.
+pub fn read_usdz_parts(bytes: [u8]) -> (sculta.units.Unit, bool, Vec<(str, sculta.mesh.PolyMesh)>) fails { sculta.Error } {
+    if bytes.len() > MAX_IMPORT_BYTES { fail sculta.Error { msg: "USDZ exceeds max size ($MAX_IMPORT_BYTES bytes)" } }
+    let entries = sculta.codecs.read_zip_entries(bytes, MAX_IMPORT_BYTES * 2)?
+    let binary = false
+    for i in 0..entries.len() {
+        let name = lower_str(entries[i].name)
+        if name.ends_with(".usda") { return read_usda_parts(entries[i].data)? }
+        if name.ends_with(".usdc") || name.ends_with(".usd") { binary = true }
+    }
+    if binary {
+        fail sculta.Error { msg: "USDZ contains a binary Crate (.usdc) layer; convert it to ASCII first with `usdcat in.usdz -o out.usda`" }
+    }
+    fail sculta.Error { msg: "USDZ archive does not contain a .usda layer" }
+}
+
+pub fn read_usdz_bytes(bytes: [u8]) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let (_, _, parts) = read_usdz_parts(bytes)?
+    merge_parts(move parts, "USDZ contained no valid Mesh prims")?
+}
