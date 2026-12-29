@@ -1,0 +1,202 @@
+/// The `sculta-sheet` program: command line and stdio MCP server.
+namespace sculta.sheet
+
+priv const CLI_HELP: str = "sculta-sheet: bend | materials | unfold <spec.json> [out.dxf] | fold <spec.json> [out.step] | mcp\n"
+
+priv const TOOL_LIST: str = """
+[
+{"name":"sheet_bend_calc","description":"Compute bend allowance (BA), outside setback (OSSB), and bend deduction (BD).","inputSchema":{"type":"object","properties":{"thickness":{"type":"number"},"inside_radius":{"type":"number"},"angle_deg":{"type":"number"},"k_factor":{"type":"number"}},"required":["thickness","inside_radius","angle_deg"]}},
+{"name":"sheet_unfold","description":"Unfold a SheetPart JSON spec into a flat pattern and R12 DXF (CUT/HOLE/BEND_UP/BEND_DOWN layers).","inputSchema":{"type":"object","properties":{"part":{"type":"object"}},"required":["part"]}},
+{"name":"sheet_fold","description":"Fold a SheetPart JSON spec into an analytic watertight 3D solid (optionally exporting STEP/GLB).","inputSchema":{"type":"object","properties":{"part":{"type":"object"},"out":{"type":"string"}},"required":["part"]}}
+]
+"""
+
+priv fn say(text: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn complain(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+/// The sentence the operating system gives, as the Rust program printed it.
+pub fn io_reason(kind: std.sys.IoKind, writing: bool) -> str {
+    match kind {
+        .NotFound => if writing { "The system cannot find the path specified. (os error 3)" } else { "The system cannot find the file specified. (os error 2)" },
+        .Denied => "Access is denied. (os error 5)",
+        .IsDir => "Access is denied. (os error 5)",
+        _ => "I/O error",
+    }
+}
+
+/// The extension of a path, as Rust's `Path::extension` finds it.
+pub fn extension(path: str) -> Option<str> {
+    let name_at: u64 = 0
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == '/' || c == '\\' || c == ':' { name_at = i + 1 }
+    }
+    let i = path.len()
+    while i > name_at + 1 {
+        i -= 1
+        if path.byte(i) == '.' {
+            if path[name_at..path.len()] == ".." { return .None }
+            return .Some(path[i + 1..path.len()].clone())
+        }
+    }
+    .None
+}
+
+priv fn number_or(text: str, otherwise: f64) -> f64 { (try std.num.parse_f64(text)).ok() ?? otherwise }
+
+/// Read and decode a spec file, or say why not.
+priv fn load_spec(path: str) -> Option<sculta.sheet.SheetPart> needs { std.sys.Fs, std.sys.Stdio } {
+    let raw = ""
+    try {
+        let bytes = std.sys.Fs.read(path)?
+        raw = std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.sys.IoError { kind } => { complain("error reading $path: ${io_reason(kind, false)}"); return .None }
+        std.Malformed { .. } => { complain("error reading $path: stream did not contain valid UTF-8"); return .None }
+    }
+    let out: Option<sculta.sheet.SheetPart> = .None
+    try {
+        out = .Some(sculta.sheet.SheetPart.parse(raw)?)
+    } catch {
+        sculta.Error { msg } => complain("invalid spec JSON: $msg")
+    }
+    out
+}
+
+priv fn save_file(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        std.sys.Fs.write(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { kind } => { complain("write failed: ${io_reason(kind, true)}"); false }
+    }
+}
+
+priv fn cmd_bend(args: [str]) -> u8 needs { std.sys.Stdio } {
+    if args.len() < 4 {
+        complain("usage: sculta-sheet bend <thickness> <inside_radius> <angle_deg> [k_factor]")
+        return 2
+    }
+    let k = if args.len() > 4 { number_or(args[4], 0.42) } else { 0.42 }
+    try {
+        let c = compute_bend(number_or(args[1], 0.0), number_or(args[2], 0.0), number_or(args[3], 90.0), k)?
+        say("${sculta.sheet.json.pretty(c.to_json())}\n")
+        0
+    } catch {
+        sculta.Error { msg } => { complain("error: $msg"); 1 }
+    }
+}
+
+priv fn cmd_unfold(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2 {
+        complain("usage: sculta-sheet unfold <spec.json> [out.dxf]")
+        return 2
+    }
+    let .Some(part) = load_spec(args[1]) else { return 1 }
+    try {
+        let flat = sculta.sheet.unfold(part)?
+        if args.len() > 2 {
+            let out = std.bytes.of_str(flat.to_r12_dxf())
+            if !save_file(args[2], out) { return 1 }
+        }
+        say("${sculta.sheet.json.pretty(flat.to_json())}\n")
+        0
+    } catch {
+        sculta.Error { msg } => { complain("unfold failed: $msg"); 1 }
+    }
+}
+
+priv fn cmd_fold(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2 {
+        complain("usage: sculta-sheet fold <spec.json> [out.step|out.glb]")
+        return 2
+    }
+    let .Some(part) = load_spec(args[1]) else { return 1 }
+    let step = "fold"
+    try {
+        let folded = sculta.sheet.fold(part)?
+        if args.len() > 2 {
+            step = "export"
+            let ext = std.text.ascii_lower_str(extension(args[2]) ?? "step")
+            let bytes = sculta.export.export_mesh_bytes_with_unit(folded.mesh, ext, sculta.units.Unit.Millimeter)?
+            if !save_file(args[2], bytes) { return 1 }
+        }
+        say("${sculta.sheet.json.compact(folded.to_json())}\n")
+        0
+    } catch {
+        sculta.Error { msg } => { complain("$step failed: $msg"); 1 }
+    }
+}
+
+priv fn tool_error(msg: str) -> (sculta.sheet.json.Node, bool) {
+    (sculta.sheet.json.obj([sculta.sheet.json.field("error", sculta.sheet.json.text(msg))]), true)
+}
+
+priv fn part_of(args: sculta.sheet.json.Node) -> sculta.sheet.SheetPart fails { sculta.Error } {
+    if sculta.sheet.json.get(args, "part") is .Some(i) && args.v is .Obj(fields) {
+        return sculta.sheet.SheetPart.from_json("", fields[i].node)?
+    }
+    sculta.sheet.SheetPart.from_json("", sculta.sheet.json.null())?
+}
+
+priv fn run_tool(name: str, args: sculta.sheet.json.Node) -> sculta.sheet.json.Node fails { sculta.Error } {
+    if name == "sheet_bend_calc" {
+        let c = compute_bend(
+            args.f64_of("thickness") ?? 0.0,
+            args.f64_of("inside_radius") ?? 0.0,
+            args.f64_of("angle_deg") ?? 90.0,
+            args.f64_of("k_factor") ?? 0.42,
+        )?
+        return c.to_json()
+    }
+    if name == "sheet_unfold" {
+        let flat = sculta.sheet.unfold(part_of(args)?)?
+        let dxf = flat.to_r12_dxf()
+        return sculta.sheet.json.obj([
+            sculta.sheet.json.field("pattern", flat.to_json()),
+            sculta.sheet.json.field("dxf", sculta.sheet.json.text(dxf)),
+        ])
+    }
+    if name == "sheet_fold" {
+        return sculta.sheet.fold(part_of(args)?)?.to_json()
+    }
+    fail sculta.Error { msg: "unknown tool '$name'" }
+}
+
+/// The answer to one line of the MCP stream, or nothing for a notification.
+pub fn mcp_reply(line: str) -> Option<str> needs { std.sys.Fs } {
+    let tools = (try sculta.sheet.json.parse(TOOL_LIST)).ok() ?? sculta.sheet.json.null()
+    let listed = sculta.sheet.json.compact(tools)
+    sculta.sheet.json.answer(line, "sculta-sheet", "0.1.0", listed) { name, args =>
+        try { (run_tool(name, args)?, false) } catch { sculta.Error { msg } => tool_error(msg) }
+    }
+}
+
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cmd = if args.len() > 0 { args[0].clone() } else { "help" }
+    if cmd == "bend" { return cmd_bend(args) }
+    if cmd == "materials" {
+        say("${sculta.sheet.json.pretty(sculta.sheet.materials_json())}\n")
+        return 0
+    }
+    if cmd == "unfold" { return cmd_unfold(args) }
+    if cmd == "fold" { return cmd_fold(args) }
+    if cmd == "mcp" {
+        return try {
+            sculta.sheet.json.serve() { line => mcp_reply(line) }?
+            0
+        } catch {
+            std.sys.IoError { kind } => { complain("mcp error: ${io_reason(kind, false)}"); 1 }
+        }
+    }
+    say(CLI_HELP)
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    run_cli(args)
+}
