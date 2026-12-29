@@ -1,0 +1,46 @@
+namespace sculta.cli
+
+// Runs a command in this process and keeps what it wrote.
+
+struct Chunk { err: bool, bytes: Vec<u8> }
+
+priv layer std.sys.Stdio.Keep(sink: std.sync.Channel<Chunk>): std.sys.Stdio {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } { let _ = sink.try_send(Chunk { err: false, bytes: bytes.to_vec() }) }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } { let _ = sink.try_send(Chunk { err: true, bytes: bytes.to_vec() }) }
+    fn eprintln(s: str) {
+        let line = std.bytes.of_str(s)
+        line.push('\n')
+        let _ = sink.try_send(Chunk { err: true, bytes: line })
+    }
+    fn is_tty(fd: i32) -> bool { false }
+}
+
+struct Ran { code: u8, out: str, err: str }
+
+fn sculta(args: Vec<str>) -> Ran needs { std.sys.Host, std.tasks.Tasks } {
+    let sink: std.sync.Channel<Chunk> = std.sync.Channel.new(4096)
+    let code: u8 = 0
+    provide { std.sys.Stdio.Keep(sink) } {
+        code = try { run("sculta", args)? } catch { Exit { code: c } => c }
+    }
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    for c in std.sync.Channel.into_vec(move sink) {
+        if c.err { err.push_bytes(c.bytes.view_of()) } else { out.push_bytes(c.bytes.view_of()) }
+    }
+    Ran { code: code, out: out.to_str() ?? "", err: err.to_str() ?? "" }
+}
+
+test "harness: output is kept" {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.Host } {
+            let v = sculta(["--version"])
+            assert v.code == 0
+            assert v.out.starts_with("sculta ")
+            let bad = sculta(["bogus"])
+            assert bad.code == 2
+            assert bad.err.contains("bogus")
+        }
+    }
+}
