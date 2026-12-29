@@ -199,9 +199,9 @@ pub fn face_triangles(m: sculta.mesh.PolyMesh, fi: u64, mut out: Vec<u32>) {
         }
     } else {
         for t in m.triangulate_face_corners(fi) {
-            out.push(t[0].to_u32())
-            out.push(t[1].to_u32())
-            out.push(t[2].to_u32())
+            out.push(t[0])
+            out.push(t[1])
+            out.push(t[2])
         }
     }
 }

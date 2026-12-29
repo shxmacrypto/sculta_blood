@@ -1,0 +1,193 @@
+namespace sculta.ops
+
+@inline @overflow(wrap)
+priv fn splitmix(x: u64) -> u64 {
+    let z = x + 0x9E37_79B9_7F4A_7C15
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+/// Pseudo-random number number `i` of a seed, in three streams, from 0 up to 1.
+@inline @overflow(wrap)
+priv fn unit(seed: u64, i: u64, stream: u64) -> f64 {
+    (splitmix((seed * 0x9E37_79B9_7F4A_7C15 + i * 0xBF58_476D_1CE4_E5B9) ^ stream) >> 11).to_f64() / 9007199254740992.0
+}
+
+/// `count` points spread over the surface by area. The same seed gives the same points.
+pub fn scatter_points(m: sculta.mesh.PolyMesh, count: u64, seed: u64, selector: Option<sculta.selector.FaceSelector>) -> Vec<sculta.math.Vec3> fails { sculta.Error } {
+    if count == 0 { return [] }
+    if m.verts.len() == 0 || m.faces.len() == 0 { fail refuse("scatter: empty mesh") }
+    let faces: Vec<u64> = if selector is .Some(s) { s.select(m) } else { [f for f in 0..m.faces.len()] }
+    if faces.len() == 0 { fail refuse("scatter: face selector matched 0 faces") }
+    let tris: Vec<[u32; 3]> = []
+    for fi in faces { m.triangulate_face_into(fi, mut tris) }
+    // Triangles with an area, and the area up to and with each.
+    let kept: Vec<u64> = []
+    let sums: Vec<f64> = []
+    let total: f64 = 0.0
+    for t in 0..tris.len() {
+        let a = m.verts[tris[t][0].to_u64()]
+        let area = 0.5 * m.verts[tris[t][1].to_u64()].sub(a).cross(m.verts[tris[t][2].to_u64()].sub(a)).len()
+        if area.is_finite() && area > 1e-18 {
+            total += area
+            kept.push(t)
+            sums.push(total)
+        }
+    }
+    if kept.len() == 0 { fail refuse("scatter: selected faces have zero surface area") }
+    let out: Vec<sculta.math.Vec3> = Vec.with_capacity(count)
+    for i in 0..count {
+        let target = unit(seed, i, 1) * total
+        let (lo, hi): (u64, u64) = (0, kept.len() - 1)
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if sums[mid] < target { lo = mid + 1 } else { hi = mid }
+        }
+        let t = tris[kept[lo]]
+        let r1 = unit(seed, i, 2).sqrt()
+        let r2 = unit(seed, i, 3)
+        out.push(m.verts[t[0].to_u64()].mul(1.0 - r1).add(m.verts[t[1].to_u64()].mul(r1 * (1.0 - r2))).add(m.verts[t[2].to_u64()].mul(r1 * r2)))
+    }
+    out
+}
+
+/// A face of the growing hull and its plane.
+@derive(Copy)
+priv struct HullFace { v: [u32; 3], n: sculta.math.Vec3, d: f64 }
+
+priv fn hull_face(pts: [sculta.math.Vec3], a: u32, b: u32, c: u32, inside: sculta.math.Vec3) -> HullFace {
+    let o = pts[a.to_u64()]
+    let n = pts[b.to_u64()].sub(o).cross(pts[c.to_u64()].sub(o))
+    let away = n.dot(o.sub(inside)) >= 0.0
+    let u = (if away { n } else { n.neg() }).normalized()
+    HullFace { v: if away { [a, b, c] } else { [a, c, b] }, n: u, d: u.dot(o) }
+}
+
+/// Position of the last of the largest scores.
+priv fn largest(n: u64, score: (u64) -> f64) -> u64 {
+    let best: u64 = 0
+    let top = score(0)
+    for i in 1..n {
+        let s = score(i)
+        if s >= top {
+            top = s
+            best = i
+        }
+    }
+    best
+}
+
+/// Points without repeats, in order. Two points repeat when they round to the same cell of size
+/// `eps` and are no further apart than that.
+priv fn distinct(points: [sculta.math.Vec3], eps: f64) -> Vec<sculta.math.Vec3> {
+    let pts: Vec<sculta.math.Vec3> = []
+    let last_in: Map<(i64, i64, i64), u32> = Map.new()
+    let before: Vec<u32> = []
+    for p in points {
+        let key = (fn_cell(p.x / eps), fn_cell(p.y / eps), fn_cell(p.z / eps))
+        let last = last_in.lookup(key) ?? NONE
+        let i = last
+        while i != NONE && pts[i.to_u64()].sub(p).len_sq() > eps * eps { i = before[i.to_u64()] }
+        if i != NONE { continue }
+        last_in.insert(key, pts.len().to_u32())
+        before.push(last)
+        pts.push(p)
+    }
+    pts
+}
+
+priv fn fn_cell(x: f64) -> i64 { x.round().clamp(-9e18, 9e18).to_i64() }
+
+/// The convex hull of a set of points: a tetrahedron that grows by one point at a time.
+pub fn convex_hull_points(points: [sculta.math.Vec3], op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if points.len() < 4 { fail refuse("hull: requires at least 4 non-coplanar 3D points") }
+    let bb = sculta.math.Aabb.empty()
+    for p in points {
+        if !p.is_finite() { fail refuse("hull: input contains non-finite vertex coordinates") }
+        bb.include(p)
+    }
+    let scale = bb.size().len().max(1.0)
+    let eps = 1e-9 * scale
+    let pts = distinct(points, eps.max(1e-12))
+    if pts.len() < 4 { fail refuse("hull: requires at least 4 distinct non-coplanar points") }
+
+    let i0: u64 = 0
+    for i in 1..pts.len() {
+        let (p, q) = (pts[i], pts[i0])
+        if p.x < q.x || (p.x == q.x && (p.y < q.y || (p.y == q.y && p.z < q.z))) { i0 = i }
+    }
+    let o = pts[i0]
+    let i1 = largest(pts.len()) { i => pts[i].sub(o).len_sq() }
+    let axis = pts[i1].sub(o)
+    if axis.len() <= eps { fail refuse("hull: input points collapse to a single point") }
+    let i2 = largest(pts.len()) { i => pts[i].sub(o).cross(axis).len_sq() }
+    let base = axis.cross(pts[i2].sub(o))
+    if base.len() <= eps * axis.len() { fail refuse("hull: input points are collinear (zero volume)") }
+    let up = base.normalized()
+    let i3 = largest(pts.len()) { i => pts[i].sub(o).dot(up).abs() }
+    if pts[i3].sub(o).dot(up).abs() <= eps { fail refuse("hull: input points are coplanar (zero volume)") }
+
+    let inside = o.add(pts[i1]).add(pts[i2]).add(pts[i3]).mul(0.25)
+    let (a, b, c, d) = (i0.to_u32(), i1.to_u32(), i2.to_u32(), i3.to_u32())
+    let faces: Vec<HullFace> = [hull_face(pts, a, b, c, inside), hull_face(pts, a, b, d, inside), hull_face(pts, b, c, d, inside), hull_face(pts, c, a, d, inside)]
+    let visible: Vec<u64> = []
+    let edges: Vec<u64> = []
+    let sorted: Vec<u64> = []
+    for i in 0..pts.len() {
+        if i == i0 || i == i1 || i == i2 || i == i3 { continue }
+        let p = pts[i]
+        visible.clear()
+        for f in 0..faces.len() {
+            if faces[f].n.dot(p) - faces[f].d > 1e-8 * scale { visible.push(f) }
+        }
+        if visible.len() == 0 { continue }
+        // The rim of the visible part: its edges whose reverse is not in it.
+        edges.clear()
+        for f in visible {
+            let v = faces[f].v
+            edges.push(pack(v[0], v[1]))
+            edges.push(pack(v[1], v[2]))
+            edges.push(pack(v[2], v[0]))
+        }
+        sorted.clear()
+        for e in edges { sorted.push(e) }
+        sorted.sort()
+        let k = visible.len()
+        while k > 0 {
+            k -= 1
+            faces[visible[k]] = faces[faces.len() - 1]
+            faces.truncate(faces.len() - 1)
+        }
+        for e in edges {
+            let at = lower(sorted, e)
+            if at + 1 < sorted.len() && sorted[at + 1] == e { continue }
+            if find(sorted, pack(key_lo(e), key_hi(e))).is_some() { continue }
+            let q = pts[key_hi(e).to_u64()]
+            let n = pts[key_lo(e).to_u64()].sub(q).cross(p.sub(q))
+            if n.len() <= 1e-12 * scale * scale { continue }
+            let u = n.div(n.len())
+            faces.push(HullFace { v: [key_hi(e), key_lo(e), i.to_u32()], n: u, d: u.dot(q) })
+        }
+    }
+
+    let out = sculta.mesh.PolyMesh.new()
+    let tags = out.intern_tags(["hull"])
+    let ids: Vec<u32> = Vec.filled(pts.len(), NONE)
+    for f in faces {
+        let l = f.v
+        for k in 0..3 {
+            let v = l[k].to_u64()
+            if ids[v] == NONE { ids[v] = out.add_vert(pts[v]) }
+            l[k] = ids[v]
+        }
+        let _ = new_face(mut out, l, op_id, tags)
+    }
+    out.ensure_outward_winding()
+    let i = sculta.invariants.MeshInvariants.compute(out)
+    if !i.is_valid_solid() {
+        fail refuse("hull: resulting convex hull failed manifold check (B=${i.boundary_edges}, NM=${i.non_manifold_edges}, V=${i.verts}, F=${i.faces})")
+    }
+    out.add_certificates(true, true)
+    out
+}

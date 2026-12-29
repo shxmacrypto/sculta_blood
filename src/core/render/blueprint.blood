@@ -373,5 +373,5 @@ pub fn write_blueprint_svg_with_unit(mesh: sculta.mesh.PolyMesh, title: str, pat
 }
 
 pub fn write_blueprint_svg_with_options(mesh: sculta.mesh.PolyMesh, title: str, path: str, unit: sculta.units.Unit, opts: BlueprintOptions) needs { std.sys.Fs } fails { sculta.Error } {
-    sculta.export.save_file(path, render_blueprint_svg_string_with_options(mesh, title, unit, opts)?)?
+    sculta.export.save_file(path, std.bytes.of_str(render_blueprint_svg_string_with_options(mesh, title, unit, opts)?))?
 }

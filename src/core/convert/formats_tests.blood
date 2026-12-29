@@ -1,0 +1,335 @@
+namespace sculta.convert
+
+priv fn fbx_node(name: str, count: u64, props: [u8], children: [u8], base: u64) -> Vec<u8> {
+    let end = base + 13 + name.len() + props.len() + children.len()
+    if !children.is_empty() { end += 13 }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(end.to_u32())
+    out.push_u32_le(count.to_u32())
+    out.push_u32_le(props.len().to_u32())
+    out.push_byte(name.len().to_u8())
+    out.push_str(name)
+    out.push_bytes(props)
+    out.push_bytes(children)
+    if !children.is_empty() { for _ in 0..13 { out.push_byte(0) } }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn fbx_str(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_byte(83)
+    out.push_u32_le(s.len().to_u32())
+    out.push_bytes(s)
+}
+
+/// A binary FBX 7400 tetrahedron with raw arrays.
+priv fn binary_fbx() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("Kaydara FBX Binary  ")
+    out.push_byte(0)
+    out.push_byte(26)
+    out.push_byte(0)
+    out.push_u32_le(7400)
+    let objects_off = out.len()
+    let geom_off = objects_off + 13 + "Objects".len()
+    let props = std.bytes.Bytes.new()
+    let name = std.bytes.Bytes.new()
+    name.push_str("BinTet")
+    name.push_byte(0)
+    name.push_byte(1)
+    name.push_str("Geometry")
+    fbx_str(mut props, name.view_of())
+    fbx_str(mut props, std.bytes.of_str("Mesh").view_of())
+    let verts_off = geom_off + 13 + "Geometry".len() + props.len()
+
+    let va = std.bytes.Bytes.new()
+    va.push_byte(100)
+    va.push_u32_le(12)
+    va.push_u32_le(0)
+    va.push_u32_le(96)
+    let values: Vec<f64> = [0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 2.0]
+    for v in values { va.push_u64_le(v.to_bits()) }
+    let verts = fbx_node("Vertices", 1, va.view_of(), [], verts_off)
+
+    let ia = std.bytes.Bytes.new()
+    ia.push_byte(105)
+    ia.push_u32_le(12)
+    ia.push_u32_le(0)
+    ia.push_u32_le(48)
+    let index: Vec<u32> = [0, 2, 0xFFFFFFFE, 0, 1, 0xFFFFFFFC, 1, 2, 0xFFFFFFFC, 0, 3, 0xFFFFFFFD]
+    for v in index { ia.push_u32_le(v) }
+    let indices = fbx_node("PolygonVertexIndex", 1, ia.view_of(), [], verts_off + verts.len())
+
+    let children = std.bytes.Bytes.new()
+    children.push_bytes(verts)
+    children.push_bytes(indices)
+    let geom = fbx_node("Geometry", 2, props.view_of(), children.view_of(), geom_off)
+    out.push_bytes(fbx_node("Objects", 0, [], geom, objects_off))
+    for _ in 0..13 { out.push_byte(0) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "FBX ascii and binary import" {
+    let ascii = r#"; FBX 7.4.0 project file
+Objects:  {
+    Geometry: 1001, "Geometry::Tet", "Mesh" {
+        Vertices: *12 {
+            a: 0,0,0, 2,0,0, 0,2,0, 0,0,2
+        }
+        PolygonVertexIndex: *12 {
+            a: 0,2,-2, 0,1,-4, 1,2,-4, 0,3,-3
+        }
+    }
+}
+"#
+    let (_, _, parts) = sculta.import.read_fbx_parts(text_bytes(ascii))?
+    assert parts.len() == 1 && parts[0].0 == "Tet"
+    let a = inv_of(parts[0].1)
+    assert a.watertight
+    assert close_to(a.volume, 8.0 / 6.0, 1.0e-4)
+
+    let out = convert_bytes(binary_fbx(), .Fbx, .Glb, ConvertOptions.new())?
+    assert out.report.watertight
+    assert out.report.source_unit == "cm"
+    assert out.report.part_names.len() == 1 && out.report.part_names[0] == "BinTet"
+    let back = inv_of(sculta.import.import_mesh_bytes(out.bytes, "glb")?)
+    assert close_to(back.volume, (8.0 / 6.0) * 1.0e-6, 1.0e-9)
+}
+
+test "VOX, DXF, SVG and ascii encodings round trip" {
+    let obj = sculta.export.export_mesh_bytes_with_unit(test_box(4.0, 4.0, 4.0), "obj", .Meter)?
+    let ascii = ConvertOptions.new()
+    ascii.encoding = .Ascii
+    let stl = convert_bytes(obj, .Obj, .Stl, ascii)?
+    assert has_text(stl.bytes[0..6], "solid ")
+    assert inv_of(sculta.import.import_mesh_bytes(stl.bytes, "stl")?).watertight
+    assert has_text(convert_bytes(obj, .Obj, .Ply, ascii)?.bytes, "format ascii 1.0")
+
+    let vox_opts = ConvertOptions.new()
+    vox_opts.voxel_res = 8
+    let vox = convert_bytes(obj, .Obj, .Vox, vox_opts)?
+    assert has_text(vox.bytes[0..4], "VOX ")
+    let from_vox = convert_bytes(vox.bytes, .Vox, .Glb, ConvertOptions.new())?
+    assert from_vox.report.watertight
+
+    let section = ConvertOptions.new()
+    section.section_z = .Some(0.0)
+    let dxf = convert_bytes(obj, .Obj, .Dxf, section)?
+    assert has_text(dxf.bytes, "LWPOLYLINE")
+    let extrude = ConvertOptions.new()
+    extrude.extrude_depth = 5.0
+    let solid = convert_bytes(dxf.bytes, .Dxf, .Glb, extrude)?
+    assert solid.report.watertight
+    assert sizes_are(solid.report.size, 4.0, 4.0, 5.0, 1.0e-2)
+    assert close_to(inv_of(sculta.import.import_mesh_bytes(solid.bytes, "glb")?).volume, 80.0, 0.5)
+
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20">
+        <rect x="0" y="0" width="20" height="20"/>
+        <circle cx="10" cy="10" r="4"/>
+    </svg>"#
+    let holed = ConvertOptions.new()
+    holed.extrude_depth = 2.0
+    let plate = convert_bytes(text_bytes(svg), .Svg, .Glb, holed)?
+    assert plate.report.watertight
+    let v = inv_of(sculta.import.import_mesh_bytes(plate.bytes, "glb")?).volume
+    assert close_to(v, (400.0 - std.f64.PI * 16.0) * 2.0, 10.0)
+}
+
+test "VRML group keeps name and material, USDA xformOpOrder nests" {
+    let wrl = r#"#VRML V2.0 utf8
+Group {
+  children [
+    DEF RedTet Shape {
+      appearance Appearance {
+        material Material { diffuseColor 0.9 0.1 0.2 transparency 0.0 }
+      }
+      geometry IndexedFaceSet {
+        coord Coordinate { point [ 0 0 0, 2 0 0, 0 2 0, 0 0 2 ] }
+        coordIndex [ 0 2 1 -1, 0 1 3 -1, 1 2 3 -1, 0 3 2 -1 ]
+      }
+    }
+  ]
+}
+"#
+    let parts = sculta.import.read_wrl_parts(text_bytes(wrl), true)?
+    assert parts.len() == 1 && parts[0].0 == "RedTet"
+    assert close_to(parts[0].1.materials[0].color[0].to_f64(), 0.9, 1.0e-3)
+    assert inv_of(parts[0].1).watertight
+
+    let usda = r#"#usda 1.0
+(
+    upAxis = "Z"
+    metersPerUnit = 1.0
+)
+def Xform "Rig" {
+    float3 xformOp:translate = (10, 0, 0)
+    float xformOp:rotateX = 90
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateX"]
+    def Mesh "ParentBox" {
+        point3f[] points = [(0,0,0), (2,0,0), (2,4,0), (0,4,0), (0,0,1), (2,0,1), (2,4,1), (0,4,1)]
+        int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
+        int[] faceVertexIndices = [0,3,2,1, 4,5,6,7, 0,1,5,4, 1,2,6,5, 2,3,7,6, 3,0,4,7]
+    }
+}
+"#
+    let (_, yup, usd) = sculta.import.read_usda_parts(text_bytes(usda))?
+    assert !yup && usd.len() == 1
+    let inv = inv_of(usd[0].1)
+    assert inv.watertight
+    assert sizes_are([inv.size[0], inv.size[1], inv.size[2]], 2.0, 1.0, 4.0, 1.0e-3)
+}
+
+test "DXF bulge slot and SVG arc path under a group transform" {
+    let dxf = "0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n8\n0\n90\n4\n70\n1\n10\n0\n20\n0\n10\n10\n20\n0\n42\n1.0\n10\n10\n20\n4\n10\n0\n20\n4\n42\n1.0\n0\nENDSEC\n0\nEOF\n"
+    let opts = ConvertOptions.new()
+    opts.extrude_depth = 2.0
+    let slot = convert_bytes(text_bytes(dxf), .Dxf, .Glb, opts)?
+    assert slot.report.watertight
+    let v = inv_of(sculta.import.import_mesh_bytes(slot.bytes, "glb")?).volume
+    assert close_to(v, (40.0 + std.f64.PI * 4.0) * 2.0, 1.5)
+
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg">
+        <g transform="translate(5, 5) scale(2)">
+            <path d="M 0 0 L 10 0 A 2 2 0 0 1 10 4 L 0 4 A 2 2 0 0 1 0 0 Z"/>
+        </g>
+    </svg>"#
+    let arc = convert_bytes(text_bytes(svg), .Svg, .Glb, opts)?
+    assert arc.report.watertight
+    let va = inv_of(sculta.import.import_mesh_bytes(arc.bytes, "glb")?).volume
+    assert close_to(va, (40.0 + std.f64.PI * 4.0) * 4.0 * 2.0, 4.0)
+}
+
+test "multicolour VOX, DAE and AMF materials, X3D names" {
+    let left = test_box(2.0, 2.0, 2.0)
+    paint(mut left, "red", [1.0, 0.0, 0.0, 1.0])
+    let right = test_box(2.0, 2.0, 2.0)
+    right.translate(sculta.math.v3(3.0, 0.0, 0.0))
+    paint(mut right, "blue", [0.0, 0.0, 1.0, 1.0])
+    left.append_mesh(right)
+    let vox = sculta.import.import_mesh_bytes(sculta.formats.write_vox_bytes(left, 12)?, "vox")?
+    let red = false
+    let blue = false
+    for fi in 0..vox.faces.len() {
+        let c = sculta.formats.corner_color(vox, vox.faces[fi].start.to_u64())
+        if c is .Some(rgba) {
+            if rgba[0] > 0.9 && rgba[2] < 0.1 { red = true }
+            if rgba[2] > 0.9 && rgba[0] < 0.1 { blue = true }
+        }
+    }
+    assert red && blue
+
+    let green = test_box(2.0, 2.0, 2.0)
+    paint(mut green, "emerald", [0.1, 0.85, 0.3, 1.0])
+    let (_, _, dae) = sculta.import.read_dae_parts(sculta.formats.write_dae_bytes_with_unit(green, .Meter, false)?)?
+    assert dae.len() == 1
+    assert close_to(dae[0].1.materials[0].color[1].to_f64(), 0.85, 1.0e-3)
+
+    let amf = r#"<?xml version="1.0" encoding="UTF-8"?>
+<amf unit="millimeter">
+  <material id="7"><color><r>0.8</r><g>0.2</g><b>0.9</b><a>1.0</a></color></material>
+  <object id="1">
+    <metadata type="name">PurpleTet</metadata>
+    <mesh>
+      <vertices>
+        <vertex><coordinates><x>0</x><y>0</y><z>0</z></coordinates></vertex>
+        <vertex><coordinates><x>2</x><y>0</y><z>0</z></coordinates></vertex>
+        <vertex><coordinates><x>0</x><y>2</y><z>0</z></coordinates></vertex>
+        <vertex><coordinates><x>0</x><y>0</y><z>2</z></coordinates></vertex>
+      </vertices>
+      <volume materialid="7">
+        <triangle><v1>0</v1><v2>2</v2><v3>1</v3></triangle>
+        <triangle><v1>0</v1><v2>1</v2><v3>3</v3></triangle>
+        <triangle><v1>1</v1><v2>2</v2><v3>3</v3></triangle>
+        <triangle><v1>0</v1><v2>3</v2><v3>2</v3></triangle>
+      </volume>
+    </mesh>
+  </object>
+</amf>"#
+    let (unit, parts) = sculta.import.read_amf_parts(text_bytes(amf))?
+    assert unit == .Millimeter && parts[0].0 == "PurpleTet"
+    assert close_to(parts[0].1.materials[0].color[0].to_f64(), 0.8, 1.0e-3)
+    assert close_to(parts[0].1.materials[0].color[2].to_f64(), 0.9, 1.0e-3)
+
+    let x3d = r#"<X3D><Scene><Shape DEF="BracketShape"><IndexedFaceSet coordIndex="0 2 1 -1 0 1 3 -1 1 2 3 -1 0 3 2 -1"><Coordinate point="0 0 0 1 0 0 0 1 0 0 0 1"/></IndexedFaceSet></Shape></Scene></X3D>"#
+    let shapes = sculta.import.read_x3d_parts(text_bytes(x3d), true)?
+    assert shapes[0].0 == "BracketShape"
+}
+
+test "FBX PreRotation, material and connections" {
+    let text = r#"; FBX 7.4.0 project file
+GlobalSettings:  {
+    Properties70:  {
+        P: "UnitScaleFactor", "double", "Number", "", 100.0
+        P: "UpAxis", "int", "Integer", "", 2
+    }
+}
+Objects:  {
+    Geometry: 1001, "Geometry::BoxGeo", "Mesh" {
+        Vertices: *24 {
+            a: 0,0,0, 2,0,0, 2,4,0, 0,4,0, 0,0,1, 2,0,1, 2,4,1, 0,4,1
+        }
+        PolygonVertexIndex: *24 {
+            a: 0,3,2,-2, 4,5,6,-8, 0,1,5,-5, 1,2,6,-6, 2,3,7,-7, 3,0,4,-8
+        }
+    }
+    Model: 2001, "Model::RotatedBox", "Mesh" {
+        Properties70:  {
+            P: "PreRotation", "Vector3D", "Vector", "", 90, 0, 0
+        }
+    }
+    Material: 3001, "Material::Copper", "" {
+        Properties70:  {
+            P: "DiffuseColor", "Color", "", "A", 0.72, 0.45, 0.20
+        }
+    }
+}
+Connections:  {
+    C: "OO", 1001, 2001
+    C: "OO", 3001, 2001
+}
+"#
+    let (unit, yup, parts) = sculta.import.read_fbx_parts(text_bytes(text))?
+    assert unit == .Meter && !yup && parts.len() == 1 && parts[0].0 == "RotatedBox"
+    assert close_to(parts[0].1.materials[0].color[0].to_f64(), 0.72, 1.0e-3)
+    let inv = inv_of(parts[0].1)
+    assert inv.watertight
+    assert sizes_are([inv.size[0], inv.size[1], inv.size[2]], 2.0, 1.0, 4.0, 1.0e-3)
+}
+
+priv fn shortest(v: f64) -> str {
+    let s: str = ""
+    std.text.push_f64_shortest(mut s, v)
+    s
+}
+
+test "importers weld equal positions in first seen order" {
+    // Corners 2 and 5 differ only in the sign of zero; corner 4 is one bit away from corner 3.
+    let two: f64 = 2.0
+    let next = std.f64.from_bits(two.to_bits() + 1)
+    let corners: Vec<[f64; 3]> = [[2.0, 5.0, 0.0], [-0.0, 0.0, -0.0], [2.0, 0.0, 0.0], [next, 0.0, 0.0], [0.0, -0.0, 0.0], [2.0, -5.0, 0.0]]
+    let obj = ""
+    let amf = "<amf unit=\"meter\"><object id=\"0\"><mesh><vertices>"
+    let points = ""
+    for c in corners {
+        let (x, y, z) = (shortest(c[0]), shortest(c[1]), shortest(c[2]))
+        obj.push("v $x $y $z\n")
+        amf.push("<vertex><coordinates><x>$x</x><y>$y</y><z>$z</z></coordinates></vertex>")
+        points.push("$x $y $z, ")
+    }
+    obj.push("f 1 2 3\nf 4 5 6\n")
+    amf.push("</vertices><volume><triangle><v1>0</v1><v2>1</v2><v3>2</v3></triangle><triangle><v1>3</v1><v2>4</v2><v3>5</v3></triangle></volume></mesh></object></amf>")
+    let x3d = "<X3D><Scene><Shape><IndexedFaceSet coordIndex=\"0 1 2 -1 3 4 5 -1\"><Coordinate point=\"$points\"/></IndexedFaceSet></Shape></Scene></X3D>"
+
+    let meshes: Vec<sculta.mesh.PolyMesh> = []
+    let o = sculta.import.read_obj_parts(text_bytes(obj))?
+    meshes.push(o[0].1.clone())
+    let (_, a) = sculta.import.read_amf_parts(text_bytes(amf))?
+    meshes.push(a[0].1.clone())
+    let x = sculta.import.read_x3d_parts(text_bytes(x3d), false)?
+    meshes.push(x[0].1.clone())
+    for m in meshes {
+        assert m.verts.len() == 5
+        assert m.verts[3].x.to_bits() == next.to_bits()
+        assert m.loop_of(0)[0] == 0 && m.loop_of(0)[1] == 1 && m.loop_of(0)[2] == 2
+        assert m.loop_of(1)[0] == 3 && m.loop_of(1)[1] == 1 && m.loop_of(1)[2] == 4
+    }
+}

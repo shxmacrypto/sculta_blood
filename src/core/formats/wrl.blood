@@ -402,7 +402,7 @@ priv fn wrl_part(mut out: std.bytes.Bytes, name: str, m: sculta.mesh.PolyMesh, y
     line(mut out, "}")
 }
 
-pub fn write_scene_wrl_bytes(parts: [(str, sculta.mesh.PolyMesh)], yup: bool) -> Vec<u8> fails { sculta.Error } {
+pub fn write_scene_wrl_bytes(parts: [(str, view sculta.mesh.PolyMesh)], yup: bool) -> Vec<u8> fails { sculta.Error } {
     let out = wrl_start()
     let used: Set<str> = Set.new()
     let any = false
