@@ -85,7 +85,8 @@ priv fn material_key(raw: str) -> str { if get_material(raw) is .Some(m) { m.id.
 @cold priv fn err(msg: str) -> sculta.Error { sculta.Error { msg: msg.clone() } }
 
 priv fn read_entry(e: std.json.Cursor) -> FitCalibrationEntry fails { std.json.Bad, sculta.Error } {
-    let size = e.get_field("bore_undersize_diameter_mm")? ?? e.get_field("diametral_correction_mm")?
+    let size = e.get_field("bore_undersize_diameter_mm")?
+    if size.is_none() { size = e.get_field("diametral_correction_mm")? }
     let .Some(d) = size else { fail err("missing field `bore_undersize_diameter_mm`") }
     for k in ["printer", "nozzle_mm", "material", "orientation"] {
         if e.get_field(k)?.is_none() { fail err("missing field `$k`") }
@@ -107,7 +108,8 @@ priv fn read_entry(e: std.json.Cursor) -> FitCalibrationEntry fails { std.json.B
 priv fn read_profile(c: std.json.Cursor) -> FitCalibrationProfile fails { std.json.Bad, sculta.Error } {
     let p = FitCalibrationProfile {}
     if c.get_field("units")? is .Some(u) { p.units = u.as_str()? }
-    if c.get_field("entries")? is .Some(list) {
+    if c.get_field("entries")? is .Some(found) {
+        let list = found
         while list.next_elem()? is .Some(e) { p.entries.push(read_entry(e)?) }
     }
     p
@@ -117,14 +119,14 @@ priv fn read_profile(c: std.json.Cursor) -> FitCalibrationProfile fails { std.js
 pub fn FitCalibrationProfile.parse(raw: [u8], what: str) -> FitCalibrationProfile fails { sculta.Error } {
     let p = read_profile(std.json.Cursor.new(raw)) catch {
         sculta.Error { msg } => fail err("invalid $what: $msg"),
-        e: std.json.Bad => fail err("invalid $what: ${e.format_in(raw)}"),
+        e => fail err("invalid $what: ${e.format_in(raw)}"),
     }
     p.validate()?
     p
 }
 
 pub fn FitCalibrationProfile.from_path(path: str) -> FitCalibrationProfile needs { std.sys.Fs } fails { sculta.Error } {
-    let raw = std.sys.Fs.read(path) catch { e: std.sys.IoError => fail err("failed reading calibration '$path': ${io_text(e)}") }
+    let raw = std.sys.Fs.read(path) catch { e => fail err("failed reading calibration '$path': ${io_text(e)}") }
     FitCalibrationProfile.parse(raw, "calibration JSON")?
 }
 
