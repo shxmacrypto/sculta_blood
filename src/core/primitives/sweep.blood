@@ -1,0 +1,290 @@
+namespace sculta.primitives
+
+/// A turn with cos(turn / 2) below this doubles back on itself: its miter would be too long.
+priv const MIN_MITER_COS: f64 = 1e-6
+
+priv fn rodrigues(v: sculta.math.Vec3, axis: sculta.math.Vec3, angle: f64) -> sculta.math.Vec3 {
+    let (s, c) = std.f64.sin_cos(angle)
+    v.mul(c).add(axis.cross(v).mul(s)).add(axis.mul(axis.dot(v) * (1.0 - c)))
+}
+
+/// `normal` turned by the minimal rotation from direction `a` to `b`.
+priv fn turn(normal: sculta.math.Vec3, a: sculta.math.Vec3, b: sculta.math.Vec3) -> Option<sculta.math.Vec3> {
+    let axis = a.cross(b)
+    let sin_a = axis.len()
+    if sin_a <= 1e-9 { return .None }
+    let angle = std.f64.atan2(sin_a, a.dot(b).clamp(-1.0, 1.0))
+    .Some(rodrigues(normal, axis.div(sin_a), angle).normalized())
+}
+
+priv fn pt(p: sculta.math.Vec3) -> str {
+    let x = p.x
+    let y = p.y
+    let z = p.z
+    "($x, $y, $z)"
+}
+
+/// Append the cross-section rings of a polyline sweep with miter joints and return where they
+/// start: ring `i` is the vertices `starts[i]..starts[i + 1]`.
+///
+/// Each segment carries a frame turned from the previous one by the minimal rotation between their
+/// directions, or, with `fixed_up`, held upright against that direction. At a turn the ring lies on
+/// the miter plane. Errors name what cannot be built: a duplicate point, a turn that doubles back,
+/// a segment too short for the miters at its ends.
+pub fn add_sweep_rings(mut m: sculta.mesh.PolyMesh, path: [sculta.math.Vec3], closed: bool, up: sculta.math.Vec3, fixed_up: Option<sculta.math.Vec3>, what: str, section: u64 -> Vec<(f64, f64)>) -> Vec<u32> fails { sculta.Error } {
+    let n = path.len()
+    let segs = if closed { n } else { n - 1 }
+    let dirs: Vec<sculta.math.Vec3> = Vec.with_capacity(segs)
+    for k in 0..segs {
+        let d = path[(k + 1) % n].sub(path[k]).normalized()
+        if d.len_sq() < 1e-12 { fail sculta.Error { msg: "$what path contains duplicate adjacent points" } }
+        dirs.push(d)
+    }
+    let upright = fixed_up is .Some(_)
+    let raw_up = fixed_up ?? sculta.math.Z
+    let up_dir = raw_up.normalized()
+    let normals: Vec<sculta.math.Vec3> = Vec.with_capacity(segs)
+    let binormals: Vec<sculta.math.Vec3> = Vec.with_capacity(segs)
+    if upright {
+        if !raw_up.is_finite() || raw_up.len_sq() <= 1e-12 { fail sculta.Error { msg: "$what: up vector must be finite and non-zero" } }
+        for k in 0..segs {
+            let side = dirs[k].cross(up_dir)
+            if side.len() <= 1e-6 {
+                let a = pt(path[k])
+                let b = pt(path[(k + 1) % n])
+                let u = pt(raw_up)
+                fail sculta.Error { msg: "$what: path segment from $a to $b is parallel to up=$u" }
+            }
+            let normal = side.normalized()
+            normals.push(normal)
+            binormals.push(normal.cross(dirs[k]).normalized())
+        }
+    } else {
+        // The first frame is built for the direction at point 0 and turned onto the first segment.
+        // On a closed path that is p[1] - p[n-1], which keeps the profile's roll against the loop.
+        let seed = if closed { path[1].sub(path[n - 1]).normalized() } else { dirs[0] }
+        if seed.len_sq() < 1e-12 { seed = dirs[0] }
+        let against = if seed.dot(up).abs() < 0.9 { up } else { sculta.math.X }
+        let normal = seed.cross(against).normalized()
+        normal = turn(normal, seed, dirs[0]) ?? normal
+        let binormal = dirs[0].cross(normal).normalized()
+        normals.push(normal)
+        binormals.push(binormal)
+        for k in 1..segs {
+            if turn(normal, dirs[k - 1], dirs[k]) is .Some(t) {
+                normal = t
+                binormal = dirs[k].cross(normal).normalized()
+            }
+            normals.push(normal)
+            binormals.push(binormal)
+        }
+    }
+    let ring_pts: Vec<sculta.math.Vec3> = []
+    let at: Vec<u64> = [0u64]
+    for i in 0..n {
+        let origin = path[i]
+        // The ring comes from the segment leaving the point; an open path's last point has none.
+        let k = if closed || i + 1 < n { i } else { i - 1 }
+        let joint = closed || (i > 0 && i + 1 < n)
+        let k_in = if joint { (i + n - 1) % n } else { 0 }
+        let miter = false
+        let plane = sculta.math.ZERO
+        if joint {
+            let d_in = dirs[k_in]
+            let bisector = d_in.add(dirs[k])
+            if 0.5 * bisector.len() < MIN_MITER_COS {
+                let at = pt(origin)
+                fail sculta.Error { msg: "$what: path turns back on itself at $at: a 180-degree turn has no miter joint (widen the U-turn with an extra point)" }
+            }
+            if d_in.cross(dirs[k]).len() > 1e-9 {
+                miter = true
+                plane = bisector.normalized()
+            }
+        }
+        let sec = section(i)
+        if upright && miter {
+            let side = plane.cross(up_dir)
+            let u = pt(raw_up)
+            let at = pt(origin)
+            if side.len() <= 1e-6 { fail sculta.Error { msg: "$what: miter tangent at $at is parallel to up=$u" } }
+            let nb = side.normalized()
+            let bb = nb.cross(plane).normalized()
+            let ni = nb.dot(normals[k_in])
+            let no = nb.dot(normals[k])
+            let bi = bb.dot(binormals[k_in])
+            let bo = bb.dot(binormals[k])
+            if ni <= 1e-6 || no <= 1e-6 || bi <= 1e-6 || bo <= 1e-6 {
+                fail sculta.Error { msg: "$what: turn at $at flips the upright frame relative to up=$u" }
+            }
+            let ns = 2.0 / (ni + no)
+            let bs = 2.0 / (bi + bo)
+            for p in sec { ring_pts.push(origin.add_scaled(nb, p.0 * ns).add_scaled(bb, p.1 * bs)) }
+        } else {
+            let normal = normals[k]
+            let binormal = binormals[k]
+            let dir = dirs[k]
+            let dp = dir.dot(plane)
+            for p in sec {
+                let o = normal.mul(p.0).add_scaled(binormal, p.1)
+                if miter {
+                    ring_pts.push(origin.add(o).sub(dir.mul(o.dot(plane) / dp)))
+                } else {
+                    ring_pts.push(origin.add(o))
+                }
+            }
+        }
+        at.push(ring_pts.len())
+    }
+    // A miter reaching past the far end of its segment folds the solid over itself.
+    for k in 0..segs {
+        let next = (k + 1) % n
+        let a = path[k]
+        let b = path[next]
+        let min_run = 1e-9 * b.sub(a).len()
+        let na = at[k + 1] - at[k]
+        let nb = at[next + 1] - at[next]
+        for j in 0..(if na > nb { na } else { nb }) {
+            if ring_pts[at[next] + j % nb].sub(ring_pts[at[k] + j % na]).dot(dirs[k]) <= min_run {
+                let from = pt(a)
+                let to = pt(b)
+                fail sculta.Error { msg: "$what: the segment from $from to $to is too short for the miter joints at its ends, so the sweep self-intersects (lengthen it, soften the turn or shrink the cross-section)" }
+            }
+        }
+    }
+    let first = m.verts.len().to_u32()
+    for p in ring_pts { m.verts.push(p) }
+    [first + v.to_u32() for v in at]
+}
+
+/// Quads between consecutive rings of `np` vertices.
+priv fn wall(mut m: sculta.mesh.PolyMesh, first: u32, rings: u64, np: u64, closed: bool, op_id: u32, t: u32) {
+    let segs = if closed { rings } else { rings - 1 }
+    for i in 0..segs {
+        let a = first + (i * np).to_u32()
+        let b = first + ((i + 1) % rings * np).to_u32()
+        for j in 0..np {
+            let k = j.to_u32()
+            let l = ((j + 1) % np).to_u32()
+            let _ = face(mut m, [a + k, b + k, b + l, a + l], op_id, t, sculta.mesh.NO_SURF)
+        }
+    }
+}
+
+/// Start cap forward, end cap reversed, to match the wall winding. Returns their face indices.
+priv fn end_caps(mut m: sculta.mesh.PolyMesh, first: u32, rings: u64, np: u64, op_id: u32) -> (u64, u64) {
+    let ts = tag(mut m, "cap_start")
+    let a = face(mut m, run(first, np, 1, false), op_id, ts, sculta.mesh.NO_SURF)
+    let te = tag(mut m, "cap_end")
+    let b = face(mut m, run(first + ((rings - 1) * np).to_u32(), np, 1, true), op_id, te, sculta.mesh.NO_SURF)
+    (a, b)
+}
+
+/// Circular tube along a 3D polyline, with miter joints.
+pub fn make_tube(points: [sculta.math.Vec3], radius: f64, ring_segs: u64, closed_in: bool, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let tidy = sculta.curves.tidy_tube_path(points, radius, closed_in)?
+    let (path, closed) = move tidy
+    let needed = sculta.curves.min_tube_points(closed)
+    let n = path.len()
+    if n < needed { fail sculta.Error { msg: "tube: path needs at least $needed distinct points (got $n)" } }
+    let sides = clamp_count(ring_segs, 6, 64)
+    let circle = sculta.curves.tube_ring(radius, sides)
+    let m = sculta.mesh.PolyMesh.new()
+    let starts = add_sweep_rings(mut m, path, closed, sculta.math.Y, .None, "tube", { _ => circle.clone() })?
+    let first = starts[0]
+    let t = tag(mut m, "tube")
+    wall(mut m, first, n, sides, closed, op_id, t)
+    let walls = m.faces.len()
+    let caps: (u64, u64) = if closed { (0, 0) } else { end_caps(mut m, first, n, sides, op_id) }
+    let _ = m.ensure_outward_winding()
+    if sculta.boolean.has_self_intersections(m) {
+        fail sculta.Error { msg: "tube: the surface self-intersects at radius $radius; use a smaller radius or a gentler path" }
+    }
+    // Each straight segment is a cylinder, even across mitered elbows.
+    if sides >= 12 {
+        for i in 0..walls / sides {
+            let axis = path[(i + 1) % n].sub(path[i]).normalized()
+            if axis.len_sq() > 0.5 {
+                let surf = m.add_surface(sculta.analytic.Surface.cylinder(path[i], axis, radius))
+                set_surface(mut m, i * sides, (i + 1) * sides, surf)
+            }
+        }
+    }
+    if !closed {
+        tag_plane(mut m, caps.0)
+        tag_plane(mut m, caps.1)
+    }
+    m
+}
+
+/// Elliptical arc tube in the XZ plane (handles, arches, hooks).
+pub fn make_arc_tube(center: sculta.math.Vec3, rx: f64, rz: f64, start_deg: f64, end_deg: f64, tube_r: f64, arc_segs: u64, ring_segs: u64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if !tube_r.is_finite() || tube_r <= 1e-9 { fail sculta.Error { msg: "arc_tube requires r > 0 (got $tube_r)" } }
+    if !rx.is_finite() || !rz.is_finite() || (rx.abs() <= 1e-9 && rz.abs() <= 1e-9) {
+        fail sculta.Error { msg: "arc_tube requires non-zero rx or rz (got rx=$rx, rz=$rz)" }
+    }
+    let span = end_deg - start_deg
+    if !span.is_finite() || span.abs() <= 1e-6 { fail sculta.Error { msg: "arc_tube requires non-zero angular span" } }
+    let arcs = clamp_count(arc_segs, 4, 128)
+    let sides = clamp_count(ring_segs, 6, 64)
+    let major = rx.abs()
+    // A true circular arc sits on a torus with exact circular planar end caps.
+    if (rx - rz).abs() <= 1e-6 * major.max(1.0) && major > tube_r * 1.001 && span.abs() < 360.0 - 1e-3 {
+        let m = sculta.mesh.PolyMesh.new()
+        for i in 0..=arcs {
+            let u = sculta.math.to_radians(start_deg + span * i.to_f64() / arcs.to_f64())
+            let (su, cu) = std.f64.sin_cos(u)
+            let rad = sculta.math.v3(cu, 0.0, su)
+            let ring_c = center.add_scaled(rad, major)
+            for j in 0..sides {
+                let (sv, cv) = std.f64.sin_cos(angle(j, sides))
+                let _ = m.add_vert(ring_c.add_scaled(rad, tube_r * cv).add_scaled(sculta.math.Y, tube_r * sv))
+            }
+        }
+        let t = tag(mut m, "tube")
+        wall(mut m, 0, arcs + 1, sides, false, op_id, t)
+        let walls = m.faces.len()
+        let caps = end_caps(mut m, 0, arcs + 1, sides, op_id)
+        let _ = m.ensure_outward_winding()
+        if arcs >= 12 && sides >= 12 {
+            let surf = m.add_surface(sculta.analytic.Surface.torus(center, sculta.math.Y, major, tube_r))
+            set_surface(mut m, 0, walls, surf)
+        }
+        tag_plane(mut m, caps.0)
+        tag_plane(mut m, caps.1)
+        return m
+    }
+    let pts: Vec<sculta.math.Vec3> = []
+    for i in 0..=arcs {
+        let t = sculta.math.to_radians(start_deg + span * i.to_f64() / arcs.to_f64())
+        pts.push(sculta.math.v3(center.x + rx * std.f64.cos(t), center.y, center.z + rz * std.f64.sin(t)))
+    }
+    make_tube(pts, tube_r, sides, false, op_id)?
+}
+
+/// Sweep a closed 2D cross-section along a 3D polyline with twist-free frames and miter joints.
+pub fn make_sweep(profile_2d: [(f64, f64)], path: [sculta.math.Vec3], closed: bool, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    make_sweep_with_up(profile_2d, path, closed, .None, op_id)?
+}
+
+/// Rail sweep with an optional fixed `up`: the section's Y axis then stays in the plane of the
+/// tangent and `up`, keeping handrails upright.
+pub fn make_sweep_with_up(profile_2d: [(f64, f64)], path: [sculta.math.Vec3], closed: bool, up: Option<sculta.math.Vec3>, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let np = profile_2d.len()
+    if np < 3 { fail sculta.Error { msg: "sweep requires a 2D profile with at least 3 points" } }
+    let n = path.len()
+    if n < 2 { fail sculta.Error { msg: "sweep requires a 3D path with at least 2 points" } }
+    for p in profile_2d { if !p.0.is_finite() || !p.1.is_finite() { fail sculta.Error { msg: "sweep profile contains non-finite coordinates" } } }
+    for p in path { if !p.is_finite() { fail sculta.Error { msg: "sweep path contains non-finite coordinates" } } }
+    let a = area2(profile_2d)
+    if !a.is_finite() || a.abs() <= 1e-12 { fail sculta.Error { msg: "sweep requires a non-degenerate 2D profile with non-zero area" } }
+    let prof: Vec<(f64, f64)> = if a < 0.0 { reversed(profile_2d) } else { [p for p in profile_2d] }
+    let m = sculta.mesh.PolyMesh.new()
+    let starts = add_sweep_rings(mut m, path, closed, sculta.math.Z, up, "sweep", { _ => prof.clone() })?
+    let first = starts[0]
+    let t = tag(mut m, "sweep")
+    wall(mut m, first, n, np, closed, op_id, t)
+    if !closed { let _ = end_caps(mut m, first, n, np, op_id) }
+    let _ = m.ensure_outward_winding()
+    tag_sweep_or_loft_planar_surfaces(mut m)
+    m
+}

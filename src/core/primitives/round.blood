@@ -1,0 +1,55 @@
+namespace sculta.primitives
+
+/// Watertight triaxial ellipsoid with semi-axes (rx, ry, rz).
+pub fn make_ellipsoid(rx: f64, ry: f64, rz: f64, segs: u64, rings: u64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if !rx.is_finite() || rx <= 1e-9 || !ry.is_finite() || ry <= 1e-9 || !rz.is_finite() || rz <= 1e-9 {
+        fail sculta.Error { msg: "ellipsoid: semi-axes must be finite and > 0 (got rx=$rx, ry=$ry, rz=$rz)" }
+    }
+    let stretched = (rx - ry).abs() > 1e-12 || (rx - rz).abs() > 1e-12
+    let m = make_sphere(if stretched { 1.0 } else { rx }, segs, rings, op_id)
+    if stretched {
+        // A non-uniform scale leaves no analytic sphere.
+        m.surfaces.clear()
+        set_surface(mut m, 0, m.faces.len(), sculta.mesh.NO_SURF)
+        for i in 0..m.verts.len() {
+            let v = m.verts[i]
+            m.verts[i] = sculta.math.v3(v.x * rx, v.y * ry, v.z * rz)
+        }
+    }
+    m.add_certificates(true, true)
+    m
+}
+
+/// Capsule: a cylinder of radius `r` and body length `h` with hemispheres at both ends
+/// (`h == 0` is a sphere). `axis` is x, y or z.
+pub fn make_capsule(r: f64, h: f64, segs_in: u64, axis: str, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if !r.is_finite() || r <= 1e-9 { fail sculta.Error { msg: "capsule: radius must be finite and > 0 (got $r)" } }
+    if !h.is_finite() || h < 0.0 { fail sculta.Error { msg: "capsule: cylindrical height h must be finite and >= 0 (got $h)" } }
+    let segs = clamp_count(segs_in, 6, 128)
+    let hemi = clamp_count(segs / 4, 4, 24)
+    let m = sculta.mesh.PolyMesh.new()
+    if h <= 1e-9 {
+        m = make_sphere(r, segs, hemi * 2, op_id)
+    } else {
+        let half = h * 0.5
+        let prof: Vec<(f64, f64)> = []
+        for i in 0..=hemi {
+            let (s, c) = std.f64.sin_cos(-0.5 * std.f64.PI + 0.5 * std.f64.PI * i.to_f64() / hemi.to_f64())
+            prof.push((if i == 0 { 0.0 } else { r * c }, -half + r * s))
+        }
+        for i in 0..=hemi {
+            let (s, c) = std.f64.sin_cos(0.5 * std.f64.PI * i.to_f64() / hemi.to_f64())
+            prof.push((if i == hemi { 0.0 } else { r * c }, half + r * s))
+        }
+        m = make_revolve(prof, segs, op_id)?
+    }
+    if axis == "x" || axis == "X" {
+        m.rotate_deg(0.0, 90.0, 0.0)
+    } else if axis == "y" || axis == "Y" {
+        m.rotate_deg(-90.0, 0.0, 0.0)
+    } else if !(axis == "z" || axis == "Z") {
+        fail sculta.Error { msg: "capsule: invalid axis '$axis' (expected x, y, or z)" }
+    }
+    m.add_certificates(true, true)
+    m
+}

@@ -1,0 +1,90 @@
+namespace sculta.primitives
+
+priv fn sq(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<(f64, f64)> { [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] }
+
+priv fn p3(x: f64, y: f64, z: f64) -> sculta.math.Vec3 { sculta.math.v3(x, y, z) }
+
+priv fn rect() -> Vec<(f64, f64)> { [(-0.1, -0.2), (0.1, -0.2), (0.1, 0.2), (-0.1, 0.2)] }
+
+test "loft matches reference" {
+    let a = make_loft([(0.0, sq(0.0, 0.0, 2.0, 2.0)), (2.0, sq(0.5, 0.5, 1.5, 1.5))], 32, 0)?
+    assert matches(a, 8, 6, 4.666666666666667, 17.36931687685298)
+    let ring: Vec<(f64, f64)> = [(0.0, 0.0), (2.0, 0.0), (1.0, 2.0)]
+    let b = make_loft([(0.0, sq(0.0, 0.0, 2.0, 2.0)), (2.0, ring)], 16, 0)?
+    assert matches(b, 32, 18, 5.822222222222222, 19.772741679387615)
+}
+
+test "sheet matches reference" {
+    let grid: Vec<Vec<sculta.math.Vec3>> = [
+        [p3(0.0, 0.0, 0.0), p3(1.0, 0.0, 0.0), p3(2.0, 0.0, 0.0)],
+        [p3(0.0, 1.0, 0.0), p3(1.0, 1.0, 0.5), p3(2.0, 1.0, 0.0)],
+        [p3(0.0, 2.0, 0.0), p3(1.0, 2.0, 0.0), p3(2.0, 2.0, 0.0)],
+    ]
+    let d = make_sheet(grid, 0.1, false, 0)?
+    assert matches(d, 18, 16, 0.4044133582941147, 9.27517024300055)
+    assert count_tag(d, "rim") == 8
+}
+
+test "thread tube and sweep match reference" {
+    let f = make_thread(0.8, 1.0, 0.25, 4.0, 28, 0)?
+    assert matches(f, 924, 898, 2.426747960720614, 14.749932700062505)
+    let path: Vec<sculta.math.Vec3> = [p3(0.0, 0.0, 0.0), p3(2.0, 0.0, 0.0), p3(2.0, 2.0, 0.0)]
+    let j = make_sweep(rect(), path, false, 0)?
+    assert matches(j, 12, 10, 0.3200000000000003, 4.960000000000001)
+    let tilted: Vec<sculta.math.Vec3> = [p3(0.0, 0.0, 0.0), p3(2.0, 0.0, 0.0), p3(2.0, 2.0, 1.0)]
+    let k = make_sweep_with_up(rect(), tilted, false, .Some(p3(0.0, 0.0, 1.0)), 0)?
+    assert matches(k, 12, 10, 0.3454564043321278, 5.289395337105962)
+    let bend: Vec<sculta.math.Vec3> = [p3(0.0, 0.0, 0.0), p3(3.0, 0.0, 0.0), p3(3.0, 3.0, 0.0), p3(3.0, 3.0, 2.0)]
+    let t = make_tube(bend, 0.2, 12, false, 0)?
+    assert matches(t, 48, 38, 0.9600000000000001, 10.1786513319368)
+    let h = make_arc_tube(sculta.math.ZERO, 2.0, 2.0, -90.0, 90.0, 0.2, 16, 12, 0)?
+    assert matches(h, 204, 194, 0.749146836541933, 8.014513427757773)
+    let i = make_arc_tube(sculta.math.ZERO, 2.0, 1.0, 0.0, 180.0, 0.2, 16, 12, 0)?
+    assert matches(i, 204, 194, 0.5803735429489034, 6.248469047552081)
+    let one: Vec<sculta.math.Vec3> = [p3(1.0, 1.0, 1.0), p3(1.0, 1.0, 1.0)]
+    assert (try make_tube(one, 0.2, 12, false, 0)).is_err()
+}
+
+test "ellipsoid and capsule match reference" {
+    let l = make_ellipsoid(1.0, 2.0, 3.0, 32, 16, 0)?
+    assert matches(l, 482, 512, 24.731650444715115, 48.50343801899956)
+    let m = make_capsule(0.5, 2.0, 32, "z", 0)?
+    assert matches(m, 514, 544, 2.0759652937272586, 9.389520503254527)
+    let x = make_capsule(0.5, 2.0, 32, "x", 0)?
+    assert near(x.signed_volume(), m.signed_volume())
+    assert (try make_capsule(0.5, 2.0, 32, "w", 0)).is_err()
+    assert (try make_ellipsoid(0.0, 1.0, 1.0, 32, 16, 0)).is_err()
+}
+
+test "text matches reference" {
+    let n = make_text_3d("Ab 1", 1.0, 0.2, 0)?
+    assert matches(n, 240, 180, 0.18337959183673444, 6.1537959183673525)
+    assert count_tag(n, "text") == 180
+    let e = try make_text_3d("a\t€", 1.0, 0.2, 0)
+    assert e.is_err()
+    assert (try make_text_3d("   ", 1.0, 0.2, 0)).is_err()
+    assert (try make_text_3d("é", 1.0, 0.2, 0)).is_ok()
+}
+
+test "facets and heightfield are closed" {
+    let pts: Vec<sculta.math.Vec3> = [p3(0.0, 0.0, 0.0), p3(1.0, 0.0, 0.0), p3(0.0, 1.0, 0.0), p3(0.0, 0.0, 1.0)]
+    let faces: Vec<Vec<u64>> = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]]
+    let tet = make_facets(pts, faces, .None, 0.0, .None, 0)?
+    assert matches(tet, 4, 4, 1.0 / 6.0, 1.5 + std.f64.sqrt(3.0) / 2.0)
+    let one: Vec<Vec<u64>> = [[0, 1, 2]]
+    assert (try make_facets(pts, one, .None, 0.0, .None, 0)).is_err()
+    let plate = make_facets(pts, one, .Some(0.1), 0.0, .None, 0)?
+    assert closed(plate) && near(plate.signed_volume(), 0.05)
+    let g = parse_esri_ascii_grid("ncols 3\nnrows 2\ncellsize 2\nnodata_value -9\n1 1 1\n1 -9 1\n")?
+    assert g.1 == 2.0 && g.0.len() == 2 && g.0[1][1] == 0.0
+    let flat: Vec<Vec<f64>> = [[1.0, 1.0], [1.0, 1.0]]
+    let h = make_heightfield_from_grid(flat, 1.0, 1.0, 0.0, 1.0, 0)?
+    assert closed(h) && near(h.signed_volume(), 1.0)
+}
+
+test "loft ring with a wall matches reference" {
+    let r: Vec<(f64, f64)> = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)]
+    let w: Vec<(f64, f64)> = [(1.2, 0.0), (0.0, 1.2), (-1.2, 0.0), (0.0, -1.2)]
+    let c = make_loft_ext([(0.0, r.clone()), (1.0, w), (2.0, r.clone())], 32, 0.1, true, 0)?
+    assert matches(c, 24, 24, 0.8403358897943695, 24.559489268876984)
+}
