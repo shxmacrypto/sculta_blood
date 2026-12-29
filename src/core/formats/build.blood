@@ -128,32 +128,6 @@ pub fn add_material(mut m: sculta.mesh.PolyMesh, name: str, color: [f32; 4]) {
     m.materials.push(mat)
 }
 
-/// Every edge between two different corners is shared by at least two faces.
-pub fn has_no_boundary(m: sculta.mesh.PolyMesh) -> bool {
-    let edges: Vec<u64> = Vec.with_capacity(m.corners.len())
-    let nv = m.verts.len()
-    for fi in 0..m.faces.len() {
-        let l = m.loop_of(fi)
-        let n = l.len()
-        if n == 0 { continue }
-        let u = l[n - 1].to_u64()
-        for c in l {
-            let v = c.to_u64()
-            if u != v && u < nv && v < nv { edges.push(std.num.min(u, v) << 32 | std.num.max(u, v)) }
-            u = v
-        }
-    }
-    edges.sort()
-    let i: u64 = 0
-    while i < edges.len() {
-        let j = i + 1
-        while j < edges.len() && edges[j] == edges[i] { j += 1 }
-        if j - i == 1 { return false }
-        i = j
-    }
-    true
-}
-
 /// Flip a closed mesh that is inside out. Open meshes are left alone.
 pub fn ensure_outward(mut m: sculta.mesh.PolyMesh) {
     if m.verts.len() == 0 || m.faces.len() == 0 { return }
@@ -172,7 +146,7 @@ pub fn ensure_outward(mut m: sculta.mesh.PolyMesh) {
             vol6 += a.dot(b.cross(c))
         }
     }
-    if vol6 < 0.0 && has_no_boundary(m) { m.flip_winding() }
+    if vol6 < 0.0 && sculta.invariants.MeshInvariants.check_manifold_closure(m).1 == 0 { m.flip_winding() }
 }
 
 /// Drop the reserved default material slot when every face has a real material.
@@ -194,4 +168,39 @@ pub fn merge_parts(move parts: Vec<(str, sculta.mesh.PolyMesh)>, what: str) -> s
         merged.append_mesh(next)
     }
     merged
+}
+
+pub fn push_colors(mut m: sculta.mesh.PolyMesh, fi: u64, cols: [[f32; 4]]) {
+    let start = m.faces[fi].start.to_u64()
+    let nan = std.f32.from_bits(0x7FC00000)
+    while m.colors.len() < start { m.colors.push([nan, nan, nan, nan]) }
+    for c in cols { m.colors.push(c) }
+}
+
+/// Add a face from a welded ring with optional per corner colours, after dropping the closing repeat.
+pub fn push_ring(mut m: sculta.mesh.PolyMesh, mut ring: Vec<u32>, mut cols: Vec<[f32; 4]>, tags: u32) {
+    if ring.len() >= 3 && ring[0] == ring[ring.len() - 1] {
+        ring.truncate(ring.len() - 1)
+        if cols.len() > 0 { cols.truncate(cols.len() - 1) }
+    }
+    if ring.len() >= 3 {
+        let fi = m.faces.len()
+        let _ = push_face(mut m, ring, tags)
+        if cols.len() == ring.len() { push_colors(mut m, fi, cols) }
+    }
+}
+
+/// The colour of corner `i`, when it has one.
+pub fn corner_color(m: sculta.mesh.PolyMesh, i: u64) -> Option<[f32; 4]> {
+    if i >= m.colors.len() { return .None }
+    let c = m.colors[i]
+    if c[0] != c[0] { .None } else { .Some(c) }
+}
+
+pub fn representative_color(m: sculta.mesh.PolyMesh) -> [f32; 4] {
+    if m.materials.len() > 0 { return m.materials[0].color }
+    if m.faces.len() > 0 {
+        if corner_color(m, m.faces[0].start.to_u64()) is .Some(c) { return c }
+    }
+    sculta.mesh.Material.default().color
 }
