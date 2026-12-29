@@ -218,7 +218,7 @@ priv fn Region.points_between(r: Region, a: u32, b: u32, depth: u64, mut out: Ve
 }
 
 /// Find seams that run along an edge past one of its points, looking a few points ahead.
-priv fn Arr.seams_past_points(k: Arr, mut r: Region) {
+pub fn Arr.seams_past_points(k: Arr, mut r: Region) {
     for e in k.edges {
         let n = e.p1 - e.p0 + 2
         if n < 3 { continue }
@@ -319,6 +319,106 @@ pub fn Arr.cut_all(mut k: Arr, mut r: Region) -> bool {
     false
 }
 
+/// Most outline points and seams `cut_convex` takes.
+const CONVEX_POINTS: u64 = 12
+const CONVEX_SEAMS: u64 = 6
+
+/// Cut a convex facet whose seams all go from outline to outline, the usual side of a tool. Returns
+/// `false`, without pieces, when it is anything else.
+priv fn Arr.cut_convex(mut k: Arr, r: Region, f: Facet, fi: u32) -> bool {
+    let n = r.outline.len()
+    if !f.convex || !f.solid || n < 3 || n > CONVEX_POINTS || r.inner.len() > CONVEX_SEAMS { return false }
+    let loops: [[u32; 12]; 7] = [[0; 12]; 7]
+    let lens: [u64; 7] = [0; 7]
+    let count: u64 = 1
+    lens[0] = n
+    for i in 0..n {
+        let p = r.outline[i].0
+        if r.outline[i].1 != r.outline[if i + 1 == n { 0 } else { i + 1 }].0 { return false }
+        for j in 0..i { if loops[0][j] == p { return false } }
+        loops[0][i] = p
+    }
+    for (a, b) in r.inner {
+        let found = false
+        for l in 0..count {
+            let m = lens[l]
+            let ia = m
+            let ib = m
+            for i in 0..m {
+                if loops[l][i] == a { ia = i }
+                if loops[l][i] == b { ib = i }
+            }
+            if ia == m || ib == m { continue }
+            found = true
+            let lo = if ia < ib { ia } else { ib }
+            let hi = if ia < ib { ib } else { ia }
+            if hi - lo == 1 || hi - lo == m - 1 { break }
+            for i in lo..hi + 1 { loops[count][i - lo] = loops[l][i] }
+            lens[count] = hi - lo + 1
+            for i in hi..m { loops[l][lo + 1 + i - hi] = loops[l][i] }
+            lens[l] = m - (hi - lo) + 1
+            count += 1
+            break
+        }
+        if !found { return false }
+    }
+    // Clip ears that the Delaunay triangulation has off each loop until it is used up.
+    let first = k.pieces.len()
+    for l in 0..count {
+        let m = lens[l]
+        let q: [[f64; 2]; 12] = [[0.0; 2]; 12]
+        for i in 0..m { q[i] = k.flat_of(f, loops[l][i]) }
+        while m >= 3 {
+            let ear: u64 = 0
+            while ear < m && !is_ear(q, m, ear) { ear += 1 }
+            if ear == m {
+                k.pieces.truncate(first)
+                return false
+            }
+            let v: [u32; 3] = [loops[l][if ear == 0 { m - 1 } else { ear - 1 }], loops[l][ear], loops[l][if ear + 1 == m { 0 } else { ear + 1 }]]
+            k.pieces.push(Piece { v, adj: [NONE; 3], cut: [false; 3], facet: fi })
+            for i in ear..m - 1 {
+                q[i] = q[i + 1]
+                loops[l][i] = loops[l][i + 1]
+            }
+            m -= 1
+        }
+    }
+    for i in first..k.pieces.len() {
+        for s in 0..3 {
+            let a = k.pieces[i].v[s]
+            let b = k.pieces[i].v[if s == 2 { 0 } else { s + 1 }]
+            for j in first..i {
+                for t in 0..3 {
+                    if k.pieces[j].v[t] != b || k.pieces[j].v[if t == 2 { 0 } else { t + 1 }] != a { continue }
+                    let cut = false
+                    for (x, y) in r.inner { if (x == a && y == b) || (x == b && y == a) { cut = true } }
+                    k.pieces[i].adj[s] = j.to_u32()
+                    k.pieces[i].cut[s] = cut
+                    k.pieces[j].adj[t] = i.to_u32()
+                    k.pieces[j].cut[t] = cut
+                }
+            }
+        }
+    }
+    true
+}
+
+/// The triangle at corner `i` of the loop `q[..m]` turns left, and no other corner lies in it, on its
+/// new side or in its circle.
+priv fn is_ear(q: [[f64; 2]; 12], m: u64, i: u64) -> bool {
+    let ia = if i == 0 { m - 1 } else { i - 1 }
+    let ic = if i + 1 == m { 0 } else { i + 1 }
+    if !(sculta.cdt.orient2d(q[ia], q[i], q[ic]) > 0.0) { return false }
+    for j in 0..m {
+        if j == i || j == ia || j == ic { continue }
+        if sculta.cdt.in_circle(q[ia], q[i], q[ic], q[j]) { return false }
+        if sculta.cdt.orient2d(q[ia], q[i], q[j]) >= 0.0 && sculta.cdt.orient2d(q[i], q[ic], q[j]) >= 0.0
+            && sculta.cdt.orient2d(q[ic], q[ia], q[j]) >= 0.0 { return false }
+    }
+    true
+}
+
 /// Cut every touched facet into pieces. Returns `false` when one cannot be cut, unless `r` tells how
 /// to go on.
 pub fn Arr.cut_facets(mut k: Arr, mut r: Region) -> bool {
@@ -348,6 +448,11 @@ pub fn Arr.cut_facets(mut k: Arr, mut r: Region) -> bool {
                 }
             }
             r.again = false
+            if k.cut_convex(r, f, fi.to_u32()) {
+                k.facets[fi].s0 = first.to_u32()
+                k.facets[fi].s1 = k.pieces.len().to_u32()
+                continue
+            }
             if !r.fill(k, f) {
                 if !r.again && !r.find_near_misses(mut k) { return false }
                 continue

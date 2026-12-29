@@ -84,6 +84,25 @@ pub fn Tris.tree(t: Tris) -> sculta.bvh4.Bvh4 {
     sculta.bvh4.Bvh4.build(tris.len(), { i => tris[i].box }, { i => tris[i].v[0].add(tris[i].v[1]).add(tris[i].v[2]) })
 }
 
+/// Put the triangles in the order of their tree, so that neighbours in space are close in memory.
+pub fn Tris.sorted_tree(mut t: Tris) -> sculta.bvh4.Bvh4 {
+    let tree = t.tree()
+    let tris = Vec.with_capacity<Tri>(t.tris.len())
+    let verts = Vec.with_capacity<[u32; 3]>(t.tris.len())
+    let owner = Vec.with_capacity<u32>(t.tris.len())
+    for k in 0..tree.indices.len() {
+        let i = tree.indices[k].to_u64()
+        tris.push(t.tris[i])
+        verts.push(t.verts[i])
+        owner.push(t.owner[i])
+        tree.indices[k] = k.to_u32()
+    }
+    t.tris = tris
+    t.verts = verts
+    t.owner = owner
+    tree
+}
+
 priv fn framed_points(m: sculta.mesh.PolyMesh, f: Frame) -> Vec<sculta.math.Vec3> {
     let out = Vec.with_capacity<sculta.math.Vec3>(m.verts.len())
     for p in m.verts { out.push(f.point(p)) }
@@ -153,6 +172,7 @@ priv fn shared_area(a: Tri, b: Tri) -> f64 {
     let pa: [[f64; 2]; 3] = [flat(axis, false, a.v[0]), flat(axis, false, a.v[1]), flat(axis, false, a.v[2])]
     let pb: [[f64; 2]; 3] = [flat(axis, false, b.v[0]), flat(axis, false, b.v[1]), flat(axis, false, b.v[2])]
     let flip = side_of(pb[0], pb[1], pb[2]) < 0.0
+    if side_parts(pb, flip, pa) || side_parts(pa, side_of(pa[0], pa[1], pa[2]) < 0.0, pb) { return 0.0 }
     // Clip `a` by the sides of `b`.
     let poly: Vec<[f64; 2]> = [pa[0], pa[1], pa[2]]
     let next: Vec<[f64; 2]> = []
@@ -180,12 +200,23 @@ priv fn shared_area(a: Tri, b: Tri) -> f64 {
     0.5 * sum.abs()
 }
 
+/// Some side of triangle `t` has all of `o` on its outer side.
+@inline priv fn side_parts(t: [[f64; 2]; 3], flip: bool, o: [[f64; 2]; 3]) -> bool {
+    for i in 0..3 {
+        let s = t[if flip { 2 - i } else { i }]
+        let e = t[if flip { (4 - i) % 3 } else if i == 2 { 0 } else { i + 1 }]
+        if side_of(s, e, o[0]) <= 0.0 && side_of(s, e, o[1]) <= 0.0 && side_of(s, e, o[2]) <= 0.0 { return true }
+    }
+    false
+}
+
 @inline priv fn side_of(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> f64 { (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]) }
 
 /// Faces that share a corner are neighbours, not intersecting, whether welded or not.
 priv fn pair_crosses(va: [u32; 3], a: Tri, vb: [u32; 3], b: Tri) -> bool {
+    if !a.box.overlaps(b.box, 2.0 * BOX_EPS) { return false }
     for i in va { if i == vb[0] || i == vb[1] || i == vb[2] { return false } }
-    if !a.box.overlaps(b.box, 2.0 * BOX_EPS) || !tris_overlap(a, b, false) { return false }
+    if !tris_overlap(a, b, false) { return false }
     for p in a.v { for q in b.v { if p.sub(q).len_sq() <= WELD_SQ { return false } } }
     true
 }
@@ -200,7 +231,14 @@ priv fn first_crossing(t: Tris, budget: u64) -> (OverlapCheck, Option<(u64, u64)
         for i in 0..n { for j in i + 1..n { if pair_crosses(verts[i], tris[i], verts[j], tris[j]) { return (.Overlap, .Some((i, j))) } } }
         return (.Clear, .None)
     }
-    let tree = t.tree()
+    first_crossing_in(t, t.tree(), budget)
+}
+
+/// `first_crossing` with the tree over `t`.
+priv fn first_crossing_in(t: Tris, tree: sculta.bvh4.Bvh4, budget: u64) -> (OverlapCheck, Option<(u64, u64)>) {
+    let tris: [Tri] = t.tris
+    let verts: [[u32; 3]] = t.verts
+    let n = tris.len()
     let work: u64 = 0
     let pad = sculta.math.Vec3.splat(BOX_EPS)
     for i in 0..n {
@@ -325,38 +363,89 @@ pub fn face_pairs_self_intersect(m: sculta.mesh.PolyMesh, pairs: [(u64, u64)]) -
     false
 }
 
-/// Whether the faces of `m` from `first` on cross any face. The faces before `first` are known
-/// not to cross each other.
-priv fn new_faces_cross(m: sculta.mesh.PolyMesh, first: u64) -> OverlapCheck {
+/// Regions with this many faces get a tree of their own.
+const BIG_REGION: u32 = 32
+
+/// Whether the faces of `m` from `first` on cross any face. The faces before `first` are known not to
+/// cross each other, and the last ones not to cross those of the same region.
+priv fn new_faces_cross(m: sculta.mesh.PolyMesh, first: u64, regions: [u32]) -> OverlapCheck {
     let .Some(f) = Frame.of(m.aabb(), .None) else { return .Unverified }
     let points = framed_points(m, f)
-    let t = Tris.new(2 * (m.faces.len() - first))
     let buf: Vec<[u32; 3]> = []
-    for fi in first..m.faces.len() { t.add_face(m, points, fi, fi.to_u32(), mut buf) }
-    let (r, _) = first_crossing(t, LAST_BUDGET)
-    if r != .Clear || t.tris.len() == 0 { return r }
-    let tree = t.tree()
+    let tail = m.faces.len() - regions.len()
+    let size: Vec<u32> = []
+    for r in regions {
+        while size.len() <= r.to_u64() { size.push(0) }
+        size[r.to_u64()] += 1
+    }
+    // One set for the small regions, and one for each big one.
+    let sets: Vec<Tris> = [Tris.new(2 * (m.faces.len() - first))]
+    let set_of = Vec.filled<u32>(size.len(), 0)
+    for fi in first..m.faces.len() {
+        let at: u64 = 0
+        if fi >= tail {
+            let r = regions[fi - tail].to_u64()
+            if size[r] >= BIG_REGION {
+                if set_of[r] == 0 {
+                    set_of[r] = sets.len().to_u32()
+                    sets.push(Tris.new(size[r].to_u64()))
+                }
+                at = set_of[r].to_u64()
+            }
+        }
+        sets[at].add_face(m, points, fi, fi.to_u32(), mut buf)
+    }
+    let trees: Vec<sculta.bvh4.Bvh4> = []
+    for i in 0..sets.len() { trees.push(sets[i].sorted_tree()) }
+    let (r, _) = first_crossing_in(sets[0], trees[0], LAST_BUDGET)
+    if r != .Clear { return r }
+    for i in 1..sets.len() {
+        for j in 0..i {
+            let swap = sets[i].tris.len() < sets[j].tris.len()
+            let few = if swap { i } else { j }
+            let many = if swap { j } else { i }
+            for k in 0..sets[few].tris.len() { if crosses_tree(sets[few].verts[k], sets[few].tris[k], sets[many], trees[many]) { return .Overlap } }
+        }
+    }
     let old = Tris.new(4)
-    let pad = sculta.math.Vec3.splat(2.0 * BOX_EPS)
     for fi in 0..first {
         let box = sculta.math.Aabb.empty()
         for v in m.loop_of(fi) { box.include(points[v.to_u64()]) }
-        if !box.overlaps(tree.root_aabb, 2.0 * BOX_EPS) { continue }
         old.tris.clear()
-        old.verts.clear()
-        old.owner.clear()
-        old.add_face(m, points, fi, 0, mut buf)
-        for i in 0..old.tris.len() {
-            let a = old.tris[i]
-            let va = old.verts[i]
-            let clear = tree.visit_box(a.box.min.sub(pad), a.box.max.add(pad), { leaf =>
-                for j in leaf { if pair_crosses(va, a, t.verts[j.to_u64()], t.tris[j.to_u64()]) { return false } }
-                true
-            })
-            if !clear { return .Overlap }
+        for s in 0..sets.len() {
+            if !box.overlaps(trees[s].root_aabb, 2.0 * BOX_EPS) { continue }
+            if old.tris.len() == 0 {
+                old.verts.clear()
+                old.owner.clear()
+                old.add_face(m, points, fi, 0, mut buf)
+            }
+            for i in 0..old.tris.len() { if crosses_tree(old.verts[i], old.tris[i], sets[s], trees[s]) { return .Overlap } }
         }
     }
     .Clear
+}
+
+/// Triangle `a` crosses one of `t`.
+priv fn crosses_tree(va: [u32; 3], a: Tri, t: Tris, tree: sculta.bvh4.Bvh4) -> bool {
+    if tree.is_empty() || !a.box.overlaps(tree.root_aabb, 2.0 * BOX_EPS) { return false }
+    let pad = sculta.math.Vec3.splat(2.0 * BOX_EPS)
+    let tris: [Tri] = t.tris
+    let verts: [[u32; 3]] = t.verts
+    let axis = main_axis(tris[0].normal)
+    !tree.visit_box(a.box.min.sub(pad), a.box.max.add(pad), { leaf =>
+        for j in leaf {
+            let b = tris[j.to_u64()]
+            // Most triangles near a flat region pass beside its triangles.
+            if b.box.overlaps(a.box, 2.0 * BOX_EPS) && !passes_beside(a, b, axis) && pair_crosses(va, a, verts[j.to_u64()], b) { return false }
+        }
+        true
+    })
+}
+
+/// Seen along `axis`, a side of `b` has all of `a` on its outer side or on itself.
+@inline priv fn passes_beside(a: Tri, b: Tri, axis: u64) -> bool {
+    let pb: [[f64; 2]; 3] = [flat(axis, false, b.v[0]), flat(axis, false, b.v[1]), flat(axis, false, b.v[2])]
+    side_parts(pb, b.normal.at(axis) < 0.0, [flat(axis, false, a.v[0]), flat(axis, false, a.v[1]), flat(axis, false, a.v[2])])
 }
 
 /// Signed volume of each shell over its area to the power 1.5. Independent of size and position.

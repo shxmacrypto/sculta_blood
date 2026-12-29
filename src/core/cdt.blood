@@ -69,7 +69,7 @@ pub struct Cdt {
 }
 
 /// `d` is inside the circle through the counter-clockwise triangle `a`, `b`, `c`, beyond doubt.
-@inline priv fn in_circle(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+@inline pub fn in_circle(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
     let ax = a[0] - d[0]
     let ay = a[1] - d[1]
     let bx = b[0] - d[0]

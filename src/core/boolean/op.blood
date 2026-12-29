@@ -2,7 +2,7 @@ namespace sculta.boolean
 
 /// What one pass over the operands gave. `bad` counts the edges left open; `NEVER` means that the
 /// surfaces could not even be cut.
-pub struct Pass { mesh: sculta.mesh.PolyMesh, bad: u64, spot: sculta.math.Aabb, copied: u64, foreign: bool }
+pub struct Pass { mesh: sculta.mesh.PolyMesh, bad: u64, spot: sculta.math.Aabb, copied: u64, foreign: bool, regions: Vec<u32> = [] }
 
 const NEVER: u64 = 0xFFFF_FFFF
 
@@ -96,5 +96,7 @@ priv fn run_pass(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, mut solid_a: 
     let spot = sculta.math.Aabb.empty()
     let bad = k.close_up(mut built, lone, mut pinned, mut spot)
     let (mesh, copied) = k.write(a, b, near_a, near_b, op != .Intersect, op == .Union, built, b_name, op_id, op == .Difference)
-    Pass { mesh, bad, spot, copied, foreign: op == .Union && list_b.len() < b.faces.len() }
+    let regions = Vec.with_capacity<u32>(built.faces.len() - built.kept)
+    for i in built.kept..built.faces.len() { regions.push(built.faces[i].area) }
+    Pass { mesh, bad, spot, copied, regions, foreign: op == .Union && list_b.len() < b.faces.len() }
 }
