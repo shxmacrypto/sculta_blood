@@ -1,0 +1,688 @@
+namespace sculta.import
+
+// glTF 2.0 reader: binary `.glb` and JSON `.gltf`, node transforms, GPU instancing, PBR materials,
+// UVs, vertex colours, Sculta's analytic surface extras and quad restore.
+
+priv const MAX_NODE_VISITS: u64 = 16384
+priv const MAX_INSTANCES: u64 = 4096
+priv const NONE: u64 = std.u64.MAX
+
+/// World frame of a group node, for `frames=true` imports.
+pub struct GroupFrame {
+    pub path: str
+    pub rotation: [f64; 4]
+    pub translation: [f64; 3]
+}
+
+/// What a glTF read should do besides the geometry.
+@derive(Copy)
+pub struct GltfOptions {
+    pub yup: Option<bool> = .None
+    /// One part per node, without collision and lower-detail nodes.
+    pub separate_parts: bool = false
+    pub want_frames: bool = false
+    pub restore_quads: bool = true
+    /// The file came from a directory, so relative URIs may be resolved from `externals`.
+    pub has_dir: bool = false
+    pub limits: Limits = Limits {}
+}
+
+pub struct GlbPart {
+    pub name: str
+    /// Names of the ancestor nodes joined with `/`.
+    pub group: str
+    pub mesh: sculta.mesh.PolyMesh
+}
+
+pub struct GlbImport {
+    pub parts: Vec<GlbPart> = []
+    pub frames: Vec<GroupFrame> = []
+    /// Texture features that were not kept, in encounter order.
+    pub lost: Vec<str> = []
+}
+
+/// One diagnostic line for the features a glTF import dropped.
+pub fn glb_warning(lost: [str]) -> Option<str> {
+    if lost.len() == 0 { return .None }
+    let out: str = "GLB features not kept on import: "
+    for i in 0..lost.len() {
+        if i > 0 { out.push(", ") }
+        out.push(lost[i])
+    }
+    .Some(out)
+}
+
+priv fn record(mut lost: Vec<str>, kind: str) {
+    for have in lost {
+        if have == kind { return }
+    }
+    lost.push(kind.clone())
+}
+
+priv fn jvec3(c: Option<J>) -> Option<sculta.math.Vec3> {
+    let a = jarr(c) ?? return .None
+    if a.len() < 3 { return .None }
+    let x = jf64(.Some(a[0])) ?? return .None
+    let y = jf64(.Some(a[1])) ?? return .None
+    let z = jf64(.Some(a[2])) ?? return .None
+    if x.is_finite() && y.is_finite() && z.is_finite() { .Some(sculta.math.v3(x, y, z)) } else { .None }
+}
+
+// ---- matrices ----
+
+priv fn mat4_dir(m: [[f64; 4]; 4], d: sculta.math.Vec3) -> sculta.math.Vec3 {
+    sculta.math.v3(
+        m[0][0] * d.x + m[0][1] * d.y + m[0][2] * d.z,
+        m[1][0] * d.x + m[1][1] * d.y + m[1][2] * d.z,
+        m[2][0] * d.x + m[2][1] * d.y + m[2][2] * d.z,
+    )
+}
+
+priv fn trs_matrix(t: [f64; 3], q: [f64; 4], s: [f64; 3]) -> [[f64; 4]; 4] {
+    let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt()
+    let x = 0.0
+    let y = 0.0
+    let z = 0.0
+    let w = 1.0
+    if len > 1.0e-12 {
+        x = q[0] / len
+        y = q[1] / len
+        z = q[2] / len
+        w = q[3] / len
+    }
+    [
+        [(1.0 - 2.0 * (y * y + z * z)) * s[0], 2.0 * (x * y - z * w) * s[1], 2.0 * (x * z + y * w) * s[2], t[0]],
+        [2.0 * (x * y + z * w) * s[0], (1.0 - 2.0 * (x * x + z * z)) * s[1], 2.0 * (y * z - x * w) * s[2], t[1]],
+        [2.0 * (x * z - y * w) * s[0], 2.0 * (y * z + x * w) * s[1], (1.0 - 2.0 * (x * x + y * y)) * s[2], t[2]],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+/// Fill `out` from a JSON array of exactly `n` numbers; a non-number keeps its default.
+priv fn jfill(c: Option<J>, n: u64, mut out: [f64; 4]) {
+    let a = jarr(c) ?? return
+    if a.len() != n { return }
+    for i in 0..n { out[i] = jf64(.Some(a[i])) ?? out[i] }
+}
+
+priv fn node_matrix(node: J) -> [[f64; 4]; 4] {
+    if jarr(jget(node, "matrix")) is .Some(a) {
+        if a.len() == 16 {
+            // glTF matrices are column-major.
+            let m = sculta.formats.IDENTITY
+            for c in 0..4 {
+                for r in 0..4 { m[r][c] = jf64(.Some(a[c * 4 + r])) ?? if r == c { 1.0 } else { 0.0 } }
+            }
+            return m
+        }
+    }
+    let t: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let s: [f64; 4] = [1.0, 1.0, 1.0, 0.0]
+    let q: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+    jfill(jget(node, "translation"), 3, mut t)
+    jfill(jget(node, "scale"), 3, mut s)
+    jfill(jget(node, "rotation"), 4, mut q)
+    trs_matrix([t[0], t[1], t[2]], q, [s[0], s[1], s[2]])
+}
+
+/// The rotation and translation of a rigid world matrix; `.None` for scale, shear or reflection.
+priv fn rigid_frame(m: [[f64; 4]; 4], yup: bool) -> Option<([f64; 4], [f64; 3])> {
+    if m[3][0] != 0.0 || m[3][1] != 0.0 || m[3][2] != 0.0 || m[3][3] != 1.0 { return .None }
+    let c0 = sculta.math.v3(m[0][0], m[1][0], m[2][0])
+    let c1 = sculta.math.v3(m[0][1], m[1][1], m[2][1])
+    let r0 = c0.normalized()
+    let r1 = c1.sub(r0.mul(r0.dot(c1))).normalized()
+    let r2 = r0.cross(r1)
+    let r = [[r0.x, r1.x, r2.x], [r0.y, r1.y, r2.y], [r0.z, r1.z, r2.z]]
+    for i in 0..3 {
+        for j in 0..3 {
+            if !((m[i][j] - r[i][j]).abs() <= 1.0e-6) { return .None }
+        }
+    }
+    let q: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+    let trace = r[0][0] + r[1][1] + r[2][2]
+    if trace > 0.0 {
+        let s = (trace + 1.0).sqrt() * 2.0
+        q = [(r[2][1] - r[1][2]) / s, (r[0][2] - r[2][0]) / s, (r[1][0] - r[0][1]) / s, 0.25 * s]
+    } else if r[0][0] > r[1][1] && r[0][0] > r[2][2] {
+        let s = (1.0 + r[0][0] - r[1][1] - r[2][2]).sqrt() * 2.0
+        q = [0.25 * s, (r[0][1] + r[1][0]) / s, (r[0][2] + r[2][0]) / s, (r[2][1] - r[1][2]) / s]
+    } else if r[1][1] > r[2][2] {
+        let s = (1.0 + r[1][1] - r[0][0] - r[2][2]).sqrt() * 2.0
+        q = [(r[0][1] + r[1][0]) / s, 0.25 * s, (r[1][2] + r[2][1]) / s, (r[0][2] - r[2][0]) / s]
+    } else {
+        let s = (1.0 + r[2][2] - r[0][0] - r[1][1]).sqrt() * 2.0
+        q = [(r[0][2] + r[2][0]) / s, (r[1][2] + r[2][1]) / s, 0.25 * s, (r[1][0] - r[0][1]) / s]
+    }
+    let t: [f64; 3] = [m[0][3], m[1][3], m[2][3]]
+    if yup {
+        q = [q[0], -q[2], q[1], q[3]]
+        t = [t[0], -t[2], t[1]]
+    }
+    .Some((q, t))
+}
+
+// ---- buffers ----
+
+/// The decoded buffers of one document. `bin` is the GLB binary chunk when there is one.
+priv struct Source {
+    bin: [u8]
+    owned: Vec<Vec<u8>>
+    from_glb: bool
+}
+
+priv fn buffer_count(s: Source) -> u64 { if s.from_glb { 1 } else { s.owned.len() } }
+
+priv fn buffer_of(s: Source, i: u64) -> [u8] { if s.from_glb { s.bin } else { s.owned[i].view_of() } }
+
+/// Index of the buffer a buffer view points into.
+priv fn view_buffer(s: Source, bv: J) -> u64 fails { sculta.Error } {
+    let idx = ju64(jget(bv, "buffer")) ?? 0
+    if idx >= buffer_count(s) { fail sculta.Error { msg: "glTF bufferView references missing buffer $idx" } }
+    idx
+}
+
+/// `count` elements of `elem` bytes, `stride` apart from `off`, all inside `len` bytes.
+priv fn fits(off: u64, count: u64, stride: u64, elem: u64, len: u64) -> bool {
+    if count == 0 || off > len || elem > len - off { return false }
+    let room = len - off - elem
+    stride == 0 || count - 1 <= room / stride
+}
+
+priv fn add_off(a: u64, b: u64, what: str) -> u64 fails { sculta.Error } {
+    if a > std.u64.MAX - b { fail sculta.Error { msg: what.clone() } }
+    a + b
+}
+
+/// Bytes of `uri`: a base64 `data:` URI, or a file that the caller loaded from the glTF's directory.
+priv fn resolve_uri(uri: str, has_dir: bool, externals: [(str, Vec<u8>)], max: u64) -> Vec<u8> fails { sculta.Error } {
+    if uri.starts_with("data:") {
+        let at = uri.find(";base64,") catch { std.NotFound => fail sculta.Error { msg: "glTF data URI must use base64 encoding" } }
+        return sculta.codecs.base64_decode(uri[at + 8..], max)?
+    }
+    if !has_dir {
+        fail sculta.Error { msg: "glTF external URI '$uri' cannot be loaded from raw bytes; embed as a data URI or load from a file path" }
+    }
+    if !safe_relative(uri) { fail sculta.Error { msg: "glTF external URI '$uri' must be a safe relative path" } }
+    for i in 0..externals.len() {
+        if externals[i].0 == uri {
+            if externals[i].1.len() > max {
+                fail sculta.Error { msg: "glTF external buffer '$uri' exceeds max import size ($max bytes)" }
+            }
+            return externals[i].1.clone()
+        }
+    }
+    fail sculta.Error { msg: "read glTF buffer '$uri': file not found" }
+}
+
+/// A relative path that cannot leave its directory.
+pub fn safe_relative(uri: str) -> bool {
+    if uri.starts_with("/") || uri.starts_with("\\") || uri.contains(":") { return false }
+    for part in uri.replace("\\", "/").split("/") {
+        if part == ".." { return false }
+    }
+    true
+}
+
+/// The external (not `data:`) URIs a `.gltf` document refers to: buffers first, then images.
+/// The second value is true for a buffer.
+pub fn gltf_external_uris(bytes: [u8]) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    let root = json_root(bytes, "glTF JSON parse") catch { sculta.Error => return out }
+    for b in jlist(jget(root, "buffers")) {
+        if jstr(jget(b, "uri")) is .Some(u) {
+            if !u.starts_with("data:") { out.push((u, true)) }
+        }
+    }
+    for b in jlist(jget(root, "images")) {
+        if jstr(jget(b, "uri")) is .Some(u) {
+            if !u.starts_with("data:") { out.push((u, false)) }
+        }
+    }
+    out
+}
+
+// ---- readers ----
+
+/// Read a binary `.glb` document.
+pub fn read_glb(bytes: [u8], o: GltfOptions) -> GlbImport fails { sculta.Error } {
+    if bytes.len() < 20 { fail sculta.Error { msg: "GLB too short" } }
+    if bytes.len() > o.limits.max_bytes { fail sculta.Error { msg: "GLB exceeds max size (${o.limits.max_bytes} bytes)" } }
+    if sculta.formats.u32_at(bytes, 0) != 0x46546C67 { fail sculta.Error { msg: "GLB invalid magic header (expected 'glTF')" } }
+    let version = sculta.formats.u32_at(bytes, 4)
+    if version != 2 { fail sculta.Error { msg: "unsupported GLB version $version (expected 2)" } }
+    let off: u64 = 12
+    let json: (u64, u64) = (NONE, 0)
+    let bin: (u64, u64) = (NONE, 0)
+    while off + 8 <= bytes.len() {
+        let len = sculta.formats.u32_at(bytes, off)
+        let kind = sculta.formats.u32_at(bytes, off + 4)
+        off += 8
+        if len > bytes.len() - off { fail sculta.Error { msg: "GLB chunk length out of bounds" } }
+        if kind == 0x4E4F534A { json = (off, off + len) }
+        if kind == 0x004E4942 { bin = (off, off + len) }
+        off += len
+    }
+    if json.0 == NONE { fail sculta.Error { msg: "GLB missing JSON chunk" } }
+    if bin.0 == NONE { fail sculta.Error { msg: "GLB missing BIN chunk" } }
+    let root = json_root(bytes[json.0..json.1], "GLB JSON parse")?
+    let src = Source { bin: bytes[bin.0..bin.1], owned: [], from_glb: true }
+    read_document(root, src, o, [], bin.1 - bin.0)?
+}
+
+/// Read a JSON `.gltf` document. `externals` holds the files named by `gltf_external_uris`.
+pub fn read_gltf(bytes: [u8], o: GltfOptions, externals: [(str, Vec<u8>)]) -> GlbImport fails { sculta.Error } {
+    let max = o.limits.max_bytes
+    if bytes.len() > max * 2 { fail sculta.Error { msg: "glTF JSON exceeds max size (${max * 2} bytes)" } }
+    let root = json_root(bytes, "glTF JSON parse")?
+    let src = Source { bin: bytes[0..0], owned: [], from_glb: false }
+    let remaining = max
+    let total: u64 = 0
+    let bufs = jlist(jget(root, "buffers"))
+    for i in 0..bufs.len() {
+        let uri = jstr(jget(bufs[i], "uri")) ?? fail sculta.Error { msg: "glTF buffer[$i] missing 'uri'" }
+        let data = resolve_uri(uri, o.has_dir, externals, remaining)?
+        remaining -= std.num.min(remaining, data.len())
+        total += data.len()
+        src.owned.push(move data)
+    }
+    let budget = std.num.min(std.num.max(total, bytes.len()), max)
+    read_document(root, src, o, externals, budget)?
+}
+
+priv struct Instance {
+    mesh: u64
+    world: [[f64; 4]; 4]
+    name: Option<str>
+    group: u64
+}
+
+priv struct Visit {
+    node: u64
+    parent: [[f64; 4]; 4]
+    depth: u64
+    group: u64
+}
+
+/// The document's lists, indexed once.
+priv struct Doc {
+    root: J
+    accessors: Vec<J>
+    views: Vec<J>
+    meshes: Vec<J>
+    materials: Vec<J>
+    nodes: Vec<J>
+}
+
+priv fn read_document(root: J, src: Source, o: GltfOptions, externals: [(str, Vec<u8>)], image_budget: u64) -> GlbImport fails { sculta.Error } {
+    // Optional compression can coexist with uncompressed fallback data; required cannot.
+    for n in jlist(jget(root, "extensionsRequired")) {
+        let name = jstr(.Some(n)) ?? continue
+        let command: str = ""
+        if name == "KHR_draco_mesh_compression" || name == "EXT_meshopt_compression" {
+            command = "gltf-transform copy in.glb out.glb"
+        } else if name == "KHR_meshopt_compression" {
+            command = "gltfpack -i in.glb -o out.glb -noq"
+        } else {
+            continue
+        }
+        fail sculta.Error { msg: "GLB requires glTF extension '$name', which this importer cannot decode. Write an uncompressed copy first: $command" }
+    }
+
+    // glTF is Y-up. Sculta-core 0.2/0.4 wrote Z-up files without the `sculta_yup` flag.
+    let asset = jget(root, "asset")
+    let convert = false
+    if o.yup is .Some(explicit) {
+        convert = explicit
+    } else if jbool(jsub(jsub(asset, "extras"), "sculta_yup")) is .Some(flag) {
+        convert = flag
+    } else {
+        let gen = jstr(jsub(asset, "generator")) ?? ""
+        convert = !(gen.starts_with("sculta-core 0.2") || gen.starts_with("sculta-core 0.4"))
+    }
+
+    let doc = Doc {
+        root: root,
+        accessors: jarr(jget(root, "accessors")) ?? fail sculta.Error { msg: "GLB missing accessors" },
+        views: jarr(jget(root, "bufferViews")) ?? fail sculta.Error { msg: "GLB missing bufferViews" },
+        meshes: jarr(jget(root, "meshes")) ?? fail sculta.Error { msg: "GLB missing meshes" },
+        materials: jlist(jget(root, "materials")),
+        nodes: jlist(jget(root, "nodes")),
+    }
+    let out = GlbImport {}
+    let ancestors: Vec<(str, u64)> = []
+    let frame_paths: Vec<str> = []
+    let instances: Vec<Instance> = []
+    let has_scene = collect_instances(doc, src, o, convert, mut ancestors, mut frame_paths, mut instances, mut out)?
+    if instances.len() == 0 {
+        if has_scene { fail sculta.Error { msg: "selected GLB scene contains no triangle meshes" } }
+        for i in 0..doc.meshes.len() {
+            instances.push(Instance { mesh: i, world: sculta.formats.IDENTITY, name: jstr(jget(doc.meshes[i], "name")), group: NONE })
+        }
+    }
+    build_parts(doc, src, o, convert, externals, image_budget, ancestors, instances, mut out)?
+    out
+}
+
+/// Walk the node tree of the active scene. True when the file has an active scene.
+priv fn collect_instances(
+    doc: Doc,
+    src: Source,
+    o: GltfOptions,
+    convert: bool,
+    mut ancestors: Vec<(str, u64)>,
+    mut frame_paths: Vec<str>,
+    mut instances: Vec<Instance>,
+    mut out: GlbImport,
+) -> bool fails { sculta.Error } {
+    let scenes = jlist(jget(doc.root, "scenes"))
+    let active = ju64(jget(doc.root, "scene")) ?? 0
+    let has_scene = scenes.len() > 0
+    let count = doc.nodes.len()
+    if count == 0 { return has_scene }
+    let path_budget = o.limits.max_bytes
+    let stack: Vec<Visit> = []
+    if has_scene {
+        let roots = jlist(jget(scenes[if active < scenes.len() { active } else { 0 }], "nodes"))
+        for k in 0..roots.len() {
+            let ri = ju64(.Some(roots[roots.len() - 1 - k])) ?? continue
+            if ri < count { stack.push(Visit { node: ri, parent: sculta.formats.IDENTITY, depth: 0, group: NONE }) }
+        }
+    } else {
+        let has_parent: Vec<bool> = Vec.filled(count, false)
+        for n in doc.nodes {
+            for c in jlist(jget(n, "children")) {
+                let ci = ju64(.Some(c)) ?? continue
+                if ci < count { has_parent[ci] = true }
+            }
+        }
+        for i in 0..count {
+            if !has_parent[i] { stack.push(Visit { node: i, parent: sculta.formats.IDENTITY, depth: 0, group: NONE }) }
+        }
+    }
+    let visits: u64 = 0
+    let pushed: u64 = stack.len()
+    while stack.len() > 0 {
+        let v = stack.pop() catch { std.NotFound => break }
+        if o.want_frames && v.depth > 64 { fail sculta.Error { msg: "group frame nesting exceeds 64" } }
+        if v.depth > 64 || v.node >= count { continue }
+        visits += 1
+        if visits > MAX_NODE_VISITS { fail budget_error() }
+        let node = doc.nodes[v.node]
+        let gpu = jsub(jget(node, "extensions"), "EXT_mesh_gpu_instancing")
+        if o.want_frames && gpu.is_some() { fail sculta.Error { msg: "frames=true does not support GPU instancing" } }
+        let world = sculta.formats.mat4_mul(v.parent, node_matrix(node))
+        let own_name = jstr(jget(node, "name"))
+        let mesh_index = ju64(jget(node, "mesh"))
+        if mesh_index is .Some(mi) {
+            if instances.len() >= MAX_INSTANCES { fail sculta.Error { msg: "GLB exceeds max mesh instance budget ($MAX_INSTANCES)" } }
+            let name = own_name.clone()
+            if name.is_none() && mi < doc.meshes.len() { name = jstr(jget(doc.meshes[mi], "name")) }
+            if gpu is .Some(ext) {
+                for t in gpu_instances(ext, doc, src, MAX_INSTANCES - instances.len())? {
+                    instances.push(Instance { mesh: mi, world: sculta.formats.mat4_mul(world, t), name: name.clone(), group: v.group })
+                }
+            } else {
+                instances.push(Instance { mesh: mi, world: world, name: name, group: v.group })
+            }
+        }
+        let children = jlist(jget(node, "children"))
+        if children.len() == 0 { continue }
+        let trimmed: str = ""
+        if own_name is .Some(n) { trimmed = n.trim() }
+        if o.want_frames {
+            if trimmed.is_empty() || trimmed.contains("/") { fail sculta.Error { msg: "frames=true needs named parents without '/'" } }
+            if jget(node, "mesh").is_some() { fail sculta.Error { msg: "frames=true needs mesh-free parents" } }
+            let prefix: str = ""
+            if v.group != NONE { prefix = frame_paths[v.group].clone() }
+            let need = prefix.len() + 1 + trimmed.len()
+            if need > path_budget { fail sculta.Error { msg: "GLB group frames exceed the import size budget" } }
+            path_budget -= need
+            let path = if prefix.is_empty() { trimmed.clone() } else { "$prefix/$trimmed" }
+            let (q, t) = rigid_frame(world, convert) ?? fail sculta.Error { msg: "frames=true requires a rigid transform on '$path'" }
+            for f in out.frames {
+                if f.path == path { fail sculta.Error { msg: "ambiguous group frame '$path'" } }
+            }
+            out.frames.push(GroupFrame { path: path.clone(), rotation: q, translation: t })
+            frame_paths.push(path)
+        }
+        let child_group = v.group
+        if o.separate_parts && !trimmed.is_empty() {
+            ancestors.push((trimmed.clone(), v.group))
+            child_group = ancestors.len() - 1
+        }
+        for c in children {
+            let ci = ju64(.Some(c)) ?? continue
+            // A file that repeats a child many times would grow the stack without bound.
+            pushed += 1
+            if pushed > MAX_NODE_VISITS * 8 { fail budget_error() }
+            stack.push(Visit { node: ci, parent: world, depth: v.depth + 1, group: child_group })
+        }
+    }
+    has_scene
+}
+
+priv fn budget_error() -> sculta.Error {
+    sculta.Error { msg: "GLB node hierarchy exceeds max traversal budget ($MAX_NODE_VISITS; possible cycle or DAG blowup)" }
+}
+
+/// Expand an `EXT_mesh_gpu_instancing` batch into one matrix per instance.
+priv fn gpu_instances(ext: J, doc: Doc, src: Source, remaining: u64) -> Vec<[[f64; 4]; 4]> fails { sculta.Error } {
+    let attrs = jget(ext, "attributes")
+    let is_object = false
+    if attrs is .Some(a) { is_object = a.b.len() > 0 && a.b[0] == '{' }
+    if !is_object { fail sculta.Error { msg: "missing GPU instance attributes" } }
+    let t: Vec<[f64; 4]> = []
+    let q: Vec<[f64; 4]> = []
+    let s: Vec<[f64; 4]> = []
+    let n: u64 = 0
+    for field in jfields(attrs) {
+        let semantic = field.key.clone()
+        let index = field.value
+        let i = ju64(.Some(index)) ?? fail sculta.Error { msg: "invalid instance accessor" }
+        if i >= doc.accessors.len() { fail sculta.Error { msg: "missing instance accessor" } }
+        let acc = doc.accessors[i]
+        let count = ju64(jget(acc, "count")) ?? fail sculta.Error { msg: "invalid instance count" }
+        if count == 0 || count > remaining { fail sculta.Error { msg: "GLB instance count outside import budget" } }
+        if n == 0 {
+            n = count
+            for _ in 0..count {
+                t.push([0.0, 0.0, 0.0, 0.0])
+                q.push([0.0, 0.0, 0.0, 1.0])
+                s.push([1.0, 1.0, 1.0, 0.0])
+            }
+        } else if n != count {
+            fail sculta.Error { msg: "inconsistent GPU instance counts" }
+        }
+        let rotation = semantic == "ROTATION"
+        if !rotation && semantic != "TRANSLATION" && semantic != "SCALE" { continue }
+        let component = ju64(jget(acc, "componentType")) ?? fail sculta.Error { msg: "missing instance component type" }
+        let normalized = jbool(jget(acc, "normalized")) ?? false
+        let width: u64 = 0
+        if component == 5126 {
+            width = 4
+        } else if component == 5120 && rotation && normalized {
+            width = 1
+        } else if component == 5122 && rotation && normalized {
+            width = 2
+        } else {
+            fail sculta.Error { msg: "unsupported $semantic component type" }
+        }
+        let lanes: u64 = if rotation { 4 } else { 3 }
+        if !jis(jget(acc, "type"), if rotation { "VEC4" } else { "VEC3" }) || jget(acc, "sparse").is_some() {
+            fail sculta.Error { msg: "unsupported $semantic accessor layout" }
+        }
+        let vi = instance_number(jget(acc, "bufferView"))?
+        if vi >= doc.views.len() { fail sculta.Error { msg: "missing instance buffer view" } }
+        let view = doc.views[vi]
+        let bin = buffer_of(src, view_buffer(src, view)?)
+        let start: u64 = 0
+        if jget(view, "byteOffset").is_some() { start = instance_number(jget(view, "byteOffset"))? }
+        let length = instance_number(jget(view, "byteLength"))?
+        if start > bin.len() || length > bin.len() - start { fail sculta.Error { msg: "instance buffer view out of bounds" } }
+        let stride = lanes * width
+        if jget(view, "byteStride").is_some() { stride = instance_number(jget(view, "byteStride"))? }
+        let offset: u64 = 0
+        if jget(acc, "byteOffset").is_some() { offset = instance_number(jget(acc, "byteOffset"))? }
+        if stride < lanes * width || !fits(offset, count, stride, lanes * width, length) {
+            fail sculta.Error { msg: "instance accessor out of bounds" }
+        }
+        for k in 0..count {
+            for lane in 0..lanes {
+                let at = start + offset + k * stride + lane * width
+                let value = if component == 5120 {
+                    (sculta.formats.signed(bin[at].to_u64(), 8).to_f64() / 127.0).max(-1.0)
+                } else if component == 5122 {
+                    (sculta.formats.signed(sculta.formats.uint_at(bin, at, 2, true), 16).to_f64() / 32767.0).max(-1.0)
+                } else {
+                    sculta.formats.f32_at(bin, at)
+                }
+                if !value.is_finite() { fail sculta.Error { msg: "non-finite GPU instance transform" } }
+                if rotation {
+                    q[k][lane] = value
+                } else if semantic == "SCALE" {
+                    s[k][lane] = value
+                } else {
+                    t[k][lane] = value
+                }
+            }
+        }
+    }
+    if n == 0 { fail sculta.Error { msg: "empty GPU instance attributes" } }
+    let out: Vec<[[f64; 4]; 4]> = Vec.with_capacity(n)
+    for k in 0..n { out.push(trs_matrix([t[k][0], t[k][1], t[k][2]], q[k], [s[k][0], s[k][1], s[k][2]])) }
+    out
+}
+
+priv fn instance_number(c: Option<J>) -> u64 fails { sculta.Error } {
+    ju64(c) ?? fail sculta.Error { msg: "invalid instance accessor offset" }
+}
+
+// ---- analytic surfaces ----
+
+/// `mesh.extras.sculta_surfaces`, moved by the instance's world matrix.
+priv fn mesh_surfaces(mobj: J, w: [[f64; 4]; 4], convert: bool) -> Vec<Option<sculta.analytic.Surface>> {
+    let out: Vec<Option<sculta.analytic.Surface>> = []
+    let items = jarr(jsub(jget(mobj, "extras"), "sculta_surfaces")) ?? return out
+    let c0 = sculta.math.v3(w[0][0], w[1][0], w[2][0])
+    let c1 = sculta.math.v3(w[0][1], w[1][1], w[2][1])
+    let c2 = sculta.math.v3(w[0][2], w[1][2], w[2][2])
+    let s0 = c0.len()
+    let s1 = c1.len()
+    let s2 = c2.len()
+    let det = sculta.formats.mat4_det3(w)
+    let invertible = det.abs() > 1.0e-18
+    let uniform = invertible && s0 > 1.0e-9
+        && (s1 - s0).abs() <= 1.0e-4 * s0 && (s2 - s0).abs() <= 1.0e-4 * s0
+        && c0.dot(c1).abs() <= 1.0e-4 * s0 * s1 && c0.dot(c2).abs() <= 1.0e-4 * s0 * s2 && c1.dot(c2).abs() <= 1.0e-4 * s1 * s2
+    let scale = (s0 + s1 + s2) / 3.0
+    for i in 0..std.num.min(items.len(), 65536) {
+        out.push(if invertible { one_surface(items[i], w, convert, uniform, scale, det) } else { .None })
+    }
+    out
+}
+
+priv fn surface_point(w: [[f64; 4]; 4], convert: bool, p: sculta.math.Vec3) -> sculta.math.Vec3 {
+    let q = sculta.formats.mat4_apply(w, p)
+    if convert { sculta.formats.yup_to_zup(q) } else { q }
+}
+
+priv fn surface_dir(w: [[f64; 4]; 4], convert: bool, v: Option<sculta.math.Vec3>) -> Option<sculta.math.Vec3> {
+    let d = v ?? return .None
+    let q = mat4_dir(w, d)
+    if convert { q = sculta.formats.yup_to_zup(q) }
+    if q.len_sq() > 1.0e-18 { .Some(q.normalized()) } else { .None }
+}
+
+priv fn one_surface(item: J, w: [[f64; 4]; 4], convert: bool, uniform: bool, scale: f64, det: f64) -> Option<sculta.analytic.Surface> {
+    let kind = jstr(jget(item, "k")) ?? return .None
+    let x = surface_dir(w, convert, jvec3(jget(item, "x")))
+    let origin = sculta.math.ZERO
+    let axis = sculta.math.v3(0.0, 0.0, 1.0)
+    let r0 = 0.0
+    let r1 = 0.0
+    let k: sculta.analytic.Kind = .Plane
+    if kind == "plane" {
+        origin = surface_point(w, convert, jvec3(jget(item, "o")) ?? return .None)
+        let n = jvec3(jget(item, "n")) ?? return .None
+        // Normals move by the cofactor matrix.
+        let cof_n = sculta.math.v3(
+            (w[1][1] * w[2][2] - w[1][2] * w[2][1]) * n.x + (w[1][2] * w[2][0] - w[1][0] * w[2][2]) * n.y + (w[1][0] * w[2][1] - w[1][1] * w[2][0]) * n.z,
+            (w[0][2] * w[2][1] - w[0][1] * w[2][2]) * n.x + (w[0][0] * w[2][2] - w[0][2] * w[2][0]) * n.y + (w[0][1] * w[2][0] - w[0][0] * w[2][1]) * n.z,
+            (w[0][1] * w[1][2] - w[0][2] * w[1][1]) * n.x + (w[0][2] * w[1][0] - w[0][0] * w[1][2]) * n.y + (w[0][0] * w[1][1] - w[0][1] * w[1][0]) * n.z,
+        ).mul(if det < 0.0 { -1.0 } else { 1.0 })
+        let nz = if convert { sculta.formats.yup_to_zup(cof_n) } else { cof_n }
+        if !(nz.len_sq() > 1.0e-18) { return .None }
+        axis = nz.normalized()
+    } else {
+        if !uniform { return .None }
+        if kind == "cyl" || kind == "cone" {
+            k = if kind == "cyl" { .Cylinder } else { .Cone }
+            origin = surface_point(w, convert, jvec3(jget(item, "o")) ?? return .None)
+            axis = surface_dir(w, convert, jvec3(jget(item, "a"))) ?? return .None
+            r0 = (jf64(jget(item, "r")) ?? return .None) * scale
+            if kind == "cone" { r1 = jf64(jget(item, "sa")) ?? return .None }
+        } else if kind == "sphere" || kind == "torus" {
+            k = if kind == "sphere" { .Sphere } else { .Torus }
+            origin = surface_point(w, convert, jvec3(jget(item, "c")) ?? return .None)
+            let a = surface_dir(w, convert, jvec3(jget(item, "a")))
+            if kind == "sphere" {
+                axis = a ?? axis
+            } else {
+                axis = a ?? return .None
+            }
+            r0 = (jf64(jget(item, "r")) ?? return .None) * scale
+            if kind == "torus" { r1 = (jf64(jget(item, "r2")) ?? return .None) * scale }
+        } else {
+            return .None
+        }
+    }
+    let s = sculta.analytic.Surface { kind: k, origin: origin, axis: axis, ref_dir: sculta.analytic.ortho_ref_dir(axis, x), r0: r0, r1: r1 }
+    if s.is_valid() { .Some(s) } else { .None }
+}
+
+// ---- quad restore ----
+
+/// Join two triangles that share a reversed edge into one quad, as vertex ids and the corner each comes from.
+pub fn merge_glb_quad_tris(
+    verts: [sculta.math.Vec3],
+    uvs: [[f32; 2]],
+    t0: [u32; 3],
+    c0: [u32; 3],
+    t1: [u32; 3],
+    c1: [u32; 3],
+) -> Option<([u32; 4], [u32; 4])> {
+    for k0 in 0..3 {
+        let a = t0[k0]
+        let b = t0[(k0 + 1) % 3]
+        let c = t0[(k0 + 2) % 3]
+        for k1 in 0..3 {
+            if t1[k1] != b || t1[(k1 + 1) % 3] != a { continue }
+            let d = t1[(k1 + 2) % 3]
+            if c == d || a == b || a == c || b == c || a == d || b == d { return .None }
+            if uvs.len() > 0 {
+                let a0 = uvs[c0[k0].to_u64()]
+                let a1 = uvs[c1[(k1 + 1) % 3].to_u64()]
+                let b0 = uvs[c0[(k0 + 1) % 3].to_u64()]
+                let b1 = uvs[c1[k1].to_u64()]
+                if (a0[0] - a1[0]).abs() > 1.0e-6f32 || (a0[1] - a1[1]).abs() > 1.0e-6f32
+                    || (b0[0] - b1[0]).abs() > 1.0e-6f32 || (b0[1] - b1[1]).abs() > 1.0e-6f32 {
+                    return .None
+                }
+            }
+            let pa = verts[a.to_u64()]
+            let pb = verts[b.to_u64()]
+            let pc = verts[c.to_u64()]
+            let pd = verts[d.to_u64()]
+            let n0 = pb.sub(pa).cross(pc.sub(pa))
+            let n1 = pa.sub(pb).cross(pd.sub(pb))
+            let nq = n0.add(n1)
+            if n0.len_sq() <= 1.0e-24 || n1.len_sq() <= 1.0e-24 || nq.len_sq() <= 1.0e-24 { return .None }
+            let alt0 = pd.sub(pa).cross(pc.sub(pa))
+            let alt1 = pc.sub(pb).cross(pd.sub(pb))
+            if alt0.dot(nq) <= 0.0 || alt1.dot(nq) <= 0.0 { return .None }
+            return .Some(([a, d, b, c], [c0[k0], c1[(k1 + 2) % 3], c0[(k0 + 1) % 3], c0[(k0 + 2) % 3]]))
+        }
+    }
+    .None
+}
