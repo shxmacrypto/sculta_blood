@@ -1,0 +1,7 @@
+tower = loft([(0, [(-4,-4),(4,-4),(4,4),(-4,4)]), (10, [(-2,-2),(2,-2),(2,2),(-2,2)])])
+areas = section(tower, z=[1, 5, 9])
+zs = range(0, 10, 4)
+section(tower, z=zs)
+assert len(areas) == 3
+assert areas[0] > areas[1]
+assert areas[1] > areas[2]

@@ -1,0 +1,1 @@
+a = box(1,1,1) | vcolor(color=(1,0.5,0.5)) | bake_color(color=(0.5,0.5,1), multiply=true, faces=top)

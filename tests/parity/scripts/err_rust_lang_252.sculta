@@ -1,0 +1,4 @@
+new a box 2 2 1
+mov a 1 2 3
+shl a 0.1 closed
+mir a x

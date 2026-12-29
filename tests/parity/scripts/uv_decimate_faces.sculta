@@ -1,0 +1,1 @@
+a = icosphere(1,3) | decimate(faces=200)

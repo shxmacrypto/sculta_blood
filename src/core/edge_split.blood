@@ -1,0 +1,160 @@
+/// Cuts a closed surface open along chosen edges by duplicating vertices.
+namespace sculta.edge_split
+
+pub struct EdgeFanSplit {
+    /// The opened surface, with the same faces in the same order as the input.
+    pub mesh: sculta.mesh.PolyMesh
+    /// For every output vertex, the input vertex it copies.
+    pub source_vertices: Vec<u64>
+}
+
+/// One face corner at vertex `v`: the face, the neighbour its loop comes from and the one it goes to.
+@derive(Copy)
+priv struct Corner {
+    v: u64
+    face: u64
+    from: u64
+    to: u64
+}
+
+@cold priv fn err(move msg: str) -> sculta.Error { sculta.Error { msg: "split edges: $msg" } }
+
+priv fn check_closed(m: sculta.mesh.PolyMesh) fails { sculta.Error } {
+    if m.faces.len() == 0 { fail err("the mesh is empty") }
+    for fi in 0..m.faces.len() {
+        let l = m.loop_of(fi)
+        if l.len() < 3 || sculta.mesh.has_repeat(l) { fail err("face $fi is degenerate") }
+        for v in l {
+            if v.to_u64() >= m.verts.len() { fail err("face $fi uses a vertex that does not exist") }
+        }
+    }
+    if !m.build_adjacency().surface_report().is_closed() { fail err("the mesh must be a closed, consistently wound manifold") }
+}
+
+priv fn chosen_has(chosen: [(u64, u64)], a: u64, b: u64) -> bool {
+    let x = std.num.min(a, b)
+    let y = std.num.max(a, b)
+    let lo: u64 = 0
+    let hi = chosen.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if chosen[mid].0 < x || (chosen[mid].0 == x && chosen[mid].1 < y) { lo = mid + 1 } else { hi = mid }
+    }
+    lo < chosen.len() && chosen[lo].0 == x && chosen[lo].1 == y
+}
+
+/// Cut a closed surface open along `edges`, without moving anything. At each vertex the group of
+/// faces with the lowest face keeps it; other groups get copies.
+pub fn split_edge_fans(m: sculta.mesh.PolyMesh, edges: [(u64, u64)]) -> EdgeFanSplit fails { sculta.Error } {
+    check_closed(m)?
+    let nv = m.verts.len()
+    let marked: Vec<bool> = Vec.filled(nv, false)
+    let chosen: Vec<(u64, u64)> = Vec.with_capacity(edges.len())
+    for e in edges {
+        let u = e.0
+        let v = e.1
+        if u == v || u >= nv || v >= nv { fail err("($u, $v) is not a valid edge") }
+        chosen.push((std.num.min(u, v), std.num.max(u, v)))
+        marked[u] = true
+        marked[v] = true
+    }
+    chosen.sort_by { a, b => if a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) { std.Ordering.Less } else { std.Ordering.Greater } }
+    let ring: Vec<Corner> = []
+    for face in 0..m.faces.len() {
+        let l = m.loop_of(face)
+        let n = l.len()
+        for i in 0..n {
+            let v = l[i].to_u64()
+            if marked[v] { ring.push(Corner { v, face, from: l[(i + n - 1) % n].to_u64(), to: l[(i + 1) % n].to_u64() }) }
+        }
+    }
+    let adj = m.build_adjacency()
+    for e in edges {
+        if adj.find(e.0, e.1).is_none() {
+            let u = e.0
+            let v = e.1
+            fail err("($u, $v) is not an edge of the mesh")
+        }
+    }
+    // By vertex; face order within a vertex is kept.
+    ring.sort_by { a, b => if a.v < b.v || (a.v == b.v && a.face < b.face) { std.Ordering.Less } else { std.Ordering.Greater } }
+
+    let out = m.clone()
+    out.clear_certs()
+    let source: Vec<u64> = [v for v in 0..nv]
+    let from: u64 = 0
+    while from < ring.len() {
+        let v = ring[from].v
+        let to = from
+        while to < ring.len() && ring[to].v == v { to += 1 }
+        let groups = groups_around(ring.view_of()[from..to], chosen, v)
+        // Groups come as (lowest face, faces); the first keeps the vertex.
+        for g in 1..groups.len() {
+            let copy = out.add_vert(m.verts[v])
+            source.push(v)
+            for face in groups[g] {
+                let s = out.faces[face].start.to_u64()
+                for c in s..s + out.faces[face].n.to_u64() {
+                    if out.corners[c].to_u64() == v { out.corners[c] = copy }
+                }
+            }
+        }
+        from = to
+    }
+
+    for e in edges {
+        let u = e.0
+        let v = e.1
+        let .Some(i) = adj.find(u, v) else { continue }
+        // The edge is open if its two faces no longer share both of its ends.
+        let open = false
+        let faces = adj.faces_of(i)
+        let first_u = end_of(m, out, faces[0].to_u64(), u)
+        let first_v = end_of(m, out, faces[0].to_u64(), v)
+        for f in faces {
+            if end_of(m, out, f.to_u64(), u) != first_u || end_of(m, out, f.to_u64(), v) != first_v { open = true }
+        }
+        if !open { fail err("cutting only ($u, $v) opens nothing; the cut must continue at one of its ends") }
+    }
+    EdgeFanSplit { mesh: out, source_vertices: source }
+}
+
+/// The output vertex at the corner of `face` that used `source`.
+priv fn end_of(m: sculta.mesh.PolyMesh, out: sculta.mesh.PolyMesh, face: u64, source: u64) -> u64 {
+    let l = m.loop_of(face)
+    for i in 0..l.len() {
+        if l[i].to_u64() == source { return out.loop_of(face)[i].to_u64() }
+    }
+    std.u64.MAX
+}
+
+/// Groups of faces left after cutting the closed `ring` at every chosen neighbour, ordered by
+/// their lowest face.
+priv fn groups_around(ring: [Corner], chosen: [(u64, u64)], v: u64) -> Vec<Vec<u64>> {
+    let entering: Map<u64, u64> = Map.new()
+    for i in 0..ring.len() { entering.insert(ring[i].from, i) }
+    let groups: Vec<Vec<u64>> = []
+    // Start just after a cut, so that no group wraps around the end of the walk.
+    let start = ring.len()
+    for i in 0..ring.len() {
+        if chosen_has(chosen, v, ring[i].from) {
+            start = i
+            break
+        }
+    }
+    if start == ring.len() { return groups }
+    let at = start
+    for _ in 0..ring.len() {
+        if groups.len() == 0 || chosen_has(chosen, v, ring[at].from) { groups.push([]) }
+        groups[groups.len() - 1].push(ring[at].face)
+        at = entering.lookup(ring[at].to) ?? start
+    }
+    groups.sort_by { a, b => lowest(a).cmp(lowest(b)) }
+    groups
+}
+
+priv fn lowest(g: Vec<u64>) -> u64 {
+    let m = std.u64.MAX
+    for f in g { m = std.num.min(m, f) }
+    m
+}

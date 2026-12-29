@@ -1,0 +1,145 @@
+namespace sculta.primitives
+
+priv fn check_grid(grid: [Vec<sculta.math.Vec3>], wrap_u: bool) -> (u64, u64) fails { sculta.Error } {
+    let rows = grid.len()
+    if rows < 2 { fail sculta.Error { msg: "sheet requires at least 2 rows of 3D points" } }
+    let cols = grid[0].len()
+    let min_cols = if wrap_u { 3u64 } else { 2u64 }
+    if cols < min_cols { fail sculta.Error { msg: "sheet requires at least $min_cols columns per row (got $cols)" } }
+    if rows * cols > 65_536 { fail sculta.Error { msg: "sheet grid too large (${rows}x$cols > 65536 vertices)" } }
+    for r in 0..rows {
+        let have = grid[r].len()
+        if have != cols { fail sculta.Error { msg: "sheet row $r has $have points, expected uniform $cols" } }
+        for p in grid[r] { if !p.is_finite() { fail sculta.Error { msg: "sheet grid contains non-finite coordinates" } } }
+    }
+    (rows, cols)
+}
+
+/// Thickened sheet from a rows x cols grid of 3D points: a patch sealed along its rims, or with
+/// `wrap_u` a seamless tube around the columns.
+pub fn make_sheet(grid: [Vec<sculta.math.Vec3>], thickness: f64, wrap_u: bool, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let size = check_grid(grid, wrap_u)?
+    let (rows, cols) = size
+    if !thickness.is_finite() || thickness <= 1e-6 { fail sculta.Error { msg: "sheet thickness must be finite and > 0 (got $thickness)" } }
+    let n_u = if wrap_u { cols } else { cols - 1 }
+    let normals: Vec<sculta.math.Vec3> = Vec.filled(rows * cols, sculta.math.ZERO)
+    for r in 0..rows - 1 {
+        for c in 0..n_u {
+            let cn = (c + 1) % cols
+            let p00 = grid[r][c]
+            let p01 = grid[r][cn]
+            let p11 = grid[r + 1][cn]
+            let p10 = grid[r + 1][c]
+            let q = p01.sub(p00).cross(p11.sub(p00)).add(p11.sub(p00).cross(p10.sub(p00)))
+            if q.len_sq() > 1e-24 {
+                for v in [r * cols + c, r * cols + cn, (r + 1) * cols + cn, (r + 1) * cols + c] { normals[v] = normals[v].add(q) }
+            }
+        }
+    }
+    let any = sculta.math.Z
+    for n in normals {
+        if n.len_sq() > 1e-24 {
+            any = n.normalized()
+            break
+        }
+    }
+    let half = 0.5 * thickness
+    let m = sculta.mesh.PolyMesh.new()
+    for r in 0..rows {
+        for c in 0..cols {
+            let n = normals[r * cols + c]
+            if n.len_sq() > 1e-24 {
+                n = n.normalized()
+            } else {
+                let fb = sculta.math.ZERO
+                if r > 0 { fb = fb.add(unit_or_zero(normals[(r - 1) * cols + c])) }
+                if r + 1 < rows { fb = fb.add(unit_or_zero(normals[(r + 1) * cols + c])) }
+                if c > 0 { fb = fb.add(unit_or_zero(normals[r * cols + c - 1])) }
+                if c + 1 < cols { fb = fb.add(unit_or_zero(normals[r * cols + c + 1])) }
+                n = if fb.len_sq() > 1e-24 { fb.normalized() } else { any }
+            }
+            let p = grid[r][c]
+            let _ = m.add_vert(p.add(n.mul(half)))
+            let _ = m.add_vert(p.sub(n.mul(half)))
+        }
+    }
+    // Front vertex of (r, c); the back one is one higher.
+    let at: Vec<u32> = [(2 * i).to_u32() for i in 0..rows * cols]
+    let none = sculta.mesh.NO_SURF
+    let t_front = tag(mut m, "front")
+    let t_back = tag(mut m, "back")
+    let t_rim = tag(mut m, "rim")
+    for r in 0..rows - 1 {
+        for c in 0..n_u {
+            let cn = (c + 1) % cols
+            let a = at[r * cols + c]
+            let b = at[r * cols + cn]
+            let d = at[(r + 1) * cols + c]
+            let e = at[(r + 1) * cols + cn]
+            let _ = face(mut m, [a, b, e, d], op_id, t_front, none)
+            let _ = face(mut m, [a + 1, d + 1, e + 1, b + 1], op_id, t_back, none)
+        }
+    }
+    let last = (rows - 1) * cols
+    for c in 0..n_u {
+        let cn = (c + 1) % cols
+        let a = at[c]
+        let b = at[cn]
+        let d = at[last + c]
+        let e = at[last + cn]
+        let _ = face(mut m, [a, a + 1, b + 1, b], op_id, t_rim, none)
+        let _ = face(mut m, [d, e, e + 1, d + 1], op_id, t_rim, none)
+    }
+    if !wrap_u {
+        let lc = cols - 1
+        for r in 0..rows - 1 {
+            let a = at[r * cols]
+            let d = at[(r + 1) * cols]
+            let _ = face(mut m, [a, d, d + 1, a + 1], op_id, t_rim, none)
+            let b = at[r * cols + lc]
+            let e = at[(r + 1) * cols + lc]
+            let _ = face(mut m, [b, b + 1, e + 1, e], op_id, t_rim, none)
+        }
+    }
+    // Collapse degenerate grid edges (triangular sheets such as [[p, q], [r, r]]).
+    let degenerate = false
+    for r in 0..rows {
+        for c in 0..n_u { if grid[r][c].sub(grid[r][(c + 1) % cols]).len_sq() < 1e-24 { degenerate = true } }
+    }
+    for r in 0..rows - 1 {
+        for c in 0..cols { if grid[r][c].sub(grid[r + 1][c]).len_sq() < 1e-24 { degenerate = true } }
+    }
+    if degenerate { m.weld_and_clean((thickness * 1e-6).min(1e-9)) }
+    let _ = m.ensure_outward_winding()
+    m
+}
+
+priv fn unit_or_zero(n: sculta.math.Vec3) -> sculta.math.Vec3 {
+    if n.len_sq() > 1e-24 { n.normalized() } else { sculta.math.ZERO }
+}
+
+/// Single-sided open sheet (no back or rim faces).
+pub fn make_sheet_open(grid: [Vec<sculta.math.Vec3>], wrap_u: bool, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let size = check_grid(grid, wrap_u)?
+    let (rows, cols) = size
+    let n_u = if wrap_u { cols } else { cols - 1 }
+    let m = sculta.mesh.PolyMesh.new()
+    for r in 0..rows { for p in grid[r] { let _ = m.add_vert(p) } }
+    let t = tag(mut m, "front")
+    for r in 0..rows - 1 {
+        for c in 0..n_u {
+            let cn = (c + 1) % cols
+            let kept: Vec<u32> = []
+            for v in [r * cols + c, r * cols + cn, (r + 1) * cols + cn, (r + 1) * cols + c] {
+                if kept.len() > 0 && m.verts[kept[kept.len() - 1].to_u64()].sub(m.verts[v]).len_sq() < 1e-24 { continue }
+                kept.push(v.to_u32())
+            }
+            if kept.len() >= 3 && m.verts[kept[0].to_u64()].sub(m.verts[kept[kept.len() - 1].to_u64()]).len_sq() < 1e-24 {
+                kept.truncate(kept.len() - 1)
+            }
+            if kept.len() >= 3 { let _ = face(mut m, kept, op_id, t, sculta.mesh.NO_SURF) }
+        }
+    }
+    if m.faces.len() == 0 { fail sculta.Error { msg: "open sheet produced no non-degenerate faces" } }
+    m
+}

@@ -1,0 +1,7 @@
+_prof = fillet2d([(0, 0, 0), (16, 0, 2.0), (16, 10, 1.5), (0, 10, 0)], segs=4)
+side_xz = extrude2d(_prof, -3, 3, plane="xz")
+end_yz = extrude2d(_prof, -2, 2, plane="yz")
+piped_xz = rect2d(10, 6) | fillet2d(1.5) | extrude2d(-1.5, 1.5, plane="xz")
+open_poly = fillet2d([(0, 0), (10, 0), (10, 10)], r=2.0, segs=4, closed=false)
+path_len = len(open_poly)
+marker = box(path_len, 1, 1, at=(30, 0, 0))

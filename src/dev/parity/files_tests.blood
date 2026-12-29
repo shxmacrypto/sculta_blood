@@ -1,0 +1,145 @@
+namespace sculta.parity
+
+fn le16(mut out: Vec<u8>, v: u64) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+}
+
+fn le32(mut out: Vec<u8>, v: u64) {
+    le16(mut out, v & 65535)
+    le16(mut out, v >> 16)
+}
+
+fn add_text(mut out: Vec<u8>, s: str) { for i in 0..s.len() { out.push(s.byte(i)) } }
+
+/// One stored entry, then the central directory.
+fn zip_of(name: str, body: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    le32(mut out, 67324752)
+    for _ in 0..7u64 { le16(mut out, 0) }
+    le32(mut out, 0)
+    le32(mut out, 0)
+    le16(mut out, name.len())
+    le16(mut out, 0)
+    add_text(mut out, name)
+    out_body(mut out, body)
+    let dir = out.len()
+    le32(mut out, 33639248)
+    for _ in 0..3u64 { le16(mut out, 0) }
+    le16(mut out, 0)
+    le32(mut out, 0)
+    le32(mut out, 0)
+    le32(mut out, body.len())
+    le32(mut out, body.len())
+    le16(mut out, name.len())
+    for _ in 0..6u64 { le16(mut out, 0) }
+    le32(mut out, 0)
+    add_text(mut out, name)
+    let end = out.len()
+    le32(mut out, 101010256)
+    le32(mut out, 0)
+    le16(mut out, 1)
+    le16(mut out, 1)
+    le32(mut out, end - dir)
+    le32(mut out, dir)
+    le16(mut out, 0)
+    out
+}
+
+fn out_body(mut out: Vec<u8>, body: str) { add_text(mut out, body) }
+
+fn read(ext: str, data: Vec<u8>) -> Result<Facts, str> {
+    try { .Ok(facts_of(ext, data.view_of())?) } catch { sculta.Error { msg } => .Err(msg) }
+}
+
+fn facts(ext: str, text: str) -> Facts {
+    let data: Vec<u8> = []
+    add_text(mut data, text)
+    match read(ext, data) {
+        .Ok(f) => f,
+        .Err(_) => Facts {},
+    }
+}
+
+test "parity obj facts" {
+    let f = facts("obj", "# up: Z\nv 0 0 0\nv 1 0 0\nv 1 2 0\nv 0 2 3\nf 1 2 3 4\nf 1/1/1 2/2/2 3/3/3\n")
+    assert f.tris == 3
+    assert f.max == [1.0, 2.0, 3.0]
+}
+
+test "parity 3mf facts from a zip" {
+    let xml = "<model><vertex x=\"0\" y=\"0\" z=\"0\"/><vertex x=\"2\" y=\"3\" z=\"4\"/><triangle v1=\"0\" v2=\"1\" v3=\"0\"/></model>"
+    let r = read("3mf", zip_of("3D/3dmodel.model", xml))
+    assert r.is_ok()
+    if r is .Ok(f) {
+        assert f.tris == 1
+        assert f.max == [2.0, 3.0, 4.0]
+    }
+}
+
+test "parity stl facts" {
+    let data: Vec<u8> = []
+    for _ in 0..80u64 { data.push(0) }
+    le32(mut data, 1)
+    for _ in 0..3u64 { le32(mut data, 0) }
+    for i in 0..9u64 { le32(mut data, if i % 4 == 0 { 1065353216 } else { 0 }) }
+    le16(mut data, 0)
+    let r = read("stl", data)
+    assert r.is_ok()
+    if r is .Ok(f) {
+        assert f.tris == 1
+        assert f.size == 134
+        assert f.max == [1.0, 1.0, 1.0]
+    }
+}
+
+test "parity step faces per surface kind" {
+    let text = "ISO;\n#1=CARTESIAN_POINT('',(0.,0.,0.));\n#2=CARTESIAN_POINT('',(1.,2.,3.));\n#3=VERTEX_POINT('',#1);\n#4=VERTEX_POINT('',#2);\n#5=PLANE('',#9);\n#6=CYLINDRICAL_SURFACE('',#9,1.);\n#7=ADVANCED_FACE('',(#8),#5,.T.);\n#10=ADVANCED_FACE('',(#8),#5,.T.);\n#11=ADVANCED_FACE('',(#8),#6,.F.);\n"
+    let f = facts("step", text)
+    assert f.faces == ["CYLINDRICAL_SURFACE=1", "PLANE=2"]
+    assert f.max == [1.0, 2.0, 3.0]
+}
+
+fn glb_of(json: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    le32(mut out, 1179937895)
+    le32(mut out, 2)
+    le32(mut out, 20 + json.len())
+    le32(mut out, json.len())
+    le32(mut out, 1313821514)
+    add_text(mut out, json)
+    out
+}
+
+test "parity glb facts follow node transforms" {
+    let json = "{\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"translation\":[10,0,0],\"children\":[1]},{\"mesh\":0,\"scale\":[2,2,2]}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1}]}],\"accessors\":[{\"count\":3,\"min\":[0,0,0],\"max\":[1,1,1]},{\"count\":6}]}"
+    let r = read("glb", glb_of(json))
+    assert r.is_ok()
+    if r is .Ok(f) {
+        assert f.tris == 2
+        assert f.min == [10.0, 0.0, 0.0]
+        assert f.max == [12.0, 2.0, 2.0]
+    }
+}
+
+test "parity broken files are refused, not trapped" {
+    for ext in ["stl", "obj", "3mf", "step", "glb"] {
+        let junk: Vec<u8> = [1, 2, 3]
+        let r = read(ext, junk)
+        assert r.is_err() || ext == "obj" || ext == "step"
+    }
+    let nothing: Vec<u8> = []
+    assert read("stl", nothing).is_err()
+    assert read("glb", glb_of("{\"scenes\":[{\"nodes\":[5]}]}")).is_err()
+}
+
+test "parity file differences" {
+    let a = Facts { size: 1000, tris: 12, min: [0.0, 0.0, 0.0], max: [1.0, 1.0, 1.0], faces: ["PLANE=6"] }
+    let same = Facts { size: 1000, tris: 12, min: [0.0, 0.0, 0.0], max: [1.0, 1.0, 1.0], faces: ["PLANE=6"] }
+    assert compare_facts("step", a, same).diffs.is_empty()
+    let near = Facts { size: 1010, tris: 12, min: [0.0, 0.0, 0.0], max: [1.0, 1.0, 1.0], faces: ["PLANE=6"] }
+    assert compare_facts("step", a, near).diffs.is_empty()
+    assert compare_facts("step", a, near).info.len() == 1
+    let other = Facts { size: 2000, tris: 10, min: [0.0, 0.0, 0.0], max: [1.0, 1.0, 2.0], faces: ["PLANE=5"] }
+    assert compare_facts("step", a, other).diffs.len() == 4
+}

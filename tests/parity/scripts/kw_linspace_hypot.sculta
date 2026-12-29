@@ -1,0 +1,2 @@
+xs = linspace(start=0, stop=4, count=3)
+a = box(hypot(a=3, b=4), len(list=xs), min(2,3), at=[(x*10,0,0) for x in xs])

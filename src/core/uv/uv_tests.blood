@@ -1,0 +1,179 @@
+namespace sculta.uv
+
+/// Every corner has a UV inside the unit square and no triangle with a surface area is flipped.
+priv fn assert_sound(mesh: sculta.mesh.PolyMesh, stats: UvStats) {
+    assert stats.inverted_tris == 0
+    assert mesh.uvs.len() == mesh.corners.len()
+    for p in mesh.uvs { assert p[0] >= 0.0 && p[0] <= 1.0 && p[1] >= 0.0 && p[1] <= 1.0 }
+    for fi in 0..mesh.faces.len() {
+        let l = mesh.loop_of(fi)
+        let at = mesh.faces[fi].start.to_u64()
+        for c in mesh.triangulate_face_corners(fi) {
+            let a = mesh.verts[l[c[0].to_u64()].to_u64()]
+            let b = mesh.verts[l[c[1].to_u64()].to_u64()]
+            let d = mesh.verts[l[c[2].to_u64()].to_u64()]
+            if b.sub(a).cross(d.sub(a)).len() > 1e-6 {
+                let u = mesh.uvs[at + c[0].to_u64()]
+                let v = mesh.uvs[at + c[1].to_u64()]
+                let w = mesh.uvs[at + c[2].to_u64()]
+                assert (v[0] - u[0]) * (w[1] - u[1]) - (w[0] - u[0]) * (v[1] - u[1]) > 0.0
+            }
+        }
+    }
+}
+
+priv fn near(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() <= tol }
+
+/// Unwrap twice with the script defaults, check both agree, and return the figures.
+priv fn run(move input: sculta.mesh.PolyMesh) -> UvStats fails { sculta.Error } {
+    let mesh = move input
+    let again = mesh.clone()
+    let stats = unwrap_lscm(mut mesh, 45.0, 0.01)?
+    let other = unwrap_lscm(mut again, 45.0, 0.01)?
+    assert stats.charts == other.charts
+    assert mesh.uvs.len() == again.uvs.len()
+    for i in 0..mesh.uvs.len() { assert mesh.uvs[i][0] == again.uvs[i][0] && mesh.uvs[i][1] == again.uvs[i][1] }
+    assert_sound(mesh, stats)
+    stats
+}
+
+// Figures of `sculta eval` for `box(2,2,2) | unwrap()` and friends.
+test "box, sphere, cylinder and torus unwrap like the reference" {
+    let box = run(sculta.primitives.make_box(2.0, 2.0, 2.0, 1))?
+    assert box.charts == 6
+    assert near(box.utilization, 0.640, 0.0006) && near(box.mean_stretch, 1.000, 0.0006)
+    let sphere = run(sculta.primitives.make_sphere(1.0, 32, 16, 1))?
+    assert sphere.charts == 6
+    assert near(sphere.utilization, 0.558, 0.0006) && near(sphere.mean_stretch, 1.013, 0.0006)
+    let cyl = run(sculta.primitives.make_cylinder(1.0, 2.0, 32, 1))?
+    assert cyl.charts == 3
+    assert near(cyl.utilization, 0.477, 0.0006) && near(cyl.mean_stretch, 1.001, 0.0006)
+    let torus = run(sculta.primitives.make_torus(2.0, 0.5, 32, 16, 1))?
+    assert torus.charts == 4
+    assert near(torus.utilization, 0.941, 0.0006) && near(torus.mean_stretch, 1.099, 0.0006)
+}
+
+test "curved meshes without surface tags unwrap without folds" {
+    let shapes: Vec<sculta.mesh.PolyMesh> = [
+        sculta.primitives.make_sphere(1.0, 24, 16, 1),
+        sculta.primitives.make_torus(2.0, 0.6, 24, 12, 1),
+        sculta.primitives.make_icosphere(1.0, 2, 1),
+        sculta.primitives.make_cylinder(0.2, 9.0, 32, 1),
+    ]
+    for shape in shapes {
+        let mesh = shape.clone()
+        mesh.surfaces.clear()
+        for fi in 0..mesh.faces.len() { mesh.faces[fi].surf = sculta.mesh.NO_SURF }
+        let angles: [f64; 3] = [20.0, 45.0, 179.0]
+        for angle in angles {
+            let work = mesh.clone()
+            let stats = unwrap_lscm(mut work, angle, 0.01)?
+            assert_sound(work, stats)
+            assert angle < 45.0 || stats.charts <= 60
+        }
+    }
+}
+
+priv fn build(verts: [[f64; 3]], faces: [[u32]]) -> sculta.mesh.PolyMesh {
+    let m = sculta.mesh.PolyMesh.new()
+    for v in verts { m.verts.push(sculta.math.v3(v[0], v[1], v[2])) }
+    for f in faces { let _ = m.add_face(f, 1) }
+    m
+}
+
+priv fn check_usable(move input: sculta.mesh.PolyMesh) fails { sculta.Error } {
+    let mesh = move input
+    let stats = unwrap_lscm(mut mesh, 45.0, std.f64.NAN.to_f32())?
+    assert stats.inverted_tris == 0
+    assert mesh.uvs.len() == mesh.corners.len()
+    for p in mesh.uvs { assert p[0] >= 0.0 && p[0] <= 1.0 && p[1] >= 0.0 && p[1] <= 1.0 }
+}
+
+test "folded and degenerate faces still get usable UVs" {
+    let square: Vec<[f64; 3]> = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]]
+    let sliver: Vec<[f64; 3]> = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+    let point: Vec<[f64; 3]> = [[1.0, 1.0, 1.0], [1.0, 1.0, 1.0], [1.0, 1.0, 1.0]]
+    check_usable(build(square.view_of(), [[0, 2, 1, 3]]))?
+    check_usable(build(square.view_of(), [[0, 1, 2], [0, 2, 1]]))?
+    check_usable(build(square.view_of(), [[0, 1, 1, 2], [0, 2, 3]]))?
+    check_usable(build(sliver.view_of(), [[0, 2, 1], [0, 1, 3]]))?
+    check_usable(build(sliver.view_of(), [[0, 1, 2]]))?
+    check_usable(build(point.view_of(), [[0, 1, 2]]))?
+}
+
+priv fn error_of(move input: sculta.mesh.PolyMesh) -> str {
+    let mesh = move input
+    try {
+        let _ = unwrap_lscm(mut mesh, 45.0, 0.0)?
+        ""
+    } catch { sculta.Error { msg } => msg }
+}
+
+test "an empty mesh is refused" {
+    assert error_of(sculta.mesh.PolyMesh.new()) == "unwrap: empty mesh"
+}
+
+test "huge and tiny boxes keep six charts" {
+    let sizes: [f64; 2] = [1e6, 1e-3]
+    for s in sizes {
+        let mesh = sculta.deform.test_box(s, s, s)
+        let stats = unwrap_lscm(mut mesh, 45.0, 0.01)?
+        assert_sound(mesh, stats)
+        assert stats.charts == 6
+    }
+}
+
+priv fn islands_of(mesh: sculta.mesh.PolyMesh, uv: [[f32; 2]], cut: [bool]) -> u64 {
+    try { indexed_islands(mesh, uv, cut)?.len() } catch { sculta.Error { .. } => 0 }
+}
+
+test "indexed islands split at cuts and UV gaps" {
+    let verts: Vec<[f64; 3]> = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]]
+    let mesh = build(verts.view_of(), [[0, 1, 2], [2, 1, 3]])
+    let uv: Vec<[f32; 2]> = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]]
+    let cut: Vec<bool> = Vec.filled(6, false)
+    assert islands_of(mesh, uv.view_of(), cut.view_of()) == 1
+    cut[3] = true
+    assert islands_of(mesh, uv.view_of(), cut.view_of()) == 2
+    cut[3] = false
+    uv[4] = [1.0, 0.000001]
+    assert islands_of(mesh, uv.view_of(), cut.view_of()) == 2
+    assert islands_of(mesh, uv[0..5], cut.view_of()) == 0
+    let flipped = build(verts.view_of(), [[0, 1, 2], [3, 1, 2]])
+    assert islands_of(flipped, uv.view_of(), cut.view_of()) == 0
+}
+
+priv fn box_error(move input: sculta.mesh.PolyMesh, scale: f64, axis: Option<u8>) -> str {
+    let mesh = move input
+    try {
+        box_uv_project_ex(mut mesh, scale, axis, .None)?
+        ""
+    } catch { sculta.Error { msg } => msg }
+}
+
+test "box projection is world scaled and checks its arguments" {
+    let mesh = sculta.deform.test_box(4.0, 0.5, 2.0)
+    box_uv_project(mut mesh, 0.25)?
+    // The front face spans x in -2..2 and z in -1..1.
+    let at = mesh.faces[2].start.to_u64()
+    assert mesh.uvs[at][0] == -0.5 && mesh.uvs[at][1] == -0.25
+    assert mesh.uvs[at + 2][0] == 0.5 && mesh.uvs[at + 2][1] == 0.25
+    box_uv_project_rect(mut mesh, 1.0, .Some([0.0, 0.0, 0.5, 1.0]))?
+    for p in mesh.uvs { assert p[0] >= 0.0 && p[0] <= 0.5 && p[1] >= 0.0 && p[1] <= 1.0 }
+    assert box_error(mesh.clone(), 0.0, .None) == "box_uv: scale must be finite and > 0 (got 0)"
+    assert box_error(mesh.clone(), 1.0, .Some('q')) == "box_uv: axis must be x, y, or z (got 'q')"
+    assert box_error(sculta.mesh.PolyMesh.new(), 1.0, .None) == "box_uv: empty mesh"
+}
+
+test "the normal matrix sums repeats and always has a diagonal" {
+    let entries: Vec<(u32, u32, f64)> = [(2, 0, 1.0), (0, 2, 1.5), (0, 0, 2.0), (2, 2, 4.0), (2, 0, 0.5), (0, 2, 0.0)]
+    let counts: Vec<u32> = [3, 0, 3]
+    let m = NormalMatrix.assemble(3, counts.view_of(), entries.view_of())
+    let lift: f64 = 1e-9
+    let row_ptr: [u64; 4] = [0, 2, 3, 5]
+    let cols: [u32; 5] = [0, 2, 1, 0, 2]
+    let vals: [f64; 5] = [2.0 + lift, 1.5, lift, 1.5, 4.0 + lift]
+    for i in 0..4 { assert m.row_ptr[i] == row_ptr[i] }
+    for i in 0..5 { assert m.col_idx[i] == cols[i] && m.row_val[i] == vals[i] }
+    assert m.inv_diag[0] == 1.0 / (2.0 + lift) && m.inv_diag[1] == 1.0 / lift && m.inv_diag[2] == 1.0 / (4.0 + lift)
+}

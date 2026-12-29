@@ -1,0 +1,1 @@
+a = box(4,4,1) | cut(cyl(0.8,3)) | bevel(between(top, sides), 0.1)

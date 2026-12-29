@@ -1,0 +1,2 @@
+def cbore_hole(r_thru, r_head, depth_head, h_total, eps=0.5) = cyl(r_thru, h_total + 2*eps, z0=-eps) | add(cyl(r_head, depth_head + 2*eps, z0=h_total - depth_head))
+a = box(20,20,8,z0=0) | cut(cbore_hole(2, 4, 3, 8))

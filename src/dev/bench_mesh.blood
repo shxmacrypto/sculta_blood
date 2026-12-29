@@ -1,0 +1,76 @@
+namespace sculta.dev
+
+/// `side * side` quads over a gently rolling sheet, as loose quads with their own corners
+/// when `split`, so that welding has work to do.
+priv fn sheet(side: u32, split: bool) -> sculta.mesh.PolyMesh {
+    let m = sculta.mesh.PolyMesh.new()
+    if split {
+        for y in 0..side {
+            for x in 0..side {
+                let a = m.add_vert(point(x, y))
+                let b = m.add_vert(point(x + 1, y))
+                let c = m.add_vert(point(x + 1, y + 1))
+                let d = m.add_vert(point(x, y + 1))
+                let _ = m.add_face([a, b, c, d], 1)
+            }
+        }
+    } else {
+        let n = side + 1
+        for y in 0..n { for x in 0..n { let _ = m.add_vert(point(x, y)) } }
+        for y in 0..side {
+            for x in 0..side {
+                let i = y * n + x
+                let _ = m.add_face([i, i + 1, i + n + 1, i + n], 1)
+            }
+        }
+    }
+    m
+}
+
+priv fn point(x: u32, y: u32) -> sculta.math.Vec3 {
+    let px = x.to_f64() * 0.01
+    let py = y.to_f64() * 0.01
+    sculta.math.v3(px, py, std.f64.sin_cos(px * 3.0).0 * std.f64.sin_cos(py * 2.0).1 * 0.1)
+}
+
+// 317 * 317 = 100,489 faces.
+
+pub fn bench_append_100k(mut b: std.perf.Bencher) -> u64 {
+    let part = sheet(317, false)
+    let acc: u64 = 0
+    while b.step() {
+        let m = sculta.mesh.PolyMesh.new()
+        m.append_mesh(part)
+        acc = acc.wrapping_add(m.faces.len())
+    }
+    acc
+}
+
+pub fn bench_weld_100k(mut b: std.perf.Bencher) -> u64 {
+    let loose = sheet(317, true)
+    let acc: u64 = 0
+    while b.step() {
+        let m = loose.clone()
+        m.weld_and_clean(1.0e-6)
+        acc = acc.wrapping_add(m.verts.len())
+    }
+    acc
+}
+
+pub fn bench_triangulate_100k(mut b: std.perf.Bencher) -> u64 {
+    let m = sheet(317, false)
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(m.triangulated().faces.len()) }
+    acc
+}
+
+pub fn bench_corner_normals_100k(mut b: std.perf.Bencher) -> u64 {
+    let m = sheet(317, false)
+    m.smooth_angle_deg = .Some(30.0)
+    let acc: u64 = 0
+    while b.step() {
+        let (normals, _) = m.compute_corner_normals_flat()
+        acc = acc.wrapping_add(normals.len())
+    }
+    acc
+}

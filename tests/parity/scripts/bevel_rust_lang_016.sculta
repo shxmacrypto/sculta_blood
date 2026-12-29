@@ -1,0 +1,1 @@
+y = gear(12, module=0.5, h=0.5) | bevel("all", 0.05)

@@ -1,0 +1,1 @@
+a = box(2,2,2) | bevel(between(top, front), 0.2)

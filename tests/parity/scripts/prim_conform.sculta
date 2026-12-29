@@ -1,0 +1,2 @@
+s = sphere(5, segs=24)
+p = conform(rect2d(2,2), onto=s, t=0.3)

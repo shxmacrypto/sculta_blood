@@ -1,0 +1,2 @@
+if true
+a = box(1, 1, 1)

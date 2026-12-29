@@ -1,0 +1,2 @@
+#! --no-fs
+a = load("fixtures/cube_40mm.stl")

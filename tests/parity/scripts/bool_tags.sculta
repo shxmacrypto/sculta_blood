@@ -1,0 +1,1 @@
+a = box(3,3,1) | cut(cyl(0.6,3)) | bevel(seam, 0.05)

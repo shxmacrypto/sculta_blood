@@ -1,0 +1,234 @@
+namespace sculta.step_brep
+
+/// What a STEP file holds, after `verify` has checked its topology and geometry.
+priv struct Stats {
+    solids: u64 = 0
+    /// Faces per kind of surface, in the order of `Kind`, facing along the surface.
+    along: [u64; 5]
+    /// The same for faces against their surface.
+    against: [u64; 5]
+    /// Radii of each curved face.
+    radii: Vec<[f64; 2]>
+    lines: u64 = 0
+    circles: u64 = 0
+    ellipses: Vec<[f64; 2]>
+    splines: u64 = 0
+    apexes: u64 = 0
+}
+
+/// Arguments of one entity, split at the top level.
+priv struct Ent { kind: str, args: Vec<str> }
+
+priv fn split_args(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: u64 = 0
+    let quoted = false
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '\'' { quoted = !quoted }
+        if quoted { continue }
+        if c == '(' { depth += 1 }
+        if c == ')' { depth -= 1 }
+        if c == ',' && depth == 0 {
+            out.push(s[from..i].clone())
+            from = i + 1
+        }
+    }
+    out.push(s[from..s.len()].clone())
+    out
+}
+
+priv fn read_ents(step: str) -> Map<u64, Ent> fails { std.Malformed, std.Overflow, std.NotFound } {
+    let out: Map<u64, Ent> = Map.new()
+    for line in step.lines() {
+        if !line.starts_with("#") { continue }
+        assert line.ends_with(");")
+        let eq = line.find("=")?
+        let open = line.find("(")?
+        let id = std.num.parse_u64(line[1..eq])?
+        assert !out.contains(id)
+        out.insert(id, Ent { kind: line[eq + 1..open].clone(), args: split_args(line[open + 1..line.len() - 2]) })
+    }
+    out
+}
+
+priv fn refs_of(s: str) -> Vec<u64> fails { std.Malformed, std.Overflow } {
+    let out: Vec<u64> = []
+    for w in split_args(if s.starts_with("(") { s[1..s.len() - 1].clone() } else { s.clone() }) {
+        assert w.starts_with("#")
+        out.push(std.num.parse_u64(w[1..w.len()])?)
+    }
+    out
+}
+
+priv fn nums_of(s: str) -> Vec<f64> fails { std.Malformed } {
+    let out: Vec<f64> = []
+    for w in split_args(s[1..s.len() - 1]) { out.push(std.num.parse_f64(w)?) }
+    out
+}
+
+/// Entity behind argument `i` of `e`, of one of the kinds in `want`.
+priv fn follow(ents: Map<u64, Ent>, e: Ent, i: u64, want: str) -> Ent fails { std.Malformed, std.Overflow, std.NotFound } {
+    let next = ents.get(refs_of(e.args[i])?[0])?
+    assert want.contains(next.kind)
+    next
+}
+
+priv fn read_point(e: Ent) -> sculta.math.Vec3 fails { std.Malformed } {
+    let x = nums_of(e.args[1])?
+    sculta.math.v3(x[0], x[1], x[2])
+}
+
+/// Origin, axis and reference direction, checked to be a frame.
+priv fn read_frame(ents: Map<u64, Ent>, e: Ent) -> [sculta.math.Vec3; 3] fails { std.Malformed, std.Overflow, std.NotFound } {
+    let f = follow(ents, e, 1, "AXIS2_PLACEMENT_3D")?
+    let o = read_point(follow(ents, f, 1, "CARTESIAN_POINT")?)?
+    let z = read_point(follow(ents, f, 2, "DIRECTION")?)?
+    let x = read_point(follow(ents, f, 3, "DIRECTION")?)?
+    assert (z.len() - 1.0).abs() < 1e-8 && (x.len() - 1.0).abs() < 1e-8 && z.dot(x).abs() < 1e-8
+    [o, z, x]
+}
+
+priv fn read_surface(ents: Map<u64, Ent>, e: Ent) -> sculta.analytic.Surface fails { std.Malformed, std.Overflow, std.NotFound } {
+    let f = read_frame(ents, e)?
+    let r0 = if e.args.len() > 2 { std.num.parse_f64(e.args[2])? } else { 0.0 }
+    let r1 = if e.args.len() > 3 { std.num.parse_f64(e.args[3])? } else { 0.0 }
+    let kind: sculta.analytic.Kind = if e.kind == "PLANE" { .Plane } else if e.kind == "CYLINDRICAL_SURFACE" { .Cylinder } else if e.kind == "CONICAL_SURFACE" { .Cone } else if e.kind == "SPHERICAL_SURFACE" { .Sphere } else { .Torus }
+    assert kind == .Plane || e.args.len() > 2
+    sculta.analytic.Surface { kind, origin: f[0], axis: f[1], ref_dir: f[2], r0, r1 }
+}
+
+priv fn spline_at(p: [sculta.math.Vec3], u: [f64], t: f64) -> sculta.math.Vec3 {
+    let j: u64 = 3
+    while j + 1 < p.len() && t >= u[j + 1] { j += 1 }
+    let d: Vec<sculta.math.Vec3> = [p[j - 3 + q] for q in 0..4]
+    for r in 1..4 {
+        for back in 0..4 - r {
+            let q = 3 - back
+            let lo = u[q + j - 3]
+            let hi = u[q + 1 + j - r]
+            d[q] = d[q - 1].lerp(d[q], (t - lo) / (hi - lo))
+        }
+    }
+    d[3]
+}
+
+/// Points along an edge from `p` to `q`; the first and last lie where the curve says.
+priv fn sample(ents: Map<u64, Ent>, c: Ent, p: sculta.math.Vec3, q: sculta.math.Vec3, along: bool) -> Vec<sculta.math.Vec3> fails { std.Malformed, std.Overflow, std.NotFound } {
+    let n: u64 = 16
+    let out: Vec<sculta.math.Vec3> = []
+    if c.kind == "LINE" {
+        let o = read_point(follow(ents, c, 1, "CARTESIAN_POINT")?)?
+        let d = read_point(follow(ents, follow(ents, c, 2, "VECTOR")?, 1, "DIRECTION")?)?
+        assert along == (q.sub(p).dot(d) > 0.0)
+        for i in 0..=n {
+            let a = p.lerp(q, i.to_f64() / n.to_f64())
+            out.push(o.add(d.mul(a.sub(o).dot(d))))
+        }
+        return out
+    }
+    if c.kind == "B_SPLINE_CURVE_WITH_KNOTS" {
+        let pts: Vec<sculta.math.Vec3> = []
+        for r in refs_of(c.args[2])? { pts.push(read_point(ents.get(r)?)?) }
+        let times = nums_of(c.args[6])?
+        let knots = nums_of(c.args[7])?
+        let u: Vec<f64> = []
+        for i in 0..knots.len() { for _ in 0..times[i].to_u64() { u.push(knots[i]) } }
+        assert u.len() == pts.len() + 4
+        let end = knots[knots.len() - 1]
+        for i in 0..n { out.push(spline_at(pts, u, knots[0] + (end - knots[0]) * i.to_f64() / n.to_f64())) }
+        out.push(pts[pts.len() - 1])
+        if !along { out.reverse() }
+        return out
+    }
+    assert c.kind == "CIRCLE" || c.kind == "ELLIPSE"
+    let f = read_frame(ents, c)?
+    let y = f[1].cross(f[2])
+    let a = std.num.parse_f64(c.args[2])?
+    let b = if c.kind == "ELLIPSE" { std.num.parse_f64(c.args[3])? } else { a }
+    assert a > 0.0 && b > 0.0 && a >= b
+    let from = std.f64.atan2(p.sub(f[0]).dot(y) / b, p.sub(f[0]).dot(f[2]) / a)
+    let to = std.f64.atan2(q.sub(f[0]).dot(y) / b, q.sub(f[0]).dot(f[2]) / a)
+    if along { while to <= from + 1e-9 { to += std.f64.TAU } } else { while to >= from - 1e-9 { to -= std.f64.TAU } }
+    for i in 0..=n {
+        let (s, co) = std.f64.sin_cos(from + (to - from) * i.to_f64() / n.to_f64())
+        out.push(f[0].add(f[2].mul(a * co)).add(y.mul(b * s)))
+    }
+    out
+}
+
+/// Check a whole file as `verify_step_brep` does in Rust: every reference exists, loops are chains,
+/// each edge of a shell is used once each way, and curves lie on the surfaces beside them.
+priv fn verify(step: [u8], tol: f64) -> Stats fails { std.Malformed, std.Overflow, std.NotFound } {
+    let text = std.text.from_utf8_slice(step)?
+    assert text.starts_with("ISO-10303-21;\n") && text.ends_with("ENDSEC;\nEND-ISO-10303-21;\n")
+    assert !text.contains("NaN") && !text.contains("nan") && !text.contains("inf")
+    let ents = read_ents(text)?
+    let st = Stats { along: [0; 5], against: [0; 5], radii: [], ellipses: [] }
+    let shells: Vec<u64> = []
+    for id in ents.keys_view() {
+        let e = ents.get(id)?
+        if e.kind == "LINE" { st.lines += 1 }
+        if e.kind == "CIRCLE" { st.circles += 1 }
+        if e.kind == "ELLIPSE" { st.ellipses.push([std.num.parse_f64(e.args[2])?, std.num.parse_f64(e.args[3])?]) }
+        if e.kind == "B_SPLINE_CURVE_WITH_KNOTS" { st.splines += 1 }
+        if e.kind == "VERTEX_LOOP" { st.apexes += 1 }
+        if e.kind == "MANIFOLD_SOLID_BREP" || e.kind == "BREP_WITH_VOIDS" { st.solids += 1 }
+        if e.kind == "CLOSED_SHELL" { shells.push(id) }
+    }
+    assert st.solids > 0
+    for sh in shells {
+        let uses: Map<u64, [u64; 2]> = Map.new()
+        for fid in refs_of(ents.get(sh)?.args[1])? {
+            let face = ents.get(fid)?
+            assert face.kind == "ADVANCED_FACE"
+            let s = read_surface(ents, follow(ents, face, 2, "PLANE CYLINDRICAL_SURFACE CONICAL_SURFACE SPHERICAL_SURFACE TOROIDAL_SURFACE")?)?
+            let k: u64 = match s.kind { .Plane => 0, .Cylinder => 1, .Cone => 2, .Sphere => 3, .Torus => 4 }
+            if face.args[3] == ".T." { st.along[k] += 1 } else { st.against[k] += 1 }
+            if k > 0 { st.radii.push([s.r0, s.r1]) }
+            for b in refs_of(face.args[1])? {
+                let bound = ents.get(b)?
+                assert bound.args[2] == ".T."
+                let l = follow(ents, bound, 1, "EDGE_LOOP VERTEX_LOOP")?
+                if l.kind == "VERTEX_LOOP" {
+                    assert s.signed_distance(read_point(follow(ents, follow(ents, l, 1, "VERTEX_POINT")?, 1, "CARTESIAN_POINT")?)?).abs() <= tol
+                    continue
+                }
+                let first: u64 = 0
+                let last: u64 = 0
+                for oe in refs_of(l.args[1])? {
+                    let o = ents.get(oe)?
+                    assert o.kind == "ORIENTED_EDGE"
+                    let forward = o.args[4] == ".T."
+                    let eid = refs_of(o.args[3])?[0]
+                    let e = ents.get(eid)?
+                    assert e.kind == "EDGE_CURVE"
+                    let n = uses.lookup(eid) ?? [0; 2]
+                    n[if forward { 0 } else { 1 }] += 1
+                    uses.insert(eid, n)
+                    let v = [refs_of(e.args[1])?[0], refs_of(e.args[2])?[0]]
+                    let from = v[if forward { 0 } else { 1 }]
+                    if first == 0 { first = from } else { assert from == last }
+                    last = v[if forward { 1 } else { 0 }]
+                    let p = read_point(follow(ents, ents.get(v[0])?, 1, "CARTESIAN_POINT")?)?
+                    let q = read_point(follow(ents, ents.get(v[1])?, 1, "CARTESIAN_POINT")?)?
+                    let c = follow(ents, e, 3, "LINE CIRCLE ELLIPSE B_SPLINE_CURVE_WITH_KNOTS")?
+                    let pts = sample(ents, c, p, q, e.args[4] == ".T.")?
+                    assert pts[0].sub(p).len() <= tol && pts[pts.len() - 1].sub(q).len() <= tol
+                    for a in pts { assert s.signed_distance(a).abs() <= tol }
+                }
+                assert first != 0 && first == last
+            }
+        }
+        assert uses.len() > 0
+        for id in uses.keys_view() { assert uses.get(id)? == [1, 1] }
+    }
+    st
+}
+
+/// `true` when the file has exactly these faces: planes, cylinders, cones, spheres, tori.
+priv fn has_faces(st: Stats, want: [u64; 5]) -> bool {
+    for k in 0..5 { if st.along[k] + st.against[k] != want[k] { return false } }
+    true
+}

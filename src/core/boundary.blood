@@ -1,0 +1,129 @@
+/// Consistent face winding: which faces to flip, per connected component.
+namespace sculta.boundary
+
+pub struct WindingComponent {
+    pub faces: Vec<u64>
+    pub closed: bool
+}
+
+pub struct WindingPlan {
+    pub flip: Vec<bool>
+    pub components: Vec<WindingComponent>
+}
+
+@cold priv fn err(move msg: str) -> sculta.Error { sculta.Error { msg } }
+
+/// Plan the flips for face loops, failing on anything that cannot be wound consistently.
+pub fn winding_plan(loops: [Vec<u32>]) -> WindingPlan fails { sculta.Error } {
+    let corners: Vec<u32> = []
+    let faces: Vec<sculta.mesh.Face> = Vec.with_capacity(loops.len())
+    for fi in 0..loops.len() {
+        let l: [u32] = loops[fi]
+        if l.len() < 3 { fail err("winding_plan: face $fi has fewer than 3 vertices") }
+        for i in 0..l.len() {
+            for j in i + 1..l.len() {
+                if l[i] == l[j] {
+                    let v = l[i]
+                    fail err("winding_plan: face $fi contains duplicate vertex $v")
+                }
+            }
+        }
+        faces.push(sculta.mesh.Face { start: corners.len().to_u32(), n: l.len().to_u32() })
+        for v in l { corners.push(v) }
+    }
+    build(sculta.mesh.EdgeAdjacency.from_faces(corners, faces), loops.len(), true)?
+}
+
+/// Like `winding_plan` but skipping what it cannot resolve.
+pub fn compute_best_effort_winding(corners: [u32], faces: [sculta.mesh.Face]) -> WindingPlan {
+    let adj = sculta.mesh.EdgeAdjacency.from_faces(corners, faces)
+    try { build(adj, faces.len(), false)? } catch { sculta.Error { .. } => WindingPlan { flip: [], components: [] } }
+}
+
+priv fn build(adj: sculta.mesh.EdgeAdjacency, nf: u64, strict: bool) -> WindingPlan fails { sculta.Error } {
+    // Links between faces across manifold edges, `face << 1 | must_differ`, in edge order.
+    let ptr: Vec<u32> = Vec.filled(nf + 2, 0)
+    for e in 0..adj.len() {
+        let inc = adj.faces_of(e)
+        if inc.len() > 2 {
+            if strict {
+                let u = adj.edges[e].0
+                let v = adj.edges[e].1
+                let n = inc.len()
+                fail err("winding_plan: non-manifold edge ($u, $v) shared by $n faces")
+            }
+            continue
+        }
+        if inc.len() == 2 {
+            if inc[0] == inc[1] {
+                if strict {
+                    let f = inc[0]
+                    let u = adj.edges[e].0
+                    let v = adj.edges[e].1
+                    fail err("winding_plan: face $f reuses edge ($u, $v)")
+                }
+                continue
+            }
+            ptr[inc[0].to_u64() + 2] += 1
+            ptr[inc[1].to_u64() + 2] += 1
+        }
+    }
+    for i in 2..nf + 2 { ptr[i] += ptr[i - 1] }
+    let links: Vec<u64> = Vec.filled(ptr[nf + 1].to_u64(), 0)
+    for e in 0..adj.len() {
+        let inc = adj.faces_of(e)
+        if inc.len() != 2 || inc[0] == inc[1] { continue }
+        // Two faces running the same way along an edge disagree.
+        let differ: u64 = if adj.forward[e] == 1 { 0 } else { 1 }
+        for side in 0..2u64 {
+            let a = inc[side].to_u64()
+            links[ptr[a + 1].to_u64()] = (inc[1 - side].to_u64() << 1) | differ
+            ptr[a + 1] += 1
+        }
+    }
+
+    let comp: Vec<u64> = Vec.filled(nf, std.u64.MAX)
+    let flip: Vec<bool> = Vec.filled(nf, false)
+    let components: Vec<WindingComponent> = []
+    for start in 0..nf {
+        if comp[start] != std.u64.MAX { continue }
+        let id = components.len()
+        let queue: Vec<u64> = [start]
+        comp[start] = id
+        let head: u64 = 0
+        while head < queue.len() {
+            let u = queue[head]
+            head += 1
+            for k in ptr[u].to_u64()..ptr[u + 1].to_u64() {
+                let v = links[k] >> 1
+                let expected = flip[u] != (links[k] & 1 == 1)
+                if comp[v] == std.u64.MAX {
+                    comp[v] = id
+                    flip[v] = expected
+                    queue.push(v)
+                } else if strict && flip[v] != expected {
+                    fail err("winding_plan: contradictory winding cycle between faces $u and $v")
+                }
+            }
+        }
+        components.push(WindingComponent { faces: queue, closed: true })
+    }
+    // A component is closed when each of its edges is used exactly twice by it.
+    let seen: Vec<bool> = Vec.filled(components.len(), false)
+    for e in 0..adj.len() {
+        let inc = adj.faces_of(e)
+        for f in inc {
+            let c = comp[f.to_u64()]
+            let count: u64 = 0
+            for g in inc {
+                if comp[g.to_u64()] == c { count += 1 }
+            }
+            seen[c] = true
+            if count != 2 { components[c].closed = false }
+        }
+    }
+    for c in 0..components.len() {
+        if !seen[c] { components[c].closed = false }
+    }
+    WindingPlan { flip, components }
+}

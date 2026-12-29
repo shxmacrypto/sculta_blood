@@ -1,0 +1,262 @@
+namespace sculta.render
+
+struct View { label: str, cam: OrthoCam, vp: Rect }
+
+/// Where the scene lands in a panel, in output pixels.
+@derive(Copy)
+struct Fit { box_: sculta.math.Aabb, u_mid: f64, v_mid: f64, cx: f64, cy: f64, scale: f64 }
+
+/// Midpoint and extent. The extent stays positive, so a flat model or a point can be scaled too.
+@inline priv fn mid_and_span(lo: f64, hi: f64) -> (f64, f64) { (0.5 * (lo + hi), (hi - lo).max(1e-9)) }
+
+priv fn fit_view(m: sculta.mesh.PolyMesh, v: View, options: PreviewOptions) -> Fit {
+    let b = v.cam.bounds(m.verts)
+    let (u_mid, u_span) = mid_and_span(b.min.x, b.max.x)
+    let (v_mid, v_span) = mid_and_span(b.min.y, b.max.y)
+    let w = (v.vp.x1 - v.vp.x0).to_f64()
+    let h = (v.vp.y1 - v.vp.y0).to_f64()
+    let top = if options.hide_labels { 0.0 } else { (h * 0.12).min(22.0) }
+    let ruled = options.mode == .Scale
+    let left = if ruled { (w * 0.12).min(22.0) } else { 0.0 }
+    let bottom = if ruled { (h * 0.10).min(18.0) } else { 0.0 }
+    let fill = if ruled { 0.78 } else { 0.86 }
+    Fit {
+        box_: b, u_mid, v_mid,
+        cx: v.vp.x0.to_f64() + left + 0.5 * (w - left), cy: v.vp.y0.to_f64() + top + 0.5 * (h - top - bottom),
+        scale: (fill * (w - left) / u_span).min(fill * (h - top - bottom) / v_span),
+    }
+}
+
+priv fn draw_views(m: sculta.mesh.PolyMesh, width: u64, height: u64, views: [View], options: PreviewOptions, frame: Option<Frame>) -> Fb fails { sculta.Error } {
+    if frame.is_none() && (m.faces.len() == 0 || m.verts.len() == 0) { fail sculta.Error { msg: "cannot render empty mesh" } }
+    let ss: u64 = if options.aa && frame.is_none() { 2 } else { 1 }
+    let draws = prepare(m, options.mode, options.crease_angle_deg)
+    let glass = panes(m, draws.face_n, draws.glass)
+    let srgb = srgb_table()
+    let fb = Fb.new(width * ss, height * ss, options.transparent)
+    let screen: Vec<sculta.math.Vec3> = Vec.with_capacity(m.verts.len())
+    let fits: Vec<Fit> = []
+    for v in views {
+        let k = ss.to_i64()
+        let vp = Rect { x0: v.vp.x0 * k, y0: v.vp.y0 * k, x1: v.vp.x1 * k, y1: v.vp.y1 * k }
+        let used = vp
+        let fit = fit_view(m, v, options)
+        fits.push(fit)
+        let scaled = Fit { cx: fit.cx * ss.to_f64(), cy: fit.cy * ss.to_f64(), scale: fit.scale * ss.to_f64(), ..fit }
+        screen.clear()
+        if frame is .Some(f) {
+            for p in m.verts { screen.push(f.project(p)) }
+        } else {
+            let b = fit.box_
+            let inv = 1.0 / (b.max.z - b.min.z).max(1e-9)
+            for p in m.verts {
+                let q = v.cam.to_view(p)
+                screen.push(sculta.math.v3(scaled.cx + (q.x - fit.u_mid) * scaled.scale, scaled.cy - (q.y - fit.v_mid) * scaled.scale, (q.z - b.min.z) * inv))
+            }
+            let hu = 0.5 * (b.max.x - b.min.x) * scaled.scale
+            let hv = 0.5 * (b.max.y - b.min.y) * scaled.scale
+            used = Rect {
+                x0: std.num.max((scaled.cx - hu).floor().to_i64() - 2, vp.x0), y0: std.num.max((scaled.cy - hv).floor().to_i64() - 2, vp.y0),
+                x1: std.num.min((scaled.cx + hu).ceil().to_i64() + 2, vp.x1), y1: std.num.min((scaled.cy + hv).ceil().to_i64() + 2, vp.y1),
+            }
+        }
+        let shader = Shader { rig: Rig.from_cam(v.cam), cam: v.cam, vp }
+        let far: Option<f64> = .None
+        if frame is .Some(f) && f.perspective { far = .Some(f.depth(std.f64.INFINITY)) }
+        let late = shader.draw_opaque(mut fb, m, draws, screen, srgb, frame)
+        let ink = if options.mode == .Wire { WIRE_INK } else { INK }
+        for (a, b) in draws.edges { fb.line(screen[a.to_u64()], screen[b.to_u64()], ink, far, vp) }
+        fb.contact_shade(used)
+        if v.label == "ISO" && !options.transparent { fb.ground_shadow(m, draws, v.cam, scaled, vp) }
+        if late.len() > 0 {
+            let depth = pane_depths(m, glass, screen)
+            // Far patches first; a patch stays together even when several have one depth.
+            late.sort_by { a, b =>
+                let ga = glass[draws.tris[a.to_u64()].slot.to_u64()].group
+                let gb = glass[draws.tris[b.to_u64()].slot.to_u64()].group
+                let za = depth[ga.to_u64()].to_f32()
+                let zb = depth[gb.to_u64()].to_f32()
+                if za > zb { .Less } else if za < zb { .Greater } else if ga != gb { ga.cmp(gb) } else { a.cmp(b) }
+            }
+            for ti in late { shader.draw_tri(mut fb, m, draws, screen, srgb, frame, ti.to_u64()) }
+        }
+    }
+    if ss == 2 { fb = fb.halve() }
+    let size = m.aabb().size()
+    let suffix = match options.mode { .Shaded => "", .Section => "-SEC", .Wire => "-WIRE", .Scale => "-SCALE" }
+    for i in 0..views.len() {
+        let v = views[i]
+        if options.mode == .Scale && frame.is_none() {
+            let iso = v.label.starts_with("ISO")
+            fb.rulers(v.vp, fits[i], !iso, size, options.unit_label ?? "", iso || views.len() == 1)
+        }
+        if !options.hide_labels { fb.label(v.vp.x0 + 8, v.vp.y0 + 8, "${v.label}$suffix", 2, LABEL_INK) }
+    }
+    if views.len() > 1 && !options.hide_labels {
+        fb.rect(0, (height / 2).to_i64(), width.to_i64(), 1, DIVIDER)
+        fb.rect((width / 2).to_i64(), 0, 1, height.to_i64(), DIVIDER)
+    }
+    fb
+}
+
+@derive(Copy)
+struct Shader { rig: Rig, cam: OrthoCam, vp: Rect }
+
+/// Direction from the eye to a triangle, and whether the triangle faces away.
+@inline fn Shader.look(s: Shader, m: sculta.mesh.PolyMesh, t: Tri, n: sculta.math.Vec3, frame: Option<Frame>) -> (sculta.math.Vec3, bool) {
+    let dir = s.cam.fwd
+    if frame is .Some(f) && f.perspective { dir = m.verts[t.v[0].to_u64()].sub(f.eye).normalized() }
+    (dir, n.dot(dir) > 0.05)
+}
+
+/// Draws the opaque triangles and returns the indices of the visible translucent ones.
+fn Shader.draw_opaque(s: Shader, mut fb: Fb, m: sculta.mesh.PolyMesh, d: Draws, screen: [sculta.math.Vec3], srgb: [f32], frame: Option<Frame>) -> Vec<u32> {
+    let late: Vec<u32> = []
+    for ti in 0..d.tris.len() {
+        let t = d.tris[ti]
+        if t.flags & TRANSLUCENT != 0 {
+            let (_, back) = s.look(m, t, d.face_n[t.face.to_u64()], frame)
+            if !back || t.flags & DOUBLE_SIDED != 0 { late.push(ti.to_u32()) }
+        } else {
+            s.draw_tri(mut fb, m, d, screen, srgb, frame, ti)
+        }
+    }
+    late
+}
+
+fn Shader.draw_tri(s: Shader, mut fb: Fb, m: sculta.mesh.PolyMesh, d: Draws, screen: [sculta.math.Vec3], srgb: [f32], frame: Option<Frame>, ti: u64) {
+    let t = d.tris[ti]
+    let fnorm = d.face_n[t.face.to_u64()]
+    let (dir, back) = s.look(m, t, fnorm, frame)
+    if back && t.flags & DOUBLE_SIDED == 0 { return }
+    let p0 = screen[t.v[0].to_u64()]
+    let p1 = screen[t.v[1].to_u64()]
+    let p2 = screen[t.v[2].to_u64()]
+    let g = Setup.new()
+    if !setup(p0, p1, p2, s.vp, mut g) { return }
+    let view = to_f3(dir.neg()).unit()
+    let skin = d.skins[t.mat.to_u64()]
+    let none = f3(0.0, 0.0, 0.0)
+    let flip = if back { -1.0 } else { 1.0 }
+    let paint = if t.flags & SECTION_CAP != 0 {
+        Paint { r: NO_PLANE, g: NO_PLANE, b: NO_PLANE, flat: .Some(CAP), hatch: true }
+    } else if t.flags & (SMOOTH | ONE_BASE) == ONE_BASE {
+        flat_paint((if m.colors.len() == 0 { skin.pbr } else { Pbr.new(d.base_of(m, t, 0), skin.emissive, skin.metallic, skin.roughness) }).shade(to_f3(fnorm.mul(flip)).unit(), view, s.rig, srgb))
+    } else {
+        let c = [none, none, none]
+        for i in 0..3 {
+            let n = if t.flags & SMOOTH != 0 { d.corner_n[t.c[i].to_u64()] } else { fnorm }
+            let pbr = if m.colors.len() == 0 { skin.pbr } else {
+                Pbr.new(d.base_of(m, t, i), skin.emissive, skin.metallic, skin.roughness)
+            }
+            c[i] = pbr.shade(to_f3(n.mul(flip)).unit(), view, s.rig, srgb)
+        }
+        let q: [f64; 3] = [1.0, 1.0, 1.0]
+        let q0 = 1.0
+        let q1 = 0.0
+        if frame is .Some(f) && f.perspective {
+            q0 = -f.depth_origin
+            q1 = -f.depth_span
+            q = [q0 + q1 * p0.z, q0 + q1 * p1.z, q0 + q1 * p2.z]
+        }
+        Paint { q0: q0.to_f32(), q1: q1.to_f32(), ..g.blend(c[0], c[1], c[2], q) }
+    }
+    if t.flags & TRANSLUCENT != 0 { paint.alpha = t.alpha }
+    fb.fill(g, paint)
+}
+
+/// True when a panel would show only a thin strip: its extents differ by more than 8 to 1.
+priv fn edge_on(a: f64, b: f64) -> bool {
+    let hi = a.max(b)
+    let lo = a.min(b)
+    hi > 0.0 && (lo <= 0.0 || hi / lo > 8.0)
+}
+
+/// Front, right, top and isometric. An edge-on panel shows the isometric view from another corner instead.
+priv fn quad_views(e: sculta.math.Vec3, size: u64) -> Vec<View> {
+    let up = sculta.math.Z
+    let half = (size / 2).to_i64()
+    let end = size.to_i64()
+    let views: Vec<View> = [
+        View { label: "F", cam: OrthoCam.from_dir(sculta.math.Y, up), vp: Rect { x0: 0, y0: 0, x1: half, y1: half } },
+        View { label: "R", cam: OrthoCam.from_dir(sculta.math.X.neg(), up), vp: Rect { x0: half, y0: 0, x1: end, y1: half } },
+        View { label: "T", cam: OrthoCam.from_dir(up.neg(), sculta.math.Y), vp: Rect { x0: 0, y0: half, x1: half, y1: end } },
+        View { label: "ISO", cam: OrthoCam.from_dir(iso_dir(), up), vp: Rect { x0: half, y0: half, x1: end, y1: end } },
+    ]
+    let thin = [edge_on(e.x, e.z), edge_on(e.y, e.z), edge_on(e.x, e.y)]
+    let spare: u64 = 0
+    for i in 0..3 {
+        if thin[i] {
+            views[i].label = if spare == 0 { "ISO-B" } else if spare == 1 { "ISO-L" } else { "ISO-F" }
+            let dir = if spare == 0 { sculta.math.v3(-1.0, -1.0, -0.78) } else if spare == 1 { sculta.math.v3(1.0, -1.0, -0.78) } else { sculta.math.v3(1.0, 1.0, -0.78) }
+            views[i].cam = OrthoCam.from_dir(dir, up)
+            spare += 1
+        }
+    }
+    views
+}
+
+/// Render a named view, or the quad sheet, as PNG bytes. `view` is `quad`/`all`, `front`/`f`, `back`/`b`,
+/// `right`/`r`, `left`/`l`, `top`/`t` or `iso`/`hero`, in any case.
+pub fn render_view(m: sculta.mesh.PolyMesh, size: u64, view: str, options: PreviewOptions, format: PreviewFormat) -> Vec<u8> fails { sculta.Error } {
+    match format { .Png => encode_png(view_fb(m, size, view, options)?, options.transparent) }
+}
+
+priv fn view_fb(m: sculta.mesh.PolyMesh, want: u64, view: str, options: PreviewOptions) -> Fb fails { sculta.Error } {
+    let size = preview_size(want)
+    let name = std.text.ascii_lower_str(view)
+    let z = sculta.math.Z
+    let quad = name == "quad" || name == "all"
+    let (label, dir, up) = match name {
+        "quad" | "all" => ("", sculta.math.Y, z),
+        "front" | "f" => ("FRONT", sculta.math.Y, z),
+        "back" | "b" => ("BACK", sculta.math.v3(0.0, -1.0, 0.0), z),
+        "right" | "r" => ("RIGHT", sculta.math.v3(-1.0, 0.0, 0.0), z),
+        "left" | "l" => ("LEFT", sculta.math.X, z),
+        "top" | "t" => ("TOP", sculta.math.v3(0.0, 0.0, -1.0), sculta.math.Y),
+        "iso" | "hero" => ("ISO", iso_dir(), z),
+        _ => fail sculta.Error { msg: "unknown render view '$name' (expected quad|front|back|right|left|top|iso)" },
+    }
+    let end = size.to_i64()
+    let one: Vec<View> = [View { label: label.clone(), cam: OrthoCam.from_dir(dir, up), vp: Rect { x0: 0, y0: 0, x1: end, y1: end } }]
+    if options.mode == .Section {
+        let b = m.aabb()
+        if b.is_valid() {
+            // Cut away the half towards the viewer.
+            let cut_dir = if quad || label == "ISO" || label == "FRONT" { sculta.math.v3(0.0, -1.0, 0.0) } else { dir.neg() }
+            let cut = try sculta.remesh.bisect_mesh(m, cut_dir, b.center().dot(cut_dir), false, 0)
+            if cut is .Ok(k) && k.faces.len() > 0 && k.verts.len() > 0 {
+                return draw_views(k, size, size, if quad { quad_views(k.aabb().size(), size) } else { one }, options, .None)?
+            }
+        }
+    }
+    draw_views(m, size, size, if quad { quad_views(m.aabb().size(), size) } else { one }, options, .None)?
+}
+
+pub fn render_view_png_bytes(m: sculta.mesh.PolyMesh, size: u64, view: str) -> Vec<u8> fails { sculta.Error } {
+    render_view(m, size, view, PreviewOptions.default(), .Png)?
+}
+
+pub fn render_view_png_with_options(m: sculta.mesh.PolyMesh, size: u64, view: str, options: PreviewOptions) -> Vec<u8> fails { sculta.Error } {
+    render_view(m, size, view, options, .Png)?
+}
+
+pub fn render_view_bytes(m: sculta.mesh.PolyMesh, size: u64, view: str, format: PreviewFormat) -> Vec<u8> fails { sculta.Error } {
+    render_view(m, size, view, PreviewOptions.default(), format)?
+}
+
+pub fn render_quad_png_bytes(m: sculta.mesh.PolyMesh, size: u64) -> Vec<u8> fails { sculta.Error } {
+    render_view_png_bytes(m, size, "quad")?
+}
+
+pub fn render_view_png_file_with_options(m: sculta.mesh.PolyMesh, path: str, size: u64, view: str, options: PreviewOptions) needs { std.sys.Fs } fails { sculta.Error } {
+    sculta.export.save_file(path, render_view(m, size, view, options, .Png)?)?
+}
+
+pub fn render_view_png(m: sculta.mesh.PolyMesh, path: str, size: u64, view: str) needs { std.sys.Fs } fails { sculta.Error } {
+    render_view_png_file_with_options(m, path, size, view, PreviewOptions.default())?
+}
+
+pub fn render_quad_png(m: sculta.mesh.PolyMesh, path: str, size: u64) needs { std.sys.Fs } fails { sculta.Error } {
+    render_view_png(m, path, size, "quad")?
+}

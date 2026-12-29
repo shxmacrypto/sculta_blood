@@ -1,0 +1,1 @@
+a = sphere(1,segs=16) | shell(thickness=0.1, open_top=false)

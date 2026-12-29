@@ -1,0 +1,4 @@
+x = 10
+def double_box(x) = box(x * 2, 1, 1)
+a = double_box(3)
+b = box(x, 1, 1, at=(0, 10, 0))

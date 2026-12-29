@@ -1,0 +1,1 @@
+a = cone(2,1,1) | mat("s", color=(1,0,0), faces=slope(30, 80))

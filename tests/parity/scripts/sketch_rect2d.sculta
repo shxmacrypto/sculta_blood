@@ -1,0 +1,1 @@
+a = rect2d(4,2) | extrude2d(0,1)

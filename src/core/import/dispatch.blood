@@ -1,0 +1,278 @@
+namespace sculta.import
+
+// Named entry points and the import by file extension.
+
+/// The default input size limit of the glTF readers.
+pub fn max_import_bytes() -> u64 { Limits {}.max_bytes }
+/// The default face budget of the glTF readers.
+pub fn max_import_faces() -> u64 { Limits {}.max_faces }
+
+/// Texture features a glTF import could not keep.
+pub struct GlbImportWarnings { pub lost: Vec<str> = [] }
+
+pub fn GlbImportWarnings.default() -> GlbImportWarnings { GlbImportWarnings {} }
+pub fn GlbImportWarnings.message(w: GlbImportWarnings) -> Option<str> { glb_warning(w.lost) }
+
+priv fn merged_glb(move r: GlbImport, what: str, mut w: GlbImportWarnings) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    for l in r.lost { record(mut w.lost, l) }
+    let part = r.parts.pop() catch { std.NotFound => fail sculta.Error { msg: what.clone() } }
+    std.mem.replace(mut part.mesh, sculta.mesh.PolyMesh.new())
+}
+
+/// Read a `.glb` as one mesh, Y-up converted unless the file says otherwise.
+pub fn read_glb_bytes(bytes: [u8]) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    read_glb_bytes_with_opts(bytes, .None)?
+}
+
+pub fn read_glb_bytes_with_opts(bytes: [u8], yup: Option<bool>) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let w = GlbImportWarnings {}
+    read_glb_with_warnings(bytes, yup, mut w)?
+}
+
+pub fn read_glb_with_warnings(bytes: [u8], yup: Option<bool>, mut w: GlbImportWarnings) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let r = read_glb(bytes, GltfOptions { yup: yup })?
+    merged_glb(move r, "GLB contained no triangle meshes", mut w)?
+}
+
+/// A `.gltf` as one mesh. `dir` is its directory, for external buffers.
+pub fn read_gltf_with_warnings(bytes: [u8], dir: Option<str>, yup: Option<bool>, mut w: GlbImportWarnings) -> sculta.mesh.PolyMesh needs { std.sys.Fs } fails { sculta.Error } {
+    let none: Vec<(str, Vec<u8>)> = []
+    let r = if dir is .Some(d) {
+        read_gltf_file_bytes(bytes, d, GltfOptions { yup: yup })?
+    } else {
+        read_gltf(bytes, GltfOptions { yup: yup }, none)?
+    }
+    merged_glb(move r, "glTF contained no triangle meshes", mut w)?
+}
+
+/// Named parts with group paths, plus the frames of the group nodes (`frames=true` rules apply).
+pub fn read_glb_geometry(
+    bytes: [u8],
+    yup: Option<bool>,
+    separate_parts: bool,
+    mut frames: Vec<(str, sculta.instancing.Trs)>,
+    mut w: GlbImportWarnings,
+) -> Vec<(str, str, sculta.mesh.PolyMesh)> fails { sculta.Error } {
+    let r = read_glb(bytes, GltfOptions { yup: yup, separate_parts: separate_parts, want_frames: true })?
+    for l in r.lost { record(mut w.lost, l) }
+    for f in r.frames {
+        frames.push((f.path.clone(), sculta.instancing.Trs { translation: f.translation, rotation: f.rotation, scale: [1.0, 1.0, 1.0] }))
+    }
+    part_tuples(std.mem.replace(mut r.parts, []))
+}
+
+priv fn part_tuples(move parts: Vec<GlbPart>) -> Vec<(str, str, sculta.mesh.PolyMesh)> {
+    let out: Vec<(str, str, sculta.mesh.PolyMesh)> = Vec.with_capacity(parts.len())
+    parts.reverse()
+    loop {
+        let p = parts.pop() catch { std.NotFound => break }
+        let mesh = std.mem.replace(mut p.mesh, sculta.mesh.PolyMesh.new())
+        out.push((p.name.clone(), p.group.clone(), mesh))
+        continue()
+    }
+    out
+}
+
+/// The unit and named objects of a 3MF package.
+pub fn read_3mf_parts(bytes: [u8]) -> (sculta.units.Unit, Vec<(str, sculta.mesh.PolyMesh)>) fails { sculta.Error } {
+    sculta.formats.read_3mf_parts(bytes)?
+}
+
+/// The active scene as named parts in world coordinates, with their group paths.
+pub fn read_glb_parts(bytes: [u8], yup: Option<bool>) -> Vec<GlbPart> fails { sculta.Error } {
+    read_glb(bytes, GltfOptions { yup: yup, separate_parts: true })?.parts
+}
+
+/// Like `read_glb_parts`, keeping the triangles of the file instead of rebuilding quads.
+pub fn read_glb_triangle_parts(bytes: [u8], yup: Option<bool>) -> Vec<GlbPart> fails { sculta.Error } {
+    read_glb(bytes, GltfOptions { yup: yup, separate_parts: true, restore_quads: false })?.parts
+}
+
+pub fn read_gltf_bytes(bytes: [u8]) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    read_gltf_bytes_with_opts(bytes, .None)?
+}
+
+pub fn read_gltf_bytes_with_opts(bytes: [u8], yup: Option<bool>) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let none: Vec<(str, Vec<u8>)> = []
+    let r = read_gltf(bytes, GltfOptions { yup: yup }, none)?
+    let w = GlbImportWarnings {}
+    merged_glb(move r, "glTF contained no triangle meshes", mut w)?
+}
+
+/// Load the files a `.gltf` refers to from `dir`. Unreadable images are dropped; a buffer is required.
+pub fn load_gltf_externals(bytes: [u8], dir: str, limits: Limits) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } fails { sculta.Error } {
+    let out: Vec<(str, Vec<u8>)> = []
+    let budget = limits.max_bytes
+    for (uri, is_buffer) in gltf_external_uris(bytes) {
+        if !safe_relative(uri) { continue }
+        let full = if dir.is_empty() { uri.clone() } else { "$dir/$uri" }
+        let data = try {
+            let raw = std.sys.Fs.read_regular_bounded(full, budget + 1)?
+            std.bytes.Bytes.into_vec(move raw)
+        } catch { as_io => {
+            if is_buffer { fail sculta.Error { msg: "read glTF buffer '$full': ${as_io}" } }
+            continue
+        } }
+        budget -= std.num.min(budget, data.len())
+        out.push((uri.clone(), data))
+    }
+    out
+}
+
+/// A `.gltf` with its directory, for external buffers and images.
+pub fn read_gltf_file_bytes(bytes: [u8], dir: str, o: GltfOptions) -> GlbImport needs { std.sys.Fs } fails { sculta.Error } {
+    let externals: Vec<(str, Vec<u8>)> = []
+    if bytes.len() <= o.limits.max_bytes * 2 { externals = load_gltf_externals(bytes, dir, o.limits)? }
+    let opts = o
+    opts.has_dir = true
+    read_gltf(bytes, opts, externals)?
+}
+
+/// Merge the parts a multi part reader returned.
+priv fn merged(move parts: Vec<(str, sculta.mesh.PolyMesh)>, what: str) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    sculta.formats.merge_parts(move parts, what)?
+}
+
+/// The hint for STEP files, which only the CAD program reads.
+pub fn step_import_hint(ext: str) -> Option<str> {
+    let e = ext.lower()
+    if e != "step" && e != "stp" { return .None }
+    .Some("Convert STEP with the optional CLI `sculta-cad import-step part.$e --out part.glb`")
+}
+
+/// Import bytes of the format named by the extension `ext`. `yup` applies to glTF, X3D and VRML.
+pub fn import_mesh_bytes_with_opts(bytes: [u8], ext: str, yup: Option<bool>) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let at: u64 = 0
+    while at < ext.len() && ext.byte(at) == '.' { at += 1 }
+    let e = ext[at..].lower()
+    if e == "glb" { return read_glb_bytes_with_opts(bytes, yup)? }
+    if e == "gltf" { return read_gltf_bytes_with_opts(bytes, yup)? }
+    if e == "obj" { return read_obj_bytes_with_opts(bytes, yup)? }
+    if e == "stl" { return read_stl_bytes(bytes)? }
+    if e == "3mf" { return sculta.formats.read_3mf_bytes(bytes)? }
+    if e == "ply" { return sculta.formats.read_ply_bytes(bytes)? }
+    if e == "off" { return sculta.formats.read_off_bytes(bytes)? }
+    if e == "usda" { return sculta.formats.read_usda_bytes(bytes)? }
+    if e == "usdz" { return sculta.formats.read_usdz_bytes(bytes)? }
+    if e == "dae" { return sculta.formats.read_dae_bytes(bytes)? }
+    if e == "amf" { return sculta.formats.read_amf_bytes(bytes)? }
+    if e == "x3d" {
+        let parts = sculta.formats.read_x3d_parts(bytes, yup ?? true)?
+        return merged(move parts, "X3D contained no valid meshes")?
+    }
+    if e == "wrl" || e == "vrml" {
+        let parts = sculta.formats.read_wrl_parts(bytes, yup ?? true)?
+        return merged(move parts, "VRML contained no valid meshes")?
+    }
+    if e == "fbx" { return sculta.formats.read_fbx_bytes(bytes)? }
+    if e == "vox" { return sculta.formats.read_vox_bytes(bytes)? }
+    if e == "dxf" { return sculta.formats.read_dxf_extruded(bytes, 1.0)? }
+    if e == "svg" { return sculta.formats.read_svg_extruded(bytes, 1.0)? }
+    let msg = "unsupported import extension '.$e' (supported: .glb, .gltf, .obj, .stl, .3mf, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .fbx, .vox, .dxf, .svg)"
+    if step_import_hint(e) is .Some(hint) { msg.push(". $hint, then use load(\"part.glb\")") }
+    fail sculta.Error { msg: msg }
+}
+
+pub fn import_mesh_bytes(bytes: [u8], ext: str) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    import_mesh_bytes_with_opts(bytes, ext, .None)?
+}
+
+/// Import a file by its extension.
+pub fn import_mesh_with_opts(path: str, yup: Option<bool>) -> sculta.mesh.PolyMesh needs { std.sys.Fs } fails { sculta.Error } {
+    let ext = file_extension(path)
+    let bytes = try { std.sys.Fs.read(path)? } catch { as_io => fail sculta.Error { msg: "read $path: ${as_io}" } }
+    if ext.lower() == "gltf" {
+        let r = read_gltf_file_bytes(bytes, parent_dir(path), GltfOptions { yup: yup })?
+        let w = GlbImportWarnings {}
+        return merged_glb(move r, "glTF contained no triangle meshes", mut w)?
+    }
+    import_mesh_bytes_with_opts(bytes, ext, yup)?
+}
+
+pub fn import_mesh(path: str) -> sculta.mesh.PolyMesh needs { std.sys.Fs } fails { sculta.Error } {
+    import_mesh_with_opts(path, .None)?
+}
+
+priv fn base_name_at(path: str) -> u64 {
+    let at: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '/' || path.byte(i) == '\\' { at = i + 1 }
+    }
+    at
+}
+
+priv fn dot_at(path: str) -> u64 {
+    let base = base_name_at(path)
+    let dot = path.len()
+    for i in base..path.len() {
+        if path.byte(i) == '.' && i > base { dot = i }
+    }
+    dot
+}
+
+/// The extension without its dot, as Rust's `Path::extension`.
+pub fn file_extension(path: str) -> str {
+    let dot = dot_at(path)
+    if dot >= path.len() { return "" }
+    path[dot + 1..].clone()
+}
+
+pub fn file_stem(path: str) -> str { path[base_name_at(path)..dot_at(path)].clone() }
+
+pub fn parent_dir(path: str) -> str {
+    let base = base_name_at(path)
+    if base == 0 { return "" }
+    path[..base - 1].clone()
+}
+
+/// The boolean union of named solids. Verified multi shell parts are used as one operand.
+pub fn union_glb_parts(parts: [GlbPart]) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let limit: u64 = 128
+    let operands: Vec<sculta.mesh.PolyMesh> = []
+    for i in 0..parts.len() {
+        match sculta.boolean.check_overlapping_components(parts[i].mesh) {
+            .Clear => operands.push(parts[i].mesh.clone()),
+            .Unverified => fail sculta.Error { msg: "cannot verify shells in '${parts[i].name}'" },
+            .Overlap => {
+                let groups = sculta.boolean.connected_face_groups(parts[i].mesh)
+                if operands.len() + groups.len() > limit { fail sculta.Error { msg: "solid conversion exceeds $limit operands" } }
+                for group in groups {
+                    let shell = shell_of(parts[i].mesh, group)
+                    if shell.signed_volume() <= 0.0 { fail sculta.Error { msg: "cannot union inward or volume-less shell in '${parts[i].name}'" } }
+                    operands.push(shell)
+                }
+            }
+        }
+        if operands.len() > limit { fail sculta.Error { msg: "solid conversion exceeds $limit operands" } }
+    }
+    for i in 0..operands.len() {
+        let inv = sculta.invariants.MeshInvariants.compute(operands[i])
+        if !inv.watertight || !inv.consistent_winding || inv.has_negligible_volume() {
+            fail sculta.Error { msg: "solid conversion requires closed, consistently wound operands" }
+        }
+    }
+    if operands.len() == 0 { fail sculta.Error { msg: "no visual solids to union" } }
+    let out = operands[0].clone()
+    for i in 1..operands.len() { out = sculta.boolean.boolean_op(out, operands[i], .Union, .None, 0)? }
+    out
+}
+
+/// The faces `group` of `m` as a mesh of their own.
+priv fn shell_of(m: sculta.mesh.PolyMesh, group: [u64]) -> sculta.mesh.PolyMesh {
+    let shell = sculta.mesh.PolyMesh.new()
+    let tags = sculta.formats.imported_tags(mut shell)
+    let ids: Vec<u32> = Vec.filled(m.verts.len(), std.u32.MAX)
+    let ring: Vec<u32> = []
+    for fi in group {
+        ring.clear()
+        for v in m.loop_of(fi) {
+            if ids[v.to_u64()] == std.u32.MAX { ids[v.to_u64()] = shell.add_vert(m.verts[v.to_u64()]) }
+            ring.push(ids[v.to_u64()])
+        }
+        let at = sculta.formats.push_face(mut shell, ring, tags)
+        shell.faces[at].op_id = m.faces[fi].op_id
+        shell.faces[at].mat_id = m.faces[fi].mat_id
+    }
+    shell.materials = m.materials.clone()
+    shell
+}

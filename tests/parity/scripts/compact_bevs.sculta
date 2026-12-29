@@ -1,0 +1,11 @@
+#! --dialect compact
+new a box 2 2 2
+bev a top_rim 0.1
+new b box 2 2 2 @ 4 0 0
+bev b bottom_rim 0.1
+new c box 2 2 2 @ 8 0 0
+bev c outer_rim 0.1
+new d box 2 2 2 @ 12 0 0
+bev d sharp 0.1
+new e box 2 2 2 @ 16 0 0
+bev e all 0.1 3

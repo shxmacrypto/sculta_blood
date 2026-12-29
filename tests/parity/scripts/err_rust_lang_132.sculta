@@ -1,0 +1,1 @@
+inst(pin, at=[(6,0,0)], name="peg_0")

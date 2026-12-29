@@ -1,0 +1,343 @@
+namespace sculta.bevel_pro
+
+/// The three edges that meet at box vertex 5.
+const CORNER_EDGES: [(u64, u64); 3] = [(1, 5), (4, 5), (5, 6)]
+
+priv fn solid(m: sculta.mesh.PolyMesh) -> bool { sculta.invariants.MeshInvariants.compute(m).is_valid_solid() }
+
+priv fn cube(s: f64) -> sculta.mesh.PolyMesh { sculta.primitives.make_box(s, s, s, 1) }
+
+/// Material `i` exists for every face, and face `i` has material `pick(i)`.
+priv fn paint(mut m: sculta.mesh.PolyMesh, pick: (u64) -> u64) {
+    m.materials.clear()
+    for i in 0..m.faces.len() {
+        m.materials.push(sculta.mesh.Material.default())
+        m.faces[i].mat_id = pick(i).to_u16()
+    }
+}
+
+priv fn set_uvs(mut m: sculta.mesh.PolyMesh, uv: (u64, sculta.math.Vec3) -> (f64, f64)) {
+    m.uvs.clear()
+    for f in 0..m.faces.len() {
+        let start = m.faces[f].start.to_u64()
+        for k in start..start + m.faces[f].n.to_u64() {
+            let (a, b) = uv(f, m.verts[m.corners[k].to_u64()])
+            m.uvs.push([a.to_f32(), b.to_f32()])
+        }
+    }
+}
+
+priv fn set_colors(mut m: sculta.mesh.PolyMesh) { m.colors = Vec.filled(m.corners.len(), [0.25, 0.5, 0.75, 1.0]) }
+
+priv fn mats(m: sculta.mesh.PolyMesh, first: u64) -> str {
+    let out = ""
+    for f in first..m.faces.len() { out.push("${m.faces[f].mat_id} ") }
+    out
+}
+
+priv fn points(m: sculta.mesh.PolyMesh, f: u64) -> Vec<sculta.math.Vec3> { [m.verts[v.to_u64()] for v in m.loop_of(f)] }
+
+priv fn quad(m: sculta.mesh.PolyMesh, f: u64) -> [sculta.math.Vec3; 4] {
+    let l = m.loop_of(f)
+    assert l.len() == 4
+    [m.verts[l[0].to_u64()], m.verts[l[1].to_u64()], m.verts[l[2].to_u64()], m.verts[l[3].to_u64()]]
+}
+
+priv fn error_of<T>(r: Result<T, sculta.Error>) -> str { if r is .Err(e) { e.msg.clone() } else { "accepted" } }
+
+test "an edge bevel shrinks to just short of contact" {
+    let block = sculta.primitives.make_box(2.0, 5.0, 7.0, 1)
+    let edges: Vec<(u64, u64)> = [(0, 4), (1, 5), (2, 6)]
+    let (out, sizes) = bevel_edge_pairs_clamped(block, edges, 1.4, .Offset, 1, 1e-4, 2)?
+    assert sizes.requested == 1.4 && ((sizes.contact ?? 0.0) - 1.0).abs() < 1e-12 && (sizes.applied - 0.9999).abs() < 1e-12
+    assert out.faces.len() == 9 && solid(out)
+    for s in 0..3 {
+        let line = block.verts[edges[s].0]
+        for p in points(out, 6 + s) { assert ((p.x - line.x).hypot(p.y - line.y) - 0.9999).abs() < 1e-9 }
+    }
+    assert error_of(try bevel_edge_pairs_profiled(block, edges, 1.4, .Offset, 1, 0.5, .None, 2)).starts_with("bevel_edge_pairs_profiled: requested 1.4 exceeds contact limit ")
+}
+
+test "vertex cuts shrink to just short of contact" {
+    let block = sculta.primitives.make_box(2.0, 5.0, 7.0, 1)
+    set_uvs(mut block) { f, p => (p.x + p.z, p.y) }
+    set_colors(mut block)
+    assert error_of(try bevel_vertices(block, [0, 1], 70.0, .Percent, .None, 2)).starts_with("bevel_vertices_profile: requested 70 exceeds contact limit ")
+    let (out, sizes) = bevel_vertices(block, [0, 1], 70.0, .Percent, .Some(1e-4), 2)?
+    assert sizes.requested == 70.0 && ((sizes.contact ?? 0.0) - 50.0).abs() < 1e-12 && (sizes.applied - 49.995).abs() < 1e-12
+    assert out.verts.len() == 12 && out.faces.len() == 8 && solid(out)
+    assert out.uvs.len() == out.corners.len() && out.colors.len() == out.corners.len()
+}
+
+priv fn edge_error(e: (u64, u64), amount: f64, segs: u64, shape: f64, margin: Option<f64>) -> str {
+    error_of(try bevel_edge_pairs_profiled(cube(2.0), [e], amount, .Offset, segs, shape, margin, 2))
+}
+
+test "invalid requests" {
+    let b = cube(2.0)
+    assert edge_error((1, 5), 0.0, 1, 0.5, .None) == "bevel_edge_pairs_profiled: amount must be positive and finite"
+    assert edge_error((1, 5), std.f64.NAN, 1, 0.5, .None) == "bevel_edge_pairs_profiled: amount must be positive and finite"
+    assert edge_error((1, 5), 0.1, 0, 0.5, .None) == "bevel_edge_pairs_profiled: segments must be >= 1"
+    assert edge_error((1, 5), 0.1, 1, 1.5, .None) == "bevel_edge_pairs_profiled: shape must be in [0, 1]"
+    assert edge_error((1, 5), 0.1, 1, 0.5, .Some(1.0)) == "bevel_edge_pairs_profiled: clamp_margin must be in [0, 1)"
+    assert edge_error((0, 6), 0.1, 1, 0.5, .None) == "bevel_edge_pairs_profiled: missing edge (0, 6)"
+    assert edge_error((0, 9), 0.1, 1, 0.5, .None) == "bevel_edge_pairs_profiled: invalid edge (0, 9)"
+    assert error_of(try bevel_edge_pairs_profiled(b, [(1, 5), (5, 1)], 0.1, .Offset, 1, 0.5, .None, 2)) == "bevel_edge_pairs_profiled: duplicate edge (5, 1)"
+    assert error_of(try bevel_edge_pairs_profiled(b, [], 0.1, .Offset, 1, 0.5, .None, 2)) == "bevel_edge_pairs_profiled: empty edge list"
+    assert error_of(try bevel_edge_pairs_clamped(b, [(1, 5)], 0.1, .Offset, 1, std.f64.NAN, 2)) == "bevel_edge_pairs_clamped: clamp_margin must be in [0, 1)"
+    assert error_of(try bevel_vertices(b, [8], 0.1, .Offset, .None, 2)) == "bevel_vertices_profile: vertex 8 out of range"
+    assert error_of(try bevel_vertices(b, [1, 1], 0.1, .Offset, .None, 2)) == "bevel_vertices_profile: duplicate vertex 1"
+    assert error_of(try bevel_vertices(sculta.mesh.PolyMesh.new(), [0], 0.1, .Offset, .None, 2)) == "bevel_vertices_profile: input mesh must be a closed valid solid"
+}
+
+priv fn strip(m: sculta.mesh.PolyMesh, segs: u64) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    bevel_edge_pairs_profiled(m, [(1, 5)], 0.2, .Offset, segs, 0.5, .None, 2)?.0
+}
+
+test "strip quads take the nearer face and stop charts at a seam" {
+    let b = cube(2.0)
+    paint(mut b) { f => if f == 2 { 1 } else { 0 } }
+    // Unrolled around edge (1, 5), with every face moved to its own place.
+    set_uvs(mut b) { f, p => (p.x + p.y + 10.0 * f.to_f64(), p.z) }
+    set_colors(mut b)
+    let three = strip(b, 3)?
+    assert solid(three)
+    assert mats(three, 6) == "1 1 0 " && mats(strip(b, 4)?, 6) == "1 1 0 0 "
+
+    let charts = VertexCapCharts.new(b)?
+    let quads = [quad(three, 6), quad(three, 7), quad(three, 8)]
+    let got = charts.strip_samples(1, 5, quads)?
+    assert got[0].face == 2 && got[1].face == 2 && got[2].face == 5
+    // Both charts end on the old edge, where U is a whole multiple of ten.
+    let on_edge: Vec<u64> = [0, 0, 0]
+    for i in 0..3 {
+        let base = 10.0 * got[i].face.to_f64()
+        for uv in got[i].uvs {
+            assert (uv[0].to_f64() - base).abs() < 0.3
+            if (uv[0].to_f64() - base).abs() < 1e-5 { on_edge[i] += 1 }
+        }
+        assert got[i].colors.len() == 4 && got[i].colors[3] == [0.25, 0.5, 0.75, 1.0]
+    }
+    assert on_edge == [0, 2, 2]
+
+    let back = charts.strip_samples(1, 5, [quads[2], quads[1], quads[0]])?
+    assert back[0].face == 5 && back[1].face == 2 && back[2].face == 2
+    assert error_of(try charts.strip_samples(1, 5, [])) == "strip_samples: no quads"
+    assert error_of(try charts.strip_samples(0, 5, [quads[0]])) == "strip_samples: edge (0, 5) does not have two faces"
+    quads[1][0].z += 0.5
+    assert error_of(try charts.strip_samples(1, 5, quads)) == "strip_samples: consecutive quads do not share a long side"
+}
+
+test "the middle quad of a strip spans both faces of a continuous edge" {
+    let b = cube(2.0)
+    set_uvs(mut b) { f, p => (p.x + p.y, p.z) }
+    let got = VertexCapCharts.new(b)?.strip_samples(1, 5, [quad(strip(b, 1)?, 6)])?
+    assert got[0].face == 2 && got[0].colors.len() == 0
+    let us: Vec<f64> = [uv[0].to_f64() for uv in got[0].uvs]
+    us.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    assert (us[0] + 0.2).abs() < 1e-5 && (us[1] + 0.2).abs() < 1e-5 && (us[2] - 0.2).abs() < 1e-5 && (us[3] - 0.2).abs() < 1e-5
+}
+
+priv fn uv_corner(out_vert: u64, src_face: u64, uv: [f32; 2]) -> BevelUvCorner { BevelUvCorner { out_vert, src_vert: 5, src_face, uv } }
+
+test "corner UVs merge within one island only" {
+    let b = cube(2.0)
+    set_uvs(mut b) { f, p => if f == 2 && p == sculta.math.v3(1.0, -1.0, 1.0) { (0.0001, 0.0001) } else if f == 5 && p == sculta.math.v3(1.0, -1.0, 1.0) { (0.00021, 0.0) } else { (0.0, 0.0) } }
+    let charts = VertexCapCharts.new(b)?
+    let given = [uv_corner(10, 0, [0.0, 1.0]), uv_corner(10, 2, [1.0, 0.0]), uv_corner(10, 5, [0.25, 0.75]), uv_corner(11, 0, [0.1, 0.2])]
+    let k = given.clone()
+    charts.merge_corner_uvs(mut k)?
+    assert k[0].uv == [0.5, 0.5] && k[1].uv == [0.5, 0.5] && k[2].uv == [0.25, 0.75] && k[3].uv == [0.1, 0.2]
+
+    let k = given.clone()
+    k[1].src_vert = 4
+    assert error_of(try charts.merge_corner_uvs(mut k)) == "merge_corner_uvs: output vertex 10 comes from both vertex 5 and 4"
+    let k = given.clone()
+    k[1].uv[0] = std.f64.NAN.to_f32()
+    assert error_of(try charts.merge_corner_uvs(mut k)) == "merge_corner_uvs: corner 1 has a non-finite UV"
+    let k = given.clone()
+    k[1].src_face = 6
+    assert error_of(try charts.merge_corner_uvs(mut k)) == "merge_corner_uvs: source face 6 does not exist"
+    let k = given.clone()
+    k[1].src_face = 1
+    assert error_of(try charts.merge_corner_uvs(mut k)) == "merge_corner_uvs: source face 1 does not contain vertex 5"
+}
+
+priv fn mask_text(c: VertexCapCharts, edges: [(u64, u64)]) -> str {
+    match try c.strip_layer_mask(edges) {
+        .Err(e) => e.msg.clone(),
+        .Ok(mask) => {
+            let s = ""
+            for x in mask.seams { s.push(if x { "1" } else { "0" }) }
+            s.push(" ")
+            for x in mask.independent_samples { s.push(if x { "1" } else { "0" }) }
+            s
+        },
+    }
+}
+
+test "the seam mask spreads along connected edges" {
+    let b = cube(2.0)
+    set_uvs(mut b) { f, p => if f == 2 && p == sculta.math.v3(1.0, -1.0, 1.0) { (0.25, 0.5) } else { (0.0, 0.0) } }
+    let charts = VertexCapCharts.new(b)?
+    assert mask_text(charts, [(1, 5)]) == "1 1"
+    assert mask_text(charts, [(6, 7), (1, 5), (0, 3)]) == "010 010"
+    assert mask_text(charts, [(6, 7), (1, 5), (0, 3), (5, 6)]) == "0100 1101"
+    assert mask_text(charts, [(3, 7), (0, 3), (6, 7), (5, 6), (1, 5)]) == "00001 11111"
+    assert mask_text(charts, [(6, 7), (0, 3), (2, 3)]) == "000 000"
+    assert mask_text(charts, [(1, 5), (5, 1)]) == "strip_layer_mask: duplicate edge (5, 1)"
+    assert mask_text(charts, [(1, 5), (0, 6)]) == "strip_layer_mask: missing edge (0, 6)"
+    assert mask_text(charts, [(3, 3)]) == "strip_layer_mask: degenerate edge (3, 3)"
+}
+
+priv struct Pair { cube: sculta.mesh.PolyMesh, out: sculta.mesh.PolyMesh }
+
+/// A cube with material `i` on face `i`, bevelled at the three edges of vertex 5.
+priv fn junction(segs: u64, offset: f64, shape: f64) -> Pair fails { sculta.Error } {
+    let b = cube(2.0)
+    paint(mut b) { f => f }
+    set_uvs(mut b) { f, p => (p.x + p.z, p.y) }
+    let out = bevel_edge_pairs_profiled(b, CORNER_EDGES, offset, .Offset, segs, shape, .None, 2)?.0
+    assert solid(out)
+    Pair { cube: b, out }
+}
+
+test "a corner patch takes the materials of its sectors" {
+    assert mats(junction(2, 0.2, 0.5)?.out, 12) == "2 0 5 "
+    assert mats(junction(3, 0.2, 0.5)?.out, 15) == "2 2 0 0 5 0 0 "
+}
+
+test "samples of a corner patch with one polygon" {
+    let j = junction(1, 0.2, 0.5)?
+    let patch: Vec<Vec<sculta.math.Vec3>> = [points(j.out, j.out.faces.len() - 1)]
+    let charts = VertexCapCharts.new(j.cube)?
+    let one = charts.junction_samples(5, [4, 1, 6], 1, patch)?
+    assert one.len() == 1 && one[0].face == 0 && one[0].uvs.len() == 3
+    assert error_of(try charts.junction_samples(5, [6, 1, 4], 1, patch)).ends_with("list the spokes in the other direction")
+    assert error_of(try charts.junction_samples(5, [4, 1], 1, patch)) == "junction_samples: at least three spokes are needed"
+    assert error_of(try charts.junction_samples(5, [4, 1, 1], 1, patch)) == "junction_samples: spoke 1 is repeated or is the vertex itself"
+    assert error_of(try charts.junction_samples(5, [4, 1, 3], 1, patch)).starts_with("junction_samples: ")
+    assert j.cube.corners[j.cube.faces[0].start.to_u64() + 1] == 5
+    j.cube.uvs[j.cube.faces[0].start.to_u64() + 1][0] += 4.0
+    let seam = VertexCapCharts.new(j.cube)?.junction_samples(5, [4, 1, 6], 1, patch)?
+    assert seam[0].face == 0
+    for uv in seam[0].uvs { assert uv[0] > 4.0 }
+}
+
+test "samples of corner patches agree with the materials" {
+    for segs in 2..6 {
+        let j = junction(segs, 0.3, 0.5)?
+        let first = 6 + 3 * segs
+        let grid: Vec<Vec<sculta.math.Vec3>> = []
+        for f in first..j.out.faces.len() { grid.push(points(j.out, f)) }
+        for seams in [false, true] {
+            if seams { set_uvs(mut j.cube) { f, p => (p.x + 10.0 * f.to_f64(), p.y + p.z) } }
+            let charts = VertexCapCharts.new(j.cube)?
+            // The answer cannot depend on which spoke is named first.
+            for turn in 0..3 {
+                let ring: Vec<u64> = [4, 1, 6]
+                let got = charts.junction_samples(5, [ring[turn], ring[(turn + 1) % 3], ring[(turn + 2) % 3]], segs, grid)?
+                assert got.len() == grid.len()
+                for i in 0..got.len() {
+                    assert got[i].face == j.out.faces[first + i].mat_id.to_u64()
+                    for uv in got[i].uvs { assert !seams || (uv[0].to_f64() - 10.0 * got[i].face.to_f64()).abs() < 1.5 }
+                }
+            }
+            assert error_of(try charts.junction_samples(5, [4, 1, 6], segs, grid.slice(1, grid.len()))).contains("polygons do not make a patch of 3 sectors")
+            assert error_of(try charts.junction_samples(5, [4, 1, 6], 0, grid)) == "junction_samples: at least one segment is needed"
+        }
+    }
+}
+
+test "corner patches lie on the superellipsoid" {
+    for k in [(0.125f64, 2.0f64 / 3.0f64), (0.5f64, 2.0f64)] {
+        let out = junction(4, 0.5, k.0)?.out
+        assert out.faces.len() == 30
+        for f in 18..30 {
+            for p in points(out, f) {
+                let q = p.sub(sculta.math.v3(0.5, -0.5, 0.5)).div(0.5)
+                assert (q.x.abs().pow(k.1) + q.y.abs().pow(k.1) + q.z.abs().pow(k.1) - 1.0).abs() < 2e-7
+            }
+        }
+    }
+}
+
+test "corner patches are solid for every profile" {
+    for segs in 1..8 {
+        let last: f64 = 0.0
+        for shape in [0.0f64, 0.1, 0.25, 0.4, 0.5, 0.8, 1.0] {
+            let volume = junction(segs, 0.4, shape)?.out.signed_volume()
+            assert volume >= last - 1e-9
+            last = volume
+        }
+        // Shape 1 leads through the old corner, which an even count samples.
+        let kept = false
+        for p in junction(segs, 0.4, 1.0)?.out.verts { kept = kept || p.sub(sculta.math.v3(1.0, -1.0, 1.0)).len() < 1e-9 }
+        assert kept == (segs % 2 == 0)
+    }
+}
+
+/// A sheared box with one chart per face and a second material on face 4, which is the bottom.
+priv fn sheared() -> sculta.mesh.PolyMesh {
+    let b = sculta.primitives.make_box(2.0, 4.0, 3.0, 1)
+    b.clear_surfaces()
+    for v in 4..8 { b.verts[v] = b.verts[v].add(sculta.math.v3(0.4, 0.6, 0.0)) }
+    let out = sculta.ops.shell_of(b)
+    for v in b.verts { let _ = out.add_vert(v) }
+    for f in [0u64, 4u64, 2u64, 3u64, 1u64, 5u64] { sculta.ops.copy_face(mut out, b, b.faces[f]) }
+    set_uvs(mut out) { f, p => (p.x + 10.0 * f.to_f64(), p.y) }
+    paint(mut out) { f => if f == 4 { 1 } else { 0 } }
+    assert solid(out)
+    out
+}
+
+test "a flat vertex cut samples one chart" {
+    let (out, sizes) = bevel_vertices(sheared(), [0], 0.25, .Offset, .None, 2)?
+    assert solid(out) && out.faces.len() == 7
+    let cap = out.faces[6]
+    assert cap.mat_id == 1 && cap.n == 3
+    for e in [(39.0f64, -1.75f64), (39.25f64, -2.0f64), (39.03241f64, -1.9513847f64)] {
+        let found = false
+        for k in cap.start.to_u64()..cap.start.to_u64() + 3 { found = found || ((out.uvs[k][0].to_f64() - e.0).abs() < 1e-4 && (out.uvs[k][1].to_f64() - e.1).abs() < 1e-4) }
+        assert found
+    }
+}
+
+test "a rounded vertex cut reports its sources" {
+    for shape in [0.5f64, 0.125, 0.0] {
+        let r = bevel_vertices_profile(sheared(), [0], 0.25, .Offset, .None, 3, shape, 2)?
+        assert solid(r.mesh) && r.patches.len() == 1 && r.patches[0].first_face == 6
+        assert r.patches[0].donors == [4, 4, 2, 2, 1, 1, 4]
+        let last = r.mesh.faces[r.mesh.faces.len() - 1]
+        assert last.mat_id == 1
+        for k in last.start.to_u64()..last.start.to_u64() + last.n.to_u64() { assert r.mesh.uvs[k][0] >= 38.5 && r.mesh.uvs[k][0] < 41.5 }
+    }
+    let full = try bevel_vertices_profile(sheared(), [0], 0.25, .Offset, .None, 3, 1.0, 2)
+    assert error_of(full) == "bevel_vertices_profile: shape must be in [0, 1) (outward square shape=1 retraces cut edges)"
+}
+
+test "vertex cuts have the expected size" {
+    let two = bevel_vertices_profile(cube(2.0), [0, 1], 0.25, .Offset, .None, 3, 0.5, 2)?.mesh
+    assert two.verts.len() == 30 && two.faces.len() == 20 && solid(two)
+    let pyramid = sculta.primitives.make_cone(1.0, 0.0, 2.0, 5, 1)
+    let apex: u64 = 0
+    for v in 0..pyramid.verts.len() {
+        if pyramid.verts[v].z > pyramid.verts[apex].z { apex = v }
+    }
+    let blunt = bevel_vertices_profile(pyramid, [apex], 0.3, .Offset, .None, 4, 0.5, 2)?.mesh
+    assert blunt.verts.len() == 36 && blunt.faces.len() == 26 && solid(blunt)
+    let notched = bevel_vertices_profile(cube(2.0), [0], 0.5, .Offset, .None, 4, 0.0, 2)?.mesh
+    for step in [sculta.math.v3(0.5, 0.5, 0.0), sculta.math.v3(0.5, 0.0, 0.5), sculta.math.v3(0.0, 0.5, 0.5)] {
+        let found = false
+        for p in notched.verts { found = found || p.sub(cube(2.0).verts[0].add(step)).len() < 1e-9 }
+        assert found
+    }
+}
+
+test "vertex cuts are solid for every profile" {
+    for m in [cube(2.0), sculta.primitives.make_cone(1.0, 0.0, 2.0, 5, 1)] {
+        for segs in 1..7 {
+            for shape in [0.0f64, 0.125, 0.25, 0.5, 0.75, 0.95] { assert solid(bevel_vertices_profile(m, [0, 2], 0.3, .Offset, .None, segs, shape, 2)?.mesh) }
+        }
+    }
+}

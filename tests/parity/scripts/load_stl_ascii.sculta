@@ -1,0 +1,2 @@
+units("mm")
+a = load("fixtures/cube_ascii_25mm.stl")

@@ -1,0 +1,1 @@
+a = box(3,3,2) | bevel(vertical, 0.4, segs=3) | shell(0.15)

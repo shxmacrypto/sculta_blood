@@ -1,0 +1,1 @@
+a = cone(0.3,0,0.6) | pattern_radial(count=5, r=1.5, axis=y, union=false)

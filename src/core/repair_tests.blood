@@ -1,0 +1,58 @@
+namespace sculta.repair
+
+priv fn cube() -> sculta.mesh.PolyMesh { sculta.mesh.api_box(2.0, 2.0, 2.0) }
+
+test "a clean box is unchanged" {
+    let (out, rep) = repair_mesh(cube(), RepairOptions.default())
+    assert out.verts.len() == 8 && out.faces.len() == 6 && rep.watertight_after
+    assert rep.welded_verts == 0 && rep.flipped_faces == 0 && rep.holes_filled == 0
+    assert rep.summary("a") == "repair(a): WT=ok NM=0->0 B=0->0 (welded=0 degen=0 dup=0 tjunc=0 flipped=0 holes=0 fill_tris=0)"
+}
+
+test "an empty mesh comes back empty" {
+    let (out, rep) = repair_mesh(sculta.mesh.PolyMesh.new(), RepairOptions.default())
+    assert out.faces.len() == 0 && !rep.watertight_after
+}
+
+test "a missing face is filled and a flipped face turned" {
+    let m = cube()
+    m.reverse_face(2)
+    m.faces.truncate(5)
+    m.corners.truncate(20)
+    let (out, rep) = repair_mesh(m, RepairOptions.default())
+    assert rep.flipped_faces == 1 && rep.holes_filled == 1 && rep.fill_triangles == 2
+    assert rep.watertight_after && out.faces.len() == 7 && out.signed_volume() > 7.999
+    assert out.has_tag(5, "repaired")
+}
+
+test "an inside out box is turned outward" {
+    let m = cube()
+    m.flip_winding()
+    let (out, _) = repair_mesh(m, RepairOptions.default())
+    assert out.signed_volume() > 7.999
+}
+
+test "split corners, duplicates and slivers are removed" {
+    let m = sculta.mesh.PolyMesh.new()
+    let c = cube()
+    for f in 0..6u64 {
+        let ids: Vec<u32> = []
+        for x in c.loop_of(f) { ids.push(m.add_vert(c.verts[x.to_u64()])) }
+        let _ = m.add_face(ids, 1)
+    }
+    let _ = m.add_face([0, 1, 2, 3], 1)
+    let _ = m.add_face([0, 1, 1], 1)
+    let _ = m.add_vert(sculta.math.v3(std.f64.NAN, 0.0, 0.0))
+    let _ = m.add_face([24, 1, 2], 1)
+    let (out, rep) = repair_mesh(m, RepairOptions.default())
+    assert rep.welded_verts == 16 && rep.removed_duplicate_faces == 1 && rep.removed_degenerate_faces == 2
+    assert out.verts.len() == 8 && out.faces.len() == 6 && rep.watertight_after
+}
+
+test "a fin on a shared edge is pruned" {
+    let m = cube()
+    let p = m.add_vert(sculta.math.v3(0.0, -3.0, 2.0))
+    let _ = m.add_face([4, 5, p], 1)
+    let (out, rep) = repair_mesh(m, RepairOptions.default())
+    assert rep.pruned_non_manifold_faces == 1 && out.faces.len() == 6 && rep.watertight_after && out.verts.len() == 8
+}

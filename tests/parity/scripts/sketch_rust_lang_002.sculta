@@ -1,0 +1,6 @@
+def oval(a, b, c) = [(c + a * cos(2 * pi * k / 18) * (1 + 0.05 * sin(4 * pi * k / 18) ** 2), b * sin(2 * pi * k / 18) * (1 + 0.05 * sin(4 * pi * k / 18) ** 2)) for k in range(18)]
+_body = loft([(-1.1, oval(0.30, 0.42, 0.10)), (-0.4, oval(0.55, 0.80, 0)), (0.5, oval(0.60, 0.74, -0.08)), (1.2, oval(0.28, 0.36, -0.15))], segs=18)
+  | rot(0, 90, 0) | subsurf(1)
+_horn = cone(0.10, 0.03, 0.9, segs=8)
+left = _body | add(_horn | rot(-55, 0, 0) | move(0.12, 0.65, 0.42))
+right = _body | add(_horn | rot(55, 0, 0) | move(0.12, -0.65, 0.42))

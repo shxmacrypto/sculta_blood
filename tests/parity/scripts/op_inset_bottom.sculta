@@ -1,0 +1,1 @@
+a = cyl(1,1) | inset(bottom, 0.2, 0.1)

@@ -1,0 +1,135 @@
+namespace sculta.uv
+
+// Types and small helpers shared by the UV unwrapper.
+
+/// No face, chart or vertex.
+pub const NONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// Quality figures of one atlas.
+@derive(Copy, Show)
+pub struct UvStats {
+    pub charts: u64
+    pub utilization: f64
+    pub mean_stretch: f64
+    pub max_stretch: f64
+    pub inverted_tris: u64
+    pub texel_cv: f64
+}
+
+/// Per-face geometry and neighbourhood, computed once per unwrap.
+pub struct Prep {
+    pub face_n: Vec<sculta.math.Vec3>
+    pub face_c: Vec<sculta.math.Vec3>
+    pub face_a: Vec<f64>
+    pub total_area: f64
+    /// Faces across the two-face edges, ascending and without repeats.
+    pub nbrs: Vec<Vec<u64>>
+}
+
+pub struct Chart {
+    /// Mesh faces of the chart.
+    pub faces: Vec<u64>
+    /// Local vertex of every corner, parallel to `faces`.
+    pub lv: Vec<Vec<u32>>
+    pub uvs: Vec<[f64; 2]>
+    pub w: f64
+    pub h: f64
+    /// Triangles with a surface area whose UV image is flipped or collapsed.
+    pub bad: u64
+    /// Exact isometric unrolling of an analytic surface or a quad grid.
+    pub iso: bool
+}
+
+/// A `(key, value)` pair ordered by key, then value.
+@derive(Copy, Eq, Ord)
+pub struct Kv { pub k: u64, pub v: u64 }
+
+/// A heap entry that pops the smallest `(dist, id)` first. `dist` must not be negative.
+@derive(Copy, Eq, Ord)
+pub struct Visit { pub key: u64, pub rid: u64 }
+
+@inline pub fn Visit.at(dist: f64, id: u64) -> Visit { Visit { key: std.u64.MAX - std.f64.to_bits(dist), rid: std.u64.MAX - id } }
+@inline pub fn Visit.id(v: Visit) -> u64 { std.u64.MAX - v.rid }
+@inline pub fn Visit.bits(v: Visit) -> u64 { std.u64.MAX - v.key }
+
+@inline pub fn cmp_f64(a: f64, b: f64) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+/// Every side of every listed face as `(edge key, position in the list)`, sorted.
+pub fn edge_links(m: sculta.mesh.PolyMesh, faces: [u64]) -> Vec<Kv> {
+    let out: Vec<Kv> = []
+    for i in 0..faces.len() {
+        let l = m.loop_of(faces[i])
+        for c in 0..l.len() { out.push(Kv { k: sculta.deform.edge_key(l[c], l[(c + 1) % l.len()]), v: i }) }
+    }
+    out.sort()
+    out
+}
+
+/// End of the run of equal keys that starts at `i`.
+pub fn run_end(links: [Kv], i: u64) -> u64 {
+    let j = i + 1
+    while j < links.len() && links[j].k == links[i].k { j += 1 }
+    j
+}
+
+pub fn Prep.new(m: sculta.mesh.PolyMesh) -> Prep {
+    let nf = m.faces.len()
+    let face_n: Vec<sculta.math.Vec3> = Vec.with_capacity(nf)
+    let face_c: Vec<sculta.math.Vec3> = Vec.with_capacity(nf)
+    let face_a: Vec<f64> = Vec.with_capacity(nf)
+    let total = 0.0
+    let all: Vec<u64> = Vec.with_capacity(nf)
+    for fi in 0..nf {
+        let a = std.f64.max(m.face_area(fi), 0.0)
+        total += a
+        face_n.push(m.face_normal(fi))
+        face_c.push(m.face_centroid(fi))
+        face_a.push(a)
+        all.push(fi)
+    }
+    let links = edge_links(m, all.view_of())
+    let pairs: Vec<Kv> = []
+    let i: u64 = 0
+    while i < links.len() {
+        let j = run_end(links.view_of(), i)
+        if j - i == 2 {
+            pairs.push(Kv { k: links[i].v, v: links[i + 1].v })
+            pairs.push(Kv { k: links[i + 1].v, v: links[i].v })
+        }
+        i = j
+    }
+    pairs.sort()
+    let nbrs: Vec<Vec<u64>> = Vec.with_capacity(nf)
+    for _ in 0..nf { nbrs.push([]) }
+    for i in 0..pairs.len() {
+        if i > 0 && pairs[i] == pairs[i - 1] { continue }
+        let at = pairs[i].k
+        nbrs[at].push(pairs[i].v)
+    }
+    Prep { face_n, face_c, face_a, total_area: total, nbrs }
+}
+
+/// Split a face list into edge-connected parts, so no chart holds separate islands.
+pub fn split_components(faces: [u64], nbrs: [Vec<u64>]) -> Vec<Vec<u64>> {
+    let inside: Set<u64> = Set.new()
+    for f in faces { inside.insert(f) }
+    let seen: Set<u64> = Set.new()
+    let comps: Vec<Vec<u64>> = []
+    for start in faces {
+        if !seen.insert(start) { continue }
+        let comp: Vec<u64> = [start]
+        let head: u64 = 0
+        while head < comp.len() {
+            let fi = comp[head]
+            head += 1
+            for nb in nbrs[fi].view_of() {
+                if inside.contains(nb) && seen.insert(nb) { comp.push(nb) }
+            }
+        }
+        comps.push(comp)
+    }
+    comps
+}
+
+/// Bring an angle into `[-pi, pi)`.
+@inline pub fn wrap_pi(a: f64) -> f64 { std.f64.rem_euclid(a + std.f64.PI, std.f64.TAU) - std.f64.PI }

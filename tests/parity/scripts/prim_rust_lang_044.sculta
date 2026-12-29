@@ -1,0 +1,1 @@
+g = gear(teeth=24, m=2.0, height=10.0, pa=20, bore=6.0)

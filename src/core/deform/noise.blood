@@ -1,0 +1,162 @@
+namespace sculta.deform
+
+/// Direction in which the pulse of `wave_heights` travels.
+@derive(Copy, Eq, Show)
+pub enum WaveMotion {
+    /// Straight fronts moving both ways along X.
+    X
+    /// Straight fronts moving both ways along Y.
+    Y
+    /// Circular fronts in the XY plane.
+    XY
+}
+
+/// Height at each point of a bump that has travelled `offset` from `origin` (or of an endless
+/// train of them): `height * (exp(-(1.5u)^2) - exp(-(1.5 width)^2))` for `|u| < width`, else 0.
+pub fn wave_heights(points: [sculta.math.Vec3], motion: WaveMotion, origin: sculta.math.Vec3, offset: f64, width: f64, height: f64, repeat: bool) -> Vec<f32> fails { sculta.Error } {
+    if !origin.is_finite() || !offset.is_finite() || !height.is_finite() {
+        fail sculta.Error { msg: "wave_heights: origin, offset and height must be finite" }
+    }
+    if !width.is_finite() || width <= 0.0 {
+        fail sculta.Error { msg: "wave_heights: width must be finite and positive (got ${num(width)})" }
+    }
+    let period = 2.0 * width
+    let out: Vec<f32> = Vec.with_capacity(points.len())
+    for i in 0..points.len() {
+        let p = points[i]
+        let d = p.sub(origin)
+        let dist = match motion {
+            .X => d.x.abs(),
+            .Y => d.y.abs(),
+            .XY => std.f64.hypot(d.x, d.y),
+        }
+        let u = dist - offset
+        if !p.is_finite() || !u.is_finite() {
+            fail sculta.Error { msg: "wave_heights: point $i is not finite or too far away" }
+        }
+        if repeat {
+            // The remainder and the shift by one period are both exact.
+            u %= period
+            if u.abs() > width { u -= std.f64.copysign(period, u) }
+        }
+        u = u.abs()
+        if u >= width {
+            out.push(0.0)
+            continue
+        }
+        let a = 1.5 * u
+        let crest = std.f64.exp(-(a * a))
+        let drop = std.f64.expm1(-(1.5 * (width - u)) * (1.5 * (width + u)))
+        let value = (-height * crest * drop).to_f32()
+        if !(value - value == 0.0) { fail sculta.Error { msg: "wave_heights: the height at point $i is out of range" } }
+        out.push(value)
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn splitmix64(x: u64) -> u64 {
+    let z = x + 0x9E37_79B9_7F4A_7C15
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+@overflow(wrap)
+priv fn noise_grad3(ix: i64, iy: i64, iz: i64, seed: u64, dx: f64, dy: f64, dz: f64) -> f64 {
+    let h = seed ^ 0x243F_6A88_85A3_08D3
+    h = splitmix64(h ^ ix.to_u64())
+    h = splitmix64(h ^ iy.to_u64() * 0x9E37_79B9_7F4A_7C15)
+    h = splitmix64(h ^ iz.to_u64() * 0xBF58_476D_1CE4_E5B9)
+    // Perlin's 12 cube-edge gradients: the pair of axes, then one sign per term.
+    let g = (h & 15).to_u8()
+    let k: u8 = if g == 12 { 0 } else if g == 13 { 1 } else if g == 14 { 9 } else if g == 15 { 11 } else { g }
+    let a = if k < 8 { dx } else { dy }
+    let b = if k < 4 { dy } else { dz }
+    (if k & 1 == 0 { a } else { -a }) + (if k & 2 == 0 { b } else { -b })
+}
+
+@inline priv fn fade(t: f64) -> f64 { t * t * t * (t * (t * 6.0 - 15.0) + 10.0) }
+
+/// Deterministic improved Perlin noise in `[0, 1]`.
+@overflow(wrap)
+pub fn noise3(x: f64, y: f64, z: f64, seed: u64) -> f64 {
+    // A fixed offset so integer grids do not collapse to 0.5.
+    let px = x + 0.3141592653589793
+    let py = y + 0.2718281828459045
+    let pz = z + 0.1618033988749895
+    let xi = px.floor().to_i64()
+    let yi = py.floor().to_i64()
+    let zi = pz.floor().to_i64()
+    let xf = px - xi.to_f64()
+    let yf = py - yi.to_f64()
+    let zf = pz - zi.to_f64()
+    let u = fade(xf)
+    let v = fade(yf)
+    let w = fade(zf)
+    let n: [f64; 8] = [
+        noise_grad3(xi, yi, zi, seed, xf, yf, zf),
+        noise_grad3(xi + 1, yi, zi, seed, xf - 1.0, yf, zf),
+        noise_grad3(xi, yi + 1, zi, seed, xf, yf - 1.0, zf),
+        noise_grad3(xi + 1, yi + 1, zi, seed, xf - 1.0, yf - 1.0, zf),
+        noise_grad3(xi, yi, zi + 1, seed, xf, yf, zf - 1.0),
+        noise_grad3(xi + 1, yi, zi + 1, seed, xf - 1.0, yf, zf - 1.0),
+        noise_grad3(xi, yi + 1, zi + 1, seed, xf, yf - 1.0, zf - 1.0),
+        noise_grad3(xi + 1, yi + 1, zi + 1, seed, xf - 1.0, yf - 1.0, zf - 1.0),
+    ]
+    let x00 = n[0] + u * (n[1] - n[0])
+    let x10 = n[2] + u * (n[3] - n[2])
+    let x01 = n[4] + u * (n[5] - n[4])
+    let x11 = n[6] + u * (n[7] - n[6])
+    let y0 = x00 + v * (x10 - x00)
+    let y1 = x01 + v * (x11 - x01)
+    let val = y0 + w * (y1 - y0)
+    std.f64.max(0.0, std.f64.min(0.5 + 0.5 * val, 1.0))
+}
+
+/// Zero-centred fractal noise in `[-1, 1]`.
+@overflow(wrap)
+pub fn fbm3(p: sculta.math.Vec3, octaves: u64, seed: u64) -> f64 {
+    let sum = 0.0
+    let amp = 1.0
+    let freq = 1.0
+    let norm = 0.0
+    for oct in 0..std.num.clamp(octaves, 1, 12) {
+        let s = splitmix64(seed + oct * 0x9E37_79B9_7F4A_7C15)
+        sum += amp * (2.0 * noise3(p.x * freq, p.y * freq, p.z * freq, s) - 1.0)
+        norm += amp
+        amp *= 0.5
+        freq *= 2.0
+    }
+    std.f64.max(-1.0, std.f64.min(sum / norm, 1.0))
+}
+
+/// Move every shared vertex along its area-weighted normal by `amount * fbm3(p * scale)`.
+pub fn deform_noise(mesh: sculta.mesh.PolyMesh, amount: f64, scale: f64, octaves: u64, seed: u64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if !amount.is_finite() { fail sculta.Error { msg: "deform('noise'): amount must be finite (got ${num(amount)})" } }
+    if !scale.is_finite() || scale <= 0.0 { fail sculta.Error { msg: "deform('noise'): scale must be finite and > 0 (got ${num(scale)})" } }
+    if octaves < 1 || octaves > 12 { fail sculta.Error { msg: "deform('noise'): octaves must be in 1..=12 (got $octaves)" } }
+    if mesh.verts.len() == 0 || mesh.faces.len() == 0 { fail sculta.Error { msg: "deform('noise'): empty mesh" } }
+    let acc: Vec<sculta.math.Vec3> = Vec.filled(mesh.verts.len(), sculta.math.ZERO)
+    for fi in 0..mesh.faces.len() {
+        // The Newell normal is already area-weighted (twice the area).
+        let w = mesh.newell(fi).mul(0.5)
+        let a = w.len()
+        if !(a > 1e-15) || !a.is_finite() { continue }
+        for vi in mesh.loop_of(fi) { acc[vi.to_u64()] = acc[vi.to_u64()].add(w) }
+    }
+    let shells = capture_shells(mesh)
+    let out = mesh.clone()
+    drop_surfaces(mut out)
+    for i in 0..out.verts.len() {
+        let len = acc[i].len()
+        if len > 1e-12 {
+            let v = out.verts[i]
+            out.verts[i] = v.add_scaled(acc[i].div(len), amount * fbm3(v.mul(scale), octaves, seed))
+        }
+    }
+    restore_winding(mut out, shells)
+    out.si_cert = (0, 0)
+    out.manifold_cert = (0, 0)
+    out
+}

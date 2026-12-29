@@ -1,0 +1,1 @@
+c = box(1,1,1) | mat("wood", color=(1,0,0), faces="top") | mat("wood", faces="side")

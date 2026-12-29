@@ -1,0 +1,184 @@
+namespace sculta.formats
+
+/// Put the next logical OBJ line into `out`: comment removed, trailing space trimmed, `\` continuations joined.
+/// False at the end of the text.
+pub fn obj_record(src: [u8], mut at: u64, mut out: std.bytes.Bytes) -> bool fails { sculta.Error } {
+    out.clear()
+    let pending = false
+    loop {
+        if at >= src.len() {
+            if pending { fail sculta.Error { msg: "OBJ unfinished line continuation" } }
+            return false
+        }
+        let (end, next) = line_at(src, at, true)
+        let start = at
+        at = next
+        let stop = start
+        while stop < end && src[stop] != '#' { stop += 1 }
+        let (_, e) = trimmed(src, start, stop)
+        let e2 = if e < start { start } else { e }
+        if pending { out.push_byte(' ') }
+        if e2 > start && src[e2 - 1] == '\\' {
+            out.push_bytes(src[start..e2 - 1])
+            pending = true
+            continue()
+        }
+        out.push_bytes(src[start..e2])
+        return true
+    }
+}
+
+/// An explicit `# up: Y` or `# up: Z` comment among the first lines.
+pub fn obj_yup_header(src: [u8]) -> Option<bool> {
+    let at: u64 = 0
+    for _ in 0..32 {
+        if at >= src.len() { break }
+        let (end, next) = line_at(src, at, true)
+        let (a, b) = trimmed(src, at, end)
+        at = next
+        if a == b { continue }
+        if src[a] != '#' { break }
+        let (x, y) = trimmed(src, a + 1, b)
+        if y - x < 3 || !eq_nocase(src[x..x + 3], "up:") { continue }
+        let (p, q) = trimmed(src, x + 3, y)
+        let v = src[p..q]
+        if eq_nocase(v, "y") || eq_nocase(v, "+y") || eq_nocase(v, "y-up") || eq_nocase(v, "yup") { return .Some(true) }
+        if eq_nocase(v, "z") || eq_nocase(v, "+z") || eq_nocase(v, "z-up") || eq_nocase(v, "zup") { return .Some(false) }
+    }
+    .None
+}
+
+/// The vertex index of face word `tok` (`v/vt/vn`), or `.None` when the index part is empty.
+/// `bounds` is the wording of the two out of range messages.
+pub fn obj_index(tok: [u8], count: u64, part_reader: bool) -> Option<u64> fails { sculta.Error } {
+    let cut: u64 = 0
+    while cut < tok.len() && tok[cut] != '/' { cut += 1 }
+    if cut == 0 { return .None }
+    let raw = parse_i64(tok[0..cut]) ?? fail sculta.Error { msg: "OBJ face index '${text_of(tok)}': invalid digit found in string" }
+    if raw == 0 {
+        fail sculta.Error { msg: if part_reader { "OBJ 0 vertex index is invalid" } else { "OBJ vertex index 0 is invalid" } }
+    }
+    let vi: u64 = 0
+    if raw > 0 {
+        vi = raw.to_u64() - 1
+    } else {
+        let back = if raw == std.i64.MIN { std.u64.MAX } else { (-raw).to_u64() }
+        if back > count {
+            fail sculta.Error { msg: if part_reader { "OBJ negative vertex index out of range" } else { "OBJ negative vertex index $raw out of range" } }
+        }
+        vi = count - back
+    }
+    if vi >= count {
+        fail sculta.Error { msg: if part_reader { "OBJ vertex index $raw out of bounds ($count)" } else { "OBJ vertex index $raw out of range" } }
+    }
+    .Some(vi)
+}
+
+priv struct ObjPart {
+    name: str
+    idx: Vec<u32>
+    lens: Vec<u32>
+}
+
+priv fn joined_name(line: [u8], spans: [(u64, u64)]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 1..spans.len() {
+        if i > 1 { out.push_byte('_') }
+        out.push_bytes(line[spans[i].0..spans[i].1])
+    }
+    text_of(out.view_of())
+}
+
+/// A Wavefront OBJ file as separate parts, split by `o <name>` (or `g <name>`).
+pub fn read_obj_parts(bytes: [u8], yup: Option<bool>) -> Vec<(str, sculta.mesh.PolyMesh)> fails { sculta.Error } {
+    if bytes.len() > MAX_IMPORT_BYTES { fail sculta.Error { msg: "OBJ exceeds max size ($MAX_IMPORT_BYTES bytes)" } }
+    let _ = utf8(bytes, "OBJ")?
+    let convert = yup ?? obj_yup_header(bytes) ?? false
+    let verts: Vec<sculta.math.Vec3> = []
+    let parts: Vec<ObjPart> = []
+    let cur = ObjPart { name: "", idx: [], lens: [] }
+    let seen_o = false
+    let total: u64 = 0
+    let at: u64 = 0
+    let rec = std.bytes.Bytes.new()
+    let spans: Vec<(u64, u64)> = []
+    while obj_record(bytes, mut at, mut rec)? {
+        let line = rec.view_of()
+        words(line, 0, line.len(), ' ', mut spans)
+        if spans.len() == 0 { continue }
+        let tag = line[spans[0].0..spans[0].1]
+        if eq_lit(tag, "v") {
+            if verts.len() >= MAX_IMPORT_VERTS { fail sculta.Error { msg: "OBJ exceeds max vertex budget ($MAX_IMPORT_VERTS)" } }
+            verts.push(obj_vertex(line, spans, convert)?)
+        } else if eq_lit(tag, "o") || eq_lit(tag, "g") && !seen_o {
+            let is_o = tag[0] == 'o'
+            if is_o { seen_o = true }
+            let name = joined_name(line, spans)
+            if cur.lens.len() > 0 {
+                let done = std.mem.replace(mut cur, ObjPart { name: "", idx: [], lens: [] })
+                parts.push(done)
+            }
+            if !name.is_empty() {
+                cur.name = name
+            } else if is_o {
+                cur.name = "mesh"
+            }
+        } else if eq_lit(tag, "f") {
+            if total >= MAX_IMPORT_FACES { fail sculta.Error { msg: "OBJ exceeds max face budget ($MAX_IMPORT_FACES)" } }
+            let before = cur.idx.len()
+            for i in 1..spans.len() {
+                if obj_index(line[spans[i].0..spans[i].1], verts.len(), true)? is .Some(vi) { cur.idx.push(vi.to_u32()) }
+            }
+            let n = cur.idx.len() - before
+            if n >= 3 {
+                cur.lens.push(n.to_u32())
+                total += 1
+            } else {
+                cur.idx.truncate(before)
+            }
+        }
+    }
+    if cur.lens.len() > 0 { parts.push(move cur) }
+    if parts.len() == 0 { fail sculta.Error { msg: "OBJ contained no valid faces" } }
+
+    let used: Set<str> = Set.new()
+    let out: Vec<(str, sculta.mesh.PolyMesh)> = []
+    let weld = Weld.new(verts.len())
+    let ring: Vec<u32> = []
+    for p in 0..parts.len() {
+        let m = sculta.mesh.PolyMesh.new()
+        let tags = imported_tags(mut m)
+        weld.clear()
+        let k: u64 = 0
+        for n in parts[p].lens {
+            ring.clear()
+            for j in 0..n.to_u64() {
+                ring_push(mut ring, weld.vertex(mut m, verts[parts[p].idx[k + j].to_u64()]))
+            }
+            k += n.to_u64()
+            ring_close(mut ring)
+            if ring.len() >= 3 { let _ = push_face(mut m, ring, tags) }
+        }
+        if m.faces.len() > 0 {
+            ensure_outward(mut m)
+            let base: str = if parts[p].name.is_empty() { "mesh" } else { parts[p].name.clone() }
+            let name = push_unique_name(base, mut used)
+            out.push((name, m))
+        }
+    }
+    if out.len() == 0 { fail sculta.Error { msg: "OBJ contained no valid faces" } }
+    out
+}
+
+/// The position of a `v` record; `spans` are its words.
+pub fn obj_vertex(line: [u8], spans: [(u64, u64)], yup: bool) -> sculta.math.Vec3 fails { sculta.Error } {
+    if spans.len() < 2 { fail sculta.Error { msg: "OBJ v missing x" } }
+    let x = need_f64(line[spans[1].0..spans[1].1], "OBJ v x")?
+    if spans.len() < 3 { fail sculta.Error { msg: "OBJ v missing y" } }
+    let y = need_f64(line[spans[2].0..spans[2].1], "OBJ v y")?
+    if spans.len() < 4 { fail sculta.Error { msg: "OBJ v missing z" } }
+    let z = need_f64(line[spans[3].0..spans[3].1], "OBJ v z")?
+    if !x.is_finite() || !y.is_finite() || !z.is_finite() { fail sculta.Error { msg: "OBJ contains non-finite vertex coordinate" } }
+    let p = sculta.math.v3(x, y, z)
+    if yup { yup_to_zup(p) } else { p }
+}

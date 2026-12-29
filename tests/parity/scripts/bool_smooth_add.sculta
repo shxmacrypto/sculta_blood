@@ -1,0 +1,1 @@
+a = sphere(1,segs=16) | smooth_add(sphere(1,segs=16,at=(1.2,0,0)), 0.3)

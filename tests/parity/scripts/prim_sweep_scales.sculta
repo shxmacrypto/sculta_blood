@@ -1,0 +1,1 @@
+a = sweep(circle2d(0.3,segs=10), [(0,0,0),(0,0,1),(0,0,2)], scales=[1,0.4,1], cap="round")

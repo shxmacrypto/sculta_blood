@@ -1,0 +1,1 @@
+a = bevel_gear(z=30, m=1, fw=3, pressure_angle=20)

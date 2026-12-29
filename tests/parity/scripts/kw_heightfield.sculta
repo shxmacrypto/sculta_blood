@@ -1,0 +1,1 @@
+a = heightfield(heights=[[0,1],[1,0]], cell=2, base=1, scale_z=0.5)

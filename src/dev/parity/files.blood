@@ -1,0 +1,396 @@
+// Facts read back from exported files: size, triangles, bounds, STEP faces. No I/O.
+namespace sculta.parity
+
+pub struct Facts {
+    pub size: u64 = 0
+    pub tris: u64 = 0
+    /// Empty when the file has no points.
+    pub min: Vec<f64> = []
+    pub max: Vec<f64> = []
+    /// STEP only: "PLANE=6" per surface kind, sorted by kind.
+    pub faces: Vec<str> = []
+}
+
+fn bad(msg: str) -> sculta.Error { sculta.Error { msg: msg.clone() } }
+
+fn grow(mut f: Facts, x: f64, y: f64, z: f64) {
+    if f.min.is_empty() {
+        f.min = [x, y, z]
+        f.max = [x, y, z]
+        return
+    }
+    let p = [x, y, z]
+    for i in 0..3u64 {
+        f.min[i] = std.f64.min(f.min[i], p[i])
+        f.max[i] = std.f64.max(f.max[i], p[i])
+    }
+}
+
+fn u32_at(b: [u8], at: u64) -> u32 fails { sculta.Error } {
+    if at + 4 > b.len() { fail bad("file is cut short") }
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+fn u16_at(b: [u8], at: u64) -> u32 fails { sculta.Error } {
+    if at + 2 > b.len() { fail bad("file is cut short") }
+    b[at].to_u32() | (b[at + 1].to_u32() << 8)
+}
+
+fn text_of(b: [u8]) -> str fails { sculta.Error } {
+    std.text.from_utf8_slice(b) catch { std.Malformed { .. } => fail bad("file is not UTF-8") }
+}
+
+fn float(s: str) -> f64 fails { sculta.Error } {
+    std.num.parse_f64(s.trim()) catch { std.Malformed { .. } => fail bad("bad number in file") }
+}
+
+pub fn facts_of(ext: str, b: [u8]) -> Facts fails { sculta.Error } {
+    let f = if ext == "stl" { stl_facts(b)? }
+        else if ext == "obj" { obj_facts(text_of(b)?)? }
+        else if ext == "3mf" { model_facts(text_of(zip_entry(b, ".model")?.view_of())?)? }
+        else if ext == "step" { step_facts(text_of(b)?)? }
+        else if ext == "glb" { glb_facts(b)? }
+        else { fail bad("unknown export format") }
+    f.size = b.len()
+    f
+}
+
+fn stl_facts(b: [u8]) -> Facts fails { sculta.Error } {
+    let n = u32_at(b, 80)?.to_u64()
+    if 84 + n * 50 != b.len() { fail bad("not a binary STL") }
+    let f = Facts { tris: n }
+    for t in 0..n {
+        for v in 0..3u64 {
+            let at = 84 + t * 50 + 12 + v * 12
+            grow(mut f, std.f32.from_bits(u32_at(b, at)?).to_f64(), std.f32.from_bits(u32_at(b, at + 4)?).to_f64(), std.f32.from_bits(u32_at(b, at + 8)?).to_f64())
+        }
+    }
+    f
+}
+
+fn obj_facts(text: str) -> Facts fails { sculta.Error } {
+    let f = Facts {}
+    for line in text.lines() {
+        if line.starts_with("v ") {
+            let w = words(line)
+            if w.len() < 4 { fail bad("short v line") }
+            grow(mut f, float(w[1])?, float(w[2])?, float(w[3])?)
+        } else if line.starts_with("f ") {
+            let w = words(line)
+            if w.len() >= 4 { f.tris += w.len() - 3 }
+        }
+    }
+    f
+}
+
+pub fn words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in line.split(" ") {
+        let t = w.trim()
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+/// The first stored or deflated zip entry whose name ends in `suffix`.
+fn zip_entry(b: [u8], suffix: str) -> Vec<u8> fails { sculta.Error } {
+    if b.len() < 22 { fail bad("not a zip") }
+    let end = b.len() - 22
+    while u32_at(b, end)? != 101010256 {
+        if end == 0 { fail bad("zip has no directory") }
+        end -= 1
+    }
+    let count = u16_at(b, end + 10)?
+    let at = u32_at(b, end + 16)?.to_u64()
+    for _ in 0..count {
+        let method = u16_at(b, at + 10)?
+        let packed = u32_at(b, at + 20)?.to_u64()
+        let plain = u32_at(b, at + 24)?.to_u64()
+        let name_len = u16_at(b, at + 28)?.to_u64()
+        let skip = name_len + u16_at(b, at + 30)?.to_u64() + u16_at(b, at + 32)?.to_u64()
+        let local = u32_at(b, at + 42)?.to_u64()
+        if at + 46 + name_len > b.len() { fail bad("zip is cut short") }
+        if text_of(b[at + 46..at + 46 + name_len])?.ends_with(suffix) {
+            let data = local + 30 + u16_at(b, local + 26)?.to_u64() + u16_at(b, local + 28)?.to_u64()
+            if data + packed > b.len() { fail bad("zip is cut short") }
+            let raw = b[data..data + packed]
+            if method == 0 {
+                let out: Vec<u8> = []
+                for c in raw { out.push(c) }
+                return out
+            }
+            return std.compress.deflate.inflate_raw(raw, plain) catch {
+                _ => fail bad("zip entry does not inflate")
+            }
+        }
+        at += 46 + skip
+    }
+    fail bad("zip entry not found")
+}
+
+/// The value of `name="..."` inside one XML tag.
+fn attr(tag: str, name: str) -> str fails { sculta.Error } {
+    let key = " $name=\""
+    let at = (tag.find(key) catch { NotFound { .. } => fail bad("missing XML attribute") }) + key.len()
+    let end = tag.find_from("\"", at) catch { NotFound { .. } => fail bad("open XML attribute") }
+    tag[at..end]
+}
+
+fn model_facts(xml: str) -> Facts fails { sculta.Error } {
+    let f = Facts {}
+    for tag in xml.split("<") {
+        if tag.starts_with("triangle ") { f.tris += 1 }
+        else if tag.starts_with("vertex ") { grow(mut f, float(attr(tag, "x")?)?, float(attr(tag, "y")?)?, float(attr(tag, "z")?)?) }
+    }
+    f
+}
+
+/// Counts ADVANCED_FACE per surface type and bounds the VERTEX_POINT positions.
+fn step_facts(text: str) -> Facts fails { sculta.Error } {
+    let ids: Map<str, str> = Map.new()
+    let faces: Vec<str> = []
+    let points: Vec<str> = []
+    for stmt in text.split(";") {
+        let s = stmt.trim()
+        if !s.starts_with("#") { continue }
+        let eq = s.find("=") catch { NotFound { .. } => continue }
+        let id = s[0..eq].trim()
+        let body = s[eq + 1..s.len()].trim()
+        if body.starts_with("ADVANCED_FACE") {
+            faces.push(body)
+        } else if body.starts_with("VERTEX_POINT") {
+            points.push(last_ref(body)?)
+        } else {
+            ids.insert(move id, move body)
+        }
+    }
+    let f = Facts {}
+    let kinds: Vec<str> = []
+    for body in faces {
+        let surface = ids.lookup(last_ref(body)?).unwrap_or("?")
+        let paren = surface.find("(") catch { NotFound { .. } => surface.len() }
+        let kind = surface[0..paren].trim().clone()
+        kinds.push(if kind.is_empty() { "COMPLEX" } else { kind })
+    }
+    kinds.sort()
+    let i: u64 = 0
+    while i < kinds.len() {
+        let j = i
+        while j < kinds.len() && kinds[j] == kinds[i] { j += 1 }
+        f.faces.push("${kinds[i]}=${j - i}")
+        i = j
+    }
+    for p in points {
+        let body = ids.lookup(p).unwrap_or("")
+        let open = body.find(",(") catch { NotFound { .. } => continue }
+        let close = body.find_from(")", open) catch { NotFound { .. } => continue }
+        let xyz = body[open + 2..close].clone().split(",")
+        if xyz.len() == 3 { grow(mut f, float(xyz[0])?, float(xyz[1])?, float(xyz[2])?) }
+    }
+    f
+}
+
+/// The last `#n` reference in a STEP entity body.
+fn last_ref(body: str) -> str fails { sculta.Error } {
+    let at = body.len()
+    while at > 0 && body.byte(at - 1) != '#' { at -= 1 }
+    if at == 0 { fail bad("STEP entity without a reference") }
+    let end = at
+    while end < body.len() && body.byte(end) >= '0' && body.byte(end) <= '9' { end += 1 }
+    body[at - 1..end].clone()
+}
+
+fn glb_facts(b: [u8]) -> Facts fails { sculta.Error } {
+    if u32_at(b, 0)? != 1179937895 { fail bad("not a GLB") }
+    let len = u32_at(b, 12)?.to_u64()
+    if 20 + len > b.len() { fail bad("GLB is cut short") }
+    gltf_facts(b[20..20 + len]) catch { std.json.Bad { .. } => fail bad("bad glTF JSON"), _ => ? }
+}
+
+struct Accessor {
+    count: u64 = 0
+    min: Vec<f64> = []
+    max: Vec<f64> = []
+}
+
+@derive(Copy)
+struct Prim {
+    position: u64 = 0
+    indices: Option<u64> = .None
+}
+
+struct Node {
+    mesh: Option<u64> = .None
+    children: Vec<u64> = []
+    matrix: Vec<f64> = []
+    t: Vec<f64> = []
+    r: Vec<f64> = []
+    s: Vec<f64> = []
+}
+
+fn numbers(value: std.json.Cursor) -> Vec<f64> fails { std.json.Bad } {
+    let c = value
+    let v: Vec<f64> = []
+    while c.next_elem()? is .Some(e) { v.push(e.as_f64()?) }
+    v
+}
+
+fn gltf_facts(json: [u8]) -> Facts fails { sculta.Error, std.json.Bad } {
+    let top = std.json.Cursor.new(json)
+    let accessors: Vec<Accessor> = []
+    let meshes: Vec<Vec<Prim>> = []
+    let nodes: Vec<Node> = []
+    let roots: Vec<u64> = []
+    while top.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        let list = f.value
+        if key == "accessors" {
+            while list.next_elem()? is .Some(item) {
+                let e = item
+                let a = Accessor {}
+                while e.next_field()? is .Some(g) {
+                    let k = g.key_str()?
+                    if k == "count" { a.count = g.value.as_u64()? }
+                    else if k == "min" { a.min = numbers(g.value)? }
+                    else if k == "max" { a.max = numbers(g.value)? }
+                }
+                accessors.push(a)
+            }
+        } else if key == "meshes" {
+            while list.next_elem()? is .Some(item) {
+                let e = item
+                let prims: Vec<Prim> = []
+                while e.next_field()? is .Some(g) {
+                    if g.key_str()? != "primitives" { continue }
+                    let ps = g.value
+                    while ps.next_elem()? is .Some(item) {
+                        let p = item
+                        let prim = Prim {}
+                        while p.next_field()? is .Some(h) {
+                            let k = h.key_str()?
+                            if k == "indices" { prim.indices = .Some(h.value.as_u64()?) }
+                            else if k == "attributes" { prim.position = h.value.field("POSITION")?.as_u64()? }
+                        }
+                        prims.push(prim)
+                    }
+                }
+                meshes.push(prims)
+            }
+        } else if key == "nodes" {
+            while list.next_elem()? is .Some(item) {
+                let e = item
+                let n = Node {}
+                while e.next_field()? is .Some(g) {
+                    let k = g.key_str()?
+                    if k == "mesh" { n.mesh = .Some(g.value.as_u64()?) }
+                    else if k == "children" { for c in numbers(g.value)? { n.children.push(c.to_u64()) } }
+                    else if k == "matrix" { n.matrix = numbers(g.value)? }
+                    else if k == "translation" { n.t = numbers(g.value)? }
+                    else if k == "rotation" { n.r = numbers(g.value)? }
+                    else if k == "scale" { n.s = numbers(g.value)? }
+                }
+                nodes.push(n)
+            }
+        } else if key == "scenes" {
+            while list.next_elem()? is .Some(item) {
+                let e = item
+                while e.next_field()? is .Some(g) {
+                    if g.key_str()? == "nodes" { for c in numbers(g.value)? { roots.push(c.to_u64()) } }
+                }
+                break
+            }
+        }
+    }
+    let out = Facts {}
+    // Column-major 4x4 matrices, one per node still to visit.
+    let todo: Vec<(u64, Vec<f64>)> = []
+    for r in roots { todo.push((r, identity())) }
+    let visited: u64 = 0
+    while !todo.is_empty() {
+        let (i, parent) = todo.pop() catch { NotFound { .. } => break }
+        visited += 1
+        if i >= nodes.len() || visited > 100000 { fail bad("bad glTF node tree") }
+        let m = mul(parent, local(nodes[i]))
+        for c in nodes[i].children { todo.push((c, m.clone())) }
+        let .Some(mi) = nodes[i].mesh else { continue }
+        if mi >= meshes.len() { fail bad("bad glTF mesh index") }
+        for p in meshes[mi] {
+            if p.position >= accessors.len() { fail bad("bad glTF accessor") }
+            let at = p.indices.unwrap_or(p.position)
+            if at >= accessors.len() { fail bad("bad glTF accessor") }
+            out.tris += accessors[at].count / 3
+            if accessors[p.position].min.len() != 3 || accessors[p.position].max.len() != 3 { continue }
+            for corner in 0..8u64 {
+                let x = if corner & 1 == 0 { accessors[p.position].min[0] } else { accessors[p.position].max[0] }
+                let y = if corner & 2 == 0 { accessors[p.position].min[1] } else { accessors[p.position].max[1] }
+                let z = if corner & 4 == 0 { accessors[p.position].min[2] } else { accessors[p.position].max[2] }
+                grow(mut out, m[0] * x + m[4] * y + m[8] * z + m[12], m[1] * x + m[5] * y + m[9] * z + m[13], m[2] * x + m[6] * y + m[10] * z + m[14])
+            }
+        }
+    }
+    out
+}
+
+fn identity() -> Vec<f64> { [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] }
+
+fn mul(a: Vec<f64>, b: Vec<f64>) -> Vec<f64> {
+    let out = identity()
+    for c in 0..4u64 {
+        for r in 0..4u64 {
+            out[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3]
+        }
+    }
+    out
+}
+
+fn local(n: Node) -> Vec<f64> {
+    if n.matrix.len() == 16 { return n.matrix.clone() }
+    let m = identity()
+    if n.r.len() == 4 {
+        let x = n.r[0]
+        let y = n.r[1]
+        let z = n.r[2]
+        let w = n.r[3]
+        m[0] = 1.0 - 2.0 * (y * y + z * z)
+        m[1] = 2.0 * (x * y + z * w)
+        m[2] = 2.0 * (x * z - y * w)
+        m[4] = 2.0 * (x * y - z * w)
+        m[5] = 1.0 - 2.0 * (x * x + z * z)
+        m[6] = 2.0 * (y * z + x * w)
+        m[8] = 2.0 * (x * z + y * w)
+        m[9] = 2.0 * (y * z - x * w)
+        m[10] = 1.0 - 2.0 * (x * x + y * y)
+    }
+    if n.s.len() == 3 {
+        for c in 0..3u64 { for r in 0..3u64 { m[c * 4 + r] = m[c * 4 + r] * n.s[c] } }
+    }
+    if n.t.len() == 3 {
+        for i in 0..3u64 { m[12 + i] = n.t[i] }
+    }
+    m
+}
+
+/// Sizes may differ by 5% or 64 bytes (text formatting, vertex order); everything else must match.
+pub fn compare_facts(ext: str, a: Facts, b: Facts) -> Report {
+    let r = Report {}
+    if a.size != b.size {
+        let gap = if a.size > b.size { a.size - b.size } else { b.size - a.size }
+        let line = "$ext size: ref ${a.size} new ${b.size}"
+        if gap > 64 && gap * 20 > a.size { r.diffs.push(line) } else { r.info.push(line) }
+    }
+    if a.tris != b.tris { r.diffs.push("$ext triangles: ref ${a.tris} new ${b.tris}") }
+    if a.min.len() != b.min.len() {
+        r.diffs.push("$ext bounds: one file has no points")
+    } else if a.min.len() == 3 {
+        let scale = 0.0
+        for i in 0..3u64 { scale = std.f64.max(scale, a.max[i] - a.min[i]) }
+        for i in 0..3u64 {
+            if !close(a.min[i], b.min[i], scale) { r.diffs.push("$ext min[$i]: ref ${a.min[i]} new ${b.min[i]}") }
+            if !close(a.max[i], b.max[i], scale) { r.diffs.push("$ext max[$i]: ref ${a.max[i]} new ${b.max[i]}") }
+        }
+    }
+    let fa = std.text.join(a.faces, " ")
+    let fb = std.text.join(b.faces, " ")
+    if fa != fb { r.diffs.push("$ext faces: ref [$fa] new [$fb]") }
+    r
+}

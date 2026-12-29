@@ -1,0 +1,31 @@
+namespace sculta.bevel_pro
+
+test "a profile lies on its curve and is symmetric" {
+    for shape in [1e-6f64, 0.05, 0.125, 0.2, 0.25, 0.3, 0.5, 0.6, 0.9, 0.999] {
+        for n in 1..14 {
+            let p = sample_superellipse_2d(n, shape)
+            assert p.len() == n + 1 && p[0] == (1.0, 0.0) && p[n] == (0.0, 1.0)
+            let r = superellipse_exponent(shape)
+            for i in 0..n + 1 {
+                let (x, y) = p[i]
+                assert (y, x) == p[n - i]
+                assert (x.pow(r) + y.pow(r) - 1.0).abs() < 1e-12 * r.max(1.0)
+                assert i == 0 || (p[i - 1].0 >= x && p[i - 1].1 <= y)
+            }
+        }
+    }
+}
+
+test "profile special cases" {
+    let circle = sample_superellipse_2d(5, 0.5)
+    let line = sample_superellipse_2d(5, 0.25)
+    for i in 0..6 {
+        let (s, c) = std.f64.sin_cos(std.f64.PI / 10.0 * i.to_f64())
+        assert (circle[i].0 - c).abs() < 1e-12 && (circle[i].1 - s).abs() < 1e-12
+        let t = i.to_f64() / 5.0
+        assert (line[i].0 - (1.0 - t)).abs() < 1e-12 && (line[i].1 - t).abs() < 1e-12
+    }
+    assert sample_superellipse_2d(4, 0.0)[2] == (0.0, 0.0)
+    assert sample_superellipse_2d(4, 1.0)[2] == (1.0, 1.0)
+    assert (superellipse_exponent(0.125) - 2.0 / 3.0).abs() < 1e-15
+}

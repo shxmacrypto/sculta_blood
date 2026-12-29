@@ -1,0 +1,2 @@
+s = sphere(3,segs=24)
+d = text3d("A", height=1, depth=0.4) | map_surface(s, mode="project", dir="top", offset=-0.1)

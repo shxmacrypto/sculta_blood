@@ -1,0 +1,20 @@
+namespace sculta.units
+
+test "unit names parse in any case" {
+    assert Unit.parse("MM")? == .Millimeter
+    assert Unit.parse("metres")? == .Meter
+    assert Unit.parse(" inches ")? == .Inch
+    assert Unit.parse("micron")? == .Micrometer
+    let msg: str = ""
+    try { let _ = Unit.parse("Parsec")? } catch { sculta.Error { msg: m } => msg = m.clone() }
+    assert msg == "unknown unit 'parsec' (valid: m, cm, mm, um, in, ft)"
+    assert Unit.Meter.meters_per_unit() == 1.0
+}
+
+test "symbols and 3mf names parse back" {
+    let all: [Unit; 6] = [.Micrometer, .Millimeter, .Centimeter, .Meter, .Inch, .Foot]
+    for u in all {
+        assert Unit.parse(u.symbol())? == u
+        assert Unit.parse(u.threemf_name())? == u
+    }
+}

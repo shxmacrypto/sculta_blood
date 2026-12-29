@@ -1,0 +1,1 @@
+a = heightfield(grid=[[0,1,2,3],[1,2,3,4],[2,3,4,5]], cell_x=0.5, cell_y=2, z_scale=0.25, base_z=0.5)

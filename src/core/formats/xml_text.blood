@@ -1,0 +1,46 @@
+namespace sculta.formats
+
+/// The words of a number list; white space and commas separate.
+priv fn list_words(s: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    words(s, 0, s.len(), ',', mut out)
+    out
+}
+
+/// The finite numbers of a list; other words are skipped.
+pub fn f64_list(s: [u8]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for w in list_words(s) {
+        if parse_finite(s[w.0..w.1]) is .Some(v) { out.push(v) }
+    }
+    out
+}
+
+pub fn i64_list(s: [u8]) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for w in list_words(s) {
+        if parse_i64(s[w.0..w.1]) is .Some(v) { out.push(v) }
+    }
+    out
+}
+
+pub fn u64_list(s: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for w in list_words(s) {
+        if parse_u64(s[w.0..w.1]) is .Some(v) { out.push(v) }
+    }
+    out
+}
+
+/// Turn a Y-up (1) or X-up (0) document point into Z-up.
+pub fn doc_point(m: [[f64; 4]; 4], p: sculta.math.Vec3, up: u64) -> sculta.math.Vec3 { to_zup(mat4_apply(m, p), up) }
+
+pub fn keep_parts(parts: [(str, sculta.mesh.PolyMesh)]) -> Vec<u64> {
+    let keep: Vec<u64> = []
+    for i in 0..parts.len() {
+        if parts[i].1.verts.len() > 0 && parts[i].1.faces.len() > 0 { keep.push(i) }
+    }
+    keep
+}
+
+pub fn has_geometry(m: sculta.mesh.PolyMesh) -> bool { m.verts.len() > 0 && m.faces.len() > 0 }

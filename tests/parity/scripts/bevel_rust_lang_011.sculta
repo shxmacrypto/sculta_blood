@@ -1,0 +1,2 @@
+plate=box(3,6,2,at=(-1.5,0,0)) | mat("red") | add(box(3,6,2,at=(1.5,0,0)) | mat("blue"))
+        result=plate | bevel(top_rim,0.2,segs=3)
