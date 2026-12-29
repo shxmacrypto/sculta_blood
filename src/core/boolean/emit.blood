@@ -4,7 +4,8 @@ namespace sculta.boolean
 priv fn sample_face(m: sculta.mesh.PolyMesh, fi: u64, p: sculta.math.Vec3) -> (CornerSample, f64) {
     let l = m.loop_of(fi)
     let tris: Vec<[u32; 3]> = []
-    split_loop(m.verts, l, mut tris)
+    m.triangulate_face_corners_into(fi, mut tris)
+    if tris.len() + 2 != l.len() { split_loop(m.verts, l, mut tris) }
     let best = CornerSample { indices: [0; 3], weights: [1.0, 0.0, 0.0] }
     let dist = std.f64.INFINITY
     for t in tris {

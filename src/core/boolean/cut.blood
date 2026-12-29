@@ -545,9 +545,24 @@ priv fn beyond_sides(points: [sculta.math.Vec3], box: sculta.math.Aabb) -> Vec<u
     all != 0
 }
 
+/// The corners are not on one plane.
+priv fn is_bent(m: sculta.mesh.PolyMesh, l: [u32]) -> bool {
+    let (raw, longest) = loop_normal(m.verts, l)
+    let n = raw.normalized()
+    let o = m.verts[l[0].to_u64()]
+    for v in l { if m.verts[v.to_u64()].sub(o).dot(n).abs() > 1e-11 * longest { return true } }
+    false
+}
+
 /// Add the crossings of the ray with face `fi` to `sum`.
 @inline priv fn cross_face(m: sculta.mesh.PolyMesh, fi: u64, p: sculta.math.Vec3, axis: u64, tiny: f64, mut sum: i64, mut sure: bool) {
     let l = m.loop_of(fi)
+    if l.len() > 3 && is_bent(m, l) {
+        let tris: Vec<[u32; 3]> = []
+        m.triangulate_face_corners_into(fi, mut tris)
+        for t in tris { sum += ray_crossing(p, axis, m.verts[l[t[0].to_u64()].to_u64()], m.verts[l[t[1].to_u64()].to_u64()], m.verts[l[t[2].to_u64()].to_u64()], tiny, mut sure) }
+        return
+    }
     for i in 2..l.len() { sum += ray_crossing(p, axis, m.verts[l[0].to_u64()], m.verts[l[i - 1].to_u64()], m.verts[l[i].to_u64()], tiny, mut sure) }
 }
 
