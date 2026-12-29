@@ -1,0 +1,50 @@
+namespace sculta.primitives
+
+/// Every directed edge once, its reverse once, no repeated vertex along a side.
+priv fn closed(m: sculta.mesh.PolyMesh) -> bool {
+    let seen: Map<u64, u32> = Map.new()
+    let keys: Vec<u64> = []
+    for fi in 0..m.faces.len() {
+        let l = m.loop_of(fi)
+        if l.len() < 3 { return false }
+        for k in 0..l.len() {
+            let a = l[k].to_u64()
+            let b = l[(k + 1) % l.len()].to_u64()
+            if a == b { return false }
+            let key = a << 32 | b
+            if seen.contains(key) { return false }
+            seen.insert(key, 1)
+            keys.push(key)
+        }
+    }
+    for key in keys {
+        if !seen.contains(key << 32 | key >> 32) { return false }
+    }
+    m.faces.len() > 0
+}
+
+priv fn area(m: sculta.mesh.PolyMesh) -> f64 {
+    let a = 0.0
+    for fi in 0..m.faces.len() { a += m.face_area(fi) }
+    a
+}
+
+priv fn near(a: f64, b: f64) -> bool { (a - b).abs() <= 1e-9 * b.abs().max(1.0) }
+
+priv fn count_tag(m: sculta.mesh.PolyMesh, t: str) -> u64 {
+    let n = 0u64
+    for fi in 0..m.faces.len() { if m.has_tag(fi, t) { n += 1 } }
+    n
+}
+
+/// Closed, with the reference program's counts, volume and area.
+priv fn matches(m: sculta.mesh.PolyMesh, verts: u64, faces: u64, vol: f64, surface: f64) -> bool {
+    let ok = closed(m) && m.verts.len() == verts && m.faces.len() == faces && near(m.signed_volume(), vol) && near(area(m), surface)
+    if !ok {
+        let c = closed(m)
+        let v = m.signed_volume()
+        let a = area(m)
+        dbg("closed=$c verts=${m.verts.len()} faces=${m.faces.len()} vol=$v area=$a")
+    }
+    ok
+}
