@@ -1,0 +1,205 @@
+namespace sculta.render
+
+@derive(Copy)
+struct Seg { a: sculta.math.Vec3, b: sculta.math.Vec3 }
+
+/// A projected triangle, counter-clockwise, with its depth as a plane over the page.
+@derive(Copy)
+struct Cover {
+    p: [[f64; 2]; 3]
+    z0: f64
+    dz_du: f64
+    dz_dv: f64
+    u0: f64
+    u1: f64
+    v0: f64
+    v1: f64
+    near: f64
+}
+
+priv const HLR_CELLS: u64 = 32
+priv const MAX_HLR_FACES: u64 = 100000
+
+priv struct Grid { u: f64, v: f64, du: f64, dv: f64 }
+
+@inline priv fn cell(x: f64) -> u64 {
+    if !(x > 0.0) { 0 } else if x >= 31.0 { HLR_CELLS - 1 } else { x.to_u64() }
+}
+@inline priv fn Grid.col(g: Grid, u: f64) -> u64 { cell((u - g.u) * g.du) }
+@inline priv fn Grid.row(g: Grid, v: f64) -> u64 { cell((v - g.v) * g.dv) }
+
+priv fn covers(m: sculta.mesh.PolyMesh, p: [sculta.math.Vec3], eps: f64) -> Vec<Cover> {
+    let out: Vec<Cover> = Vec.with_capacity(m.faces.len() * 2)
+    let split: Vec<[u32; 3]> = []
+    for fi in 0..m.faces.len() {
+        let l = m.loop_of(fi)
+        split.clear()
+        m.triangulate_face_corners_into(fi, mut split)
+        for t in split {
+            let a = p[l[t[0].to_u64()].to_u64()]
+            let b = p[l[t[1].to_u64()].to_u64()]
+            let c = p[l[t[2].to_u64()].to_u64()]
+            let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+            if area.abs() <= eps { continue }
+            if area < 0.0 {
+                let k = b
+                b = c
+                c = k
+                area = -area
+            }
+            let e1 = b.sub(a)
+            let e2 = c.sub(a)
+            out.push(Cover {
+                p: [[a.x, a.y], [b.x, b.y], [c.x, c.y]], z0: a.z,
+                dz_du: (e1.z * e2.y - e2.z * e1.y) / area,
+                dz_dv: (e2.z * e1.x - e1.z * e2.x) / area,
+                u0: a.x.min(b.x).min(c.x), u1: a.x.max(b.x).max(c.x),
+                v0: a.y.min(b.y).min(c.y), v1: a.y.max(b.y).max(c.y),
+                near: a.z.min(b.z).min(c.z),
+            })
+        }
+    }
+    out
+}
+
+/// The part of `a..b` hidden behind `t`, as parameters along the segment.
+priv fn Cover.hides(t: Cover, a: sculta.math.Vec3, d: sculta.math.Vec3, eps: f64) -> Option<(f64, f64)> {
+    let lo: f64 = 0.0
+    let hi: f64 = 1.0
+    for k: u64 in 0..3 {
+        let q = t.p[k]
+        let r = t.p[if k == 2 { 0 } else { k + 1 }]
+        let nx = q[1] - r[1]
+        let ny = r[0] - q[0]
+        let num = (a.x - q[0]) * nx + (a.y - q[1]) * ny
+        let den = d.x * nx + d.y * ny
+        if den.abs() <= 1e-14 {
+            if num < -1e-12 { return .None }
+            continue
+        }
+        if den > 0.0 { lo = lo.max(-num / den) } else { hi = hi.min(-num / den) }
+        if lo >= hi - 1e-7 { return .None }
+    }
+    // Depth of the segment behind the triangle, linear along the segment.
+    let at0 = a.z - t.z0 - t.dz_du * (a.x - t.p[0][0]) - t.dz_dv * (a.y - t.p[0][1])
+    let slope = d.z - t.dz_du * d.x - t.dz_dv * d.y
+    let z0 = at0 + lo * slope
+    let z1 = at0 + hi * slope
+    if z0 > eps && z1 > eps { return .Some((lo, hi)) }
+    if z0 > eps && z1 <= eps {
+        let c = lo + (hi - lo) * ((z0 - eps) / (z0 - z1))
+        return if c > lo + 1e-7 { .Some((lo, c)) } else { .None }
+    }
+    if z0 <= eps && z1 > eps {
+        let c = lo + (hi - lo) * ((eps - z0) / (z1 - z0))
+        return if hi > c + 1e-7 { .Some((c, hi)) } else { .None }
+    }
+    .None
+}
+
+/// Split `edges` into the pieces seen by `cam` and the pieces hidden behind faces.
+fn clip_edges(m: sculta.mesh.PolyMesh, cam: OrthoCam, edges: [Seg], mut seen: Vec<Seg>, mut hidden: Vec<Seg>) {
+    seen.clear()
+    hidden.clear()
+    let tris: Vec<Cover> = []
+    let bb = cam.bounds(m.verts)
+    let span = bb.max.sub(bb.min)
+    let su = span.x.max(1e-6)
+    let sv = span.y.max(1e-6)
+    if m.faces.len() <= MAX_HLR_FACES {
+        let p: Vec<sculta.math.Vec3> = [cam.to_view(v) for v in m.verts]
+        tris = covers(m, p, 1e-12 * su * sv)
+    }
+    if tris.len() == 0 {
+        for e in edges { seen.push(e) }
+        return
+    }
+    let eps = (1e-4 * span.z.max(1e-6)).max(1e-7)
+    // Nearest first, so that a cell is done at the first triangle behind the edge.
+    tris.sort_by { a, b => order(a.near, b.near) }
+
+    let g = Grid { u: bb.min.x, v: bb.min.y, du: HLR_CELLS.to_f64() / su, dv: HLR_CELLS.to_f64() / sv }
+    let ends: Vec<u32> = Vec.filled(HLR_CELLS * HLR_CELLS + 1, 0)
+    for t in tris {
+        for y in g.row(t.v0)..g.row(t.v1) + 1 { for x in g.col(t.u0)..g.col(t.u1) + 1 { ends[y * HLR_CELLS + x + 1] += 1 } }
+    }
+    for i in 1..ends.len() { ends[i] += ends[i - 1] }
+    let items: Vec<u32> = Vec.filled(ends[HLR_CELLS * HLR_CELLS].to_u64(), 0)
+    let fill = ends.clone()
+    for i in 0..tris.len() {
+        let t = tris[i]
+        for y in g.row(t.v0)..g.row(t.v1) + 1 {
+            for x in g.col(t.u0)..g.col(t.u1) + 1 {
+                items[fill[y * HLR_CELLS + x].to_u64()] = i.to_u32()
+                fill[y * HLR_CELLS + x] += 1
+            }
+        }
+    }
+
+    let stamp: Vec<u32> = Vec.filled(tris.len(), 0)
+    let turn: u32 = 0
+    let cuts: Vec<(f64, f64)> = []
+    for e in edges {
+        let a = cam.to_view(e.a)
+        let b = cam.to_view(e.b)
+        let d = b.sub(a)
+        if d.x * d.x + d.y * d.y <= 1e-18 { continue }
+        let far = a.z.max(b.z) - eps
+        let u0 = a.x.min(b.x)
+        let u1 = a.x.max(b.x)
+        let v0 = a.y.min(b.y)
+        let v1 = a.y.max(b.y)
+        turn += 1
+        cuts.clear()
+        let whole = false
+        for y in g.row(v0)..g.row(v1) + 1 {
+            for x in g.col(u0)..g.col(u1) + 1 {
+                let at = y * HLR_CELLS + x
+                for k in ends[at].to_u64()..ends[at + 1].to_u64() {
+                    let i = items[k].to_u64()
+                    if stamp[i] == turn { continue }
+                    stamp[i] = turn
+                    let t = tris[i]
+                    if t.near >= far { break }
+                    if t.u1 < u0 || t.u0 > u1 || t.v1 < v0 || t.v0 > v1 { continue }
+                    if t.hides(a, d, eps) is .Some(c) {
+                        cuts.push(c)
+                        if c.0 <= 0.0 && c.1 >= 1.0 {
+                            whole = true
+                            break
+                        }
+                    }
+                }
+                if whole { break }
+            }
+            if whole { break }
+        }
+        if whole {
+            hidden.push(e)
+            continue
+        }
+        if cuts.len() == 0 {
+            seen.push(e)
+            continue
+        }
+        cuts.sort_by { p, q => order(p.0, q.0) }
+        let cur = 0.0
+        let (s, t) = cuts[0]
+        for i in 1..cuts.len() + 1 {
+            if i < cuts.len() && cuts[i].0 <= t + 1e-5 {
+                t = t.max(cuts[i].1)
+                continue
+            }
+            if s > cur + 1e-5 { seen.push(Seg { a: e.a.lerp(e.b, cur), b: e.a.lerp(e.b, s) }) }
+            if t > s + 1e-5 { hidden.push(Seg { a: e.a.lerp(e.b, s), b: e.a.lerp(e.b, t) }) }
+            cur = t
+            if i < cuts.len() {
+                s = cuts[i].0
+                t = cuts[i].1
+            }
+        }
+        if 1.0 > cur + 1e-5 { seen.push(Seg { a: e.a.lerp(e.b, cur), b: e.b }) }
+    }
+}
+
+@inline fn order(a: f64, b: f64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
