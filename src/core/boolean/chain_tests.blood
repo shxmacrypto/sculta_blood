@@ -1,0 +1,71 @@
+namespace sculta.boolean
+
+/// Apply `steps` random tools to one part, one after the other. Returns what is wrong, or "".
+priv fn chain_fault(seed: u64, kind: u64, steps: u64) -> str {
+    let s = seed.wrapping_mul(104729)
+    let part = cube(sculta.math.ZERO, 2.0)
+    for i in 0..steps {
+        let tool = random_solid(mut s, kind)
+        let pick = draw_int(mut s, 8)
+        let op: BoolOp = if pick < 4 { .Difference } else if pick < 7 { .Union } else { .Intersect }
+        // Common parts would soon leave nothing: use a big tool for them.
+        if op == .Intersect { for v in 0..tool.verts.len() { tool.verts[v] = tool.verts[v].mul(3.0) } }
+        let f = pair_fault(part, tool)
+        if f != "" { return "\n$seed step $i $op ${part.faces.len()} faces: $f" }
+        let next = combine(part, tool, op, .None, i.to_u32() + 2)
+        if next.mesh.faces.len() == 0 { return "" }
+        part = std.mem.replace(mut next.mesh, sculta.mesh.PolyMesh.new())
+    }
+    ""
+}
+
+priv fn chain_faults(kind: u64, first: u64, count: u64) -> str {
+    let out: str = ""
+    for seed in first..first + count { out.push(chain_fault(seed, kind, 12)) }
+    out
+}
+
+test "random chains in free positions 1" { assert chain_faults(0, 1, 40) == "" }
+test "random chains in free positions 2" { assert chain_faults(0, 41, 40) == "" }
+test "random chains on a grid 1" { assert chain_faults(1, 1, 40) == "" }
+test "random chains on a grid 2" { assert chain_faults(1, 41, 40) == "" }
+test "random chains on a grid 3" { assert chain_faults(1, 81, 40) == "" }
+test "random chains on a grid 4" { assert chain_faults(1, 121, 40) == "" }
+test "random chains on a grid 5" { assert chain_faults(1, 161, 40) == "" }
+test "random chains on a grid 6" { assert chain_faults(1, 201, 40) == "" }
+test "random chains on a grid 7" { assert chain_faults(1, 241, 40) == "" }
+test "random chains on a grid 8" { assert chain_faults(1, 281, 40) == "" }
+
+priv fn rod(r: f64, h: f64, x: f64, y: f64) -> sculta.mesh.PolyMesh { placed(cylinder(r, h, 32), sculta.math.ZERO, sculta.math.v3(x, y, 0.0)) }
+
+test "forty holes one after the other" {
+    let part = box_mesh(sculta.math.v3(-6.0, -4.0, -0.5), sculta.math.v3(6.0, 4.0, 0.5))
+    let hole = rod(0.2, 1.0, 0.0, 0.0).signed_volume()
+    for i: u64 in 0..40 {
+        part = boolean_op(part, rod(0.2, 2.0, -5.5 + 1.2 * (i % 10).to_f64(), -3.0 + 2.0 * (i / 10).to_f64()), .Difference, .None, i.to_u32() + 2)?
+        assert is_closed(part)
+        assert (part.signed_volume() - (96.0 - (i + 1).to_f64() * hole)).abs() < 1e-9
+    }
+    assert part.nudges.len() == 0
+}
+
+/// Six unit cubes around the origin. The flat tops grow by one overlapping piece at a time, so
+/// points inside the merged top meet the next cube.
+test "a ring of overlapping boxes has one hole" {
+    let one = cube(sculta.math.v3(1.0, 0.0, 0.0), 1.0)
+    let ring = one.clone()
+    for i: u64 in 1..6 { ring = boolean_op(ring, placed(one.clone(), sculta.math.v3(0.0, 0.0, 60.0 * i.to_f64()), sculta.math.ZERO), .Union, .None, 2)? }
+    let k = sculta.invariants.MeshInvariants.compute(ring)
+    assert k.watertight && k.components == 1 && k.genus == 1
+    assert (ring.signed_volume() - 5.536).abs() < 5e-4
+}
+
+/// An L-shaped step hollowed from above, as `shell_solid` does it.
+test "a step loses its inside through the top" {
+    let hollow = boolean_op(box_mesh(sculta.math.ZERO, sculta.math.v3(5.0, 1.2, 0.8)), box_mesh(sculta.math.ZERO, sculta.math.v3(2.0, 3.0, 0.8)), .Union, .None, 2)?
+    let inner = boolean_op(box_mesh(sculta.math.v3(0.15, 0.15, 0.15), sculta.math.v3(4.85, 1.05, 1.0)), box_mesh(sculta.math.v3(0.15, 0.15, 0.15), sculta.math.v3(1.85, 2.85, 1.0)), .Union, .None, 3)?
+    let r = boolean_op(hollow, inner, .Difference, .None, 4)?
+    assert is_closed(r) && r.nudges.len() == 0
+    assert (hollow.signed_volume() - 7.68).abs() < 1e-12
+    assert (r.signed_volume() - (7.68 - 0.65 * (4.7 * 0.9 + 1.7 * 1.8))).abs() < 1e-12
+}
