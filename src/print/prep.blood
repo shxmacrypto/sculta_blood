@@ -182,28 +182,75 @@ pub struct TriBvh {
 
 pub struct RayHit { pub t: f64, pub point: sculta.math.Vec3, pub face: u32, pub normal: sculta.math.Vec3 }
 
+/// Order `o` so that each half, quarter and so on is a compact group: halves at the median of the
+/// longest side.
+priv fn group_near(mut o: [u32], c: [sculta.math.Vec3]) {
+    let n = o.len()
+    if n <= 4 { return }
+    let b = sculta.math.Aabb.empty()
+    for i in o { b.include(c[i.to_u64()]) }
+    let e = b.max.sub(b.min)
+    let axis: u64 = if e.x >= e.y && e.x >= e.z { 0 } else if e.y >= e.z { 1 } else { 2 }
+    let mid = n / 2
+    let lo: u64 = 0
+    let hi = n - 1
+    while lo < hi {
+        let p = c[o[lo + (hi - lo) / 2].to_u64()].at(axis)
+        let i = lo
+        let j = hi
+        loop {
+            while c[o[i].to_u64()].at(axis) < p { i += 1 }
+            while c[o[j].to_u64()].at(axis) > p { j -= 1 }
+            if i >= j { break }
+            let t = o[i]
+            o[i] = o[j]
+            o[j] = t
+            i += 1
+            if j > 0 { j -= 1 }
+        }
+        // Left of `i` nothing is above `p`, right of `j` nothing is below it.
+        if mid <= j && j < hi { hi = j } else if mid >= i && i > lo { lo = i } else { break }
+    }
+    group_near(mut o[0..mid], c)
+    group_near(mut o[mid..n], c)
+}
+
 pub fn TriBvh.new(m: sculta.mesh.PolyMesh, topo: Topo) -> TriBvh {
     let vs: [sculta.math.Vec3] = m.verts
     let nt = topo.tris.len()
-    let tris: Vec<[u32; 3]> = Vec.with_capacity(nt)
-    let faces: Vec<u32> = Vec.with_capacity(nt)
-    let normals: Vec<sculta.math.Vec3> = Vec.with_capacity(nt)
-    let boxes: Vec<sculta.math.Aabb> = Vec.with_capacity(nt)
+    let owner: Vec<u32> = Vec.with_capacity(nt)
+    let centers: Vec<sculta.math.Vec3> = Vec.with_capacity(nt)
+    let order: Vec<u32> = Vec.with_capacity(nt)
     for fi in 0..m.faces.len() {
         for t in topo.tris_of(fi) {
             let a = vs[t[0].to_u64()]
             let b = vs[t[1].to_u64()]
             let c = vs[t[2].to_u64()]
-            let n = b.sub(a).cross(c.sub(a))
-            let len = n.len()
-            if !len.is_finite() || len < 1e-12 { continue }
-            tris.push(t)
-            faces.push(fi.to_u32())
-            normals.push(n.div(len))
-            boxes.push(sculta.math.Aabb { min: a.min(b).min(c), max: a.max(b).max(c) })
+            centers.push(a.min(b).min(c).add(a.max(b).max(c)))
+            owner.push(fi.to_u32())
+            let len = b.sub(a).cross(c.sub(a)).len()
+            if len.is_finite() && len >= 1e-12 { order.push(owner.len().to_u32() - 1) }
         }
     }
-    TriBvh { tris, faces, normals, bvh: sculta.bvh4.Bvh4.from_boxes(boxes) }
+    group_near(mut order.items.slice_mut(0, order.len()), centers)
+    let tris: Vec<[u32; 3]> = Vec.with_capacity(nt)
+    let faces: Vec<u32> = Vec.with_capacity(nt)
+    let normals: Vec<sculta.math.Vec3> = Vec.with_capacity(nt)
+    let boxes: Vec<sculta.math.Aabb> = Vec.with_capacity(nt)
+    for i in order {
+        let t = topo.tris[i.to_u64()]
+        let a = vs[t[0].to_u64()]
+        let b = vs[t[1].to_u64()]
+        let c = vs[t[2].to_u64()]
+        let n = b.sub(a).cross(c.sub(a))
+        tris.push(t)
+        faces.push(owner[i.to_u64()])
+        normals.push(n.div(n.len()))
+        boxes.push(sculta.math.Aabb { min: a.min(b).min(c), max: a.max(b).max(c) })
+    }
+    // One centre for all: the builder then halves the order given here, which suits rays far better
+    // than its own order made for quick building.
+    TriBvh { tris, faces, normals, bvh: sculta.bvh4.Bvh4.build(boxes.len(), { i => boxes[i] }, { i => sculta.math.ZERO }) }
 }
 
 /// Distance along `o + t d` to the triangle in `(lo, hi)`, or infinity.
