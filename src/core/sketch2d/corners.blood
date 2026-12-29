@@ -2,7 +2,7 @@ namespace sculta.sketch2d
 
 /// Round every corner, clamped per corner so neighbouring fillets never overlap.
 pub fn fillet_2d(pts: [(f64, f64)], radius: f64, segs: u64) -> Vec<(f64, f64)> fails { sculta.Error } {
-    if !radius.is_finite() || radius < 0.0 { fail sculta.Error { msg: "fillet2d: radius must be >= 0 (got $radius)" } }
+    if !radius.is_finite() || radius < 0.0 { fail sculta.Error { msg: "fillet2d: radius must be >= 0 (got ${sculta.mesh.display(radius)})" } }
     let l = clean_loop_2d(pts)
     let n = l.len()
     if n < 3 { fail sculta.Error { msg: "fillet2d: polygon requires at least 3 distinct vertices" } }
@@ -52,7 +52,7 @@ pub fn fillet_2d(pts: [(f64, f64)], radius: f64, segs: u64) -> Vec<(f64, f64)> f
 
 /// Cut every corner back by `dist`.
 pub fn chamfer_2d(pts: [(f64, f64)], dist: f64) -> Vec<(f64, f64)> fails { sculta.Error } {
-    if !dist.is_finite() || dist < 0.0 { fail sculta.Error { msg: "chamfer2d: dist must be >= 0 (got $dist)" } }
+    if !dist.is_finite() || dist < 0.0 { fail sculta.Error { msg: "chamfer2d: dist must be >= 0 (got ${sculta.mesh.display(dist)})" } }
     let l = clean_loop_2d(pts)
     let n = l.len()
     if n < 3 { fail sculta.Error { msg: "chamfer2d: polygon requires at least 3 distinct vertices" } }
@@ -84,7 +84,7 @@ priv fn edge_normal(a: (f64, f64), b: (f64, f64)) -> Option<(f64, f64)> {
 
 /// Offset outward (`delta > 0`) or inward, resolving self intersections.
 pub fn offset_2d(pts: [(f64, f64)], delta: f64, join: JoinStyle2d, segs: u64) -> Vec<Vec<(f64, f64)>> fails { sculta.Error } {
-    if !delta.is_finite() { fail sculta.Error { msg: "offset2d: delta must be finite (got $delta)" } }
+    if !delta.is_finite() { fail sculta.Error { msg: "offset2d: delta must be finite (got ${sculta.mesh.display(delta)})" } }
     let poly = clean_loop_2d(pts)
     let n = poly.len()
     if n < 3 || signed_area_2d(poly).abs() <= 1e-12 { fail sculta.Error { msg: "offset2d: polygon is degenerate" } }
