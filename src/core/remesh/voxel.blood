@@ -5,9 +5,9 @@ namespace sculta.remesh
 
 /// A ray crossing of one scanline: coordinate along the ray and winding step.
 @derive(Copy)
-priv struct Hit { at: f64, step: i64 }
+pub struct Hit { pub at: f64, pub step: i64 }
 
-priv fn buckets(n: u64) -> Vec<Vec<Hit>> {
+pub fn buckets(n: u64) -> Vec<Vec<Hit>> {
     let out: Vec<Vec<Hit>> = Vec.with_capacity(n)
     for _i in 0..n { out.push([]) }
     out
@@ -19,7 +19,7 @@ priv fn buckets(n: u64) -> Vec<Vec<Hit>> {
 }
 
 /// Crossings of one triangle with the rays along `ra` through the grid of the two other axes.
-priv fn scan_triangle(mut rows: Vec<Vec<Hit>>, v: [sculta.math.Vec3; 3], ra: u64, pa: u64, qa: u64, op: f64, oq: f64, np: u64, nq: u64, eps_p: f64, eps_q: f64, h: f64) {
+pub fn scan_triangle(mut rows: Vec<Vec<Hit>>, v: [sculta.math.Vec3; 3], ra: u64, pa: u64, qa: u64, op: f64, oq: f64, np: u64, nq: u64, eps_p: f64, eps_q: f64, h: f64) {
     let inv_h = 1.0 / h
     let p0 = v[0].at(pa)
     let p1 = v[1].at(pa)
@@ -91,7 +91,7 @@ priv fn connected_q3(sub: u64) -> bool {
     seen == sub
 }
 
-priv fn manifold_masks() -> Vec<bool> {
+pub fn manifold_masks() -> Vec<bool> {
     let out: Vec<bool> = Vec.with_capacity(256)
     for m in 0..256 {
         out.push(m == 0 || m == 255 || (connected_q3(m) && connected_q3(255 - m)))
@@ -108,18 +108,18 @@ priv fn bit_count(x: u64) -> u64 {
 }
 
 /// The sample grid and which samples are inside the solid.
-priv struct Grid {
-    nx: u64
-    ny: u64
-    nz: u64
-    inside: Vec<bool>
+pub struct Grid {
+    pub nx: u64
+    pub ny: u64
+    pub nz: u64
+    pub inside: Vec<bool>
 }
 
 @inline priv fn corner_offset(g: Grid, c: u64) -> u64 {
     (c & 1) + ((c >> 1) & 1) * g.nx + ((c >> 2) & 1) * g.nx * g.ny
 }
 
-@inline priv fn cell_mask(g: Grid, base: u64) -> u64 {
+@inline pub fn cell_mask(g: Grid, base: u64) -> u64 {
     let m: u64 = 0
     for c in 0..8 {
         if g.inside[base + corner_offset(g, c)] { m |= 1u64 << c }
@@ -128,7 +128,7 @@ priv struct Grid {
 }
 
 /// Add inside samples until no cell pinches. Only interior samples change, only to inside.
-priv fn repair_pinches(mut g: Grid) {
+pub fn repair_pinches(mut g: Grid) {
     let ok = manifold_masks()
     let passes = std.num.max(g.nx + g.ny + g.nz, 64)
     for _pass in 0..passes {
@@ -173,7 +173,7 @@ priv fn repair_pinches(mut g: Grid) {
     }
 }
 
-priv const NO_CELL: u32 = 0xFFFF_FFFF
+pub const NO_CELL: u32 = 0xFFFF_FFFF
 
 /// The crossing on one scanline nearest to `def` inside `lo..lo + h`, or `def`.
 priv fn snap(hits: [Hit], lo: f64, h: f64, def: f64) -> f64 {
@@ -191,7 +191,7 @@ priv fn snap(hits: [Hit], lo: f64, h: f64, def: f64) -> f64 {
     best
 }
 
-priv fn quad(mut out: sculta.mesh.PolyMesh, cells: [u32], a: u64, b: u64, c: u64, d: u64, flip: bool, tags: u32, op_id: u32) {
+pub fn quad(mut out: sculta.mesh.PolyMesh, cells: [u32], a: u64, b: u64, c: u64, d: u64, flip: bool, tags: u32, op_id: u32) {
     let v0 = cells[a]
     let v1 = cells[b]
     let v2 = cells[c]
@@ -204,6 +204,23 @@ priv fn quad(mut out: sculta.mesh.PolyMesh, cells: [u32], a: u64, b: u64, c: u64
     out.corners.push(if flip { v1 } else { v3 })
     let lineage = out.alloc_lineage()
     out.faces.push(sculta.mesh.Face { start, n: 4, tags, op_id, lineage })
+}
+
+/// One quad across every grid edge whose ends differ, wound outward.
+pub fn dual_quads(mut out: sculta.mesh.PolyMesh, g: Grid, cells: [u32], tags: u32, op_id: u32) {
+    let sy = g.nx
+    let sz = g.nx * g.ny
+    for z in 1..g.nz - 1 {
+        for y in 1..g.ny - 1 {
+            for x in 1..g.nx - 1 {
+                let i = (z * g.ny + y) * g.nx + x
+                let s0 = g.inside[i]
+                if s0 != g.inside[i + 1] { quad(mut out, cells, i - sy - sz, i - sz, i, i - sy, !s0, tags, op_id) }
+                if s0 != g.inside[i + sy] { quad(mut out, cells, i - 1 - sz, i - 1, i, i - sz, !s0, tags, op_id) }
+                if s0 != g.inside[i + sz] { quad(mut out, cells, i - 1 - sy, i - sy, i, i - 1, !s0, tags, op_id) }
+            }
+        }
+    }
 }
 
 priv fn taubin(mut m: sculta.mesh.PolyMesh) {
@@ -262,6 +279,27 @@ priv fn match_volume(mut m: sculta.mesh.PolyMesh, target: f64, h: f64) {
     }
 }
 
+/// Samples inside the solid, from the crossings along x of every `(y, z)` row.
+pub fn fill_inside(mut rows: Vec<Vec<Hit>>, ox: f64, h: f64, nx: u64, ny: u64, nz: u64) -> Vec<bool> {
+    let inside: Vec<bool> = Vec.filled(nx * ny * nz, false)
+    for iz in 1..nz - 1 {
+        for iy in 1..ny - 1 {
+            let row = iz * ny + iy
+            if rows[row].len() < 2 { continue }
+            rows[row].sort_by { a, b => if a.at < b.at { Ordering.Less } else if a.at > b.at { Ordering.Greater } else { Ordering.Equal } }
+            let winding: i64 = 0
+            for k in 0..rows[row].len() - 1 {
+                winding += rows[row][k].step
+                if winding == 0 { continue }
+                let i0 = std.num.max(cell_index(((rows[row][k].at - ox) / h).ceil(), nx - 1), 1)
+                let i1 = std.num.max(cell_index(((rows[row][k + 1].at - ox) / h).floor(), nx - 1), 1)
+                for ix in i0..=i1 { inside[row * nx + ix] = true }
+            }
+        }
+    }
+    inside
+}
+
 priv fn voxel_once(mesh: sculta.mesh.PolyMesh, requested: f64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
     let bb = mesh.aabb()
     let sz = bb.size()
@@ -291,22 +329,7 @@ priv fn voxel_once(mesh: sculta.mesh.PolyMesh, requested: f64, op_id: u32) -> sc
         }
     }
 
-    let g = Grid { nx, ny, nz, inside: Vec.filled(nx * ny * nz, false) }
-    for iz in 1..nz - 1 {
-        for iy in 1..ny - 1 {
-            let row = iz * ny + iy
-            if rows_x[row].len() < 2 { continue }
-            rows_x[row].sort_by { a, b => if a.at < b.at { Ordering.Less } else if a.at > b.at { Ordering.Greater } else { Ordering.Equal } }
-            let winding: i64 = 0
-            for k in 0..rows_x[row].len() - 1 {
-                winding += rows_x[row][k].step
-                if winding == 0 { continue }
-                let i0 = std.num.max(cell_index(((rows_x[row][k].at - ox) / h).ceil(), nx - 1), 1)
-                let i1 = std.num.max(cell_index(((rows_x[row][k + 1].at - ox) / h).floor(), nx - 1), 1)
-                for ix in i0..=i1 { g.inside[row * nx + ix] = true }
-            }
-        }
-    }
+    let g = Grid { nx, ny, nz, inside: fill_inside(mut rows_x, ox, h, nx, ny, nz) }
     repair_pinches(mut g)
 
     let out = sculta.deform.empty_like(mesh)
@@ -349,25 +372,7 @@ priv fn voxel_once(mesh: sculta.mesh.PolyMesh, requested: f64, op_id: u32) -> sc
     }
 
     let tags = out.intern_tags(["remesh"])
-    let sy = nx
-    let sz_step = nx * ny
-    for z in 1..nz - 1 {
-        for y in 1..ny - 1 {
-            for x in 1..nx - 1 {
-                let i = (z * ny + y) * nx + x
-                let s0 = g.inside[i]
-                if s0 != g.inside[i + 1] {
-                    quad(mut out, cells, i - sy - sz_step, i - sz_step, i, i - sy, !s0, tags, op_id)
-                }
-                if s0 != g.inside[i + sy] {
-                    quad(mut out, cells, i - 1 - sz_step, i - 1, i, i - sz_step, !s0, tags, op_id)
-                }
-                if s0 != g.inside[i + sz_step] {
-                    quad(mut out, cells, i - 1 - sy, i - sy, i, i - 1, !s0, tags, op_id)
-                }
-            }
-        }
-    }
+    dual_quads(mut out, g, cells, tags, op_id)
     if out.faces.len() == 0 { fail sculta.Error { msg: "remesh produced empty surface (voxel_size may be too large)" } }
     taubin(mut out)
     out.ensure_outward_winding()

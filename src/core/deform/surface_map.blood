@@ -193,7 +193,7 @@ priv fn ray_tri(origin: sculta.math.Vec3, dir: sculta.math.Vec3, v: [sculta.math
 }
 
 /// Closest point on triangle `abc` and its barycentric weights.
-priv fn closest_on_tri(p: sculta.math.Vec3, a: sculta.math.Vec3, b: sculta.math.Vec3, c: sculta.math.Vec3) -> (sculta.math.Vec3, [f64; 3]) {
+pub fn closest_on_tri(p: sculta.math.Vec3, a: sculta.math.Vec3, b: sculta.math.Vec3, c: sculta.math.Vec3) -> (sculta.math.Vec3, [f64; 3]) {
     let ab = b.sub(a)
     let ac = c.sub(a)
     let ap = p.sub(a)
