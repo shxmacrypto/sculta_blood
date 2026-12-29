@@ -71,7 +71,7 @@ priv fn read_bounded(path: str, max: u64) -> Vec<u8> needs { std.sys.Fs } fails 
 
 /// Bytes of an attached asset, or of a file the scene may read.
 pub fn Scene.read_sandboxed_asset_bytes(s: Scene, path_or_key: str) -> Vec<u8> needs { std.sys.Fs } fails { sculta.Error } {
-    let max = sculta.import.max_import_bytes()
+    let max = s.import_limits.max_bytes
     if find(s.assets, path_or_key) is .Some(i) {
         if s.assets[i].1.len() > max { fail err("asset '$path_or_key' exceeds max size ($max bytes)") }
         return s.assets[i].1.clone()
@@ -128,13 +128,13 @@ pub fn Scene.load_asset_mesh_with_warnings(s: Scene, path_or_key: str, yup: Opti
     let bytes = if asset is .Some(i) { s.assets[i].1.clone() } else {
         let real = s.resolve_import_path(path_or_key)?
         from = parent_of(real)
-        read_bounded(real, std.num.max(sculta.import.max_import_bytes() * 2, 1))?
+        read_bounded(real, std.num.max(s.import_limits.max_bytes * 2, 1))?
     }
     if ext.is_empty() && asset.is_some() { ext = "glb" }
     let unit: Option<sculta.units.Unit> = .Some(.Meter)
     let m = match ext {
-        "glb" => sculta.import.read_glb_with_warnings(bytes, yup, mut warnings)?,
-        "gltf" => sculta.import.read_gltf_with_warnings(bytes, from, yup, mut warnings)?,
+        "glb" => sculta.import.read_glb_limited(bytes, yup, s.import_limits, mut warnings)?,
+        "gltf" => sculta.import.read_gltf_limited(bytes, from, yup, s.import_limits, mut warnings)?,
         "3mf" => {
             let (u, parts) = sculta.import.read_3mf_parts(bytes)?
             if parts.is_empty() { fail err("3MF archive contained no valid triangle meshes") }
@@ -145,7 +145,7 @@ pub fn Scene.load_asset_mesh_with_warnings(s: Scene, path_or_key: str, yup: Opti
         },
         _ => {
             unit = .None
-            sculta.import.import_mesh_bytes_with_opts(bytes, ext, yup)?
+            sculta.import.import_mesh_bytes_limited(bytes, ext, yup, s.import_limits)?
         },
     }
     if unit is .Some(u) {
@@ -179,11 +179,8 @@ pub fn Scene.load_glb_parts_with_groups(s: Scene, path_or_key: str, yup: Option<
 /// that refuses files whose parent nodes have no name or are not rigid.
 priv fn Scene.read_scene_parts(s: Scene, path: str, yup: Option<bool>, want_frames: bool, mut frames: Vec<(str, sculta.instancing.Trs)>, mut warnings: sculta.import.GlbImportWarnings) -> Vec<(str, str, sculta.mesh.PolyMesh)> needs { std.sys.Fs } fails { sculta.Error } {
     let bytes = s.read_sandboxed_asset_bytes(path)?
-    let parts = if want_frames {
-        sculta.import.read_glb_geometry(bytes, yup, true, mut frames, mut warnings)?
-    } else {
-        sculta.import.read_glb_geometry_unframed(bytes, yup, true, mut warnings)?
-    }
+    let options = sculta.import.GltfOptions { yup: yup, separate_parts: true, want_frames: want_frames, limits: s.import_limits }
+    let parts = sculta.import.read_glb_geometry_limited(bytes, options, mut frames, mut warnings)?
     let k = 1.0 / s.now.unit.meters_per_unit()
     if k != 1.0 { for i in 0..parts.len() { parts[i].2.scale(sculta.math.v3(k, k, k)) } }
     parts

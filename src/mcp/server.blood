@@ -13,6 +13,7 @@ const INVALID_PARAMS: i64 = -32602
 priv struct Setup {
     log: Option<str> = .None
     max_faces: Option<u64> = .None
+    max_bytes: Option<u64> = .None
     no_fs: bool = false
 }
 
@@ -32,12 +33,12 @@ priv fn parse_setup(args: [str]) -> Setup needs { std.sys.Stdio, std.sys.Env } f
         if arg == "--max-faces" || arg == "--max-import-bytes" {
             if i + 1 >= args.len() { sculta.cli.die<u8>(2, "$arg requires a positive integer")? }
             let n = limit(arg, args[i + 1])?
-            if arg == "--max-faces" { o.max_faces = .Some(n) }
+            if arg == "--max-faces" { o.max_faces = .Some(n) } else { o.max_bytes = .Some(n) }
             step = 2
         } else if arg.starts_with("--max-faces=") {
             o.max_faces = .Some(limit("--max-faces", arg[12..arg.len()])?)
         } else if arg.starts_with("--max-import-bytes=") {
-            let _ = limit("--max-import-bytes", arg[19..arg.len()])?
+            o.max_bytes = .Some(limit("--max-import-bytes", arg[19..arg.len()])?)
         } else if arg == "--no-fs" {
             o.no_fs = true
         }
@@ -96,7 +97,7 @@ priv fn prepare(args: Vec<str>) -> (Session, Option<str>) needs { std.sys.Host }
     s.scene.set_fs_import_roots(s.roots)
     s.scene.set_script_dir(s.base_dir)
     if o.no_fs { s.scene.allow_fs_import = false }
-    if o.max_faces is .Some(n) { s.scene.max_faces_per_part = n } else { sculta.cli.apply_env_faces(mut s.scene) }
+    sculta.cli.apply_import_limits(mut s.scene, o.max_bytes, o.max_faces)
     let log = o.log.clone()
     (s, log)
 }

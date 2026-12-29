@@ -30,17 +30,25 @@ pub fn read_glb_bytes_with_opts(bytes: [u8], yup: Option<bool>) -> sculta.mesh.P
 }
 
 pub fn read_glb_with_warnings(bytes: [u8], yup: Option<bool>, mut w: GlbImportWarnings) -> sculta.mesh.PolyMesh fails { sculta.Error } {
-    let r = read_glb(bytes, GltfOptions { yup: yup })?
+    read_glb_limited(bytes, yup, Limits {}, mut w)?
+}
+
+pub fn read_glb_limited(bytes: [u8], yup: Option<bool>, limits: Limits, mut w: GlbImportWarnings) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let r = read_glb(bytes, GltfOptions { yup: yup, limits: limits })?
     merged_glb(move r, "GLB contained no triangle meshes", mut w)?
 }
 
 /// A `.gltf` as one mesh. `dir` is its directory, for external buffers.
 pub fn read_gltf_with_warnings(bytes: [u8], dir: Option<str>, yup: Option<bool>, mut w: GlbImportWarnings) -> sculta.mesh.PolyMesh needs { std.sys.Fs } fails { sculta.Error } {
+    read_gltf_limited(bytes, dir, yup, Limits {}, mut w)?
+}
+
+pub fn read_gltf_limited(bytes: [u8], dir: Option<str>, yup: Option<bool>, limits: Limits, mut w: GlbImportWarnings) -> sculta.mesh.PolyMesh needs { std.sys.Fs } fails { sculta.Error } {
     let none: Vec<(str, Vec<u8>)> = []
     let r = if dir is .Some(d) {
-        read_gltf_file_bytes(bytes, d, GltfOptions { yup: yup })?
+        read_gltf_file_bytes(bytes, d, GltfOptions { yup: yup, limits: limits })?
     } else {
-        read_gltf(bytes, GltfOptions { yup: yup }, none)?
+        read_gltf(bytes, GltfOptions { yup: yup, limits: limits }, none)?
     }
     merged_glb(move r, "glTF contained no triangle meshes", mut w)?
 }
@@ -53,19 +61,28 @@ pub fn read_glb_geometry(
     mut frames: Vec<(str, sculta.instancing.Trs)>,
     mut w: GlbImportWarnings,
 ) -> Vec<(str, str, sculta.mesh.PolyMesh)> fails { sculta.Error } {
-    let r = read_glb(bytes, GltfOptions { yup: yup, separate_parts: separate_parts, want_frames: true })?
-    for l in r.lost { record(mut w.lost, l) }
-    for f in r.frames {
-        frames.push((f.path.clone(), sculta.instancing.Trs { translation: f.translation, rotation: f.rotation, scale: [1.0, 1.0, 1.0] }))
-    }
-    part_tuples(std.mem.replace(mut r.parts, []))
+    read_glb_geometry_limited(bytes, GltfOptions { yup: yup, separate_parts: separate_parts, want_frames: true }, mut frames, mut w)?
 }
 
 /// `read_glb_geometry` for a caller that keeps no group frames (`frames = None` in Rust), so
 /// unnamed parents and GPU instancing are accepted.
 pub fn read_glb_geometry_unframed(bytes: [u8], yup: Option<bool>, separate_parts: bool, mut w: GlbImportWarnings) -> Vec<(str, str, sculta.mesh.PolyMesh)> fails { sculta.Error } {
-    let r = read_glb(bytes, GltfOptions { yup: yup, separate_parts: separate_parts })?
+    let none: Vec<(str, sculta.instancing.Trs)> = []
+    read_glb_geometry_limited(bytes, GltfOptions { yup: yup, separate_parts: separate_parts }, mut none, mut w)?
+}
+
+/// Both of the above, with every option of the reader. Frames are filled when `o.want_frames`.
+pub fn read_glb_geometry_limited(
+    bytes: [u8],
+    o: GltfOptions,
+    mut frames: Vec<(str, sculta.instancing.Trs)>,
+    mut w: GlbImportWarnings,
+) -> Vec<(str, str, sculta.mesh.PolyMesh)> fails { sculta.Error } {
+    let r = read_glb(bytes, o)?
     for l in r.lost { record(mut w.lost, l) }
+    for f in r.frames {
+        frames.push((f.path.clone(), sculta.instancing.Trs { translation: f.translation, rotation: f.rotation, scale: [1.0, 1.0, 1.0] }))
+    }
     part_tuples(std.mem.replace(mut r.parts, []))
 }
 
@@ -197,13 +214,24 @@ pub fn step_import_hint(ext: str) -> Option<str> {
 
 /// Import bytes of the format named by the extension `ext`. `yup` applies to glTF, X3D and VRML.
 pub fn import_mesh_bytes_with_opts(bytes: [u8], ext: str, yup: Option<bool>) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    import_mesh_bytes_limited(bytes, ext, yup, Limits {})?
+}
+
+/// `limits` bounds the GLB, glTF, OBJ and STL readers, as in the Rust engine; the others keep
+/// their fixed budgets.
+pub fn import_mesh_bytes_limited(bytes: [u8], ext: str, yup: Option<bool>, limits: Limits) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let w = GlbImportWarnings {}
     let at: u64 = 0
     while at < ext.len() && ext.byte(at) == '.' { at += 1 }
     let e = ext[at..].lower()
-    if e == "glb" { return read_glb_bytes_with_opts(bytes, yup)? }
-    if e == "gltf" { return read_gltf_bytes_with_opts(bytes, yup)? }
-    if e == "obj" { return read_obj_bytes_with_opts(bytes, yup)? }
-    if e == "stl" { return read_stl_bytes(bytes)? }
+    if e == "glb" { return read_glb_limited(bytes, yup, limits, mut w)? }
+    if e == "gltf" {
+        let none: Vec<(str, Vec<u8>)> = []
+        let r = read_gltf(bytes, GltfOptions { yup: yup, limits: limits }, none)?
+        return merged_glb(move r, "glTF contained no triangle meshes", mut w)?
+    }
+    if e == "obj" { return read_obj_bytes_limited(bytes, yup, limits)? }
+    if e == "stl" { return read_stl_bytes_limited(bytes, limits)? }
     if e == "3mf" { return sculta.formats.read_3mf_bytes(bytes)? }
     if e == "ply" { return sculta.formats.read_ply_bytes(bytes)? }
     if e == "off" { return sculta.formats.read_off_bytes(bytes)? }

@@ -163,7 +163,7 @@ priv fn load_input(a: ConvertArgs, input: str, is_script: bool, from: Option<scu
     }
     let scene = sculta.scene.Scene.new()
     scene.strict_manifold = false
-    apply_env_faces(mut scene)
+    apply_import_limits(mut scene, .Some(a.opts.limits.max_bytes), .Some(a.opts.limits.max_faces))
     if a.opts.from_unit is .Some(unit) { scene.now.unit = unit }
     try { let _ = sculta.lang.eval_script_typed(mut scene, a.dialect, src)? } catch {
         e => fail sculta.Error { msg: "import failed: ${e.text()}" }

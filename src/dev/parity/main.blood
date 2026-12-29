@@ -1,6 +1,7 @@
 // Runs the Rust reference and the Blood port on the same corpus and reports every difference.
 //
 //   parity [--files | --time] <reference exe> <tested exe> <corpus folder> [name filter]
+//   parity --commands <reference exe> <tested exe>
 //
 // Exit 0: no difference. 1: differences. 2: the harness could not run.
 namespace sculta.parity
@@ -213,15 +214,23 @@ fn run_files(reference: str, tested: str, corpus: str, cases: Vec<Case>) -> u8 n
     finish("files", names, reports)?
 }
 
-const USAGE: str = "usage: parity [--files | --time] <reference exe> <tested exe> <corpus folder> [name filter]\n"
+const USAGE: str = "usage: parity [--files | --time] <reference exe> <tested exe> <corpus folder> [name filter]\n       parity --commands <reference exe> <tested exe>\n"
 
-fn run(argv: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+fn run(argv: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let mode = "eval"
     let rest: Vec<str> = []
     for a in argv {
         if a == "--files" { mode = "files" }
         else if a == "--time" { mode = "time" }
+        else if a == "--commands" { mode = "commands" }
         else { rest.push(a.clone()) }
+    }
+    if mode == "commands" {
+        if rest.len() != 2 {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        return run_commands(std.path.resolve(rest[0])?, std.path.resolve(rest[1])?)?
     }
     if rest.len() < 3 || rest.len() > 4 {
         std.sys.Stdio.eprintln(USAGE)
@@ -247,7 +256,7 @@ fn run(argv: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process,
     else { run_scripts(reference, tested, corpus, cases)? }
 }
 
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
     try {
         run(std.os.args())?
     } catch {

@@ -1,0 +1,238 @@
+// The commands the script corpus does not reach, and the two servers, against the reference.
+// Only versions, timings and the folders the two runs write in are normalised.
+namespace sculta.parity
+
+/// A mean pixel difference (0 to 255) above this is a failure.
+const PICTURE_LIMIT: f64 = 1.0
+
+/// `[1.23ms]`, `"elapsed_ms":1.2`, `X-Sculta-Exec-Ms: 1.2`, `"ms":1.2` and version numbers.
+pub fn normalise(text: str, folders: Vec<str>) -> str {
+    let s = text.replace("\r\n", "\n")
+    for f in folders {
+        s = s.replace(f, "<dir>")
+        s = s.replace(f.replace("\\", "/"), "<dir>")
+        s = s.replace(f.replace("\\", "\\\\"), "<dir>")
+    }
+    for v in ["0.6.0", "0.7.0"] { s = s.replace(v, "<version>") }
+    for mark in ["\"elapsed_ms\":", "\"ms\":", "\\\"elapsed_ms\\\":", "X-Sculta-Exec-Ms: ", "x-sculta-exec-ms: "] { s = blank_after(s, mark) }
+    blank_times(s)
+}
+
+fn is_number_byte(c: u8) -> bool { (c >= '0' && c <= '9') || c == '.' || c == 'e' || c == '-' || c == '+' }
+
+/// The number after each `mark` becomes `T`.
+fn blank_after(s: str, mark: str) -> str {
+    let parts = s.split(mark)
+    let out: str = parts[0].clone()
+    for i in 1..parts.len() {
+        let p: str = parts[i].clone()
+        let n: u64 = 0
+        while n < p.len() && is_number_byte(p.byte(n)) { n += 1 }
+        out.push(mark)
+        out.push("T")
+        out.push(p[n..p.len()])
+    }
+    out
+}
+
+/// `[0.64ms]` becomes `[Tms]`.
+fn blank_times(s: str) -> str {
+    let parts = s.split("ms]")
+    let out: str = ""
+    for i in 0..parts.len() {
+        let p: str = parts[i].clone()
+        if i + 1 == parts.len() {
+            out.push(p)
+            break
+        }
+        let n = p.len()
+        while n > 0 && ((p.byte(n - 1) >= '0' && p.byte(n - 1) <= '9') || p.byte(n - 1) == '.') { n -= 1 }
+        out.push(p[0..n])
+        out.push(if n < p.len() { "Tms]" } else { "ms]" })
+    }
+    out
+}
+
+/// Where two texts first differ by more than a rounding of their numbers.
+pub fn text_difference(what: str, a: str, b: str) -> Option<str> {
+    if same_text(a, b) { return .None }
+    let x = a.lines()
+    let y = b.lines()
+    for i in 0..std.num.max(x.len(), y.len()) {
+        let p: str = if i < x.len() { x[i].clone() } else { "<no line>" }
+        let q: str = if i < y.len() { y[i].clone() } else { "<no line>" }
+        if same_text(p, q) { continue }
+        // Long lines are shown from a little before the first byte that differs.
+        let at: u64 = 0
+        while at < p.len() && at < q.len() && p.byte(at) == q.byte(at) { at += 1 }
+        let from = if at > 80 { at - 80 } else { 0 }
+        let pf = p.floor_char_boundary(std.num.min(from, p.len()))
+        let qf = q.floor_char_boundary(std.num.min(from, q.len()))
+        let left: str = p[pf..p.len()].clone()
+        let right: str = q[qf..q.len()].clone()
+        return .Some("$what line ${i + 1} byte $at: ref `${clip(left)}` new `${clip(right)}`")
+    }
+    .Some("$what: differs only in line endings")
+}
+
+fn extension_of(name: str) -> str {
+    let parts = name.split(".")
+    parts[parts.len() - 1].clone()
+}
+
+/// Compare what the two sides wrote under one name.
+fn compare_bytes(mut r: Report, name: str, a: [u8], b: [u8], folders: Vec<str>) {
+    let ext = extension_of(name)
+    if ext == "png" {
+        try {
+            let p = decode_png(a)?
+            let q = decode_png(b)?
+            let d = image_difference(p, q)?
+            let line = "$name: mean difference ${std.text.fmt_f64_fixed_ties_even(d.0, 4)} of 255, ${std.text.fmt_f64_fixed_ties_even(d.1 * 100.0, 2)}% of pixels differ"
+            if d.0 > PICTURE_LIMIT { r.diffs.push(line) } else { r.info.push(line) }
+        } catch { sculta.Error { msg } => r.diffs.push("$name: $msg") }
+    } else if ext == "glb" || ext == "stl" || ext == "3mf" || ext == "step" {
+        try {
+            let c = compare_facts(ext, facts_of(ext, a)?, facts_of(ext, b)?)
+            for d in c.diffs { r.diffs.push("$name: $d") }
+            for d in c.info { r.info.push("$name: $d") }
+        } catch { sculta.Error { msg } => r.diffs.push("$name: $msg") }
+    } else {
+        let p = (try std.text.from_utf8_slice(a)).ok() ?? "not UTF-8"
+        let q = (try std.text.from_utf8_slice(b)).ok() ?? "not UTF-8"
+        if text_difference(name, normalise(p, folders.clone()), normalise(q, folders)) is .Some(d) { r.diffs.push(d) }
+    }
+}
+
+struct Spec {
+    name: str
+    args: str
+    /// Files the command writes in its folder, separated by spaces.
+    writes: str = ""
+}
+
+const PARTS: str = "units(\"mm\")\nbase = box(40, 30, 4, z0=0) | mat(\"steel\", color=(0.55, 0.68, 0.85), metallic=0.9, roughness=0.3)\nbase = base | cut(cyl(3, 10), at=[(-12, -8, 2), (12, 8, 2)])\npin = cyl(5, 12, z0=4)\nball = sphere(4, at=(0, 0, 40))\n"
+const WALL: str = "units(\"mm\")\nshellbox = box(20, 20, 20) | shell(0.2)\nnear = box(5, 5, 5, at=(12.502, 0, 0))\n"
+
+fn specs() -> Vec<Spec> {
+    let s: Vec<Spec> = [
+        Spec { name: "spec_default", args: "spec" },
+        Spec { name: "spec_compact", args: "spec --dialect compact" },
+        Spec { name: "spec_gbnf", args: "spec --gbnf" },
+        Spec { name: "lint_parts", args: "lint --json parts.sculta" },
+        Spec { name: "lint_wall", args: "lint --json --report-disjoint wall.sculta" },
+        Spec { name: "lint_print", args: "lint --json --profile print wall.sculta" },
+        Spec { name: "lint_text", args: "lint --profile visual parts.sculta" },
+        Spec { name: "eval_critique", args: "eval --critique --scene parts.sculta" },
+        Spec { name: "draw_part", args: "draw --out draw_part.svg parts.sculta", writes: "draw_part.svg" },
+        Spec { name: "draw_scene", args: "draw --scene --callouts --out draw_scene.svg parts.sculta", writes: "draw_scene.svg" },
+        Spec { name: "render_quad", args: "render --scene --out render_quad.png parts.sculta", writes: "render_quad.png" },
+        Spec { name: "render_iso", args: "render --scene --view iso --size 256 --aa --out render_iso.png parts.sculta", writes: "render_iso.png" },
+        Spec { name: "render_section", args: "render --mode section --view front --out render_section.png parts.sculta", writes: "render_section.png" },
+        Spec { name: "render_wire", args: "render --mode wire --view top --out render_wire.png parts.sculta", writes: "render_wire.png" },
+        Spec { name: "inspect_glb", args: "inspect --unit mm in.glb" },
+        Spec { name: "inspect_stl", args: "inspect --json in.stl" },
+        Spec { name: "inspect_obj", args: "inspect in.obj" },
+        Spec { name: "convert_glb_obj", args: "convert --json in.glb c1.obj", writes: "c1.obj" },
+        Spec { name: "convert_obj_stl", args: "convert in.obj c2.stl", writes: "c2.stl" },
+        Spec { name: "convert_stl_glb", args: "convert --from-unit mm --merge in.stl c3.glb", writes: "c3.glb" },
+        Spec { name: "convert_glb_3mf", args: "convert in.glb c4.3mf", writes: "c4.3mf" },
+        Spec { name: "convert_png", args: "convert in.glb c5.png", writes: "c5.png" },
+        Spec { name: "ledger_text", args: "ledger session.jsonl" },
+        Spec { name: "ledger_json", args: "ledger --json session.jsonl" },
+        Spec { name: "version_plain", args: "version" },
+    ]
+    for topic in ["patterns", "deform", "curves", "uv", "remesh", "scene", "stdlib", "limits"] {
+        s.push(Spec { name: "spec_$topic", args: "spec --topic $topic" })
+    }
+    s
+}
+
+/// The two programs, and the folder each one runs in.
+pub struct Pair {
+    pub reference: str
+    pub tested: str
+    pub ref_dir: str
+    pub new_dir: str
+}
+
+fn folders_of(p: Pair) -> Vec<str> { [p.ref_dir.clone(), p.new_dir.clone()] }
+
+fn capture(exe: str, args: Vec<str>, cwd: str) -> Obs needs { std.sys.Process } fails { std.sys.IoError } {
+    let done = std.sys.run_batch([command(exe, args, cwd)], 1)?
+    let o = Obs { status: status_of(done[0].status, done[0].timed_out) }
+    o.notes.push(done[0].stdout.clone())
+    o.error = done[0].stderr.clone()
+    o
+}
+
+/// The inputs the commands read, made once by the reference and copied to both folders.
+fn make_inputs(p: Pair) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    for dir in folders_of(p) {
+        std.sys.write_text(std.path.join(dir, "parts.sculta"), PARTS)?
+        std.sys.write_text(std.path.join(dir, "wall.sculta"), WALL)?
+    }
+    let _ = capture(p.reference, words("eval --scene --out in.glb,in.obj,in.stl parts.sculta"), p.ref_dir)?
+    for name in ["in.glb", "in.obj", "in.stl"] {
+        let data = std.sys.Fs.read(std.path.join(p.ref_dir, name))?
+        std.sys.Fs.write(std.path.join(p.new_dir, name), data)?
+    }
+}
+
+fn run_specs(p: Pair, mut names: Vec<str>, mut reports: Vec<Report>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    for spec in specs() {
+        for dir in folders_of(p) {
+            for f in words(spec.writes) {
+                let old = std.path.join(dir, f)
+                if std.sys.Fs.exists(old)? { std.sys.Fs.remove(old)? }
+            }
+        }
+        let a = capture(p.reference, words(spec.args), p.ref_dir)?
+        let b = capture(p.tested, words(spec.args), p.new_dir)?
+        let r = Report {}
+        if a.status != b.status { r.diffs.push("status: ref ${a.status} new ${b.status}") }
+        if text_difference("stderr", normalise(a.error, folders_of(p)), normalise(b.error, folders_of(p))) is .Some(d) { r.diffs.push(d) }
+        if text_difference("stdout", normalise(a.notes[0], folders_of(p)), normalise(b.notes[0], folders_of(p))) is .Some(d) { r.diffs.push(d) }
+        for f in words(spec.writes) {
+            let x = std.path.join(p.ref_dir, f)
+            let y = std.path.join(p.new_dir, f)
+            let in_ref = std.sys.Fs.exists(x)?
+            let in_new = std.sys.Fs.exists(y)?
+            if in_ref && in_new {
+                compare_bytes(mut r, f, std.sys.Fs.read(x)?.view_of(), std.sys.Fs.read(y)?.view_of(), folders_of(p))
+            } else if in_ref != in_new {
+                r.diffs.push("$f: written by ${if in_ref { "ref" } else { "new" }} only")
+            } else {
+                r.diffs.push("$f: not written by either")
+            }
+        }
+        names.push(spec.name.clone())
+        reports.push(r)
+    }
+}
+
+/// `--commands`: the other commands, the closed pipe and the two servers.
+fn run_commands(reference: str, tested: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all("out/parity-commands/ref")?
+    std.sys.Fs.make_dir_all("out/parity-commands/new")?
+    let p = Pair {
+        reference: reference.clone(),
+        tested: tested.clone(),
+        ref_dir: std.path.resolve("out/parity-commands/ref")?,
+        new_dir: std.path.resolve("out/parity-commands/new")?,
+    }
+    make_inputs(p)?
+    let names: Vec<str> = []
+    let reports: Vec<Report> = []
+    // The MCP session also writes the journal the ledger commands read.
+    names.push("mcp_session")
+    reports.push(run_session(p)?)
+    run_specs(p, mut names, mut reports)?
+    names.push("pipe_closed")
+    reports.push(run_closed_pipe(p)?)
+    run_http(p, mut names, mut reports)?
+    for i in 0..names.len() {
+        for d in reports[i].info { std.sys.Stdio.eprintln("info ${names[i]}: $d") }
+    }
+    finish("commands", names, reports)?
+}
