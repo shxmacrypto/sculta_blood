@@ -165,3 +165,44 @@ test "scene history: units and freshness" {
     assert s.sync_status(true) == .Some("sync: rev=r2 render=r1(stale) export=r2(ok)")
     assert s.last_rendered_revision() == .Some(1)
 }
+
+test "scene history: scalars go through rollback, undo and clearing" {
+    let s = Scene.new()
+    assert s.scalars().is_empty() && s.get_scalar("r").is_none()
+    s.set_scalar("r", 12.5)
+    s.set_scalar("teeth", 24.0)
+    s.checkpoint("v1")
+    s.set_scalar("r", 99.0)
+    s.set_scalar("pitch", 2.0)
+    s.rollback("v1")?
+    assert s.get_scalar("r") == .Some(12.5) && s.get_scalar("pitch").is_none() && s.scalars().len() == 2
+    s.undo()?
+    assert s.get_scalar("r") == .Some(99.0) && s.get_scalar("pitch") == .Some(2.0)
+    s.push_undo()
+    s.clear_scalars()
+    assert s.scalars().is_empty()
+    s.undo()?
+    assert s.get_scalar("r") == .Some(99.0) && s.get_scalar("teeth") == .Some(24.0) && s.get_scalar("pitch") == .Some(2.0)
+}
+
+test "scene history: an aborted edit is not stale, a rollback is" {
+    let s = Scene.new()
+    assert s.sync_status(true).is_none() && !s.is_stale_since_render() && !s.is_stale_since_export()
+    let _ = s.add_box("a", 2.0, 2.0, 2.0, sculta.math.ZERO)?
+    let first = s.revision()
+    s.mark_rendered()
+    s.mark_exported()
+    let tx = s.begin_transaction()
+    let _ = s.add_box("b", 1.0, 1.0, 1.0, sculta.math.v3(3.0, 0.0, 0.0))?
+    assert s.is_stale_since_render()
+    s.abort_transaction(tx)
+    assert s.revision() == first && !s.is_stale_since_render() && !s.is_stale_since_export()
+    s.checkpoint("v1")
+    let _ = s.add_box("b", 1.0, 1.0, 1.0, sculta.math.v3(3.0, 0.0, 0.0))?
+    let second = s.revision()
+    assert second > first && s.is_stale_since_render() && s.is_stale_since_export()
+    s.mark_rendered()
+    s.rollback("v1")?
+    assert s.revision() > second && s.is_stale_since_render()
+    assert s.observe_part("a")?.contains("sync: rev=r")
+}

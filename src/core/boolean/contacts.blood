@@ -91,19 +91,28 @@ pub fn Arr.add_contact(mut k: Arr, p: u32, ka: Host, a: u32, kb: Host, b: u32) {
     }
     k.contacts.push(c)
     // Every facet around `a` meets every facet around `b` there.
-    let ha = if ka == .Facet { NONE } else { k.first_half(ka, a) }
-    loop {
-        let fa = if ka == .Facet { a } else { k.half[ha.to_u64()].facet }
-        let hb = if kb == .Facet { NONE } else { k.first_half(kb, b) }
-        loop {
-            k.add_pair_point(fa, if kb == .Facet { b } else { k.half[hb.to_u64()].facet }, p)
-            if kb == .Facet { break }
-            hb = k.half[hb.to_u64()].next_of(kb)
-            if hb == NONE { break }
-        }
-        if ka == .Facet { break }
-        ha = k.half[ha.to_u64()].next_of(ka)
-        if ha == NONE { break }
+    if ka == .Facet {
+        k.add_pairs_around(a, kb, b, p)
+        return
+    }
+    let h = k.first_half(ka, a)
+    while h != NONE {
+        let e = k.half[h.to_u64()]
+        k.add_pairs_around(e.facet, kb, b, p)
+        h = e.next_of(ka)
+    }
+}
+
+priv fn Arr.add_pairs_around(mut k: Arr, fa: u32, kb: Host, b: u32, p: u32) {
+    if kb == .Facet {
+        k.add_pair_point(fa, b, p)
+        return
+    }
+    let h = k.first_half(kb, b)
+    while h != NONE {
+        let e = k.half[h.to_u64()]
+        k.add_pair_point(fa, e.facet, p)
+        h = e.next_of(kb)
     }
 }
 
