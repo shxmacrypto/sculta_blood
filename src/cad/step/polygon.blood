@@ -1,0 +1,303 @@
+namespace sculta.cad
+
+// Polygons in a parameter plane. Points are `(x, y)`.
+
+/// A hole boundary, clockwise, with the id of each point.
+struct Hole { uv: Vec<(f64, f64)>, ids: Vec<u32> }
+
+fn signed_area(p: [(f64, f64)]) -> f64 {
+    let n = p.len()
+    let a: f64 = 0.0
+    for i in 0..n {
+        let q = p[if i + 1 == n { 0 } else { i + 1 }]
+        a += p[i].0 * q.1 - q.0 * p[i].1
+    }
+    0.5 * a
+}
+
+/// Twice the area of the triangle, positive when counter-clockwise.
+@inline fn cross2(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 {
+    (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+}
+
+@inline priv fn close2(p: (f64, f64), q: (f64, f64)) -> bool { (p.0 - q.0).abs() < 1e-9 && (p.1 - q.1).abs() < 1e-9 }
+
+@inline priv fn dist2(p: (f64, f64), q: (f64, f64)) -> f64 { std.f64.hypot(p.0 - q.0, p.1 - q.1) }
+
+/// Whether `k` lies in the triangle without coinciding with a corner.
+@inline priv fn blocks(poly: [(f64, f64)], ia: u32, ib: u32, ic: u32, k: u32) -> bool {
+    let a = poly[ia.to_u64()]
+    let b = poly[ib.to_u64()]
+    let c = poly[ic.to_u64()]
+    let p = poly[k.to_u64()]
+    k != ia && k != ib && k != ic && cross2(a, b, p) >= -1e-10 && cross2(b, c, p) >= -1e-10 && cross2(c, a, p) >= -1e-10
+        && !close2(p, a) && !close2(p, b) && !close2(p, c)
+}
+
+const NONE: u32 = 0xFFFF_FFFF
+
+/// Ear clipping that always cuts the first ear in boundary order. A corner that is no ear keeps
+/// the vertex that blocks it and is not looked at again while that vertex remains.
+fn ear_clip(poly: [(f64, f64)], ids: [u32], mut tris: Vec<[u32; 3]>) {
+    let n = poly.len()
+    if n < 3 { return }
+    let next: Vec<u32> = Vec.with_capacity(n)
+    let prev: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        next.push((if i + 1 == n { 0 } else { i + 1 }).to_u32())
+        prev.push((if i == 0 { n - 1 } else { i - 1 }).to_u32())
+    }
+    // Known to be no ear: `n` when reflex, otherwise the blocking vertex. NONE when not known.
+    let why: Vec<u32> = Vec.filled<u32>(n, NONE)
+    let gone: Vec<bool> = Vec.filled(n, false)
+    let reflex = n.to_u32()
+    let head: u32 = 0
+    let left = n
+    while left > 3 {
+        let cut = NONE
+        let i = head
+        for _ in 0..left {
+            let w = why[i.to_u64()]
+            if w == NONE || (w != reflex && gone[w.to_u64()]) {
+                let a = prev[i.to_u64()]
+                let c = next[i.to_u64()]
+                w = NONE
+                if !(cross2(poly[a.to_u64()], poly[i.to_u64()], poly[c.to_u64()]) > 1e-11) {
+                    w = reflex
+                } else {
+                    let k = next[c.to_u64()]
+                    while k != a {
+                        if blocks(poly, a, i, c, k) {
+                            w = k
+                            break
+                        }
+                        k = next[k.to_u64()]
+                    }
+                }
+                why[i.to_u64()] = w
+                if w == NONE {
+                    cut = i
+                    break
+                }
+            }
+            i = next[i.to_u64()]
+        }
+        if cut == NONE {
+            // Bad input: give up the most convex corner, the last of equals.
+            let most = std.f64.NEG_INFINITY
+            i = head
+            cut = head
+            for _ in 0..left {
+                let c = cross2(poly[prev[i.to_u64()].to_u64()], poly[i.to_u64()], poly[next[i.to_u64()].to_u64()])
+                if c >= most {
+                    most = c
+                    cut = i
+                }
+                i = next[i.to_u64()]
+            }
+        }
+        let a = prev[cut.to_u64()]
+        let c = next[cut.to_u64()]
+        push_tri(ids[a.to_u64()], ids[cut.to_u64()], ids[c.to_u64()], mut tris)
+        next[a.to_u64()] = c
+        prev[c.to_u64()] = a
+        gone[cut.to_u64()] = true
+        why[a.to_u64()] = NONE
+        why[c.to_u64()] = NONE
+        if cut == head { head = c }
+        left -= 1
+    }
+    let b = next[head.to_u64()]
+    push_tri(ids[head.to_u64()], ids[b.to_u64()], ids[next[b.to_u64()].to_u64()], mut tris)
+}
+
+@inline priv fn push_tri(a: u32, b: u32, c: u32, mut tris: Vec<[u32; 3]>) {
+    if a != b && b != c && c != a { tris.push([a, b, c]) }
+}
+
+/// Whether the ray from `v` to `q` starts on the left of the corner `vp -> v -> vn`.
+priv fn in_corner(vp: (f64, f64), v: (f64, f64), vn: (f64, f64), q: (f64, f64)) -> bool {
+    let into = cross2(vp, v, q) > 1e-11
+    let out = cross2(v, vn, q) > 1e-11
+    if cross2(vp, v, vn) >= -1e-11 { into && out } else { into || out }
+}
+
+priv fn on_open_segment(a: (f64, f64), b: (f64, f64), p: (f64, f64)) -> bool {
+    let dx = b.0 - a.0
+    let dy = b.1 - a.1
+    let len2 = dx * dx + dy * dy
+    if len2 <= 1e-22 { return false }
+    let c = (p.0 - a.0) * dy - (p.1 - a.1) * dx
+    if c * c > 1e-18 * len2 { return false }
+    let t = ((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2
+    t > 1e-9 && t < 1.0 - 1e-9
+}
+
+/// Whether boundary edge `c-d` stands in the way of bridge `a-b`.
+priv fn edge_blocks(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> bool {
+    let near: fn((f64, f64), (f64, f64)) -> bool = { p, q => (p.0 - q.0).abs() <= 1e-9 && (p.1 - q.1).abs() <= 1e-9 }
+    if near(a, c) || near(b, c) { return on_open_segment(a, b, d) }
+    if near(a, d) || near(b, d) { return on_open_segment(a, b, c) }
+    let c1 = cross2(a, b, c)
+    let c2 = cross2(a, b, d)
+    let e: f64 = 1e-11
+    // Both ends of the edge clearly on one side: neither a crossing nor a touch.
+    let c3 = cross2(c, d, a)
+    let c4 = cross2(c, d, b)
+    if ((c1 > e && c2 < -e) || (c1 < -e && c2 > e)) && ((c3 > e && c4 < -e) || (c3 < -e && c4 > e)) { return true }
+    on_open_segment(a, b, c) || on_open_segment(a, b, d) || on_open_segment(c, d, a) || on_open_segment(c, d, b)
+}
+
+priv fn ring_blocks(a: (f64, f64), b: (f64, f64), ring: [(f64, f64)]) -> bool {
+    let n = ring.len()
+    for i in 0..n { if edge_blocks(a, b, ring[i], ring[if i + 1 == n { 0 } else { i + 1 }]) { return true } }
+    false
+}
+
+/// Edge tests allowed for the bridges of one face. Only bad input needs more than a few passes.
+const BRIDGE_BUDGET: u64 = 200000000
+
+/// Whether outer vertex `oi` and vertex `hi` of hole `h` see each other.
+priv fn sees(outer: [(f64, f64)], oi: u64, holes: [Hole], order: [u32], h: u64, hi: u64, mut budget: u64) -> bool {
+    let hole = holes[order[h].to_u64()].uv.view_of()
+    let a = hole[hi]
+    let b = outer[oi]
+    if dist2(b, a) <= 1e-10 { return false }
+    let hn = hole.len()
+    if !in_corner(hole[(hi + hn - 1) % hn], a, hole[(hi + 1) % hn], b) { return false }
+    let sn = outer.len()
+    if !in_corner(outer[(oi + sn - 1) % sn], b, outer[(oi + 1) % sn], a) { return false }
+    if budget == 0 { return false }
+    budget -= std.num.min(budget, sn)
+    if ring_blocks(a, b, outer) { return false }
+    for k in h..order.len() {
+        let ring = holes[order[k].to_u64()].uv.view_of()
+        budget -= std.num.min(budget, ring.len())
+        if ring_blocks(a, b, ring) { return false }
+    }
+    true
+}
+
+/// Eberly's bridge: the outer vertex to join to `hp`, the rightmost vertex of a hole.
+priv fn bridge_candidate(outer: [(f64, f64)], hp: (f64, f64)) -> Option<u64> {
+    let n = outer.len()
+    let best_x = std.f64.INFINITY
+    let hit = n
+    for i in 0..n {
+        let p0 = outer[i]
+        let p1 = outer[(i + 1) % n]
+        if !((p0.1 <= hp.1 && p1.1 >= hp.1) || (p1.1 <= hp.1 && p0.1 >= hp.1)) { continue }
+        let dy = p1.1 - p0.1
+        let x: f64 = 0.0
+        if dy.abs() <= 1e-12 {
+            if (p0.1 - hp.1).abs() > 1e-12 { continue }
+            x = p0.0.min(p1.0)
+        } else {
+            x = p0.0 + (hp.1 - p0.1) * (p1.0 - p0.0) / dy
+        }
+        if x >= hp.0 - 1e-10 && x < best_x {
+            best_x = x
+            hit = i
+        }
+    }
+    if hit == n { return .None }
+    let ej = (hit + 1) % n
+    let at = (best_x, hp.1)
+    if dist2(outer[hit], at) <= 1e-9 { return .Some(hit) }
+    if dist2(outer[ej], at) <= 1e-9 { return .Some(ej) }
+    let pi = if outer[hit].0 >= outer[ej].0 { hit } else { ej }
+    let pp = outer[pi]
+    // A reflex vertex inside the triangle hides `pp`: take the one closest in angle.
+    let sign: f64 = if cross2(hp, at, pp) >= 0.0 { 1.0 } else { -1.0 }
+    let found = pi
+    let best_ang = std.f64.INFINITY
+    let best_dist = std.f64.INFINITY
+    for k in 0..n {
+        let c = outer[k]
+        if k == pi || cross2(outer[(k + n - 1) % n], c, outer[(k + 1) % n]) >= 1e-11 { continue }
+        if sign * cross2(hp, at, c) < -1e-10 || sign * cross2(at, pp, c) < -1e-10 || sign * cross2(pp, hp, c) < -1e-10 { continue }
+        let d = dist2(c, hp)
+        if d <= 1e-10 { continue }
+        let ang = std.f64.atan2((c.1 - hp.1).abs(), c.0 - hp.0)
+        if ang < best_ang - 1e-10 || best_ang == std.f64.INFINITY || ((ang - best_ang).abs() <= 1e-10 && d < best_dist) {
+            found = k
+            best_ang = ang
+            best_dist = d
+        }
+    }
+    .Some(found)
+}
+
+/// Joins holes to the counter-clockwise outer polygon with bridges that cross no boundary.
+fn stitch_holes(mut uv: Vec<(f64, f64)>, mut ids: Vec<u32>, holes: [Hole]) {
+    let order: Vec<u32> = []
+    let right: Vec<f64> = Vec.with_capacity(holes.len())
+    for h in 0..holes.len() {
+        let x = std.f64.NEG_INFINITY
+        for p in holes[h].uv { x = x.max(p.0) }
+        right.push(x)
+        if holes[h].uv.len() > 0 { order.push(h.to_u32()) }
+    }
+    order.sort_by { a, b =>
+        let xa = right[a.to_u64()]
+        let xb = right[b.to_u64()]
+        if xa > xb { .Less } else if xa < xb { .Greater } else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    let budget = BRIDGE_BUDGET
+    for h in 0..order.len() {
+        let hole = holes[order[h].to_u64()].uv.view_of()
+        let start: u64 = 0
+        for i in 0..hole.len() { if hole[i].0 >= hole[start].0 { start = i } }
+        let hp = hole[start]
+        let to: Option<u64> = .None
+        if bridge_candidate(uv, hp) is .Some(oi) { if sees(uv, oi, holes, order, h, start, mut budget) { to = .Some(oi) } }
+        if to.is_none() { to = nearest_visible(uv, holes, order, h, start, mut budget) }
+        if to.is_none() {
+            let best = std.f64.INFINITY
+            for hi in 0..hole.len() {
+                if budget == 0 { break }
+                for oi in 0..uv.len() {
+                    let d = dist2(uv[oi], hole[hi])
+                    if d < best && sees(uv, oi, holes, order, h, hi, mut budget) {
+                        best = d
+                        start = hi
+                        to = .Some(oi)
+                    }
+                }
+            }
+        }
+        let oi = to ?? nearest(uv, hp)
+        let next_uv: Vec<(f64, f64)> = Vec.with_capacity(uv.len() + hole.len() + 2)
+        let next_ids: Vec<u32> = Vec.with_capacity(uv.len() + hole.len() + 2)
+        push_all(mut next_uv, uv.view_of()[0..oi + 1])
+        push_all(mut next_ids, ids.view_of()[0..oi + 1])
+        for k in 0..=hole.len() {
+            let i = (start + k) % hole.len()
+            next_uv.push(hole[i])
+            next_ids.push(holes[order[h].to_u64()].ids[i])
+        }
+        push_all(mut next_uv, uv.view_of()[oi..uv.len()])
+        push_all(mut next_ids, ids.view_of()[oi..ids.len()])
+        uv = next_uv
+        ids = next_ids
+    }
+}
+
+priv fn nearest(uv: [(f64, f64)], p: (f64, f64)) -> u64 {
+    let at: u64 = 0
+    for i in 1..uv.len() { if dist2(uv[i], p) < dist2(uv[at], p) { at = i } }
+    at
+}
+
+/// The closest outer vertex seen from the hole, those to its right first.
+priv fn nearest_visible(uv: [(f64, f64)], holes: [Hole], order: [u32], h: u64, start: u64, mut budget: u64) -> Option<u64> {
+    let hp = holes[order[h].to_u64()].uv[start]
+    let keys: Vec<(bool, f64, u32)> = Vec.with_capacity(uv.len())
+    for i in 0..uv.len() { keys.push((!(uv[i].0 >= hp.0 - 1e-9), dist2(uv[i], hp), i.to_u32())) }
+    keys.sort_by { a, b =>
+        if a.0 != b.0 { return if b.0 { .Less } else { .Greater } }
+        if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater } else if a.2 < b.2 { .Less } else if a.2 > b.2 { .Greater } else { .Equal }
+    }
+    for k in keys { if sees(uv, k.2.to_u64(), holes, order, h, start, mut budget) { return .Some(k.2.to_u64()) } }
+    .None
+}

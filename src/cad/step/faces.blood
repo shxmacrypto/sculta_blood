@@ -1,0 +1,739 @@
+namespace sculta.cad
+
+/// A boundary point with its angle around an axis.
+@derive(Copy)
+struct RimPoint { a: f64, p: sculta.math.Vec3 }
+
+/// The same, already in the mesh.
+@derive(Copy)
+struct RimVert { a: f64, v: u32 }
+
+@inline fn wrap_angle(d: f64) -> f64 {
+    if d > std.f64.PI { d - std.f64.TAU } else if d <= -std.f64.PI { d + std.f64.TAU } else { d }
+}
+
+/// Puts the smallest angle first and makes the angles ascend.
+priv fn start_rim(mut rim: Vec<RimPoint>) {
+    let at: u64 = 0
+    for i in 1..rim.len() { if rim[i].a < rim[at].a { at = i } }
+    rotate_rim(mut rim, at)
+    let n = rim.len()
+    if n >= 3 && rim[1].a > rim[n - 1].a {
+        for i in 1..(n + 1) / 2 {
+            let t = rim[i]
+            rim[i] = rim[n - i]
+            rim[n - i] = t
+        }
+    }
+}
+
+priv fn rotate_rim(mut rim: Vec<RimPoint>, by: u64) {
+    if by == 0 { return }
+    let out: Vec<RimPoint> = Vec.with_capacity(rim.len())
+    push_all(mut out, rim.view_of()[by..rim.len()])
+    push_all(mut out, rim.view_of()[0..by])
+    rim = out
+}
+
+priv fn angles_around(pts: [sculta.math.Vec3], o: sculta.math.Vec3, u: sculta.math.Vec3, v: sculta.math.Vec3) -> Vec<RimPoint> {
+    [RimPoint { a: std.f64.atan2(p.sub(o).dot(v), p.sub(o).dot(u)), p } for p in pts]
+}
+
+/// The points by angle, when they wind once around the axis. A cutout does not. The samples stay as
+/// they are, so neighbours with other frames and densities still meet.
+priv fn ordered_rim(pts: [sculta.math.Vec3], o: sculta.math.Vec3, axis: sculta.math.Vec3) -> Option<Vec<RimPoint>> {
+    if pts.len() < 3 { return .None }
+    let u = axis.cross(across(axis)).normalized()
+    let rim = angles_around(pts, o, u, axis.cross(u))
+    start_rim(mut rim)
+    let n = rim.len()
+    for i in 0..n {
+        let next = if i + 1 == n { rim[0].a + std.f64.TAU } else { rim[i + 1].a }
+        if !(next > rim[i].a && next - rim[i].a < std.f64.PI) { return .None }
+    }
+    .Some(rim)
+}
+
+/// Centre weighted by edge length, since spline points can cluster.
+priv fn rim_center(pts: [sculta.math.Vec3]) -> sculta.math.Vec3 {
+    let sum = sculta.math.ZERO
+    let length: f64 = 0.0
+    for i in 0..pts.len() {
+        let a = pts[i]
+        let b = pts[if i + 1 == pts.len() { 0 } else { i + 1 }]
+        let l = b.sub(a).len()
+        sum = sum.add(a.add(b).mul(0.5 * l))
+        length += l
+    }
+    sum.div(length)
+}
+
+priv fn add_rim(mut m: sculta.mesh.PolyMesh, rim: [RimPoint]) -> Vec<RimVert> { [RimVert { a: r.a, v: m.add_vert(r.p) } for r in rim] }
+
+/// Walks two rims by angle: a quad where both have a point, a triangle where only one has.
+priv fn stitch_rims(mut m: sculta.mesh.PolyMesh, paint: Paint, lower: [RimVert], upper: [RimVert]) {
+    let l = lower[lower.len() - 1].v
+    let h = upper[upper.len() - 1].v
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < lower.len() || j < upper.len() {
+        let lo = if i < lower.len() { lower[i].a } else { std.f64.INFINITY }
+        let hi = if j < upper.len() { upper[j].a } else { std.f64.INFINITY }
+        if (lo - hi).abs() < 1e-7 {
+            paint.face(mut m, [l, lower[i].v, upper[j].v, h])
+            l = lower[i].v
+            h = upper[j].v
+            i += 1
+            j += 1
+        } else if lo < hi {
+            paint.face(mut m, [l, lower[i].v, h])
+            l = lower[i].v
+            i += 1
+        } else {
+            paint.face(mut m, [l, upper[j].v, h])
+            h = upper[j].v
+            j += 1
+        }
+    }
+}
+
+/// A band between two whole rims of a surface of revolution.
+priv fn bridge_rims(mut m: sculta.mesh.PolyMesh, paint: Paint, loops: [Loop], o: sculta.math.Vec3, axis: sculta.math.Vec3) -> bool {
+    if loops.len() != 2 { return false }
+    let dz = rim_center(loops[1].pts).sub(rim_center(loops[0].pts)).dot(axis)
+    if !(dz.abs() > 1e-9) { return false }
+    let low: u64 = if dz > 0.0 { 0 } else { 1 }
+    let .Some(lower) = ordered_rim(loops[low].pts, o, axis) else { return false }
+    let .Some(upper) = ordered_rim(loops[1 - low].pts, o, axis) else { return false }
+    let l = add_rim(mut m, lower)
+    let u = add_rim(mut m, upper)
+    stitch_rims(mut m, paint, l, u)
+    true
+}
+
+/// The sphere between two rims, swept from inside the bore through both: a sweep centred on the
+/// sphere would lose most of it when the hole is off centre.
+priv fn sphere_zone(mut m: sculta.mesh.PolyMesh, paint: Paint, loops: [Loop], center: sculta.math.Vec3, radius: f64) -> bool {
+    if loops.len() != 2 { return false }
+    let ca = rim_center(loops[0].pts)
+    let cb = rim_center(loops[1].pts)
+    let axis = cb.sub(ca).normalized()
+    let o = ca.add(cb).mul(0.5)
+    let offset = o.sub(center)
+    let rest = radius * radius - offset.len_sq()
+    if !(rest > 0.0) || axis == sculta.math.ZERO { return false }
+    let .Some(lower) = ordered_rim(loops[0].pts, o, axis) else { return false }
+    let .Some(upper) = ordered_rim(loops[1].pts, o, axis) else { return false }
+    for p in loops[0].pts { if p.sub(o).dot(axis) >= 0.0 { return false } }
+    for p in loops[1].pts { if p.sub(o).dot(axis) <= 0.0 { return false } }
+    let prev = add_rim(mut m, lower)
+    // Each rim moves towards a common equator. The end rings stay exactly as supplied.
+    for step in 1..12 {
+        let t = (if step <= 6 { 6 - step } else { step - 6 }).to_f64() / 6.0
+        let row: Vec<RimVert> = Vec.with_capacity(lower.len())
+        for r in (if step <= 6 { lower.view_of() } else { upper.view_of() }) {
+            let d = r.p.sub(o)
+            let z = d.dot(axis)
+            let radial = d.add_scaled(axis, -z)
+            let (s, c) = std.f64.sin_cos(std.f64.atan2(z, radial.len()) * t)
+            let ray = radial.normalized().mul(c).add_scaled(axis, s)
+            let h = offset.dot(ray)
+            row.push(RimVert { a: r.a, v: m.add_vert(o.add_scaled(ray, (h * h + rest).sqrt() - h)) })
+        }
+        stitch_rims(mut m, paint, prev, row)
+        prev = row
+    }
+    let last = add_rim(mut m, upper)
+    stitch_rims(mut m, paint, prev, last)
+    true
+}
+
+/// A loop unrolled around an axis.
+struct Unrolled { a: Vec<f64>, z: Vec<f64>, winding: f64 }
+
+priv fn unroll(pts: [sculta.math.Vec3], o: sculta.math.Vec3, axis: sculta.math.Vec3, u: sculta.math.Vec3, v: sculta.math.Vec3) -> Unrolled {
+    let out = Unrolled { a: Vec.with_capacity(pts.len()), z: Vec.with_capacity(pts.len()), winding: 0.0 }
+    let first: f64 = 0.0
+    let raw: f64 = 0.0
+    let at: f64 = 0.0
+    for i in 0..pts.len() {
+        let d = pts[i].sub(o)
+        let a = std.f64.atan2(d.dot(v), d.dot(u))
+        if i == 0 {
+            first = a
+            at = a
+        } else {
+            at += wrap_angle(a - raw)
+        }
+        raw = a
+        out.a.push(at)
+        out.z.push(d.dot(axis))
+    }
+    out.winding = at + wrap_angle(first - raw) - first
+    out
+}
+
+/// Start and width of the widest stretch of the circle free of the given angle ranges.
+priv fn widest_gap(ranges: [(f64, f64)]) -> Option<(f64, f64)> {
+    let tau = std.f64.TAU
+    let segs: Vec<(f64, f64)> = []
+    for r in ranges {
+        let span = r.1 - r.0
+        if !(span < tau - 1e-4) { return .None }
+        let s = std.f64.rem_euclid(r.0, tau)
+        let e = s + span
+        segs.push((s, e.min(tau)))
+        if e > tau { segs.push((0.0, e - tau)) }
+    }
+    if segs.len() == 0 { return .Some((0.0, tau)) }
+    segs.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let merged: Vec<(f64, f64)> = []
+    for s in segs {
+        let k = merged.len()
+        if k > 0 && s.0 <= merged[k - 1].1 + 1e-6 { merged[k - 1].1 = merged[k - 1].1.max(s.1) } else { merged.push(s) }
+    }
+    let best: Option<(f64, f64)> = .None
+    let width: f64 = 1e-3
+    for i in 0..merged.len() {
+        let end = if i + 1 < merged.len() { merged[i + 1].0 } else { merged[0].0 + tau }
+        if end - merged[i].1 > width {
+            width = end - merged[i].1
+            best = .Some((merged[i].1, width))
+        }
+    }
+    best
+}
+
+priv fn largest_loop(loops: [Loop], uvs: [Vec<(f64, f64)>]) -> u64 {
+    let at: u64 = 0
+    let most = std.f64.NEG_INFINITY
+    for i in 0..loops.len() {
+        if loops[i].outer { return i }
+        let a = signed_area(uvs[i]).abs()
+        if a >= most {
+            most = a
+            at = i
+        }
+    }
+    at
+}
+
+/// Cylinder or cone frame. `base` is the radius at the origin, `tan` its growth along `z`.
+@derive(Copy)
+struct Turned { o: sculta.math.Vec3, z: sculta.math.Vec3, u: sculta.math.Vec3, v: sculta.math.Vec3, base: f64, tan: f64, scale: f64 }
+
+priv fn Turned.chart(t: Turned) -> Chart { Chart.Revolved { o: t.o, x: t.u, y: t.v, z: t.z, base: t.base, tan: t.tan, scale: t.scale } }
+
+/// Trimmed cylinders and cones: two rims with windows, or patches without a whole rim. Returns
+/// `false` for any other trim, so that the face is reported instead of filled in untrimmed.
+priv fn turned_face(mut m: sculta.mesh.PolyMesh, t: Turned, loops: [Loop], paint: Paint) -> bool {
+    if loops.len() == 0 || !t.scale.is_finite() || t.scale <= 1e-9 { return false }
+    let rims: Vec<u64> = []
+    let cuts: Vec<u64> = []
+    let flat: Vec<Unrolled> = []
+    for i in 0..loops.len() {
+        let w = unroll(loops[i].pts, t.o, t.z, t.u, t.v)
+        if w.winding.abs() > std.f64.PI && ordered_rim(loops[i].pts, t.o, t.z).is_some() {
+            rims.push(i)
+        } else if w.winding.abs() < 0.25 {
+            cuts.push(i)
+            flat.push(w)
+        } else {
+            return false
+        }
+    }
+    if cuts.len() == 0 { return false }
+    if rims.len() == 2 { return windowed_band(mut m, t, loops[rims[0]].pts, loops[rims[1]].pts, loops, cuts, flat, paint) }
+    if rims.len() > 0 { return false }
+
+    let tau = std.f64.TAU
+    let mean: Vec<f64> = []
+    let uvs: Vec<Vec<(f64, f64)>> = []
+    for w in flat {
+        let sum: f64 = 0.0
+        for a in w.a { sum += a }
+        mean.push(sum / w.a.len().to_f64())
+        uvs.push([(t.scale * w.a[k], w.z[k]) for k in 0..w.a.len()])
+    }
+    // Without a whole rim every loop is a cut, in the order of `loops`.
+    let outer = largest_loop(loops, uvs)
+    for i in 0..uvs.len() {
+        let turns = ((mean[outer] - mean[i]) / tau).round()
+        if i == outer || turns == 0.0 { continue }
+        for k in 0..uvs[i].len() { uvs[i][k].0 += t.scale * turns * tau }
+    }
+    let area = signed_area(uvs[outer])
+    if !(area.abs() > 1e-12) { return false }
+    let trim = Trim.new()
+    let _ = trim.ring(mut m, uvs[outer], loops[outer].pts, true)
+    for i in 0..uvs.len() { if i != outer { let _ = trim.ring(mut m, uvs[i], loops[i].pts, false) } }
+    let (x0, x1, _, _) = trim.bounds()
+    trim.grid(std.num.clamp(((x1 - x0) / (t.scale * tau) * 24.0).ceil().to_u64(), 4, 24), 8)
+    trim.write(mut m, t.chart(), .None, true, Paint { flip: area < 0.0, ..paint })
+}
+
+const SEAM_SEGS: u64 = 6
+
+/// Two whole rims with windows between them, cut open along a seam that misses every window. Both
+/// sides of the seam use the same vertices.
+priv fn windowed_band(
+    mut m: sculta.mesh.PolyMesh,
+    t: Turned,
+    ra: [sculta.math.Vec3],
+    rb: [sculta.math.Vec3],
+    loops: [Loop],
+    cuts: [u64],
+    flat: [Unrolled],
+    paint: Paint,
+) -> bool {
+    let tau = std.f64.TAU
+    let dz = rim_center(rb).sub(rim_center(ra)).dot(t.z)
+    if !(dz.abs() > 1e-9) { return false }
+    let lower = angles_around(if dz > 0.0 { ra } else { rb }, t.o, t.u, t.v)
+    let upper = angles_around(if dz > 0.0 { rb } else { ra }, t.o, t.u, t.v)
+    start_rim(mut lower)
+    start_rim(mut upper)
+
+    let ranges: Vec<(f64, f64)> = []
+    let keep_off: Vec<(f64, f64)> = []
+    for w in flat {
+        let lo = std.f64.INFINITY
+        let hi = std.f64.NEG_INFINITY
+        for a in w.a {
+            lo = lo.min(a)
+            hi = hi.max(a)
+        }
+        if !(hi - lo < tau - 1e-3) { return false }
+        ranges.push((lo, hi))
+        keep_off.push((lo - 1e-3, hi + 1e-3))
+    }
+    let .Some(gap) = widest_gap(keep_off) else { return false }
+    rotate_rim(mut lower, seam_start(lower, gap))
+    rotate_rim(mut upper, seam_start(upper, gap))
+    unwind(mut lower)
+    let turn = lower[0].a
+    if upper[0].a - turn > std.f64.PI { upper[0].a -= tau }
+    if upper[0].a - turn < -std.f64.PI { upper[0].a += tau }
+    unwind(mut upper)
+
+    let low = add_rim(mut m, lower)
+    let high = add_rim(mut m, upper)
+    let a0 = lower[0].a
+    let a1 = upper[0].a
+    let z0 = lower[0].p.sub(t.o).dot(t.z)
+    let z1 = upper[0].p.sub(t.o).dot(t.z)
+    let trim = Trim.new()
+    for i in 0..low.len() { let _ = trim.point((t.scale * low[i].a, lower[i].p.sub(t.o).dot(t.z)), low[i].v) }
+    let _ = trim.point((t.scale * (a0 + tau), z0), low[0].v)
+    let seam: Vec<(f64, f64, u32)> = []
+    for s in 1..SEAM_SEGS {
+        let f = s.to_f64() / SEAM_SEGS.to_f64()
+        let a = a0 + (a1 - a0) * f
+        let z = z0 + (z1 - z0) * f
+        let v = m.add_vert(revolved_point(t.o, t.u, t.v, t.z, (t.base + z * t.tan).max(0.0), a, z))
+        seam.push((a, z, v))
+        let _ = trim.point((t.scale * (a + tau), z), v)
+    }
+    let _ = trim.point((t.scale * (a1 + tau), z1), high[0].v)
+    for k in 1..high.len() {
+        let i = high.len() - k
+        let _ = trim.point((t.scale * high[i].a, upper[i].p.sub(t.o).dot(t.z)), high[i].v)
+    }
+    let _ = trim.point((t.scale * a1, z1), high[0].v)
+    for k in 0..seam.len() {
+        let s = seam[seam.len() - 1 - k]
+        let _ = trim.point((t.scale * s.0, s.1), s.2)
+    }
+    trim.outer_ids = trim.close_ring(0)
+    trim.outer = trim.uv.clone()
+
+    let left = a0.max(a1)
+    let right = a0.min(a1) + tau
+    for i in 0..cuts.len() {
+        let r = ranges[i]
+        let shift = ((0.5 * (left + right) - 0.5 * (r.0 + r.1)) / tau).round() * tau
+        if !(r.0 + shift > left + 1e-5 && r.1 + shift < right - 1e-5) { return false }
+        let uv: Vec<(f64, f64)> = [(t.scale * (flat[i].a[k] + shift), flat[i].z[k]) for k in 0..flat[i].a.len()]
+        let _ = trim.ring(mut m, uv, loops[cuts[i]].pts, false)
+    }
+    trim.grid(20, 8)
+    trim.write(mut m, t.chart(), .None, true, Paint { flip: !paint.same_sense, ..paint })
+}
+
+/// The rim point nearest the middle of the gap, one inside the gap if there is any.
+priv fn seam_start(rim: [RimPoint], gap: (f64, f64)) -> u64 {
+    let tau = std.f64.TAU
+    let mid = std.f64.rem_euclid(gap.0 + 0.5 * gap.1, tau)
+    let best: [f64; 2] = [std.f64.INFINITY; 2]
+    let at: [u64; 2] = [0, 0]
+    let any = false
+    for i in 0..rim.len() {
+        let d = std.f64.rem_euclid(rim[i].a - mid, tau)
+        if d > std.f64.PI { d = tau - d }
+        let x = std.f64.rem_euclid(rim[i].a, tau)
+        if x < gap.0 { x += tau }
+        let k: u64 = if x > gap.0 + 1e-4 && x < gap.0 + gap.1 - 1e-4 { 0 } else { 1 }
+        any = any || k == 0
+        if d < best[k] {
+            best[k] = d
+            at[k] = i
+        }
+    }
+    if any { at[0] } else { at[1] }
+}
+
+/// Makes the angles ascend from the first one.
+priv fn unwind(mut rim: Vec<RimPoint>) {
+    for k in 1..rim.len() {
+        // At most two turns: every angle starts within half a turn of zero.
+        for _ in 0..3 { if rim[k].a < rim[k - 1].a - 1e-9 { rim[k].a += std.f64.TAU } }
+    }
+}
+
+priv fn turned_frame(s: sculta.analytic.Surface, tan: f64, scale: f64) -> Turned {
+    let z = s.axis.normalized()
+    let u = z.cross(across(z)).normalized()
+    Turned { o: s.origin, z, u, v: z.cross(u).normalized(), base: s.r0, tan, scale }
+}
+
+fn cylinder_face(mut m: sculta.mesh.PolyMesh, s: sculta.analytic.Surface, loops: [Loop], paint: Paint) {
+    let t = turned_frame(s, 0.0, s.r0)
+    if !bridge_rims(mut m, Paint { flip: !paint.same_sense, ..paint }, loops, t.o, t.z) { let _ = turned_face(mut m, t, loops, paint) }
+}
+
+fn cone_face(mut m: sculta.mesh.PolyMesh, s: sculta.analytic.Surface, loops: [Loop], paint: Paint) {
+    let tan = std.f64.tan(s.r1)
+    let t = turned_frame(s, tan, 0.0)
+    let turned = Paint { flip: !paint.same_sense, ..paint }
+    if loops.len() == 0 || bridge_rims(mut m, turned, loops, t.o, t.z) { return }
+    let z0 = std.f64.INFINITY
+    let z1 = std.f64.NEG_INFINITY
+    for l in loops {
+        for p in l.pts {
+            let z = p.sub(t.o).dot(t.z)
+            z0 = z0.min(z)
+            z1 = z1.max(z)
+        }
+    }
+    if z1 - z0 <= 1e-6 && tan.abs() > 1e-9 && loops.len() == 1 {
+        // A cone may end at a VERTEX_LOOP, which has no edges: fan from the rim to the apex.
+        if ordered_rim(loops[0].pts, t.o, t.z) is .Some(rim) {
+            let apex = -s.r0 / tan
+            let tip = m.add_vert(t.o.add_scaled(t.z, apex))
+            let base = add_rim(mut m, rim)
+            for i in 0..base.len() {
+                let a = base[i].v
+                let b = base[(i + 1) % base.len()].v
+                if apex < z0 { turned.face(mut m, [b, a, tip]) } else { turned.face(mut m, [a, b, tip]) }
+            }
+            return
+        }
+    }
+    t.scale = (s.r0 + 0.5 * (z0 + z1) * tan).abs().max(1e-3)
+    let _ = turned_face(mut m, t, loops, paint)
+}
+
+fn sphere_face(mut m: sculta.mesh.PolyMesh, s: sculta.analytic.Surface, loops: [Loop], paint: Paint) {
+    let radius = s.r0
+    if !radius.is_finite() || radius <= 1e-9 { return }
+    let c = s.origin
+    let turned = Paint { flip: !paint.same_sense, ..paint }
+    if loops.len() == 0 {
+        whole_sphere(mut m, s, turned)
+        return
+    }
+    if sphere_zone(mut m, turned, loops, c, radius) { return }
+
+    // Caps and patches with several arcs, projected from the point opposite `pole`.
+    let first: u64 = 0
+    for i in 0..loops.len() {
+        if loops[i].outer {
+            first = i
+            break
+        }
+    }
+    let pts = loops[first].pts.view_of()
+    let toward = rim_center(pts).sub(c)
+    let area = sculta.math.ZERO
+    for i in 0..pts.len() { area = area.add(pts[i].sub(c).cross(pts[(i + 1) % pts.len()].sub(c))) }
+    let dir = if toward.len() > 1e-5 * radius { toward.normalized() } else if area.len() > 1e-12 { area.normalized() } else { s.axis.normalized() }
+    let pole = if (area.dot(dir) >= 0.0) == paint.same_sense { dir } else { dir.neg() }
+    let least = std.f64.INFINITY
+    let most = std.f64.NEG_INFINITY
+    for l in loops {
+        for p in l.pts {
+            let d = p.sub(c).normalized().dot(pole)
+            least = least.min(d)
+            most = most.max(d)
+        }
+    }
+    if least <= -0.995 {
+        if most >= 0.995 { return }
+        pole = pole.neg()
+    }
+    let u = pole.cross(across(pole)).normalized()
+    let v = pole.cross(u).normalized()
+    let uvs: Vec<Vec<(f64, f64)>> = []
+    for l in loops {
+        let flat: Vec<(f64, f64)> = Vec.with_capacity(l.pts.len())
+        for p in l.pts {
+            let d = p.sub(c).normalized()
+            let w = (1.0 + d.dot(pole)).max(1e-6)
+            flat.push((d.dot(u) / w, d.dot(v) / w))
+        }
+        uvs.push(flat)
+    }
+    let outer = largest_loop(loops, uvs)
+    let flat_area = signed_area(uvs[outer])
+    if !(flat_area.abs() > 1e-12) { return }
+    let trim = Trim.new()
+    let _ = trim.ring(mut m, uvs[outer], loops[outer].pts, true)
+    for i in 0..uvs.len() { if i != outer { let _ = trim.ring(mut m, uvs[i], loops[i].pts, false) } }
+    trim.inside.push((0.0, 0.0))
+    trim.grid(10, 10)
+    // The centre is in already.
+    let kept: Vec<(f64, f64)> = [(0.0, 0.0)]
+    for p in trim.inside { if std.f64.hypot(p.0, p.1) > 1e-3 { kept.push(p) } }
+    trim.inside = kept
+    let _ = trim.write(mut m, Chart.Stereo { o: c, x: u, y: v, z: pole, r: radius }, .None, true, Paint { flip: flat_area < 0.0, ..paint })
+}
+
+priv fn whole_sphere(mut m: sculta.mesh.PolyMesh, s: sculta.analytic.Surface, paint: Paint) {
+    let z = s.axis.normalized()
+    let x = s.ref_dir.add_scaled(z, -s.ref_dir.dot(z)).normalized()
+    let y = z.cross(x).normalized()
+    let base = m.verts.len().to_u32()
+    for j in 0..=8 {
+        let (sp, cp) = std.f64.sin_cos(-std.f64.HALF_PI + std.f64.PI * (j.to_f64() / 8.0))
+        for i in 0..24 {
+            let (st, ct) = std.f64.sin_cos(std.f64.TAU * (i.to_f64() / 24.0))
+            m.verts.push(s.origin.add(x.mul(cp * ct).add(y.mul(cp * st)).add(z.mul(sp)).mul(s.r0)))
+        }
+    }
+    let rows: u32 = 8
+    let cols: u32 = 24
+    for j in 0..rows {
+        for i in 0..cols {
+            let a = base + j * 24
+            let k = (i + 1) % 24
+            paint.face(mut m, [a + i, a + k, a + 24 + k, a + 24 + i])
+        }
+    }
+}
+
+/// Start and sweep of the range the angles cover, and whether that is the whole circle.
+priv fn covered(mut angles: Vec<f64>) -> (f64, f64, bool) {
+    let tau = std.f64.TAU
+    let n = angles.len()
+    if n < 2 { return (0.0, tau, true) }
+    angles.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let gap: f64 = 0.0
+    let after: u64 = 0
+    for i in 0..n {
+        let g = if i + 1 < n { angles[i + 1] - angles[i] } else { tau + angles[0] - angles[i] }
+        if g > gap {
+            gap = g
+            after = i
+        }
+    }
+    if gap < 0.7 { (0.0, tau, true) } else { (angles[(after + 1) % n], (tau - gap).max(0.05), false) }
+}
+
+/// A torus can be split around either circle, so both ranges come from the boundary.
+fn torus_face(mut m: sculta.mesh.PolyMesh, s: sculta.analytic.Surface, loops: [Loop], paint: Paint) {
+    let z = s.axis.normalized()
+    let x = s.ref_dir.add_scaled(z, -s.ref_dir.dot(z)).normalized()
+    let y = z.cross(x).normalized()
+    let us: Vec<f64> = []
+    let vs: Vec<f64> = []
+    for l in loops {
+        for p in l.pts {
+            let d = p.sub(s.origin)
+            let dx = d.dot(x)
+            let dy = d.dot(y)
+            let a = std.f64.atan2(dy, dx)
+            let b = std.f64.atan2(d.dot(z), std.f64.hypot(dx, dy) - s.r0)
+            if a.is_nan() || b.is_nan() { return }
+            us.push(a)
+            vs.push(b)
+        }
+    }
+    let (u0, du, u_full) = covered(mut us)
+    let (v0, dv, v_full) = covered(mut vs)
+    let nu = std.num.clamp((du / std.f64.TAU * 24.0).round().to_u64(), 4, 32)
+    let nv = std.num.clamp((dv / std.f64.TAU * 16.0).round().to_u64(), 4, 32)
+    let cu = if u_full { nu } else { nu + 1 }
+    let cv = if v_full { nv } else { nv + 1 }
+    let base = m.verts.len()
+    for i in 0..cu {
+        let (su, c) = std.f64.sin_cos(u0 + du * (i.to_f64() / nu.to_f64()))
+        let out = x.mul(c).add_scaled(y, su)
+        let rc = s.origin.add_scaled(out, s.r0)
+        for j in 0..cv {
+            let (sv, k) = std.f64.sin_cos(v0 + dv * (j.to_f64() / nv.to_f64()))
+            m.verts.push(rc.add_scaled(out, s.r1 * k).add_scaled(z, s.r1 * sv))
+        }
+    }
+    let at: fn(u64, u64, u64, u64, u64) -> u32 = { base, cu, cv, i, j => (base + i % cu * cv + j % cv).to_u32() }
+    let turned = Paint { flip: !paint.same_sense, ..paint }
+    for i in 0..nu {
+        for j in 0..nv {
+            turned.face(mut m, [at(base, cu, cv, i, j), at(base, cu, cv, i + 1, j), at(base, cu, cv, i + 1, j + 1), at(base, cu, cv, i, j + 1)])
+        }
+    }
+}
+
+/// Fills loops projected on the plane of `u` and `v`, turned as `flip_back` asks when the outer one is clockwise.
+priv fn flat_face(mut m: sculta.mesh.PolyMesh, o: sculta.math.Vec3, u: sculta.math.Vec3, v: sculta.math.Vec3, loops: [Loop], pick_first: bool, flip_back: bool, paint: Paint) {
+    let uvs: Vec<Vec<(f64, f64)>> = []
+    for l in loops { uvs.push([(p.sub(o).dot(u), p.sub(o).dot(v)) for p in l.pts]) }
+    let outer = largest_loop(loops, uvs)
+    if pick_first && !loops[outer].outer { outer = 0 }
+    let trim = Trim.new()
+    let back = trim.ring(mut m, uvs[outer], loops[outer].pts, true)
+    for i in 0..uvs.len() { if i != outer { let _ = trim.ring(mut m, uvs[i], loops[i].pts, false) } }
+    stitch_holes(mut trim.outer, mut trim.outer_ids, trim.holes)
+    let ids: Vec<u32> = [trim.vert[i.to_u64()] for i in trim.outer_ids]
+    let tris: Vec<[u32; 3]> = Vec.with_capacity(ids.len())
+    ear_clip(trim.outer, ids, mut tris)
+    let p = Paint { flip: paint.flip != (flip_back && back), ..paint }
+    for t in tris { p.face(mut m, [t[0], t[1], t[2]]) }
+}
+
+fn plane_face(mut m: sculta.mesh.PolyMesh, s: sculta.analytic.Surface, loops: [Loop], paint: Paint) {
+    if loops.len() == 0 { return }
+    let n = if paint.same_sense { s.axis } else { s.axis.neg() }
+    let u = n.cross(across(n)).normalized()
+    flat_face(mut m, s.origin, u, n.cross(u).normalized(), loops, false, false, paint)
+}
+
+/// Transverse length up to each point as a share of the whole, closing the ring if asked.
+priv fn cross_shares(pts: [sculta.math.Vec3], ax: sculta.math.Vec3, closed: bool) -> Vec<f64> {
+    let n = if closed { pts.len() } else { pts.len() - 1 }
+    let out: Vec<f64> = Vec.with_capacity(n + 1)
+    let sum: f64 = 0.0
+    out.push(0.0)
+    for i in 0..n {
+        let d = pts[(i + 1) % pts.len()].sub(pts[i])
+        sum += d.add_scaled(ax, -d.dot(ax)).len()
+        out.push(sum)
+    }
+    for i in 0..=n { out[i] = if sum > 1e-12 { out[i] / sum } else { i.to_f64() / n.to_f64() } }
+    out
+}
+
+/// Joins two profiles that run the same way, by their share of the transverse length.
+priv fn join_profiles(mut m: sculta.mesh.PolyMesh, a: [sculta.math.Vec3], b: [sculta.math.Vec3], ax: sculta.math.Vec3, closed: bool, paint: Paint) {
+    let sa = cross_shares(a, ax, closed)
+    let sb = cross_shares(b, ax, closed)
+    let va: Vec<u32> = [m.add_vert(p) for p in a]
+    let vb: Vec<u32> = [m.add_vert(p) for p in b]
+    let na = sa.len() - 1
+    let nb = sb.len() - 1
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < na || j < nb {
+        let pa = if i < na { sa[i + 1] } else { std.f64.INFINITY }
+        let pb = if j < nb { sb[j + 1] } else { std.f64.INFINITY }
+        let ai = va[i % va.len()]
+        let bj = vb[j % vb.len()]
+        if (pa - pb).abs() < 1e-4 && i < na && j < nb {
+            paint.face(mut m, [ai, va[(i + 1) % va.len()], vb[(j + 1) % vb.len()], bj])
+            i += 1
+            j += 1
+        } else if pa < pb && i < na {
+            paint.face(mut m, [ai, va[(i + 1) % va.len()], bj])
+            i += 1
+        } else if j < nb {
+            paint.face(mut m, [ai, vb[(j + 1) % vb.len()], bj])
+            j += 1
+        } else {
+            break
+        }
+    }
+}
+
+/// `SURFACE_OF_LINEAR_EXTRUSION`, straight from its boundary so that it meets caps and walls.
+fn extrusion_face(mut m: sculta.mesh.PolyMesh, dir: sculta.math.Vec3, loops: [Loop], paint: Paint) {
+    let ax = dir.normalized()
+    if ax.len_sq() < 0.5 || loops.len() == 0 { return }
+    if loops.len() == 2 {
+        // A closed profile. The second loop runs the other way: turn it and line up its start.
+        let a = loops[0].pts.view_of()
+        let b = loops[1].pts.view_of()
+        let n = b.len()
+        let start: u64 = 0
+        let best = std.f64.INFINITY
+        for i in 0..n {
+            let d = b[n - 1 - i].sub(a[0])
+            let l = d.add_scaled(ax, -d.dot(ax)).len_sq()
+            if l < best {
+                best = l
+                start = i
+            }
+        }
+        let turned: Vec<sculta.math.Vec3> = [b[n - 1 - (start + i) % n] for i in 0..n]
+        join_profiles(mut m, a, turned, ax, true, paint)
+        return
+    }
+    if loops.len() == 1 && open_profile(mut m, loops[0].pts, ax, paint) { return }
+    let u = ax.cross(across(ax)).normalized()
+    let v = ax.cross(u).normalized()
+    let box = sculta.math.Aabb.empty()
+    for l in loops { for p in l.pts { box.include(sculta.math.v3(p.dot(u), p.dot(v), 0.0)) } }
+    let wide = if box.max.x - box.min.x >= box.max.y - box.min.y { u } else { v }
+    flat_face(mut m, sculta.math.ZERO, wide, ax, loops, true, true, paint)
+}
+
+/// A profile and its copy joined by two edges along the axis.
+priv fn open_profile(mut m: sculta.mesh.PolyMesh, pts: [sculta.math.Vec3], ax: sculta.math.Vec3, paint: Paint) -> bool {
+    let n = pts.len()
+    let along: Vec<u64> = []
+    for k in 0..n {
+        let d = pts[(k + 1) % n].sub(pts[k])
+        let l = d.len()
+        let h = d.dot(ax)
+        if l > 1e-9 && h.abs() > 1e-7 && d.add_scaled(ax, -h).len() <= 1e-3 * l { along.push(k) }
+    }
+    // Two single edges, not two neighbours.
+    if n < 4 || along.len() != 2 || along[1] == along[0] + 1 || along[1] - along[0] == n - 1 { return false }
+    // The walk starts at the first other edge, so edge 0 comes last.
+    let swap = along[0] == 0
+    let r0 = if swap { along[1] } else { along[0] }
+    let r1 = if swap { along[0] } else { along[1] }
+    let a: Vec<sculta.math.Vec3> = []
+    let i = (r1 + 1) % n
+    loop {
+        a.push(pts[i])
+        if i == r0 { break }
+        i = (i + 1) % n
+    }
+    let b: Vec<sculta.math.Vec3> = []
+    i = r1
+    loop {
+        b.push(pts[i])
+        if i == (r0 + 1) % n { break }
+        i = (i + n - 1) % n
+    }
+    if a.len() < 2 || b.len() < 2 { return false }
+    join_profiles(mut m, a, b, ax, false, paint)
+    true
+}
+
+/// A spline patch trimmed to its loops, or the whole patch when it has none.
+fn spline_face(mut m: sculta.mesh.PolyMesh, s: NurbsSurface, loops: [Loop], same_sense: bool, paint: Paint) fails { Error } {
+    if loops.len() == 0 {
+        s.tessellate_into(mut m, NurbsTessOptions { u_segs: 16, v_segs: 16 }, Paint { flip: paint.flip != !same_sense, ..paint }) catch { sculta.Error { msg } => fail Error { kind: .Nurbs, msg } }
+        return
+    }
+    let project = Projector.new(s)
+    let uvs: Vec<Vec<(f64, f64)>> = []
+    for l in loops { uvs.push([project.project(s, p) for p in l.pts]) }
+    let outer = largest_loop(loops, uvs)
+    let trim = Trim.new()
+    let back = trim.ring(mut m, uvs[outer], loops[outer].pts, true)
+    for i in 0..uvs.len() { if i != outer { let _ = trim.ring(mut m, uvs[i], loops[i].pts, false) } }
+    let (x0, x1, y0, y1) = trim.bounds()
+    if !(s.degree_u == 1 && s.degree_v == 1) && x1 - x0 > 1e-9 && y1 - y0 > 1e-9 { trim.grid(12, 12) }
+    let _ = trim.write(mut m, Chart.Patch, .Some(s), false, Paint { flip: paint.flip != back, ..paint })
+}

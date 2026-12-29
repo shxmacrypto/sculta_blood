@@ -1,0 +1,142 @@
+namespace sculta.cad
+
+// ISO 286-1:2010 tables 1 and 5, ISO 286-2:2010 table 8, in micrometres.
+priv const ENDS: [f64; 14] = [1.0, 3.0, 6.0, 10.0, 18.0, 30.0, 50.0, 80.0, 120.0, 180.0, 250.0, 315.0, 400.0, 500.0]
+priv const WIDTHS: [[f64; 7]; 13] = [
+    [4.0, 6.0, 10.0, 14.0, 25.0, 40.0, 60.0],
+    [5.0, 8.0, 12.0, 18.0, 30.0, 48.0, 75.0],
+    [6.0, 9.0, 15.0, 22.0, 36.0, 58.0, 90.0],
+    [8.0, 11.0, 18.0, 27.0, 43.0, 70.0, 110.0],
+    [9.0, 13.0, 21.0, 33.0, 52.0, 84.0, 130.0],
+    [11.0, 16.0, 25.0, 39.0, 62.0, 100.0, 160.0],
+    [13.0, 19.0, 30.0, 46.0, 74.0, 120.0, 190.0],
+    [15.0, 22.0, 35.0, 54.0, 87.0, 140.0, 220.0],
+    [18.0, 25.0, 40.0, 63.0, 100.0, 160.0, 250.0],
+    [20.0, 29.0, 46.0, 72.0, 115.0, 185.0, 290.0],
+    [23.0, 32.0, 52.0, 81.0, 130.0, 210.0, 320.0],
+    [25.0, 36.0, 57.0, 89.0, 140.0, 230.0, 360.0],
+    [27.0, 40.0, 63.0, 97.0, 155.0, 250.0, 400.0],
+]
+/// EI and ES of K5, K6, K7 and K8.
+priv const HOLE_K: [[f64; 8]; 13] = [
+    [-4.0, 0.0, -6.0, 0.0, -10.0, 0.0, -14.0, 0.0],
+    [-5.0, 0.0, -6.0, 2.0, -9.0, 3.0, -13.0, 5.0],
+    [-5.0, 1.0, -7.0, 2.0, -10.0, 5.0, -16.0, 6.0],
+    [-6.0, 2.0, -9.0, 2.0, -12.0, 6.0, -19.0, 8.0],
+    [-8.0, 1.0, -11.0, 2.0, -15.0, 6.0, -23.0, 10.0],
+    [-9.0, 2.0, -13.0, 3.0, -18.0, 7.0, -27.0, 12.0],
+    [-10.0, 3.0, -15.0, 4.0, -21.0, 9.0, -32.0, 14.0],
+    [-13.0, 2.0, -18.0, 4.0, -25.0, 10.0, -38.0, 16.0],
+    [-15.0, 3.0, -21.0, 4.0, -28.0, 12.0, -43.0, 20.0],
+    [-18.0, 2.0, -24.0, 5.0, -33.0, 13.0, -50.0, 22.0],
+    [-20.0, 3.0, -27.0, 5.0, -36.0, 16.0, -56.0, 25.0],
+    [-22.0, 3.0, -29.0, 7.0, -40.0, 17.0, -61.0, 28.0],
+    [-25.0, 2.0, -32.0, 8.0, -45.0, 18.0, -68.0, 29.0],
+]
+/// Upper deviations of the shafts d, e, f and g.
+priv const UPPER: [[f64; 13]; 4] = [
+    [-20.0, -30.0, -40.0, -50.0, -65.0, -80.0, -100.0, -120.0, -145.0, -170.0, -190.0, -210.0, -230.0],
+    [-14.0, -20.0, -25.0, -32.0, -40.0, -50.0, -60.0, -72.0, -85.0, -100.0, -110.0, -125.0, -135.0],
+    [-6.0, -10.0, -13.0, -16.0, -20.0, -25.0, -30.0, -36.0, -43.0, -50.0, -56.0, -62.0, -68.0],
+    [-2.0, -4.0, -5.0, -6.0, -7.0, -9.0, -10.0, -12.0, -14.0, -15.0, -17.0, -18.0, -20.0],
+]
+/// Lower deviations of the shafts k, m, n and p.
+priv const LOWER: [[f64; 13]; 4] = [
+    [0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0, 5.0],
+    [2.0, 4.0, 6.0, 7.0, 8.0, 9.0, 11.0, 13.0, 15.0, 17.0, 20.0, 21.0, 23.0],
+    [4.0, 8.0, 10.0, 12.0, 15.0, 17.0, 20.0, 23.0, 27.0, 31.0, 34.0, 37.0, 40.0],
+    [6.0, 12.0, 15.0, 18.0, 22.0, 26.0, 32.0, 37.0, 43.0, 50.0, 56.0, 62.0, 68.0],
+]
+/// Shaft s: end of the step, lower deviation, main step.
+priv const S_STEPS: [(f64, f64, u64); 22] = [
+    (3.0, 14.0, 0),
+    (6.0, 19.0, 1),
+    (10.0, 23.0, 2),
+    (18.0, 28.0, 3),
+    (30.0, 35.0, 4),
+    (50.0, 43.0, 5),
+    (65.0, 53.0, 6),
+    (80.0, 59.0, 6),
+    (100.0, 71.0, 7),
+    (120.0, 79.0, 7),
+    (140.0, 92.0, 8),
+    (160.0, 100.0, 8),
+    (180.0, 108.0, 8),
+    (200.0, 122.0, 9),
+    (225.0, 130.0, 9),
+    (250.0, 140.0, 9),
+    (280.0, 158.0, 10),
+    (315.0, 170.0, 10),
+    (355.0, 190.0, 11),
+    (400.0, 208.0, 11),
+    (450.0, 232.0, 12),
+    (500.0, 252.0, 12),
+]
+
+/// The middle, the end, and just above the start of a step.
+priv fn samples(lo: f64, hi: f64) -> [f64; 3] { [0.5 * (lo + hi), hi, if lo == 1.0 { 1.0 } else { lo + 1e-4 }] }
+priv fn hole(d: f64, class: str) -> (f64, f64) fails { Error } {
+    let b = compute_iso_fit(d, class, "h6")?.hole
+    (b.lower_um, b.upper_um)
+}
+priv fn shaft(d: f64, class: str) -> (f64, f64) fails { Error } {
+    let b = compute_iso_fit(d, "H7", class)?.shaft
+    (b.lower_um, b.upper_um)
+}
+
+test "fits: every class on both sides of every size step" {
+    let checks: u64 = 0
+    for step in 0..13 {
+        for d in samples(ENDS[step], ENDS[step + 1]) {
+            for g in 0..7 {
+                let it = WIDTHS[step][g]
+                let grade = g + 5
+                assert hole(d, "H$grade")? == (0.0, it) && hole(d, "JS$grade")? == (-0.5 * it, 0.5 * it)
+                assert hole(d, "G$grade")? == (-UPPER[3][step], it - UPPER[3][step])
+                assert hole(d, "F$grade")? == (-UPPER[2][step], it - UPPER[2][step])
+                let k: (f64, f64) = if grade <= 8 { (HOLE_K[step][2 * g], HOLE_K[step][2 * g + 1]) } else { (-it, 0.0) }
+                assert hole(d, "K$grade")? == k
+                for (i, letter) in [(0u64, "d"), (1, "e"), (2, "f"), (3, "g")] { assert shaft(d, "$letter$grade")? == (UPPER[i][step] - it, UPPER[i][step]) }
+                assert shaft(d, "h$grade")? == (-it, 0.0) && shaft(d, "js$grade")? == (-0.5 * it, 0.5 * it)
+                for (i, letter) in [(0u64, "k"), (1, "m"), (2, "n"), (3, "p")] {
+                    let ei = if i == 0 && grade > 7 { 0.0 } else { LOWER[i][step] }
+                    assert shaft(d, "$letter$grade")? == (ei, ei + it)
+                }
+                checks += 15
+            }
+        }
+    }
+    let lo = 1.0
+    for (hi, ei, step) in S_STEPS {
+        for d in samples(lo, hi) {
+            for g in 0..7 {
+                assert shaft(d, "s${g + 5}")? == (ei, ei + WIDTHS[step][g])
+                checks += 1
+            }
+        }
+        lo = hi
+    }
+    assert checks > 4000
+}
+
+test "fits: classes, clearances and the table of screws" {
+    let a = compute_iso_fit(20.0, "H7", "g6")?
+    assert a.fit_class == .Clearance && a.min_clearance_um > 0.0 && a.fit_designation.contains("H7/g6")
+    assert compute_iso_fit(20.0, "H7", "k6")?.fit_class == .Transition
+    let p = compute_iso_fit(20.0, "H7", "p6")?
+    assert p.fit_class == .Interference && p.max_clearance_um < 0.0
+    let k = compute_iso_fit(20.0, "K7", "h6")?
+    assert (k.min_clearance_um, k.max_clearance_um) == (-15.0, 19.0) && k.fit_class == .Transition
+    let g = compute_iso_fit(10.0, "H7", "g6")?
+    assert (g.min_clearance_um, g.max_clearance_um) == (5.0, 29.0) && g.fit_class == .Clearance
+    assert compute_iso_fit(10.01, "H7", "g6")?.hole.upper_um == 18.0
+    let m3 = lookup_metric_fastener("m3")?
+    assert m3.mm[2] == 2.5 && m3.mm[4] == 3.4 && list_metric_fasteners().len() >= 9
+    assert (try lookup_metric_fastener("M7")).is_err() && (try lookup_metric_fastener("")).is_err()
+}
+
+test "fits: sizes and classes outside the tables are refused" {
+    for d in [0.0f64, -1.0, 0.999, 500.001, std.f64.NAN, std.f64.INFINITY, 1e300] { assert (try compute_iso_fit(d, "H7", "g6")).is_err() }
+    for class in ["", "H", "7", "H4", "H12", "Q7", "H99999999999999999999", "H-7", "é7", "h7"] { assert (try compute_iso_fit(20.0, class, "g6")).is_err() }
+    for class in ["", "g", "G6", "g4", "g12", "x6"] { assert (try compute_iso_fit(20.0, "H7", class)).is_err() }
+}
