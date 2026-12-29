@@ -1,0 +1,45 @@
+namespace sculta.cli
+
+priv fn record(rec: str, tool: str, ok: bool, stale: bool, images: u64, args: str, text: str) -> str {
+    "{\"rec\":\"$rec\",\"tool\":\"$tool\",\"rev\":1,\"ms\":1.0,\"ok\":$ok,\"stale_render\":$stale,\"stale_export\":false,\"images\":$images,\"args\":$args,\"summary\":\"x\",\"text\":${quoted(text)}}"
+}
+
+test "ledger splits a session into five buckets and flags the largest" {
+    let first = record("r1", "inspect", true, false, 0, "{\"topic\":\"curves\"}", "Sculta-Pipe // Curves: bezier(), sweep()")
+    let second = record("r2", "eval", false, false, 0, "{\"code\":\"p = box(1,1,1) | array(300, step=(2,0,0))\"}", "ERR: array count 300 exceeds limit (256). Split into batches of 256 or use inst(proto, at=[...])")
+    let third = "{\"rec\":\"r3\",\"tool\":\"eval\",\"rev\":1,\"ms\":2.1,\"ok\":true,\"stale_render\":false,\"stale_export\":false,\"images\":1,\"args\":{\"code\":\"p = box(4, 2, 0.4)\",\"out\":[\"part.glb\",\"preview.png\"]},\"summary\":\"OK\",\"text\":\"OK [1.20ms] parts=1\\n- p: V=8 F=6 WT=ok NM=0 B=0 g=0 vol=3.200\\nOK exported 'part.glb' V=8 F=6 WT=ok NM=0 vol=3.200\\nOK rendered 512x512 quad preview 'preview.png' [2.00ms]\",\"telemetry\":{\"args_bytes\":58,\"code_bytes\":18,\"resp_text_bytes\":170,\"image_bytes\":12000,\"image_dims\":[[512,512]],\"is_retry\":true}}"
+    provide { std.sys.Host } {
+        let rep = analyze_jsonl("$first\n$second\n$third", LedgerOptions.new())?
+        assert rep.records == 3
+        assert rep.errors == 1
+        assert rep.retries == 1
+        assert rep.inline_images == 1
+        assert rep.strict_verified
+        assert rep.error_taxonomy.count("limit_hit") == 1
+        let text = rep.to_json()
+        assert text.contains("\"largest_bucket\":\"skill_docs\"")
+    }
+}
+
+test "ledger counts the turn that fixes a lint finding" {
+    let first = record("r1", "eval", true, false, 0, "{\"code\":\"a=box(2,2,2)\"}", "OK [1.00ms] parts=2\nlint[WARN|PART_INTERSECTION]: a<->b: clash")
+    let second = record("r2", "eval", true, false, 0, "{\"code\":\"b=box(2,2,2,at=(3,0,0))\"}", "OK [1.00ms] parts=2")
+    provide { std.sys.Host } {
+        let rep = analyze_jsonl("$first\n$second", LedgerOptions.new())?
+        assert rep.lint_fix_turns == 1
+        assert rep.error_taxonomy.count("lint_fix") == 1
+    }
+}
+
+test "a stale session is not verified" {
+    let only = record("r1", "eval", true, true, 0, "{\"code\":\"p = box(1,1,1)\",\"strict\":true}", "OK [1.00ms] parts=1\n- p: V=8 F=6 WT=ok NM=0 B=0")
+    provide { std.sys.Host } {
+        let rep = analyze_jsonl(only, LedgerOptions.new())?
+        assert !rep.strict_verified
+    }
+}
+
+test "text and image token estimates" {
+    assert estimate_text_tokens("") == 0
+    assert estimate_text_tokens("abcde") == 2
+}
