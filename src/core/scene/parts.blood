@@ -1,0 +1,426 @@
+/// Named parts: looking them up, checking and storing them.
+namespace sculta.scene
+
+pub fn Scene.part_names(s: Scene) -> Vec<str> { [p.0.clone() for p in s.now.parts] }
+
+/// Part names, or the first instance names of a scene without parts, for error messages.
+pub fn Scene.part_list_str(s: Scene) -> str {
+    let out = ""
+    if !s.now.parts.is_empty() {
+        for i in 0..s.now.parts.len() {
+            if i > 0 { out.push(", ") }
+            out.push(s.now.parts[i].0)
+        }
+        return out
+    }
+    let total = s.total_instance_count()
+    if total == 0 { return "none" }
+    let shown: u64 = 0
+    out.push("none; instances: ")
+    for set in s.now.instances {
+        for inst in set.1 {
+            if shown == 8 { break }
+            if shown > 0 { out.push(", ") }
+            out.push(inst.name)
+            shown += 1
+        }
+    }
+    if total > shown { out.push(", ... ($total total)") }
+    out
+}
+
+pub fn Scene.unknown_part(s: Scene, name: str) -> SceneError {
+    .UnknownPart { name: name.clone(), existing: s.part_list_str() }
+}
+
+/// Id of the mesh stored as part `name`. It stays valid until the scene next changes. Equal ids
+/// mean the same mesh.
+pub fn Scene.part_id(s: Scene, name: str) -> Option<u32> {
+    let .Some(i) = find(s.now.parts, name) else { return .None }
+    .Some(s.now.parts[i].1)
+}
+
+/// The stored mesh with id `id`.
+pub fn Scene.mesh_by_id(s: Scene, id: u32) -> view sculta.mesh.PolyMesh { s.entries[id.to_u64()].mesh }
+
+pub fn Scene.part_entry(s: Scene, name: str) -> view Entry fails { SceneError } {
+    let .Some(id) = s.part_id(name) else { fail s.unknown_part(name) }
+    s.entries[id.to_u64()]
+}
+
+pub fn Scene.has_part(s: Scene, name: str) -> bool { find(s.now.parts, name).is_some() }
+
+pub fn Scene.try_get_part(s: Scene, name: str) -> Option<view sculta.mesh.PolyMesh> {
+    let .Some(id) = s.part_id(name) else { return .None }
+    .Some(s.entries[id.to_u64()].mesh)
+}
+
+pub fn Scene.get_part(s: Scene, name: str) -> view sculta.mesh.PolyMesh fails { SceneError } {
+    let .Some(id) = s.part_id(name) else { fail s.unknown_part(name) }
+    s.entries[id.to_u64()].mesh
+}
+
+/// Checks of a part, made when it was stored.
+pub fn Scene.get_invariants(s: Scene, name: str) -> view sculta.invariants.MeshInvariants fails { SceneError } {
+    let .Some(id) = s.part_id(name) else { fail s.unknown_part(name) }
+    s.entries[id.to_u64()].inv
+}
+
+/// Also accepts the node name of an instance (`"s_0"`).
+pub fn Scene.get_invariants_or_instance(s: Scene, name: str) -> sculta.invariants.MeshInvariants fails { SceneError } {
+    if s.part_id(name) is .Some(id) { return s.entries[id.to_u64()].inv.clone() }
+    let .Some(m) = s.resolve_instance_mesh(name) else { fail s.unknown_part(name) }
+    sculta.invariants.MeshInvariants.compute(m)
+}
+
+/// Checks of every part, sorted by name.
+pub fn Scene.invariants_map(s: Scene) -> Vec<(str, sculta.invariants.MeshInvariants)> {
+    [(p.0.clone(), s.entries[p.1.to_u64()].inv.clone()) for p in s.now.parts]
+}
+
+pub fn Scene.last_part_name(s: Scene) -> Option<str> {
+    if s.now.part_order.is_empty() { .None } else { .Some(s.now.part_order[s.now.part_order.len() - 1].clone()) }
+}
+
+/// What an export of only the last part leaves out: `(exported part, up to 6 omitted names,
+/// how many are omitted)`. `.None` when nothing is.
+pub fn Scene.implicit_single_export_omitted(s: Scene) -> Option<(str, Vec<str>, u64)> {
+    let .Some(last) = s.last_part_name() else { return .None }
+    let omitted: Vec<str> = []
+    let total: u64 = 0
+    for p in s.now.parts {
+        if p.0 == last { continue }
+        total += 1
+        if omitted.len() < 6 { omitted.push(p.0.clone()) }
+    }
+    for set in s.now.instances {
+        for inst in set.1 {
+            total += 1
+            if omitted.len() < 6 { omitted.push(inst.name.clone()) }
+        }
+    }
+    if total == 0 { .None } else { .Some((last, omitted, total)) }
+}
+
+/// Certificates `(free of self-intersections, closed manifold)` of a stored part.
+pub fn Scene.part_certificates(s: Scene, name: str) -> Option<(bool, bool)> {
+    let .Some(id) = s.part_id(name) else { return .None }
+    .Some(s.entries[id.to_u64()].certs)
+}
+
+/// Verdicts already known about a stored part, so that a rigid move can carry them over.
+pub fn Scene.part_checks(s: Scene, name: str) -> Option<Checks> {
+    let .Some(id) = s.part_id(name) else { return .None }
+    .Some(s.entries[id.to_u64()].checks.get())
+}
+
+/// Whether two shells of the part overlap. Worked out once.
+pub fn Entry.overlap_check(e: Entry) -> sculta.boolean.OverlapCheck {
+    let c = e.checks.get()
+    if c.overlap is .Some(v) { return v }
+    let v = if e.inv.components > 1 { sculta.boolean.check_overlapping_components(e.mesh) } else { .Clear }
+    e.checks.set(Checks { overlap: .Some(v), self_ix: c.self_ix })
+    v
+}
+
+/// Whether the surface passes through itself. Worked out once.
+pub fn Entry.self_ix_check(e: Entry) -> sculta.boolean.OverlapCheck {
+    let c = e.checks.get()
+    if c.self_ix is .Some(v) { return v }
+    let v = if e.certs.0 { .Clear } else { sculta.boolean.check_self_intersections(e.mesh, sculta.boolean.SELF_INTERSECTION_BUDGET) }
+    e.checks.set(Checks { overlap: c.overlap, self_ix: .Some(v) })
+    v
+}
+
+pub fn Entry.sealed_cavities(e: Entry) -> u64 {
+    if e.sealed.get() is .Some(n) { return n }
+    let n = sculta.boolean.count_sealed_cavities(e.mesh)
+    e.sealed.set(.Some(n))
+    n
+}
+
+/// `x` with `digits` decimals in the exponent form of Rust: `1.500e-7`.
+pub fn push_sci(mut out: str, x: f64, digits: u64) {
+    if !std.f64.is_finite(x) {
+        out.push(std.text.fmt_f64_fixed_ties_even(x, 0))
+        return
+    }
+    let s = ""
+    s.push_f64_sci(x, digits.to_u8())
+    let e = s.find("e") catch { NotFound { .. } => s.len() }
+    out.push(s[..e])
+    if e == s.len() { return }
+    out.push("e")
+    let i = e + 1
+    if s.byte(i) == '-' { out.push("-") }
+    if s.byte(i) == '-' || s.byte(i) == '+' { i += 1 }
+    while i + 1 < s.len() && s.byte(i) == '0' { i += 1 }
+    out.push(s[i..])
+}
+
+priv fn violation(part: str, move reason: str) -> SceneError { .InvariantViolation { part: part.clone(), reason } }
+
+/// Everything strict mode asks of a solid. Returns the verdicts it had to work out.
+pub fn validate_strict_solid(name: str, kind: str, mesh: sculta.mesh.PolyMesh, inv: sculta.invariants.MeshInvariants, si_certified: bool, known: Checks) -> Checks fails { SceneError } {
+    if mesh.faces.is_empty() {
+        fail violation(name, if kind == "result" {
+            "empty result: no geometry is left (for cut/intersect the tool contains the part, the operands do not overlap, or what remains is thinner than the boolean tolerance)"
+        } else { "empty $kind" })
+    }
+    if !inv.watertight || !inv.consistent_winding || inv.non_manifold_edges > 0 || inv.non_manifold_verts > 0 || inv.nan_verts > 0 {
+        let why = "non-manifold $kind (WT=${inv.watertight}, CW=${inv.consistent_winding}, NM=${inv.non_manifold_edges}, NMV=${inv.non_manifold_verts}, B=${inv.boundary_edges}, NaN=${inv.nan_verts})"
+        // Pinched or NaN vertices have no bad edges to point at.
+        if has_bad_edges(inv) && sculta.boolean.diagnose_bad_edges(mesh) is .Some(d) { why.push("; $d") }
+        fail violation(name, why)
+    }
+    if inv.has_negligible_volume() {
+        let why = "zero or negligible volume $kind (vol="
+        push_sci(mut why, inv.signed_volume, 3)
+        why.push(", vol/area^1.5=")
+        push_sci(mut why, inv.compactness(), 1)
+        why.push(", minimum ")
+        push_sci(mut why, sculta.invariants.MIN_COMPACTNESS, 0)
+        why.push(")")
+        fail violation(name, why)
+    }
+    let overlap: sculta.boolean.OverlapCheck = .Clear
+    if inv.components > 1 {
+        if sculta.boolean.has_inverted_outer_shell(mesh) {
+            fail violation(name, "inverted (inside-out) outer shell in multi-shell $kind (${inv.components} components); split shells or ensure outward winding")
+        }
+        overlap = known.overlap ?? sculta.boolean.check_overlapping_components(mesh)
+    }
+    if overlap == .Overlap {
+        fail violation(name, "overlapping/self-intersecting multi-shell $kind (${inv.components} components overlap). $OVERLAP_HINT")
+    }
+    if overlap == .Unverified {
+        fail violation(name, "shell overlap check on $kind ran out of its work budget (${inv.components} shells). Union them, split the part, or use non-strict mode")
+    }
+    let good = Checks { overlap: .Some(overlap), self_ix: .Some(.Clear) }
+    if si_certified || known.self_ix == .Some(.Clear) { return good }
+    let (found, at) = if known.self_ix == .Some(.Unverified) {
+        (sculta.boolean.OverlapCheck.Unverified, Option<sculta.math.Vec3>.None)
+    } else {
+        sculta.boolean.check_self_intersections_with_witness(mesh, sculta.boolean.SELF_INTERSECTION_BUDGET)
+    }
+    match found {
+        .Clear => good,
+        .Overlap => {
+            let why = "self-intersecting surface on $kind (faces of one shell pass through each other)"
+            if at is .Some(p) && p.is_finite() {
+                why.push(" near (${fx(p.x, 3)}, ${fx(p.y, 3)}, ${fx(p.z, 3)}); reduce bevel/shell/solidify thickness or widen overlap/clearance")
+            }
+            fail violation(name, why)
+        },
+        .Unverified => fail violation(name, "self-intersection check on $kind exceeded its work budget"),
+    }
+}
+
+pub fn has_bad_edges(inv: sculta.invariants.MeshInvariants) -> bool {
+    inv.boundary_edges > 0 || inv.non_manifold_edges > 0 || !inv.consistent_winding
+}
+
+@inline pub fn fx(x: f64, decimals: u64) -> str { std.text.fmt_f64_fixed_ties_even(x, decimals) }
+
+/// Store `mesh` as part `name`, the newest part. Strict scenes refuse a result that is not a solid.
+pub fn Scene.set_part(mut s: Scene, name: str, move mesh: sculta.mesh.PolyMesh) -> sculta.invariants.MeshInvariants fails { SceneError } {
+    s.set_part_with_checks(name, mesh, .None, Checks {})?
+}
+
+/// `set_part` for a mesh whose certificates `(free of self-intersections, closed manifold)` the
+/// caller just established.
+pub fn Scene.set_part_certified(mut s: Scene, name: str, move mesh: sculta.mesh.PolyMesh, known_certs: Option<(bool, bool)>) -> sculta.invariants.MeshInvariants fails { SceneError } {
+    s.set_part_with_checks(name, mesh, known_certs, Checks {})?
+}
+
+/// `set_part_certified` without returning the checks. With `certs_already_stamped` the mesh itself
+/// already carries its certificates.
+pub fn Scene.set_part_certified_stamped(mut s: Scene, name: str, move mesh: sculta.mesh.PolyMesh, known_certs: Option<(bool, bool)>, certs_already_stamped: bool) fails { SceneError } {
+    s.store_part(name, mesh, known_certs, Checks {}, certs_already_stamped)?
+}
+
+/// `set_part_certified`, also carrying over verdicts that a move, rotation or uniform scale keeps.
+pub fn Scene.set_part_with_checks(mut s: Scene, name: str, move mesh: sculta.mesh.PolyMesh, known_certs: Option<(bool, bool)>, known: Checks) -> sculta.invariants.MeshInvariants fails { SceneError } {
+    s.store_part(name, mesh, known_certs, known, known_certs.is_none())?
+    s.entries[s.part_id(name).unwrap_or(0).to_u64()].inv.clone()
+}
+
+priv fn Scene.store_part(mut s: Scene, name: str, move mesh: sculta.mesh.PolyMesh, known_certs: Option<(bool, bool)>, known: Checks, stamped: bool) fails { SceneError } {
+    s.require_unperturbed_session()?
+    if s.instance_set_with_node(name) is .Some(set) {
+        fail SceneError.OpFailed { msg: "part '$name' has the name of a node of instance set '$set'. Pick another part name or another inst(..., name=)" }
+    }
+    if s.max_faces_per_part > 0 && mesh.faces.len() > s.max_faces_per_part {
+        fail SceneError.OpFailed { msg: "part '$name' has ${mesh.faces.len()} faces, exceeding safety budget (${s.max_faces_per_part}). Lower segs/subsurf levels, decimate(), or split into separate parts / inst()" }
+    }
+    let e = validate_part(name, mesh, known_certs, known, stamped, s.strict_manifold)?
+    s.insert_part(name, e)
+}
+
+/// Check a mesh that is to become part `name`, turning one that is inside out.
+priv fn validate_part(name: str, move mesh: sculta.mesh.PolyMesh, known_certs: Option<(bool, bool)>, known: Checks, stamped_in: bool, strict: bool) -> Entry fails { SceneError } {
+    let stamped = stamped_in || known_certs.is_none()
+    let (si, mf) = known_certs ?? mesh.certificates()
+    let inv = sculta.invariants.MeshInvariants.compute(mesh)
+    if inv.boundary_edges == 0 && inv.signed_volume < 0.0 {
+        mesh.flip_winding()
+        stamped = false
+        if known_certs.is_none() {
+            let again = mesh.certificates()
+            si = again.0
+            mf = again.1
+        }
+        inv = sculta.invariants.MeshInvariants.compute(mesh)
+    }
+    let checks = known
+    if strict {
+        checks = validate_strict_solid(name, "result", mesh, inv, si, known)?
+        // Later booleans on this part then only check the faces they create.
+        let newly_mf = !mf && inv.watertight && inv.boundary_edges == 0 && inv.non_manifold_edges == 0 && mesh.faces_have_distinct_verts(0)
+        mesh.add_certificates(!stamped || !si, (mf || newly_mf) && (!stamped || newly_mf))
+        si = true
+        mf = mf || newly_mf
+    } else {
+        if !stamped { mesh.add_certificates(si, mf) }
+        if inv.components <= 1 { checks.overlap = .Some(.Clear) }
+        if si { checks.self_ix = .Some(.Clear) }
+    }
+    Entry { mesh, inv, certs: (si, mf), checks: std.cell.Cell.new(checks), sealed: std.cell.Cell.new(Option<u64>.None) }
+}
+
+/// Store a checked part as the newest one, replacing any part of that name.
+priv fn Scene.insert_part(mut s: Scene, name: str, move e: Entry) {
+    let _ = drop_key(mut s.now.scalars, name)
+    let _ = drop_key(mut s.now.consumed_operands, name)
+    if s.part_id(name) is .Some(old) {
+        s.garbage += mesh_bytes(s.entries[old.to_u64()].mesh)
+        s.forget_order(name)
+    }
+    let id = s.keep(e)
+    let _ = put(mut s.now.parts, name, id)
+    s.now.part_order.push(name.clone())
+    s.rev += 1
+    if s.garbage > SWEEP_BYTES { s.sweep() }
+}
+
+pub fn Scene.forget_order(mut s: Scene, name: str) {
+    for i in 0..s.now.part_order.len() {
+        if s.now.part_order[i] == name {
+            let _ = s.now.part_order.try_remove(i)
+            return
+        }
+    }
+}
+
+pub fn Scene.remove_part(mut s: Scene, name: str) fails { SceneError } {
+    let was_part = drop_key(mut s.now.parts, name)
+    let was_set = drop_key(mut s.now.instances, name)
+    let _ = drop_key(mut s.now.part_groups, name)
+    let _ = drop_key(mut s.now.consumed_operands, name)
+    if !was_part && !was_set { fail s.unknown_part(name) }
+    if was_part { s.forget_order(name) }
+    s.rev += 1
+}
+
+/// Note that `name` went into another part as a tool. `lint` skips such helpers by default.
+pub fn Scene.mark_consumed_operand(mut s: Scene, name: str) {
+    if s.has_part(name) { let _ = put(mut s.now.consumed_operands, name, ()) }
+}
+
+pub fn Scene.unmark_consumed_operand(mut s: Scene, name: str) { let _ = drop_key(mut s.now.consumed_operands, name) }
+
+pub fn Scene.is_consumed_operand(s: Scene, name: str) -> bool { find(s.now.consumed_operands, name).is_some() }
+
+/// Sorted names of the helpers still in the scene.
+pub fn Scene.consumed_helper_names(s: Scene) -> Vec<str> {
+    [c.0.clone() for c in s.now.consumed_operands if s.has_part(c.0)]
+}
+
+/// Attach or replace a named decal box on `part`, or on the last part.
+pub fn Scene.add_part_decal_anchor(mut s: Scene, part: Option<str>, move anchor: sculta.mesh.DecalAnchor) fails { SceneError } {
+    let target = part ?? (s.last_part_name() ?? "")
+    if target.is_empty() && part.is_none() { fail SceneError.EmptyScene }
+    let .Some(id) = s.part_id(target) else { fail s.unknown_part(target) }
+    let next = s.entries[id.to_u64()].duplicate()
+    next.mesh.add_decal_anchor(anchor)
+    let new_id = s.keep(next)
+    let _ = put(mut s.now.parts, target, new_id)
+    s.rev += 1
+}
+
+priv fn Entry.duplicate(e: Entry) -> Entry {
+    Entry {
+        mesh: e.mesh.clone(), inv: e.inv.clone(), certs: e.certs, checks: std.cell.Cell.new(e.checks.get()),
+        sealed: std.cell.Cell.new(e.sealed.get()),
+    }
+}
+
+/// Undo and rollback restore the flag along with the geometry it describes.
+pub fn Scene.require_unperturbed_session(s: Scene) fails { SceneError } {
+    if s.strict_manifold && s.now.boolean_approximate {
+        fail violation("scene", "${sculta.boolean.BOOLEAN_APPROXIMATE_CODE}: scene history contains a shifted Boolean. Undo it, restore a clean checkpoint or reset the scene.")
+    }
+}
+
+pub fn Scene.boolean_approximate(s: Scene) -> bool { s.now.boolean_approximate }
+
+priv fn any_perturbs(events: [sculta.boolean.ToolNudge]) -> bool {
+    for e in events { if e.kind.perturbs_result() { return true } }
+    false
+}
+
+priv fn nudge_text(pair: Option<str>, events: [sculta.boolean.ToolNudge]) -> Option<str> {
+    let .Some(text) = sculta.boolean.tool_nudge_warning(events) else { return .None }
+    if pair is .Some(p) { text.push(" [operands: $p]") }
+    .Some(text)
+}
+
+priv fn Scene.check_boolean_nudges(s: Scene, part: str, pair: Option<str>, events: [sculta.boolean.ToolNudge]) fails { SceneError } {
+    if s.strict_manifold && any_perturbs(events) && nudge_text(pair, events) is .Some(why) { fail violation(part, why) }
+}
+
+/// Called within the language transaction. The caller rolls back on error.
+pub fn Scene.accept_boolean_nudges(mut s: Scene, context: str, part: str, events: [sculta.boolean.ToolNudge]) fails { SceneError } {
+    s.accept_boolean_nudges_with_operands(context, part, .None, events)?
+}
+
+/// `accept_boolean_nudges`, naming the operands in the message.
+pub fn Scene.accept_boolean_nudges_with_operands(mut s: Scene, context: str, part: str, operand_pair: Option<str>, events: [sculta.boolean.ToolNudge]) fails { SceneError } {
+    s.check_boolean_nudges(part, operand_pair, events)?
+    s.publish_boolean_nudges(context, operand_pair, events)
+}
+
+priv fn Scene.publish_boolean_nudges(mut s: Scene, context: str, pair: Option<str>, events: [sculta.boolean.ToolNudge]) {
+    if events.len() == 0 { return }
+    if any_perturbs(events) {
+        s.now.boolean_approximate = true
+        if nudge_text(pair, events) is .Some(text) { s.push_warning("$context: $text") }
+    } else {
+        s.push_warning("$context: Boolean retry discarded a thin sliver and returned an empty result (thin-result suppressions=${events.len()})")
+    }
+}
+
+/// Store the result of an operation that may have shifted a tool.
+pub fn Scene.set_reported_part(mut s: Scene, target: str, operand_pair: Option<str>, move mesh: sculta.mesh.PolyMesh, certs: Option<(bool, bool)>, events: [sculta.boolean.ToolNudge]) -> sculta.invariants.MeshInvariants fails { SceneError } {
+    s.check_boolean_nudges(target, operand_pair, events)?
+    let inv = s.set_part_certified(target, mesh, certs)?
+    s.publish_boolean_nudges(target, operand_pair, events)
+    inv
+}
+
+pub fn Scene.push_note(mut s: Scene, note: str) { s.query_notes.push(note.clone()) }
+
+/// Record a `section(...)` result as a note and as a structured entry.
+pub fn Scene.push_section(mut s: Scene, part: str, move report: sculta.spatial.SectionReport) {
+    s.query_notes.push(report.summary(part))
+    s.section_reports.push(SectionObservation { part: part.clone(), report })
+}
+
+pub fn Scene.take_notes(mut s: Scene) -> Vec<str> {
+    s.section_reports.clear()
+    std.mem.take(mut s.query_notes)
+}
+
+pub fn Scene.push_warning(mut s: Scene, warn: str) { s.eval_warnings.push(warn.clone()) }
+
+pub fn Scene.take_warnings(mut s: Scene) -> Vec<str> { std.mem.take(mut s.eval_warnings) }

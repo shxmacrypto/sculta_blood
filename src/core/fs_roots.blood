@@ -1,0 +1,100 @@
+/// Opt-in file-access roots shared by the MCP servers: `--root DIR` (repeatable) or
+/// `SCULTA_MCP_ROOT=DIR[;DIR]`.
+///
+/// An empty root list means unrestricted, the default. With roots set, every path is resolved
+/// through symlinks (dangling ones too) and `..` before it is compared.
+namespace sculta.fs_roots
+
+/// Environment variable naming the allowed roots, separated like `PATH`.
+pub const ROOT_ENV: str = "SCULTA_MCP_ROOT"
+
+/// Resolve symlinks on the path and its ancestors, then collapse `.` and `..` in the part of the
+/// path that does not exist yet.
+pub fn canonical_path(p: str) -> str needs { std.sys.Fs } fails { sculta.Error } {
+    std.path.resolve(p) catch {
+        std.sys.IoError { kind, path } => fail sculta.Error { msg: "cannot resolve path '$p': $kind" }
+    }
+}
+
+/// Collapse `.` and `..` by text alone.
+pub fn normalize_lexically(p: str) -> str {
+    std.path.normalize_in(std.path.host_flavor(), p)
+}
+
+/// A folder, or a link to one.
+pub fn is_dir(p: str) -> bool needs { std.sys.Fs } {
+    let real = std.path.resolve(p) catch { std.sys.IoError { .. } => return false }
+    let st = std.sys.Fs.stat(real) catch { std.sys.IoError { .. } => return false }
+    st.kind == .Dir
+}
+
+/// Roots from `--root DIR` and `--root=DIR` (other arguments are skipped) plus the
+/// `SCULTA_MCP_ROOT` value, resolved to real folders.
+///
+/// Fails closed: a bare `--root`, a blank value, a blank piece of a non-empty `SCULTA_MCP_ROOT` or
+/// a value that is not an existing folder is an error, never a dropped root.
+pub fn parse_roots_from(args: [str], env_root: Option<str>) -> Vec<str> needs { std.sys.Fs } fails { sculta.Error } {
+    let raw: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let s = args[i]
+        if s == "--root" {
+            if i + 1 >= args.len() { fail sculta.Error { msg: "--root needs a folder" } }
+            raw.push(args[i + 1].clone())
+            i += 1
+        } else if s.starts_with("--root=") {
+            raw.push(s[7..].clone())
+        }
+        i += 1
+    }
+    if env_root is .Some(env) && !env.is_empty() {
+        for piece in std.path.split_paths(env) { raw.push(piece.clone()) }
+    }
+    let out: Vec<str> = []
+    for s in raw {
+        let dir = s.trim()
+        if dir.is_empty() || !is_dir(dir) { fail sculta.Error { msg: "--root '$dir' is not a folder" } }
+        out.push(canonical_path(dir) catch {
+            sculta.Error { msg } => fail sculta.Error { msg: "--root '$dir' cannot be resolved: $msg" }
+        })
+    }
+    out
+}
+
+/// The arguments after `--mcp`: only `--root DIR` and `--root=DIR`, so that a typo such as
+/// `--roots` fails instead of starting an unrestricted server.
+pub fn parse_mcp_root_args(args: [str], env_root: Option<str>) -> Vec<str> needs { std.sys.Fs } fails { sculta.Error } {
+    let i: u64 = 0
+    while i < args.len() {
+        let s = args[i]
+        if s == "--root" {
+            if i + 1 >= args.len() || args[i + 1].trim().is_empty() {
+                fail sculta.Error { msg: "--root needs a folder" }
+            }
+            i += 2
+        } else if s.starts_with("--root=") {
+            if s[7..s.len()].trim().is_empty() { fail sculta.Error { msg: "--root needs a folder" } }
+            i += 1
+        } else {
+            fail sculta.Error { msg: "--mcp only accepts --root DIR (got '$s')" }
+        }
+    }
+    parse_roots_from(args, env_root)?
+}
+
+/// Refuse `p` when roots are set and it does not resolve inside one of them. `what` names the path
+/// in the error, for example "output path".
+pub fn check_inside_roots(roots: [str], p: str, what: str) needs { std.sys.Fs } fails { sculta.Error } {
+    if roots.len() == 0 { return }
+    let real = canonical_path(p)?
+    let flavor = std.path.host_flavor()
+    for root in roots {
+        if real == root || std.path.is_under_in(flavor, real, root) { return }
+    }
+    let list = ""
+    for i in 0..roots.len() {
+        if i > 0 { list.push(", ") }
+        list.push(roots[i])
+    }
+    fail sculta.Error { msg: "$what '$p' is outside the allowed --root folder(s): $list" }
+}

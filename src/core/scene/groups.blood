@@ -1,0 +1,238 @@
+/// Groups, export pivots of groups, and lightweight instances.
+namespace sculta.scene
+
+/// `"a / b//c"` as `"a/b/c"`.
+pub fn group_path(group: str) -> str {
+    let out = ""
+    for piece in group.split("/") {
+        let p = piece.trim()
+        if p.is_empty() { continue }
+        if !out.is_empty() { out.push("/") }
+        out.push(p)
+    }
+    out
+}
+
+/// Position of the last `c` in `s`.
+priv fn rfind(s: str, c: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == c { return .Some(i) }
+    }
+    .None
+}
+
+/// Set the export origin of a whole group, including parts added to it later.
+pub fn Scene.set_group_pivot(mut s: Scene, group: str, pivot: sculta.mesh.Pivot) fails { SceneError } {
+    let path = group_path(group)
+    if path.is_empty() { fail SceneError.OpFailed { msg: "group pivot requires a non-empty path" } }
+    if pivot is .Point { p } {
+        if !(fits_f32(p.x) && fits_f32(p.y) && fits_f32(p.z)) {
+            fail SceneError.OpFailed { msg: "group pivot exceeds glTF coordinate range" }
+        }
+    }
+    if pivot == .Origin { let _ = drop_key(mut s.now.group_pivots, path) } else { let _ = put(mut s.now.group_pivots, path, pivot) }
+    s.rev += 1
+}
+
+priv fn fits_f32(x: f64) -> bool { std.f64.is_finite(x.to_f32().to_f64()) }
+
+/// Pivot of every group that has one, and the frames an import kept.
+pub fn Scene.group_transforms(s: Scene) -> Vec<(str, sculta.instancing.Trs)> {
+    let frames = s.now.group_frames.clone()
+    if s.now.group_pivots.is_empty() { return frames }
+    let bounds: Vec<sculta.math.Aabb> = [sculta.math.Aabb.empty() for _ in s.now.group_pivots]
+    for node in s.placed_nodes() {
+        if node.group is .Some(group) {
+            // A rotated instance can have a tighter box than its moved prototype's box.
+            let placed = sculta.math.Aabb.empty()
+            let ready = false
+            let end = group.len()
+            while end > 0 {
+                let path = group[..end]
+                if find(s.now.group_pivots, path) is .Some(i) && wants_bounds(s.now.group_pivots[i].1) {
+                    if !ready {
+                        for v in node.mesh.verts { placed.include(node.trs.apply_point(v)) }
+                        ready = true
+                    }
+                    if placed.is_valid() {
+                        bounds[i].include(placed.min)
+                        bounds[i].include(placed.max)
+                    }
+                }
+                end = rfind(path, '/') ?? 0
+            }
+        }
+    }
+    for i in 0..s.now.group_pivots.len() {
+        let b = bounds[i]
+        let at = match s.now.group_pivots[i].1 {
+            .Origin => sculta.math.ZERO,
+            .Point { p } => p,
+            .Center => if b.is_valid() { b.center() } else { sculta.math.ZERO },
+            .Base => if b.is_valid() { sculta.math.v3(b.center().x, b.center().y, b.min.z) } else { sculta.math.ZERO },
+        }
+        let path = s.now.group_pivots[i].0.clone()
+        let t = if find(frames, path) is .Some(k) { frames[k].1 } else { sculta.instancing.IDENTITY }
+        t.translation = [at.x, at.y, at.z]
+        let _ = put(mut frames, path, t)
+    }
+    frames
+}
+
+priv fn wants_bounds(p: sculta.mesh.Pivot) -> bool { p == .Base || p == .Center }
+
+/// Put a part or instance set in the group `"pavilion/drum"`. Exported as parent nodes.
+pub fn Scene.set_part_group(mut s: Scene, name: str, group: str) fails { SceneError } {
+    let clean = group_path(group)
+    let found = false
+    if s.has_part(name) {
+        let _ = drop_key(mut s.now.consumed_operands, name)
+        if clean.is_empty() { let _ = drop_key(mut s.now.part_groups, name) } else { let _ = put(mut s.now.part_groups, name, clean.clone()) }
+        found = true
+    }
+    if find(s.now.instances, name) is .Some(i) {
+        for k in 0..s.now.instances[i].1.len() {
+            s.now.instances[i].1[k].group = if clean.is_empty() { .None } else { .Some(clean.clone()) }
+        }
+        found = true
+    }
+    if !found { fail s.unknown_part(name) }
+    s.rev += 1
+}
+
+pub fn Scene.part_group(s: Scene, name: str) -> Option<str> {
+    let .Some(i) = find(s.now.part_groups, name) else { return .None }
+    .Some(s.now.part_groups[i].1.clone())
+}
+
+/// The instance set that exports a node called `name`: a set of one has a node `set`, a larger one
+/// `set_0`, `set_1`, ...
+pub fn Scene.instance_set_with_node(s: Scene, name: str) -> Option<str> {
+    let .Some((i, _)) = s.instance_node(name) else { return .None }
+    .Some(s.now.instances[i].0.clone())
+}
+
+priv fn Scene.instance_node(s: Scene, name: str) -> Option<(u64, u64)> {
+    if s.now.instances.is_empty() { return .None }
+    if find(s.now.instances, name) is .Some(i) && s.now.instances[i].1.len() == 1 { return .Some((i, 0)) }
+    let .Some(cut) = rfind(name, '_') else { return .None }
+    let index = std.num.parse_u64(name[cut + 1..]) catch { _ => return .None }
+    let .Some(i) = find(s.now.instances, name[..cut]) else { return .None }
+    // peg_00 is not peg_0.
+    if index < s.now.instances[i].1.len() && s.now.instances[i].1[index].name == name { .Some((i, index)) } else { .None }
+}
+
+/// World-space mesh of one instance, by its node name (`"s_0"`).
+pub fn Scene.resolve_instance_mesh(s: Scene, name: str) -> Option<sculta.mesh.PolyMesh> {
+    let .Some((i, k)) = s.instance_node(name) else { return .None }
+    let inst = s.now.instances[i].1[k]
+    .Some(inst.trs.transform_mesh(s.entries[inst.mesh.to_u64()].mesh))
+}
+
+/// Place one shared mesh at every transform. Strict scenes check the mesh once.
+pub fn Scene.add_instances(mut s: Scene, name: str, move proto: sculta.mesh.PolyMesh, transforms: [sculta.instancing.Trs], group: Option<str>) -> u64 fails { SceneError } {
+    s.require_unperturbed_session()?
+    if transforms.len() == 0 { fail SceneError.OpFailed { msg: "inst '$name' requires at least 1 transform" } }
+    if s.max_faces_per_part > 0 && proto.faces.len() > s.max_faces_per_part {
+        fail SceneError.OpFailed { msg: "instance prototype '$name' has ${proto.faces.len()} faces, exceeding safety budget (${s.max_faces_per_part}). Lower prototype segs/subsurf levels or decimate() before inst()" }
+    }
+    let inv = sculta.invariants.MeshInvariants.compute(proto)
+    if inv.boundary_edges == 0 && inv.signed_volume < 0.0 {
+        proto.flip_winding()
+        inv = sculta.invariants.MeshInvariants.compute(proto)
+    }
+    let checks = Checks {}
+    if s.strict_manifold { checks = validate_strict_solid(name, "instance prototype", proto, inv, false, checks)? }
+    let clean = group_path(group ?? "")
+    let count = transforms.len()
+    // Check the names the nodes will get before replacing any set.
+    for i in 0..count {
+        let node: str = if count == 1 { name.clone() } else { "${name}_$i" }
+        if s.has_part(node) {
+            fail SceneError.OpFailed { msg: "inst '$name' would export a node '$node', which is already a part. Pick another name= or rename the part" }
+        }
+        if s.instance_set_with_node(node) is .Some(owner) && owner != name {
+            fail SceneError.OpFailed { msg: "inst '$name' would export a node '$node' already in instance set '$owner'" }
+        }
+    }
+    let id = s.keep(Entry { mesh: proto, inv, certs: (false, false), checks: std.cell.Cell.new(checks), sealed: std.cell.Cell.new(Option<u64>.None) })
+    let members: Vec<SceneInstance> = Vec.with_capacity(count)
+    for i in 0..count {
+        members.push(SceneInstance {
+            name: if count == 1 { name.clone() } else { "${name}_$i" }, mesh: id, trs: transforms[i],
+            group: if clean.is_empty() { .None } else { .Some(clean.clone()) },
+        })
+    }
+    let _ = put(mut s.now.instances, name, members)
+    s.rev += 1
+    count
+}
+
+pub fn Scene.total_instance_count(s: Scene) -> u64 {
+    let n: u64 = 0
+    for set in s.now.instances { n += set.1.len() }
+    n
+}
+
+/// Parts, then instances, each with its place in the world.
+pub fn Scene.placed_nodes(s: Scene) -> Vec<sculta.instancing.SceneExportNode> from { s } {
+    let out: Vec<sculta.instancing.SceneExportNode> = Vec.with_capacity(s.now.parts.len() + s.total_instance_count())
+    for p in s.now.parts {
+        out.push(sculta.instancing.SceneExportNode {
+            name: p.0.clone(), group: s.part_group(p.0), mesh: s.entries[p.1.to_u64()].mesh, key: p.1.to_u64(),
+            trs: sculta.instancing.IDENTITY,
+        })
+    }
+    for set in s.now.instances {
+        for inst in set.1 {
+            out.push(sculta.instancing.SceneExportNode {
+                name: inst.name.clone(), group: inst.group.clone(), mesh: s.entries[inst.mesh.to_u64()].mesh,
+                key: inst.mesh.to_u64(), trs: inst.trs,
+            })
+        }
+    }
+    out
+}
+
+/// Every part and instance as one mesh in world space.
+pub fn Scene.scene_mesh_view(s: Scene) -> MeshView from { s } fails { SceneError } {
+    s.require_unperturbed_session()?
+    let nodes = s.placed_nodes()
+    if nodes.is_empty() { fail SceneError.EmptyScene }
+    if nodes.len() == 1 && nodes[0].trs.is_identity() {
+        return MeshView { lent: [s.entries[nodes[0].key].mesh], own: [] }
+    }
+    let out = nodes[0].world_mesh()
+    for i in 1..nodes.len() {
+        if nodes[i].trs.is_identity() { out.append_mesh(nodes[i].mesh) } else { out.append_mesh(nodes[i].world_mesh()) }
+    }
+    MeshView { lent: [], own: [out] }
+}
+
+/// Every part and instance as one independent mesh.
+pub fn Scene.merged_scene_mesh(s: Scene) -> sculta.mesh.PolyMesh fails { SceneError } { s.scene_mesh_view()?.into_owned() }
+
+/// The named part, the instance node of that name (`"s_0"`), or without a name the last part. A
+/// scene of instances alone gives all of them together.
+pub fn Scene.mesh_view(s: Scene, part: Option<str>) -> MeshView from { s } fails { SceneError } {
+    s.require_unperturbed_session()?
+    let wanted = if part.is_some() { part } else { s.last_part_name() }
+    let .Some(name) = wanted else { return s.scene_mesh_view()? }
+    if s.part_id(name) is .Some(id) { return MeshView { lent: [s.entries[id.to_u64()].mesh], own: [] } }
+    let .Some(m) = s.resolve_instance_mesh(name) else { fail s.unknown_part(name) }
+    MeshView { lent: [], own: [m] }
+}
+
+/// `mesh_view` and the checks of the same geometry.
+pub fn Scene.mesh_view_with_invariants(s: Scene, part: Option<str>) -> (MeshView, sculta.invariants.MeshInvariants) from { s } fails { SceneError } {
+    let v = s.mesh_view(part)?
+    let known = s.part_id(part ?? (s.last_part_name() ?? ""))
+    let inv = if known is .Some(id) { s.entries[id.to_u64()].inv.clone() } else { sculta.invariants.MeshInvariants.compute(v.mesh()) }
+    (v, inv)
+}
+
+pub fn Scene.merged_mesh(s: Scene, part_opt: Option<str>) -> sculta.mesh.PolyMesh fails { SceneError } {
+    s.mesh_view(part_opt)?.into_owned()
+}

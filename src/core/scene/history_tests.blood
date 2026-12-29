@@ -1,0 +1,167 @@
+namespace sculta.scene
+
+pub fn t_box(mut s: Scene, name: str, sx: f64, x: f64) fails { SceneError } {
+    let op = s.next_op()
+    let m = sculta.primitives.make_box(sx, 2.0, 1.0, op)
+    m.translate(sculta.math.v3(x, 0.0, 0.0))
+    let _ = s.set_part(name, m)?
+}
+
+pub fn t_vol(s: Scene, name: str) -> f64 {
+    let .Some(id) = s.part_id(name) else { return -1.0 }
+    s.entries[id.to_u64()].inv.volume
+}
+
+pub fn t_live(s: Scene) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.entries.len() { if s.entries[i].live { n += 1 } }
+    n
+}
+
+test "scene history: checkpoint, rollback and undo restore the parts" {
+    let s = Scene.new()
+    t_box(mut s, "a", 1.0, 0.0)?
+    s.checkpoint("v1")
+    t_box(mut s, "a", 3.0, 0.0)?
+    t_box(mut s, "b", 1.0, 9.0)?
+    assert t_vol(s, "a") == 6.0
+    s.rollback("v1")?
+    assert t_vol(s, "a") == 2.0
+    assert !s.has_part("b")
+    assert s.revision() == 4
+    s.undo()?
+    assert t_vol(s, "a") == 6.0 && s.has_part("b")
+    assert (try s.undo()) is .Err(e) && e.text() == "nothing to undo"
+    assert (try s.rollback("nope")) is .Err(e) && e.text() == "unknown checkpoint 'nope' (existing checkpoints: v1)"
+    assert s.rollback_latest()? == "v1"
+    let empty = Scene.new()
+    assert (try empty.rollback_latest()) is .Err(e) && e.text() == "no checkpoints saved (save one with tx checkpoint, or use undo)"
+    assert (try empty.rollback("x")) is .Err(e) && e.text() == "unknown checkpoint 'x'"
+}
+
+test "scene history: a failed transaction restores everything" {
+    let s = Scene.new()
+    t_box(mut s, "a", 1.0, 0.0)?
+    s.set_scalar("w", 4.0)
+    s.checkpoint("v1")
+    s.push_note("before")
+    let rev = s.revision()
+    let r = try s.with_transaction<(), SceneError> { t =>
+        t_box(mut t, "a", 5.0, 0.0)?
+        t.set_scalar("w", 5.0)
+        t.set_unit(.Inch)
+        t.checkpoint("v2")
+        t.undo()?
+        t.push_warning("inside")
+        t.rollback("none")?
+    }
+    assert r is .Err(e) && e.text() == "unknown checkpoint 'none' (existing checkpoints: v1, v2)"
+    assert t_vol(s, "a") == 2.0
+    assert s.get_scalar("w") == .Some(4.0)
+    assert s.unit() == .Meter
+    assert s.revision() == rev
+    assert s.latest_checkpoint_tag() == .Some("v1")
+    assert s.query_notes.len() == 1 && s.eval_warnings.is_empty()
+    assert t_live(s) == 1
+}
+
+test "scene history: an evaluation is one undo step however many edits it makes" {
+    let s = Scene.new()
+    s.with_transaction<(), SceneError> { t =>
+        t_box(mut t, "a", 1.0, 0.0)?
+        t_box(mut t, "b", 1.0, 5.0)?
+        t_box(mut t, "a", 2.0, 0.0)?
+    }?
+    assert s.revision() == 1
+    s.with_transaction<(), SceneError> { t => t.push_note("query only") }
+    assert s.revision() == 1
+    s.with_transaction<(), SceneError> { t => t.set_scalar("k", 1.0) }
+    s.undo()?
+    assert s.get_scalar("k").is_none() && s.has_part("a")
+    s.undo()?
+    assert !s.has_part("a")
+    assert t_live(s) == 0
+}
+
+test "scene history: a scripted undo leaves no frame, an edit after it does" {
+    let s = Scene.new()
+    for i in 1..=3 { s.with_transaction<(), SceneError> { t => t_box(mut t, "a", i.to_f64(), 0.0)? }? }
+    s.with_transaction<(), SceneError> { t => t.undo()? }?
+    assert t_vol(s, "a") == 4.0
+    s.undo()?
+    assert t_vol(s, "a") == 2.0
+    s.with_transaction<(), SceneError> { t => t_box(mut t, "a", 7.0, 0.0)? }?
+    s.with_transaction<(), SceneError> { t =>
+        t.undo()?
+        t_box(mut t, "a", 9.0, 0.0)?
+    }?
+    assert t_vol(s, "a") == 18.0
+    s.undo()?
+    assert t_vol(s, "a") == 14.0
+}
+
+test "scene history: 64 undo steps and 64 checkpoints are kept, the oldest go first" {
+    let s = Scene.new()
+    for i in 1..=80 { s.with_transaction<(), SceneError> { t => t_box(mut t, "a", i.to_f64(), 0.0)? }? }
+    assert t_live(s) == 65
+    for _ in 0..64 { s.undo()? }
+    assert (try s.undo()).is_err()
+    assert t_vol(s, "a") == 32.0
+    for i in 0..70 { s.checkpoint("c$i") }
+    assert (try s.rollback("c5")).is_err()
+    s.rollback("c6")?
+    assert s.latest_checkpoint_tag() == .Some("c69")
+    s.checkpoint("c6")
+    assert s.latest_checkpoint_tag() == .Some("c6")
+    assert t_live(s) == 1
+}
+
+test "scene history: a checkpoint shares meshes instead of copying them" {
+    let s = Scene.new()
+    t_box(mut s, "a", 1.0, 0.0)?
+    for i in 0..10 { s.checkpoint("c$i") }
+    assert s.entries.len() == 1
+    let tx = s.begin_transaction()
+    t_box(mut s, "a", 2.0, 0.0)?
+    assert s.entries.len() == 2
+    s.abort_transaction(tx)
+    assert t_live(s) == 1
+}
+
+test "scene history: nested transactions close in order" {
+    let s = Scene.new()
+    let outer = s.begin_transaction()
+    t_box(mut s, "a", 1.0, 0.0)?
+    let inner = s.begin_transaction()
+    t_box(mut s, "b", 1.0, 5.0)?
+    s.abort_transaction(inner)
+    assert s.has_part("a") && !s.has_part("b")
+    s.commit_transaction(outer)
+    assert s.revision() == 1
+    let left_open = s.begin_transaction()
+    let _ = s.begin_transaction()
+    t_box(mut s, "c", 1.0, 5.0)?
+    s.abort_transaction(left_open)
+    assert !s.has_part("c")
+    // A token used twice does nothing.
+    s.abort_transaction(left_open)
+    assert s.has_part("a")
+}
+
+test "scene history: units and freshness" {
+    let s = Scene.new()
+    s.set_unit(.Meter)
+    assert s.revision() == 0
+    s.set_unit(.Millimeter)
+    assert s.revision() == 1
+    assert s.sync_status(true).is_none()
+    assert s.sync_status(false) == .Some("sync: rev=r1 render=none export=none")
+    s.mark_rendered()
+    assert s.sync_status(true).is_none()
+    s.undo()?
+    assert s.unit() == .Meter
+    s.mark_exported()
+    assert s.is_stale_since_render() && !s.is_stale_since_export()
+    assert s.sync_status(true) == .Some("sync: rev=r2 render=r1(stale) export=r2(ok)")
+    assert s.last_rendered_revision() == .Some(1)
+}
