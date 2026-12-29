@@ -8,6 +8,8 @@ pub struct Args {
     kw: Vec<Kw>
     /// The call in the syntax tree.
     node: u32
+    /// Leaves the position out of the message about a missing argument.
+    brief: bool = false
 }
 
 pub struct Kw {
@@ -89,7 +91,7 @@ pub fn Args.num(a: Args, key: str) -> f64 fails { sculta.Error } {
         .Kw => num(a.kw[f.i].val)?
         .Pos => num(a.pos[f.i])?
         .No => {
-            if f.from == f.to { fail bad("missing argument '$key' (pos ${f.slot})") }
+            if f.from == f.to { fail bad(if a.brief { "missing argument '$key'" } else { "missing argument '$key' (pos ${f.slot})" }) }
             let d: view str = a.params[f.from..f.to]
             std.num.parse_f64(d) catch { _ => 0.0 }
         }

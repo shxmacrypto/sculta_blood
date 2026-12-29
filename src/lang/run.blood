@@ -1,0 +1,813 @@
+namespace sculta.lang
+
+const MAX_JOIN_BYTES: u64 = 16777216
+const MAX_TOTAL_COMP_STEPS: u64 = 32768
+const MAX_MACRO_DEPTH: u64 = 16
+const MAX_MACRO_CALLS: u64 = 8192
+const MAX_INCLUDE_DEPTH: u64 = 16
+
+/// The state of one evaluation. The scene is passed beside it.
+pub struct Run {
+    code: Code
+    pool: Pool
+    /// Parameters and loop variables, innermost last. Lookup is dynamic.
+    locals: Vec<(str, Val)>
+    vars: Map<str, Val>
+    macros: Map<str, u32>
+    /// Rows of the operation tables by name, filled on first use.
+    call_rows: Map<str, u32>
+    pipe_rows: Map<str, u32>
+    statements: u64 = 0
+    comp_steps: u64 = 0
+    join_bytes: u64 = 0
+    macro_depth: u64 = 0
+    macro_calls: u64 = 0
+    /// How deeply the running functions are nested, in parser levels.
+    level: u64 = 0
+    /// Directory of the script or include that is running.
+    dir: Option<str> = .None
+    includes: Vec<str>
+    /// Above zero while the arguments of a boolean are read.
+    boolean_reads: u64 = 0
+    consumed: Vec<str>
+    refined: Vec<str>
+    /// The part being assigned, or empty.
+    target: str = ""
+    group: Option<(str, Option<sculta.mesh.Pivot>)> = .None
+    named_only: Vec<NamedOnly>
+    /// `name = top`: line, name and selector of the last statement, if it was one.
+    selector: Option<(u32, str, str)> = .None
+    /// The typed form of the error that is being reported.
+    broken: Option<LangError> = .None
+}
+
+/// A material made with only a name. It is easily confused with the full one of that name.
+struct NamedOnly {
+    line: u32
+    mat: sculta.mesh.Material
+    used: bool = false
+    other_owner: Option<str> = .None
+}
+
+fn Run.new(sc: sculta.scene.Scene, move src: Source) -> Run {
+    let r = Run {
+        code: Code.new(move src), pool: Pool { slots: [], free: [] }, locals: [], vars: Map.new(), macros: Map.new(),
+        call_rows: Map.new(), pipe_rows: Map.new(), dir: sc.script_dir(), includes: [], consumed: [], refined: [], named_only: [],
+    }
+    r.load_scalars(sc)
+    r
+}
+
+/// The scalars of the scene become the only variables.
+fn Run.load_scalars(mut r: Run, sc: sculta.scene.Scene) {
+    r.vars.clear()
+    for s in sc.scalars() { r.vars.insert(s.0.clone(), .Num(s.1)) }
+}
+
+/// Runs a whole script.
+fn Run.script(mut r: Run, mut sc: sculta.scene.Scene) needs { std.sys.Fs } fails { sculta.Error } {
+    r.run_all(mut sc)?
+    if r.selector is .Some((line, name, sel)) {
+        let last = sc.last_part_name() ?? "none"
+        if sc.strict_manifold {
+            fail bad("line $line: '$name = $sel' evaluates to selector keyword '$sel', not a part (no part '$name' was created; export would fall back to '$last')")
+        }
+        sc.push_warning("line $line: '$name = $sel' evaluates to selector keyword '$sel', not a part; exporting '$last'")
+    }
+    r.warn_named_only(mut sc)
+}
+
+fn Run.run_all(mut r: Run, mut sc: sculta.scene.Scene) needs { std.sys.Fs } fails { sculta.Error } {
+    while r.code.more() {
+        r.statements += 1
+        if sc.max_statements > 0 && r.statements > sc.max_statements {
+            fail bad("script exceeds maximum statement limit (${sc.max_statements}). Use list comprehensions, at=[...], inst(), or split across multiple eval calls")
+        }
+        r.statement(mut sc)?
+        // Inside an include, the statement that includes may still hold meshes.
+        if r.includes.is_empty() { r.pool.sweep(r.vars) }
+    }
+}
+
+/// Warns only when faces of the final scene use both a name-only material and a full one of that name.
+fn Run.warn_named_only(mut r: Run, mut sc: sculta.scene.Scene) {
+    if r.named_only.is_empty() { return }
+    let checks = std.mem.take(mut r.named_only)
+    let last = std.u64.MAX
+    for node in sc.placed_nodes() {
+        if node.key == last { continue }
+        last = node.key
+        let used = Vec.filled<bool>(node.mesh.materials.len(), false)
+        for f in node.mesh.faces { if f.mat_id.to_u64() < used.len() { used[f.mat_id.to_u64()] = true } }
+        for i in 0..used.len() {
+            if !used[i] { continue }
+            for c in 0..checks.len() {
+                if checks[c].mat.name != node.mesh.materials[i].name { continue }
+                if checks[c].mat == node.mesh.materials[i] {
+                    checks[c].used = true
+                } else if checks[c].other_owner.is_none() {
+                    checks[c].other_owner = .Some(node.name.clone())
+                }
+            }
+        }
+    }
+    checks.sort_by { a, b => if a.line == b.line { a.mat.name.cmp(b.mat.name) } else { a.line.cmp(b.line) } }
+    for c in checks {
+        if c.other_owner is .Some(owner) && c.used {
+            sc.push_warning("line ${c.line}: mat(\"${c.mat.name}\") with only a name creates a default material. To reuse the material on $owner, repeat its arguments.")
+        }
+    }
+}
+
+/// The text of a scene error. An invariant violation is also kept in its typed form.
+@cold
+fn Run.scene_error(mut r: Run, context: str, e: sculta.scene.SceneError) -> sculta.Error {
+    let typed = LangError.from_scene(context, e)
+    let msg = typed.text()
+    if typed.is_invariant_violation() { r.broken = .Some(typed) }
+    bad(msg)
+}
+
+fn Run.statement(mut r: Run, mut sc: sculta.scene.Scene) needs { std.sys.Fs } fails { sculta.Error } {
+    let first = r.code.pos
+    let line = r.code.src.line(first)
+    r.selector = .None
+    r.target = ""
+    r.group = .None
+    r.consumed.clear()
+    r.refined.clear()
+    if r.code.src.is_word(first, "if") && !(r.code.src.kind(first + 1) is .Eq) && !r.vars.contains("if") && !sc.has_part("if") {
+        fail bad(statement_if_error(line))
+    }
+    let st = r.code.statement()?
+    match st.k {
+        .Def => {
+            let name: str = r.code.src.word(first + 1).clone()
+            r.macros.insert(name, st.a)
+        }
+        .Assert => r.assertion(mut sc, st, line)?
+        .Set => r.assign(mut sc, st, line)?
+        .Expr => r.bare(mut sc, st, line)?
+    }
+}
+
+fn Run.assertion(mut r: Run, mut sc: sculta.scene.Scene, st: Stmt, line: u32) needs { std.sys.Fs } fails { sculta.Error } {
+    let a = r.eval(mut sc, st.a)?
+    let ok = false
+    let detail = "condition evaluated to false"
+    if st.op == NONE {
+        ok = flag(a) catch { e => { fail at(line, "assert", e) } }
+    } else {
+        let b = r.eval(mut sc, st.b)?
+        let op = r.code.src.kind(st.op.to_u64())
+        let answer = compare(op, a, b) catch { e => { fail at(line, "assert", e) } }
+        ok = answer.0
+        if !ok { detail = compare_detail(op, a, b, answer.1) }
+    }
+    let msg: Option<str> = .None
+    if st.msg != NONE {
+        let v = r.eval(mut sc, st.msg)?
+        msg = .Some(text(v) catch { e => { fail at(line, "assert", e) } })
+    }
+    if ok { return }
+    let reason = if msg is .Some(m) { "$m ($detail)" } else { detail }
+    let typed: LangError = .Invariant { context: "line $line", part: "assert", reason }
+    let shown = typed.text()
+    r.broken = .Some(typed)
+    fail bad(shown)
+}
+
+fn Run.assign(mut r: Run, mut sc: sculta.scene.Scene, st: Stmt, line: u32) needs { std.sys.Fs } fails { sculta.Error } {
+    let name: str = r.code.src.word(st.tok.to_u64()).clone()
+    let helper = name.starts_with("_")
+    r.target = name.clone()
+    let v = r.eval(mut sc, st.a)?
+    if st.end == st.tok + 3 && v is .Str(_) | .Axis(_) {
+        let word: str = r.code.src.word(st.tok.to_u64() + 2).clone()
+        if r.code.src.kind(st.tok.to_u64() + 2) is .Ident && is_selector_word(word) && text(v)? == word {
+            r.selector = .Some((line, name.clone(), word))
+        }
+    }
+    match v {
+        .Mesh(i) => {
+            if !helper {
+                let m = r.pool.take(i)
+                r.store(mut sc, name, move m, line)?
+                return
+            }
+        }
+        .Num(n) => { if !helper && std.f64.is_finite(n) { sc.set_scalar(name, n) } }
+        .List(_) => {
+            if !helper && has_mesh(v) {
+                let kept = if sc.has_part(name) { " The earlier part '$name' is still in the scene and will be exported." } else { "" }
+                sc.push_warning("line $line: '$name' holds a list of meshes; a list is not a part and is not exported. Combine it into one part with $name = union([...]), or call it _$name if it is only a helper.$kept")
+            }
+        }
+        _ => {}
+    }
+    r.pool.pin(v)
+    r.vars.insert(name, v)
+}
+
+/// Stores the mesh of a statement as a part, and marks the parts that went into it as helpers.
+fn Run.store(mut r: Run, mut sc: sculta.scene.Scene, name: str, move m: sculta.mesh.PolyMesh, line: u32) fails { sculta.Error } {
+    let _ = sc.set_part(name, move m) catch { e => { fail r.scene_error("line $line", e) } }
+    if r.group is .Some((path, pivot)) {
+        let path: str = path.clone()
+        let pivot = pivot
+        r.group = .None
+        sc.set_part_group(name, path) catch { e => { fail r.scene_error("line $line", e) } }
+        if pivot is .Some(p) {
+            sc.set_group_pivot(path, p) catch { e => { fail r.scene_error("line $line", e) } }
+        }
+    }
+    // A boolean operand always counts. A part that was only refined counts when the result still
+    // occupies some of the same space; a refined copy moved elsewhere leaves its source in use.
+    for used in r.consumed { if used != name { sc.mark_consumed_operand(used) } }
+    if !r.refined.is_empty() {
+        let box = sculta.math.Aabb.empty()
+        if sc.try_get_part(name) is .Some(part) { box = part.aabb() }
+        for used in r.refined {
+            let near = false
+            if sc.try_get_part(used) is .Some(src) { near = box.is_valid() && box.overlaps(src.aabb(), 0.0) }
+            if near && used != name { sc.mark_consumed_operand(used) }
+        }
+    }
+    let _ = r.vars.remove(name)
+}
+
+/// A statement without `name =`. The only mesh of an empty scene becomes the part `result`.
+fn Run.bare(mut r: Run, mut sc: sculta.scene.Scene, st: Stmt, line: u32) needs { std.sys.Fs } fails { sculta.Error } {
+    let v = r.eval(mut sc, st.a)?
+    if v is .List(_) && has_mesh(v) {
+        fail bad("line $line: standalone mesh list would be discarded. Assign it to a variable or combine it with 'part = union([...])'.")
+    }
+    let .Mesh(i) = v else { return }
+    if sc.last_part_name().is_none() {
+        let m = r.pool.take(i)
+        r.store(mut sc, "result", move m, line)?
+        return
+    }
+    let first = st.tok.to_u64()
+    let end = st.end.to_u64()
+    let fix = "give it a part name (e.g. 'name = ...')"
+    if r.code.src.kind(first) is .Ident {
+        let part = r.code.src.word(first)
+        // Reading an existing part does not create geometry.
+        if end == first + 1 && sc.has_part(part) { return }
+        if end > first + 2 && r.code.src.kind(first + 1) is .Pipe && !part.starts_with("_") {
+            let rest = ""
+            for k in first + 3..end { if r.code.src.kind(k) is .Pipe { rest = " | ..." } }
+            fix = "prefix the statement with '$part = ' (e.g. '$part = $part | ${r.code.src.word(first + 2)}(...)$rest')"
+        }
+    }
+    fail bad("line $line: this standalone mesh expression would be discarded; to keep the geometry, $fix")
+}
+
+/// Words that name edges, faces or a side when nothing else has that name.
+fn is_selector_word(w: str) -> bool {
+    has_name("vertical horizontal top_rim bottom_rim outer_rim rim sharp seam imprint cut_rim boundary all top bottom front back left right sides side x y z min center mid max", w)
+}
+
+/// The value of an expression.
+fn Run.eval(mut r: Run, mut sc: sculta.scene.Scene, i: u32) -> Val needs { std.sys.Fs } fails { sculta.Error } {
+    let n = r.code.nodes[i.to_u64()]
+    match n.k {
+        .Num => .Num(n.num)
+        .Str => .Str(r.code.src.word(n.tok.to_u64()).clone())
+        .Name => r.name(mut sc, n)?
+        .List => {
+            let out = Vec.with_capacity<Val>(n.b.to_u64())
+            for k in n.a..n.a + n.b {
+                let kid = r.code.kids[k.to_u64()]
+                out.push(r.eval(mut sc, kid)?)
+            }
+            .List(move out)
+        }
+        .Comp => {
+            let out: Vec<Val> = []
+            r.comprehension(mut sc, n, n.a.to_u64(), n.b, mut out)?
+            .List(move out)
+        }
+        .Fn => .Fn(n.a)
+        .Call | .Range => r.call(mut sc, i, n)?
+        .Pipe => r.pipe(mut sc, n)?
+        .Compare => {
+            let all = true
+            let left = r.eval(mut sc, n.a)?
+            for k in 0..n.c {
+                let op = r.code.kids[(n.b + 2 * k).to_u64()].to_u64()
+                let node = r.code.kids[(n.b + 2 * k + 1).to_u64()]
+                let right = r.eval(mut sc, node)?
+                let answer = compare(r.code.src.kind(op), left, right) catch { e => { fail at(r.code.src.line(op), "comparison", e) } }
+                all = all && answer.0
+                left = right
+            }
+            .Bool(all)
+        }
+        .Join => {
+            let a = r.eval(mut sc, n.a)?
+            let b = r.eval(mut sc, n.b)?
+            let plus = r.code.src.kind(n.tok.to_u64()) is .Plus
+            if a is .Num(x) && b is .Num(y) {
+                let v = if plus { x + y } else { x - y }
+                if std.f64.is_finite(v) { return .Num(v) }
+            }
+            r.join(plus, move a, move b) catch { e => { fail at(r.code.src.line(n.tok.to_u64()), "arithmetic", e) } }
+        }
+        .Product => {
+            let a = r.eval(mut sc, n.a)?
+            let b = r.eval(mut sc, n.b)?
+            product(r.code.src.kind(n.tok.to_u64()), a, b) catch { e => { fail at(r.code.src.line(n.tok.to_u64()), "arithmetic", e) } }
+        }
+        .Power => {
+            let a = r.eval(mut sc, n.a)?
+            let b = r.eval(mut sc, n.b)?
+            power(a, b) catch { e => { fail at(r.code.src.line(n.tok.to_u64()), "'**'", e) } }
+        }
+        .Neg => {
+            let a = r.eval(mut sc, n.a)?
+            negative(a) catch { e => { fail at(r.code.src.line(n.tok.to_u64()), "unary '-'", e) } }
+        }
+        .Not => .Bool(!truthy(r.eval(mut sc, n.a)?))
+        .And => {
+            if !truthy(r.eval(mut sc, n.a)?) { return .Bool(false) }
+            .Bool(truthy(r.eval(mut sc, n.b)?))
+        }
+        .Or => {
+            if truthy(r.eval(mut sc, n.a)?) { return .Bool(true) }
+            .Bool(truthy(r.eval(mut sc, n.b)?))
+        }
+        .If => if truthy(r.eval(mut sc, n.b)?) { r.eval(mut sc, n.a)? } else { r.eval(mut sc, n.c)? }
+        .Index => r.index(mut sc, n)?
+        .Slice => r.slice(mut sc, n)?
+    }
+}
+
+fn Run.name(mut r: Run, mut sc: sculta.scene.Scene, n: Node) -> Val fails { sculta.Error } {
+    let id: str = r.code.src.word(n.tok.to_u64()).clone()
+    if is_reserved_constant(id) {
+        return if id == "pi" || id == "PI" { .Num(std.f64.PI) } else { .Bool(id == "true" || id == "True") }
+    }
+    let i = r.locals.len()
+    while i > 0 {
+        i -= 1
+        if r.locals[i].0 == id { return r.locals[i].1.clone() }
+    }
+    if r.vars.get_view(id) is .Some(v) {
+        if r.boolean_reads > 0 && sc.has_part(id) { r.consumed.push(id.clone()) }
+        return v.clone()
+    }
+    if sc.try_get_part(id) is .Some(m) {
+        if r.boolean_reads > 0 { r.consumed.push(id.clone()) }
+        return r.pool.put(m.clone())
+    }
+    if r.macros.lookup(id) is .Some(f) { return .Fn(f) }
+    if id == "x" || id == "y" || id == "z" { return .Axis(id) }
+    if is_selector_word(id) { return .Str(id) }
+    fail r.unknown_name(sc, id, r.code.src.line(n.tok.to_u64()))
+}
+
+@cold
+fn Run.unknown_name(r: Run, sc: sculta.scene.Scene, id: str, line: u32) -> sculta.Error {
+    let known: Vec<str> = []
+    for k in r.vars.keys_view() { known.push(k.clone()) }
+    for l in r.locals { known.push(l.0.clone()) }
+    for p in sc.part_names() { known.push(p.clone()) }
+    let word = lower(id)
+    let best = std.num.max(id.len() / 3, 2) + 1
+    let found = ""
+    for k in known {
+        let d = edit_distance(word, lower(k))
+        if d < best || (d == best && !found.is_empty() && k < found) {
+            best = d
+            found = k.clone()
+        }
+    }
+    let hint = if !found.is_empty() {
+        " (did you mean '$found'?)"
+    } else if id.starts_with("_") {
+        " (`_`-prefixed names are local to a single eval and are not saved to the scene)"
+    } else { "" }
+    bad("line $line: unknown identifier '$id'$hint")
+}
+
+/// `+` and `-` for everything but two numbers with a finite result.
+fn Run.join(mut r: Run, plus: bool, move a: Val, move b: Val) -> Val fails { sculta.Error } {
+    if plus {
+        if a is .Str(_) || b is .Str(_) {
+            let s = join_text(a)?
+            let t = join_text(b)?
+            r.join_bytes += s.len() + t.len()
+            if r.join_bytes > MAX_JOIN_BYTES { fail bad("string joins exceed $MAX_JOIN_BYTES bytes per evaluation") }
+            s.push(t)
+            return .Str(s)
+        }
+        if a is .List(xs) && b is .List(ys) {
+            let total = xs.len() + ys.len()
+            if total > MAX_BATCH_POINTS {
+                fail bad("joined list of $total items exceeds limit ($MAX_BATCH_POINTS). Keep lists within $MAX_BATCH_POINTS items, or split the work into separate statements")
+            }
+            let out = Vec.with_capacity<Val>(total)
+            for x in xs { out.push(x.clone()) }
+            for y in ys { out.push(y.clone()) }
+            return .List(move out)
+        }
+        if a is .List(_) || b is .List(_) { fail bad("'+' requires two numbers or two lists") }
+    }
+    let x = num(a)?
+    let y = num(b)?
+    .Num(finite(if plus { x + y } else { x - y })?)
+}
+
+fn join_text(v: Val) -> str fails { sculta.Error } {
+    if v is .Str(s) { return s.clone() }
+    if v is .Num(n) && std.f64.is_finite(n) { return num_text(no_neg_zero(n)) }
+    fail bad("expected number")
+}
+
+fn product(op: T, a: Val, b: Val) -> Val fails { sculta.Error } {
+    let x = num(a)?
+    let y = num(b)?
+    if op is .Star { return .Num(finite(x * y)?) }
+    if op is .Slash { return .Num(finite(x / y)?) }
+    let .Some(both) = floored_div_rem(x, y) else { fail bad("'${symbol(op)}' by zero") }
+    .Num(finite(if op is .SlashSlash { both.0 } else { both.1 })?)
+}
+
+fn power(a: Val, b: Val) -> Val fails { sculta.Error } {
+    let x = num(a)?
+    let y = num(b)?
+    .Num(finite(std.f64.pow(x, y))?)
+}
+
+fn negative(v: Val) -> Val fails { sculta.Error } {
+    if v is .Str(s) | .Axis(s) {
+        if s == "x" || s == "y" || s == "z" { return .Str("-$s") }
+    }
+    .Num(-num(v)?)
+}
+
+/// A list index, or `.None` for an omitted end of a slice.
+fn Run.index_at(mut r: Run, mut sc: sculta.scene.Scene, i: u32, line: u32) -> Option<i64> needs { std.sys.Fs } fails { sculta.Error } {
+    if i == NONE { return .None }
+    let v = r.eval(mut sc, i)?
+    let n = num(v) catch { e => { fail at(line, "list index", e) } }
+    if !std.f64.is_finite(n) || n != std.f64.floor(n) || std.f64.abs(n) > 1e12 {
+        fail bad("line $line: list index must be an integer, got ${num_text(n)}")
+    }
+    .Some(n.to_i64())
+}
+
+fn Run.index(mut r: Run, mut sc: sculta.scene.Scene, n: Node) -> Val needs { std.sys.Fs } fails { sculta.Error } {
+    let line = r.code.src.line(n.tok.to_u64())
+    let v = r.eval(mut sc, n.a)?
+    let i = r.index_at(mut sc, n.b, line)? ?? 0
+    let kind = match v {
+        .Num(_) => "number"
+        .Bool(_) => "boolean"
+        .Axis(_) => "axis"
+        .Mesh(_) => "mesh"
+        .Fn(_) => "function"
+        .List(_) => "list"
+        .Str(_) => "string"
+    }
+    let len: i64 = match v {
+        .List(xs) => xs.len().to_i64()
+        .Str(s) => char_count(s).to_i64()
+        _ => { fail bad("line $line: cannot index into $kind with [...] (only lists, tuples and strings are indexable)") }
+    }
+    let k = if i < 0 { len + i } else { i }
+    if k < 0 || k >= len { fail bad("line $line: index $i out of range for $kind of length $len") }
+    if v is .List(xs) { return xs[k.to_u64()].clone() }
+    pick_chars(text(v)?, [k])
+}
+
+fn Run.slice(mut r: Run, mut sc: sculta.scene.Scene, n: Node) -> Val needs { std.sys.Fs } fails { sculta.Error } {
+    let line = r.code.src.line(n.tok.to_u64())
+    let v = r.eval(mut sc, n.a)?
+    let kid = n.b.to_u64()
+    let (from, to, by) = (r.code.kids[kid], r.code.kids[kid + 1], r.code.kids[kid + 2])
+    let start = r.index_at(mut sc, from, line)?
+    let stop = r.index_at(mut sc, to, line)?
+    let step = r.index_at(mut sc, by, line)? ?? 1
+    if step == 0 { fail bad("line $line: slice step cannot be zero") }
+    match v {
+        .List(xs) => {
+            let out: Vec<Val> = []
+            for i in slice_indices(xs.len().to_i64(), start, stop, step) { out.push(xs[i.to_u64()].clone()) }
+            .List(move out)
+        }
+        .Str(s) => pick_chars(s, slice_indices(char_count(s).to_i64(), start, stop, step))
+        _ => { fail bad("line $line: slicing with [start:stop:step] requires a list or string") }
+    }
+}
+
+/// The characters at these positions, as a string.
+fn pick_chars(s: str, at: [i64]) -> Val {
+    let chars: Vec<u32> = []
+    for c: u32 in s.chars() { chars.push(c) }
+    let out = ""
+    for i in at { std.text.push_char(mut out, chars[i.to_u64()]) }
+    .Str(out)
+}
+
+fn slice_indices(n: i64, start: Option<i64>, stop: Option<i64>, step: i64) -> Vec<i64> {
+    let lo: i64 = if step > 0 { 0 } else { -1 }
+    let hi = if step > 0 { n } else { n - 1 }
+    let bound = [if step > 0 { lo } else { hi }, if step > 0 { hi } else { lo }]
+    if start is .Some(v) { bound[0] = std.num.clamp(if v < 0 { n + v } else { v }, lo, hi) }
+    if stop is .Some(v) { bound[1] = std.num.clamp(if v < 0 { n + v } else { v }, lo, hi) }
+    let out: Vec<i64> = []
+    let i = bound[0]
+    while if step > 0 { i < bound[1] } else { i > bound[1] } {
+        out.push(i)
+        i += step
+    }
+    out
+}
+
+/// Runs clause `clause_at` of a comprehension and the `left - 1` clauses inside it.
+fn Run.comprehension(mut r: Run, mut sc: sculta.scene.Scene, n: Node, clause_at: u64, left: u32, mut out: Vec<Val>) needs { std.sys.Fs } fails { sculta.Error } {
+    let line = r.code.src.line(n.tok.to_u64())
+    let names = r.code.kids[clause_at].to_u64()
+    let unpack = r.code.kids[clause_at + 1] == 1
+    let list = r.code.kids[clause_at + 2 + names]
+    let conds = r.code.kids[clause_at + 3 + names].to_u64()
+    let first_cond = clause_at + 4 + names
+    let v = if r.code.nodes[list.to_u64()].k is .Range {
+        let call = r.code.nodes[list.to_u64()]
+        let a = r.args(mut sc, call, list, "")?
+        Val.List(expand_range(a.pos, !a.kw.is_empty()) catch { e => { fail at(line, "list comprehension", e) } })
+    } else {
+        r.eval(mut sc, list)?
+    }
+    let .List(items) = v else {
+        fail bad("line $line: list comprehension: expected 'range(...)' or list after 'in', got ${describe_value(v, "")}")
+    }
+    if items.len() > MAX_COMP_ITERS {
+        fail bad("line $line: list comprehension: list length (${items.len()}) exceeds limit ($MAX_COMP_ITERS). Split the list into chunks of $MAX_COMP_ITERS or fewer")
+    }
+    let mark = r.locals.len()
+    let count = items.len()
+    for i in 0..count {
+        r.locals.truncate(mark)
+        let word: str = r.code.src.word(r.code.kids[clause_at + 2].to_u64()).clone()
+        if !unpack {
+            r.pool.pin(items[i])
+            r.locals.push((word, items[i].clone()))
+        } else {
+            let .List(values) = items[i] else {
+                let plural = if names == 1 { "" } else { "s" }
+                fail bad("line $line: list comprehension: element ${i + 1} of $count is ${describe_value(items[i], "'")}, expected $names value$plural")
+            }
+            if values.len() != names {
+                fail bad("line $line: list comprehension: element ${i + 1} of $count has ${values.len()} values, expected $names")
+            }
+            for k in 0..names {
+                r.pool.pin(values[k])
+                let w: str = r.code.src.word(r.code.kids[clause_at + 2 + k].to_u64()).clone()
+                r.locals.push((w, values[k].clone()))
+            }
+        }
+        let keep = true
+        for k in 0..conds {
+            let cond = r.code.kids[first_cond + k]
+            if !truthy(r.eval(mut sc, cond)?) {
+                keep = false
+                break
+            }
+        }
+        if !keep { continue }
+        if left > 1 {
+            r.comprehension(mut sc, n, first_cond + conds, left - 1, mut out)?
+            continue
+        }
+        r.comp_steps += 1
+        if r.comp_steps > MAX_TOTAL_COMP_STEPS {
+            fail bad("line $line: list comprehension: total list comprehension iterations exceed limit ($MAX_TOTAL_COMP_STEPS). Reduce nested comprehension size, use array()/radial()/inst(), or split across eval calls")
+        }
+        out.push(r.eval(mut sc, n.c)?)
+    }
+    r.locals.truncate(mark)
+}
+
+/// Evaluates the arguments of a call.
+fn Run.args(mut r: Run, mut sc: sculta.scene.Scene, n: Node, node: u32, params: str) -> Args needs { std.sys.Fs } fails { sculta.Error } {
+    let a = Args { params: params.clone(), pos: Vec.with_capacity<Val>(n.b.to_u64()), kw: [], node }
+    for k in 0..n.b {
+        let kw = r.code.kids[(n.a + 2 * k).to_u64()].to_u64()
+        let value = r.code.kids[(n.a + 2 * k + 1).to_u64()]
+        let v = r.eval(mut sc, value)?
+        if kw == 0 {
+            a.pos.push(v)
+        } else {
+            a.kw.push(Kw { name: r.code.src.word(kw - 1).clone(), val: v })
+        }
+    }
+    a
+}
+
+/// The name written as the value of parameter `key`, if the value is just a name.
+fn Run.arg_name(r: Run, a: Args, key: str) -> Option<str> {
+    let f = a.find(key)
+    if f.how is .No { return .None }
+    let n = r.code.nodes[a.node.to_u64()]
+    let pos: u64 = 0
+    for k in 0..n.b {
+        let kw = r.code.kids[(n.a + 2 * k).to_u64()].to_u64()
+        let v = r.code.nodes[r.code.kids[(n.a + 2 * k + 1).to_u64()].to_u64()]
+        let hit = if f.how is .Kw { kw > 0 && r.code.src.is_word(kw - 1, a.kw[f.i].name) } else { kw == 0 && pos == f.i }
+        if hit { return if v.k is .Name { .Some(r.code.src.word(v.tok.to_u64()).clone()) } else { .None } }
+        if kw == 0 { pos += 1 }
+    }
+    .None
+}
+
+fn is_boolean(name: str) -> bool { has_name("add union cut sub diff intersect", name) }
+
+fn is_smooth_boolean(name: str) -> bool { has_name("smooth_add sadd smooth_cut scut smooth_intersect sintersect", name) }
+
+fn is_refinement(name: str) -> bool {
+    has_name("bevel shell extrude inset subsurf subdiv mat material color decimate lod smooth flat solidify deform unwrap uv remesh repair bisect", name)
+}
+
+fn table_row(mut rows: Map<str, u32>, table: [Op], name: str) -> u32 {
+    if rows.lookup(name) is .Some(i) { return i }
+    let i = find_op(table, name)
+    rows.insert(name.clone(), i)
+    i
+}
+
+fn Run.call(mut r: Run, mut sc: sculta.scene.Scene, i: u32, n: Node) -> Val needs { std.sys.Fs } fails { sculta.Error } {
+    let name: str = r.code.src.word(n.tok.to_u64()).clone()
+    let line = r.code.src.line(n.tok.to_u64())
+    let boolean = is_boolean(name) || is_smooth_boolean(name)
+    if boolean { r.boolean_reads += 1 }
+    let a = r.args(mut sc, n, i, "")?
+    if boolean { r.boolean_reads -= 1 }
+    if is_refinement(name) && !a.pos.is_empty() {
+        let first = r.code.nodes[r.first_positional(n).to_u64()]
+        if first.k is .Name {
+            let part: str = r.code.src.word(first.tok.to_u64()).clone()
+            if sc.has_part(part) { r.refined.push(part) }
+        }
+    }
+    if r.macros.lookup(name) is .Some(f) { return r.run_macro(mut sc, name, f, move a, line)? }
+    match try r.builtin(mut sc, name, move a, line) {
+        .Ok(v) => v
+        .Err(e) => {
+            // The older maths functions report a bad result without the line.
+            if e.msg.starts_with("non-finite numeric result") && has_name("sqrt sin cos tan asin acos atan atan2 deg", name) { fail bad("$name: ${e.msg}") }
+            fail with_usage(name, at(line, "$name()", e))
+        }
+    }
+}
+
+fn Run.first_positional(r: Run, n: Node) -> u32 {
+    for k in 0..n.b { if r.code.kids[(n.a + 2 * k).to_u64()] == 0 { return r.code.kids[(n.a + 2 * k + 1).to_u64()] } }
+    0
+}
+
+/// `value | op(..) | op(..)`.
+fn Run.pipe(mut r: Run, mut sc: sculta.scene.Scene, n: Node) -> Val needs { std.sys.Fs } fails { sculta.Error } {
+    let head = ""
+    let first = r.code.nodes[n.a.to_u64()]
+    if first.k is .Name && first.tok == n.tok { head = r.code.src.word(n.tok.to_u64()).clone() }
+    let cur = r.eval(mut sc, n.a)?
+    let combined = false
+    let refined = false
+    for k in n.b..n.b + n.c {
+        let node = r.code.kids[k.to_u64()]
+        let call = r.code.nodes[node.to_u64()]
+        let name: str = r.code.src.word(call.tok.to_u64()).clone()
+        let line = r.code.src.line(call.tok.to_u64())
+        let boolean = is_boolean(name) || is_smooth_boolean(name)
+        if is_refinement(name) { refined = true }
+        if boolean {
+            combined = true
+            r.boolean_reads += 1
+        }
+        let a = r.args(mut sc, call, node, "")?
+        if boolean { r.boolean_reads -= 1 }
+        if r.macros.lookup(name) is .Some(f) {
+            let pos = Vec.with_capacity<Val>(a.pos.len() + 1)
+            pos.push(move cur)
+            for v in a.pos { pos.push(v.clone()) }
+            a.pos = move pos
+            cur = r.run_macro(mut sc, name, f, move a, line)?
+            continue
+        }
+        if name.ends_with("2d") && find_op(PIPES, name) != NONE {
+            cur = r.sketch_op(mut sc, cur, name, move a) catch { e => { fail at(line, "| $name()", e) } }
+            continue
+        }
+        let list = cur is .List(_)
+        if list && a.pos.is_empty() && a.kw.is_empty() && (name == "hull" || name == "merge") {
+            let m = r.gather(mut sc, name, [cur]) catch { e => { fail at(line, "| $name()", e) } }
+            r.pool.done(cur)
+            cur = r.pool.put(move m)
+            continue
+        }
+        let m = r.one_mesh(mut sc, cur) catch { e => { fail at(line, "pipe into '$name'", e) } }
+        // `[a, b] | union()`: joining the list was the whole operation.
+        if !(list && a.pos.is_empty() && a.kw.is_empty() && (name == "add" || name == "union")) {
+            m = r.mesh_op(mut sc, move m, name, move a, line, head)?
+        }
+        cur = r.pool.put(move m)
+    }
+    if (combined || refined) && !head.is_empty() && sc.has_part(head) {
+        if combined { r.consumed.push(head) } else { r.refined.push(head) }
+    }
+    cur
+}
+
+/// Calls a `def` macro. `a` holds its arguments; a piped value is the first one.
+fn Run.run_macro(mut r: Run, mut sc: sculta.scene.Scene, name: str, f: u32, move a: Args, line: u32) -> Val needs { std.sys.Fs } fails { sculta.Error } {
+    let ctx = "line $line: $name()"
+    if r.macro_depth >= MAX_MACRO_DEPTH {
+        fail bad("$ctx: macro call depth exceeds limit ($MAX_MACRO_DEPTH). Check for recursion or flatten nested def calls")
+    }
+    r.macro_calls += 1
+    if r.macro_calls > MAX_MACRO_CALLS {
+        fail bad("$ctx: total macro calls exceed limit ($MAX_MACRO_CALLS). Reuse one _proto mesh with at=[...] or inst() instead of calling a macro per copy")
+    }
+    let def = f.to_u64()
+    let count = r.code.fns[def].params.len()
+    if a.pos.len() > count { fail bad("$ctx: takes at most $count positional argument(s), got ${a.pos.len()}") }
+    if !a.kw.is_empty() {
+        for k in a.kw {
+            if !r.code.fns[def].params.contains(k.name) { fail at(line, "$name()", unknown_keyword(a.kw, r.code.fns[def].params)) }
+        }
+        for i in 0..a.pos.len() {
+            let p: str = r.code.fns[def].params[i].clone()
+            if a.has_kw(p) { fail bad("$ctx: parameter '$p' passed both positionally and by keyword") }
+        }
+    }
+    let mark = r.locals.len()
+    let level = r.enter_fn(def, a.node)?
+    for i in 0..count {
+        let p: str = r.code.fns[def].params[i].clone()
+        let v: Val = .Num(0.0)
+        if i < a.pos.len() {
+            v = a.pos[i].clone()
+        } else if a.keyword(p) is .Some(k) {
+            v = a.kw[k].val.clone()
+        } else {
+            if i >= r.code.fns[def].defaults.len() || (r.code.fns[def].defaults[i] == NONE && r.code.fns[def].default_errors[i].is_empty()) {
+                fail bad("$ctx: missing required argument '$p'")
+            }
+            if r.code.fns[def].defaults[i] == NONE { fail bad(r.code.fns[def].default_errors[i]) }
+            let node = r.code.fns[def].defaults[i]
+            v = r.eval(mut sc, node)?
+        }
+        r.pool.pin(v)
+        r.locals.push((p, v))
+    }
+    r.leave_fn(mut sc, def, mark, level)?
+}
+
+/// Starts a function called from `node`, and returns the nesting level to go back to.
+fn Run.enter_fn(mut r: Run, def: u64, node: u32) -> u64 fails { sculta.Error } {
+    if !r.code.fns[def].error.is_empty() && r.code.fns[def].params.is_empty() { fail bad(r.code.fns[def].error) }
+    let before = r.level
+    r.level += r.code.nodes[node.to_u64()].num.to_u64()
+    if r.level + r.code.fns[def].levels > MAX_PARSE_DEPTH { fail too_deep(r.code.src.line(r.code.nodes[node.to_u64()].tok.to_u64())) }
+    r.macro_depth += 1
+    before
+}
+
+/// Evaluates the body of a function whose parameters are set, then drops them.
+fn Run.leave_fn(mut r: Run, mut sc: sculta.scene.Scene, def: u64, mark: u64, level: u64) -> Val needs { std.sys.Fs } fails { sculta.Error } {
+    if !r.code.fns[def].error.is_empty() { fail bad(r.code.fns[def].error) }
+    let body = r.code.fns[def].body
+    let v = r.eval(mut sc, body)?
+    r.locals.truncate(mark)
+    r.level = level
+    r.macro_depth -= 1
+    v
+}
+
+/// The function a `fn=` argument stands for: an inline function, or the name of a macro.
+fn Run.callable(r: Run, v: Val) -> u32 fails { sculta.Error } {
+    if v is .Fn(f) { return f }
+    if v is .Str(name) {
+        if r.macros.lookup(name) is .Some(f) { return f }
+        fail bad("fn=\"$name\" is not a defined macro (pass a lambda like fn=(p, n) -> ... or define `def $name(p, n) = ...`)")
+    }
+    fail bad("fn= expects a lambda like `(p, n) -> ...` or a `def` function name")
+}
+
+/// Calls the function of a `fn=` argument. Extra arguments are ignored and missing ones stay unset.
+fn Run.apply_fn(mut r: Run, mut sc: sculta.scene.Scene, f: u32, args: [Val], node: u32) -> Val needs { std.sys.Fs } fails { sculta.Error } {
+    if r.macro_depth >= MAX_MACRO_DEPTH {
+        fail bad("line ${r.code.src.line(r.code.nodes[node.to_u64()].tok.to_u64())}: lambda evaluation depth exceeds limit ($MAX_MACRO_DEPTH)")
+    }
+    let def = f.to_u64()
+    let mark = r.locals.len()
+    let level = r.enter_fn(def, node)?
+    for i in 0..std.num.min(args.len(), r.code.fns[def].params.len()) {
+        r.locals.push((r.code.fns[def].params[i].clone(), args[i].clone()))
+    }
+    r.leave_fn(mut sc, def, mark, level)?
+}

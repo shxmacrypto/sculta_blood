@@ -1,0 +1,72 @@
+namespace sculta.lang
+
+/// Warns when a count is about to be limited to `lo..=hi`. The callee does the limiting.
+fn warn_if_clamped(mut sc: sculta.scene.Scene, op: str, param: str, asked: u64, lo: u64, hi: u64) {
+    if asked < lo || asked > hi {
+        sc.push_warning("$op: $param=$asked clamped to ${std.num.clamp(asked, lo, hi)} (supported range $lo..=$hi)")
+    }
+}
+
+/// The segments of a circle: what the chord tolerance needs, or what was asked within limits.
+fn circular_segs(mut sc: sculta.scene.Scene, op: str, radius: f64, asked: u64, lo: u64, hi: u64) -> u64 {
+    let .Some(tol) = sc.chord_tol() else {
+        warn_if_clamped(mut sc, op, "segs", asked, lo, hi)
+        return std.num.clamp(asked, lo, hi)
+    }
+    let most = sculta.primitives.MAX_CHORD_SEGS
+    let (segs, capped) = sculta.primitives.segs_for_chord_tol(radius, tol, asked, most)
+    if capped {
+        let reached = radius * (1.0 - std.f64.cos(std.f64.PI / most.to_f64()))
+        sc.record_chord_cap_exceeded("$op: chord_tol=${num_text(tol)} on r=${fixed(radius, 4)} requires > $most segs (capped at $most, achieved deviation ${fixed(reached, 6)})")
+    }
+    std.num.max(segs, lo)
+}
+
+fn show_values(v: [f32]) -> str {
+    if v.len() == 1 { return num_text_f32(v[0]) }
+    let out = "("
+    for i in 0..v.len() {
+        if i > 0 { out.push(", ") }
+        out.push(num_text_f32(v[i]))
+    }
+    out.push(")")
+    out
+}
+
+/// Warns that `values` are about to be limited to `lo..=hi`. `hi` may be infinite and `hint` empty.
+fn warn_if_outside(mut sc: sculta.scene.Scene, ctx: str, param: str, values: [f32], lo: f32, hi: f32, hint: str) {
+    let out = false
+    let used: Vec<f32> = []
+    for v in values {
+        if v < lo || v > hi { out = true }
+        used.push(if v < lo { lo } else if v > hi { hi } else { v })
+    }
+    if !out { return }
+    let open = hi.to_f64() > 1e30
+    let limits = if open { "allowed: ${num_text_f32(lo)} or more" } else { "allowed: ${num_text_f32(lo)} to ${num_text_f32(hi)}" }
+    let more = if hint.is_empty() { "" } else { "; $hint" }
+    sc.push_warning("$ctx: $param=${show_values(values)} clamped to ${show_values(used)} ($limits)$more")
+}
+
+fn warn_if_outside_unit(mut sc: sculta.scene.Scene, ctx: str, param: str, values: [f32]) {
+    let big = false
+    for v in values { if v > 1.0 { big = true } }
+    let hint = if !big {
+        ""
+    } else if has_name("color low high shadow", param) {
+        "divide values on a 0-255 scale by 255"
+    } else if param == "emissive" {
+        "for a brighter glow raise emissive_strength"
+    } else { "" }
+    warn_if_outside(mut sc, ctx, param, values, 0.0, 1.0, hint)
+}
+
+/// The same for a color, with its alpha reported separately.
+fn warn_if_rgba_outside_unit(mut sc: sculta.scene.Scene, ctx: str, param: str, c: [f32; 4]) {
+    warn_if_outside_unit(mut sc, ctx, param, [c[0], c[1], c[2]])
+    warn_if_outside_unit(mut sc, ctx, "alpha", [c[3]])
+}
+
+fn unit_clamp(v: f32) -> f32 { if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v } }
+
+fn unit_color(c: [f32; 4]) -> [f32; 4] { [unit_clamp(c[0]), unit_clamp(c[1]), unit_clamp(c[2]), unit_clamp(c[3])] }

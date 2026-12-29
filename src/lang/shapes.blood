@@ -1,0 +1,649 @@
+namespace sculta.lang
+
+/// Calls that make a new mesh, and the placement they share.
+fn Run.shape_call(mut r: Run, mut sc: sculta.scene.Scene, key: str, a: Args, line: u32) -> Val needs { std.sys.Fs } fails { sculta.Error } {
+    let op = sc.next_op()
+    if key == "load_scene" {
+        r.import_scene(mut sc, a, line)?
+        return .Bool(true)
+    }
+    let m = match key {
+        "box" | "cyl" | "cone" | "sphere" | "icosphere" | "torus" | "pipe" | "ellipsoid" | "capsule" => solid(mut sc, key, a, op)?
+        "revolve" => revolve(mut sc, a, op, line)?
+        "arc_tube" => arc_tube(mut sc, a, op)?
+        "tube" | "sweep" => sweep(mut sc, key == "tube", a, op)?
+        "extrude2d" => {
+            let loops = loops_2d(a.need("points", "missing points")?)?
+            extrude_sketch(move loops, a, op)?
+        }
+        "loft" => loft(mut sc, a, op)?
+        "sheet" | "nurbs_surface" => surface(key == "sheet", a, op)?
+        "facets" => facets(a, op)?
+        "thread" => thread(mut sc, a, op)?
+        "text3d" => text_shape(mut sc, a, op, "line $line: ${r.code.src.word(r.code.nodes[a.node.to_u64()].tok.to_u64())}()")?
+        "gear" | "bevel_gear" | "worm" => gear(key, a, op)?
+        "heightfield" => heightfield(sc, a, op)?
+        "conform" => {
+            let outline = vec2_list(a.need("profile", "missing 2D profile")?)?
+            let onto = mesh_id(a.need("onto", "missing target mesh (onto=...)")?)?
+            let t = a.num("t")?
+            let dir = a.vec3("dir", sculta.math.v3(0.0, 0.0, -1.0))?
+            sculta.ops.conform_profile_onto_mesh(outline, r.pool.slots[onto].mesh, dir, t, a.num("offset")?, op)?
+        }
+        "hull" | "merge" => {
+            let all: Vec<Val> = []
+            if a.at("parts") is .Some(v) { all.push(v.clone()) }
+            for v in a.pos { all.push(v.clone()) }
+            r.gather_with(key, all, op)?
+        }
+        "load" | "load_solid" => import_mesh(mut sc, key, a, op, "line $line: ${r.code.src.word(r.code.nodes[a.node.to_u64()].tok.to_u64())}()")?
+        _ => { fail bad("unknown function '$key'") }
+    }
+    r.pool.put(place(sc, key, move m, a, op)?)
+}
+
+/// `rot`, `at` and `z0`, in this order.
+fn place(sc: sculta.scene.Scene, key: str, move m: sculta.mesh.PolyMesh, a: Args, op: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if a.kw.is_empty() { return m }
+    if a.keyword("rot") ?? a.keyword("rotate") is .Some(k) {
+        let v = vec3(a.kw[k].val)?
+        m.rotate_deg(v.x, v.y, v.z)
+    }
+    if key != "arc_tube" {
+        let from_at = a.has_kw("at")
+        if (if from_at { a.keyword("at") } else { a.keyword("center") }) is .Some(k) {
+            let pts = vec3_list(a.kw[k].val)?
+            if pts.len() > MAX_BATCH_POINTS {
+                let word = if from_at { "at" } else { "center" }
+                fail bad("$word=[...] count ${pts.len()} exceeds limit ($MAX_BATCH_POINTS). For separate copies of one shape, use inst(shape, at=[...])")
+            }
+            if pts.len() == 1 {
+                m.translate(pts[0])
+            } else if pts.len() > 1 {
+                m = copies(sc, m, pts, op)?
+            }
+        }
+    }
+    if key != "extrude2d" {
+        if a.keyword("z0") is .Some(k) {
+            let z = num(a.kw[k].val)?
+            let box = m.aabb()
+            if box.is_valid() { m.translate(sculta.math.v3(0.0, 0.0, z - box.min.z)) }
+        }
+    }
+    m
+}
+
+/// The mesh at every point. Copies that touch are united, the others stay separate shells.
+fn copies(sc: sculta.scene.Scene, base: sculta.mesh.PolyMesh, pts: [sculta.math.Vec3], op: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let box = base.aabb()
+    let boxes = Vec.with_capacity<sculta.math.Aabb>(pts.len())
+    let out = sculta.mesh.PolyMesh.new()
+    for p in pts {
+        let one = base.clone()
+        one.translate(p)
+        let b = sculta.math.Aabb { min: box.min.add(p), max: box.max.add(p) }
+        let near = false
+        for x in boxes { if x.overlaps(b, 1e-5) { near = true } }
+        if out.faces.is_empty() {
+            out = move one
+        } else if near {
+            out = sculta.boolean.boolean_op(out, one, .Union, .None, op)?
+        } else {
+            out.append_mesh(one)
+        }
+        if sc.max_faces_per_part > 0 && out.faces.len() > sc.max_faces_per_part {
+            fail bad("at=[...] exceeded face limit (${out.faces.len()} > ${sc.max_faces_per_part}). Lower segs=, split into separate parts, or use inst(proto, at=[...])")
+        }
+        boxes.push(b)
+    }
+    out.placement_count = pts.len()
+    out
+}
+
+/// Turns a shape made along z to another axis. Any other value is an error, never a silent z.
+fn turn_to_axis(mut m: sculta.mesh.PolyMesh, a: Args) fails { sculta.Error } {
+    let .Some(v) = a.at("axis") else { return }
+    if v is .Str(s) | .Axis(s) {
+        match lower(s) {
+            "x" => m.rotate_deg(0.0, 90.0, 0.0)
+            "y" => m.rotate_deg(90.0, 0.0, 0.0)
+            "z" => {}
+            _ => { fail bad("invalid axis '$s' (use x, y, z)") }
+        }
+        return
+    }
+    fail wrong_axis("axis", v)
+}
+
+/// A bare x, y or z that names a variable or part arrives as that value.
+@cold
+fn wrong_axis(what: str, v: Val) -> sculta.Error {
+    let got = match v {
+        .Num(n) => num_text(n)
+        .Bool(b) => "$b"
+        .List(_) => "a list"
+        .Mesh(_) => "a mesh"
+        _ => "a function"
+    }
+    bad("invalid $what: got $got, not x, y or z (quote the axis if a variable or part has that name)")
+}
+
+/// The first letter of an axis argument, z when absent. The kernel refuses other letters.
+fn axis_letter(v: Option<view Val>) -> u8 fails { sculta.Error } {
+    let .Some(x) = v else { return 'z' }
+    if x is .Str(s) | .Axis(s) {
+        if s.is_empty() { fail bad("invalid axis '' (use x, y, z)") }
+        return s.byte(0)
+    }
+    fail wrong_axis("axis", x)
+}
+
+fn positive(v: f64) -> bool { std.f64.is_finite(v) && v > 1e-9 }
+
+fn make_icosphere(r: f64, level: f64, op: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if !positive(r) { fail bad("icosphere requires a positive radius (r=${num_text(r)})") }
+    let subdiv = whole_named(level, "icosphere subdivision levels")?
+    let most = sculta.primitives.MAX_ICOSPHERE_SUBDIV
+    if subdiv > most {
+        fail bad("icosphere subdiv=$subdiv (${sculta.primitives.icosphere_face_count(subdiv)} faces) exceeds max subdiv $most (${sculta.primitives.icosphere_face_count(most)} faces)")
+    }
+    sculta.primitives.make_icosphere(r, subdiv, op)
+}
+
+/// How many segments `segs` may ask for: more when a chord tolerance chose them.
+fn most_segs(sc: sculta.scene.Scene, usual: u64) -> u64 {
+    if sc.chord_tol().is_some() { sculta.primitives.MAX_CHORD_SEGS } else { usual }
+}
+
+/// `rings=` allows a low-poly shape; the default keeps at least 12.
+fn rings_of(mut sc: sculta.scene.Scene, op: str, a: Args, segs: u64) -> u64 fails { sculta.Error } {
+    if a.at("rings") is .Some(v) {
+        let n = whole(num(v)?)?
+        warn_if_clamped(mut sc, op, "rings", n, 3, 48)
+        return n
+    }
+    std.num.max(segs / 2, 12)
+}
+
+fn solid(mut sc: sculta.scene.Scene, key: str, a: Args, op: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    match key {
+        "box" => {
+            let sx = a.num("sx")?
+            let sy = a.num_or("sy", sx)?
+            let sz = a.num_or("sz", sy)?
+            if !positive(sx) || !positive(sy) || !positive(sz) {
+                fail bad("box requires finite dimensions > 1e-9 (sx=${num_text(sx)}, sy=${num_text(sy)}, sz=${num_text(sz)})")
+            }
+            sculta.primitives.make_box(sx, sy, sz, op)
+        }
+        "cyl" => {
+            let r = a.num("r")?
+            let h = a.num("h")?
+            if !positive(r) || !positive(h) { fail bad("cyl requires positive radius and height (r=${num_text(r)}, h=${num_text(h)})") }
+            let segs = circular_segs(mut sc, "cyl", r, a.count("segs")?, 3, 128)
+            let m = sculta.primitives.make_cylinder_with_max_segs(r, h, segs, most_segs(sc, 128), op)
+            turn_to_axis(mut m, a)?
+            m
+        }
+        "cone" => {
+            let r0 = a.num("r0")?
+            let r1 = a.num("r1")?
+            let h = a.num("h")?
+            let widest = std.f64.max(r0, r1)
+            if !positive(h) || !std.f64.is_finite(r0) || !std.f64.is_finite(r1) || r0 < 0.0 || r1 < 0.0 || widest <= 1e-9 {
+                fail bad("cone requires positive height and at least one positive radius (r0=${num_text(r0)}, r1=${num_text(r1)}, h=${num_text(h)})")
+            }
+            let segs = circular_segs(mut sc, "cone", widest, a.count("segs")?, 3, 128)
+            let m = sculta.primitives.make_cone_with_max_segs(r0, r1, h, segs, most_segs(sc, 128), op)
+            turn_to_axis(mut m, a)?
+            m
+        }
+        "sphere" => {
+            let r = a.num("r")?
+            if !positive(r) { fail bad("sphere requires positive radius (r=${num_text(r)})") }
+            let segs = circular_segs(mut sc, "sphere", r, a.count("segs")?, 4, 96)
+            let rings = rings_of(mut sc, "sphere", a, segs)?
+            let most = most_segs(sc, 96)
+            sculta.primitives.make_sphere_with_max_segs(r, segs, rings, most, most / 2, op)
+        }
+        "icosphere" => {
+            let r = a.num("r")?
+            make_icosphere(r, a.num("subdiv")?, op)?
+        }
+        "torus" => {
+            let major = a.num("R")?
+            let minor = a.num("r")?
+            sculta.primitives.validate_torus_radii(major, minor)?
+            let segs = circular_segs(mut sc, "torus", major + minor, a.count("segs")?, 3, 96)
+            let rings = rings_of(mut sc, "torus", a, segs)?
+            let most = most_segs(sc, 96)
+            sculta.primitives.make_torus_with_max_segs(major, minor, segs, rings, most, most / 2, op)
+        }
+        "pipe" => {
+            let outer = a.num("r_out")?
+            let inner = a.num("r_in")?
+            let h = a.num("h")?
+            let segs = circular_segs(mut sc, "pipe", outer, a.count("segs")?, 3, 128)
+            let m = sculta.primitives.make_pipe_with_max_segs(outer, inner, h, segs, most_segs(sc, 128), op)?
+            turn_to_axis(mut m, a)?
+            m
+        }
+        "ellipsoid" => {
+            let rx = a.num("rx")?
+            let ry = a.num_or("ry", rx)?
+            let rz = a.num_or("rz", ry)?
+            let segs = a.count("segs")?
+            let rings = whole(a.num_or("rings", std.num.clamp(segs / 2, 12, 48).to_f64())?)?
+            sculta.primitives.make_ellipsoid(rx, ry, rz, segs, rings, op)?
+        }
+        _ => {
+            let r = a.num("r")?
+            let h = a.num("h")?
+            let segs = a.count("segs")?
+            let axis = first_char(a.text("axis", "z")?)
+            if axis.is_empty() { axis = "z" }
+            sculta.primitives.make_capsule(r, h, segs, axis, op)?
+        }
+    }
+}
+
+fn revolve(mut sc: sculta.scene.Scene, a: Args, op: u32, line: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let .List(xs) = a.need("profile", "missing profile list")? else { fail bad("expected list of (r, z) pairs") }
+    let outline = Vec.with_capacity<(f64, f64)>(xs.len())
+    let widest = 0.0
+    for x in xs {
+        let .List(p) = x else { fail bad("expected list of (r, z) pairs") }
+        if p.len() != 2 && p.len() != 3 { fail bad("expected list of (r, z) pairs") }
+        if p.len() == 3 {
+            let z = num(p[2])?
+            if std.f64.abs(z) > 1e-6 { fail bad("3D revolve profile points must lie in the z=0 plane (got z=${num_text(z)})") }
+        }
+        outline.push((num(p[0])?, num(p[1])?))
+        widest = std.f64.max(widest, std.f64.abs(num(p[0])?))
+    }
+    let segs = circular_segs(mut sc, "revolve", widest, a.count("segs")?, 3, 128)
+    let (m, warning) = sculta.primitives.make_revolve_with_max_segs(outline, segs, most_segs(sc, 128), op)?
+    if warning is .Some(w) { sc.push_warning("line $line: $w") }
+    m
+}
+
+fn arc_tube(mut sc: sculta.scene.Scene, a: Args, op: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let center = a.vec3("center", sculta.math.ZERO)?
+    let rx = a.num("rx")?
+    let rz = a.num_or("rz", rx)?
+    let start = a.num("start")?
+    let end = a.num("end")?
+    let r = a.num("r")?
+    let segs = a.count("segs")?
+    warn_if_clamped(mut sc, "arc_tube", "segs", segs, 4, 128)
+    sculta.primitives.make_arc_tube(center, rx, rz, start, end, r, segs, 12, op)?
+}
+
+fn sweep_cap(a: Args) -> sculta.curves.SweepCap fails { sculta.Error } {
+    let .Some(v) = a.at("cap") else { return .Flat }
+    let s = text(v)?
+    match lower(s.trim()) {
+        "flat" => .Flat
+        "round" => .Round
+        "round_tip" | "roundtip" => .RoundTip
+        _ => { fail bad("unknown cap style '$s' (expected \"flat\", \"round\", or \"round_tip\")") }
+    }
+}
+
+/// `tube` and `sweep`: an outline along a path, with an optional taper and twist.
+fn sweep(mut sc: sculta.scene.Scene, tube: bool, a: Args, op: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let outline: Vec<(f64, f64)> = []
+    let path: Vec<sculta.math.Vec3> = []
+    let r = 0.0
+    let segs: u64 = 0
+    if tube {
+        path = vec3_list(a.need("points", "missing points")?)?
+        r = a.num("r")?
+        segs = a.count("segs")?
+        warn_if_clamped(mut sc, "tube", "segs", segs, 6, 64)
+    } else {
+        outline = vec2_list(a.need("profile", "missing 2D profile")?)?
+        path = vec3_list(a.need("path", "missing 3D path")?)?
+    }
+    let closed = a.flag("closed", false)?
+    let end = a.num("scale_end")?
+    let scales: Vec<f64> = []
+    let scaled = a.has("scales")
+    if a.at("scales") is .Some(v) { scales = num_list(v, "scales must be a list of numbers")? }
+    if scaled && a.has("scale_end") { fail bad("pass either 'scales' or 'scale_end'/'taper', not both") }
+    let cap = sweep_cap(a)?
+    let twist = if tube { 0.0 } else { a.num("twist")? }
+    let up: Option<sculta.math.Vec3> = .None
+    if !tube && a.at("up") is .Some(v) { up = .Some(direction(v)?) }
+    let list = if scaled { Option.Some(scales.view_of()) } else { .None }
+    if scaled || !(cap is .Flat) || std.f64.abs(end - 1.0) > 1e-6 || std.f64.abs(twist) > 1e-6 {
+        if tube { return sculta.curves.make_tube_tapered(path, r, segs, closed, end, list, cap, op)? }
+        return sculta.curves.make_sweep_advanced_ex(outline, path, end, list, twist, closed, up, cap, op)?
+    }
+    if tube { return sculta.primitives.make_tube(path, r, segs, closed, op)? }
+    sculta.primitives.make_sweep_with_up(outline, path, closed, up, op)?
+}
+
+fn loft(mut sc: sculta.scene.Scene, a: Args, op: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let .List(xs) = a.need("sections", "missing sections [(z, [(x,y),...]), ...]")? else { fail bad("sections must be a list") }
+    let sections = Vec.with_capacity<(f64, Vec<(f64, f64)>)>(xs.len())
+    let same = true
+    for x in xs {
+        let ok = false
+        if x is .List(p) {
+            if p.len() == 2 {
+                sections.push((num(p[0])?, vec2_list(p[1])?))
+                ok = true
+            }
+        }
+        if !ok { fail bad("each loft section must be (z, [(x,y), ...])") }
+        let n = sections[sections.len() - 1].1.len()
+        same = same && n >= 3 && n == sections[0].1.len()
+    }
+    let segs: u64 = 0
+    // Zero means exact.
+    if !a.flag("exact", false)? {
+        segs = a.count("segs")?
+        if !same || sections.is_empty() { warn_if_clamped(mut sc, "loft", "segs", segs, 8, 128) }
+        segs = std.num.clamp(segs, 8, 128)
+    }
+    let thickness = a.num("thickness")?
+    let align = a.flag("align", true)?
+    let interp: sculta.primitives.LoftInterp = .Linear
+    if a.at("interp") is .Some(v) { interp = sculta.primitives.LoftInterp.parse(text(v)?)? }
+    let steps: u64 = if interp is .Linear { 1 } else { 6 }
+    if a.at("steps") is .Some(v) {
+        steps = whole(num(v)?)?
+        warn_if_clamped(mut sc, "loft", "steps", steps, 1, 64)
+        steps = std.num.clamp(steps, 1, 64)
+    }
+    sculta.primitives.make_loft_interp(sections, segs, thickness, align, interp, steps, op)?
+}
+
+/// `sheet` and `nurbs_surface`: a grid of points.
+fn surface(sheet: bool, a: Args, op: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let v = if sheet { a.need("rows", "missing 3D point grid [[(x,y,z),...], ...]")? } else { a.need("grid", "missing control point grid")? }
+    let .List(xs) = v else { fail bad(if sheet { "rows must be a list of 3D point lists" } else { "control grid must be a list of point rows" }) }
+    let grid = Vec.with_capacity<Vec<sculta.math.Vec3>>(xs.len())
+    for x in xs { grid.push(vec3_list(x)?) }
+    if sheet {
+        let open = a.flag("open", false)?
+        let t = a.num_or("thickness", if open { 0.0 } else { 0.02 })?
+        let wrap = a.flag("wrap_u", false)?
+        if open {
+            if t > 1e-6 { fail bad("open=true produces a single-sided zero-thickness sheet (pass t=0 or omit t)") }
+            return sculta.primitives.make_sheet_open(grid, wrap, op)?
+        }
+        if std.f64.abs(t) <= 1e-6 { fail bad("sheet thickness must be > 0 (or pass open=true for a single-sided open sheet outside --strict)") }
+        return sculta.primitives.make_sheet(grid, t, wrap, op)?
+    }
+    let weights: Vec<Vec<f64>> = []
+    let weighted = a.has("weights")
+    if a.at("weights") is .Some(w) {
+        let wrong = "weights must be a 2D list of numbers"
+        let .List(rows) = w else { fail bad(wrong) }
+        for x in rows { weights.push(num_list(x, wrong)?) }
+    }
+    let du = a.count("degree_u")?
+    let dv = a.count("degree_v")?
+    let tol = a.num("tol")?
+    let t = a.num("thickness")?
+    sculta.primitives.make_nurbs_surface(grid, if weighted { .Some(weights.view_of()) } else { .None }, du, dv, tol, t, a.flag("wrap_u", false)?, op)?
+}
+
+fn facets(a: Args, op: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let points = vec3_list(a.need("points", "missing 3D corner points [(x,y,z), ...]")?)?
+    let .List(rows) = a.need("faces", "missing face index list [(i0,i1,i2,...), ...]")? else {
+        fail bad("faces must be a list of vertex-index tuples/lists")
+    }
+    let faces = Vec.with_capacity<Vec<u64>>(rows.len())
+    for i in 0..rows.len() {
+        let f: Vec<u64> = []
+        for v in num_list(rows[i], "face $i must be a tuple/list of vertex indices")? {
+            if !std.f64.is_finite(v) || v < 0.0 || v != std.f64.floor(v) || v > 1e18 {
+                fail bad("face $i vertex index must be a non-negative integer (got ${num_text(v)})")
+            }
+            f.push(v.to_u64())
+        }
+        faces.push(move f)
+    }
+    let thickness = a.some_num("thickness")?
+    let offset = a.num("offset")?
+    let tags: Vec<str> = []
+    let tagged = a.has("tags")
+    if a.at("tags") is .Some(v) {
+        let .List(xs) = v else { fail bad("tags must be a list of tag strings") }
+        for x in xs { tags.push(text(x)?) }
+    }
+    sculta.primitives.make_facets(points, faces, thickness, offset, if tagged { .Some(tags.view_of()) } else { .None }, op)?
+}
+
+/// Radii with pitch and turns, or metric diameters with a length.
+fn thread(mut sc: sculta.scene.Scene, a: Args, op: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let inner: Option<f64> = .None
+    let outer: Option<f64> = .None
+    let metric = a.has("major") || a.has("minor")
+    if metric {
+        outer = if a.at("major") is .Some(v) { .Some(num(v)? * 0.5) } else { a.some_num("r_major")? }
+        inner = if a.at("minor") is .Some(v) { .Some(num(v)? * 0.5) } else { a.some_num("r_minor")? }
+    } else {
+        inner = .Some(a.num("r_minor")?)
+        outer = a.some_num("r_major")?
+    }
+    let r_maj = outer ?? 0.0
+    if outer.is_none() {
+        let .Some(rn) = inner else { fail bad("missing thread major/minor radius or diameter") }
+        r_maj = rn * 1.15
+    }
+    let pitch = a.num_or("pitch", (inner ?? r_maj * 0.85) * 0.3)?
+    let r_min = inner ?? 0.0
+    if inner.is_none() {
+        // The thread depth of ISO 68-1: 5/8 of sqrt(3)/2 of the pitch.
+        r_min = r_maj - 0.541265877365 * pitch
+        if !std.f64.is_finite(r_min) || r_min <= 1e-6 {
+            fail bad("thread pitch (${num_text(pitch)}) is too large for major diameter (${num_text(r_maj * 2.0)})")
+        }
+    }
+    let turns = 4.0
+    if a.at("turns") is .Some(v) {
+        turns = num(v)?
+    } else {
+        for word in ["length", "h", "height"] {
+            if a.at(word) is .Some(v) {
+                let len = num(v)?
+                if !std.f64.is_finite(len) || len <= 1e-6 || !std.f64.is_finite(pitch) || pitch <= 1e-6 {
+                    fail bad("thread length (${num_text(len)}) and pitch (${num_text(pitch)}) must be positive")
+                }
+                turns = len / pitch
+                break
+            }
+        }
+    }
+    let segs = a.count("segs")?
+    warn_if_clamped(mut sc, "thread", "segs", segs, 12, 96)
+    let most = sculta.primitives.THREAD_MAX_RINGS
+    let per_pitch = sculta.primitives.THREAD_RINGS_PER_PITCH
+    if std.f64.is_finite(turns) && turns * per_pitch.to_f64() > most.to_f64() {
+        sc.push_warning("thread: turns=${num_text(turns)} exceeds full resolution (${most / per_pitch} turns); only ${fixed(most.to_f64() / turns, 1)} rings per pitch, the profile is under-sampled: stack shorter thread() segments")
+    }
+    sculta.primitives.make_thread(r_min, r_maj, pitch, turns, segs, op)?
+}
+
+fn text_shape(mut sc: sculta.scene.Scene, a: Args, op: u32, ctx: str) -> sculta.mesh.PolyMesh needs { std.sys.Fs } fails { sculta.Error } {
+    let words = text(a.need("text", "missing text string")?)?
+    let h = a.num("size")?
+    let d = a.num("depth")?
+    if a.some_text("font")? is .Some(path) {
+        return sculta.ttf.make_text_3d_ttf(words, sc.read_sandboxed_asset_bytes(path)?, h, d, op)?
+    }
+    let m = sculta.primitives.make_text_3d(words, h, d, op)?
+    for i in 0..words.len() {
+        if words.byte(i) >= 'a' && words.byte(i) <= 'z' {
+            sc.push_warning("$ctx: lowercase letters in \"$words\" are drawn as capitals (the built-in font has capitals only; pass font=\"file.ttf\" for TrueType)")
+            break
+        }
+    }
+    m
+}
+
+fn gear(key: str, a: Args, op: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if key == "worm" {
+        let module = a.num("module")?
+        let starts = whole_named(a.num("starts")?, "starts")?
+        let length = a.num_or("length", 20.0 * module)?
+        return sculta.primitives.make_worm(module, starts, length, a.num("pitch_radius")?, op)?
+    }
+    let teeth = whole_named(a.num("teeth")?, "teeth (z)")?
+    let module = a.num("module")?
+    if key == "bevel_gear" {
+        let cone = a.num("cone")?
+        let usual = 0.25 * (module * teeth.to_f64() * 0.5) / std.f64.max(std.f64.sin(sculta.math.to_radians(cone)), 0.1)
+        let width = a.num_or("face_width", usual)?
+        let pa = a.num("pressure_angle")?
+        return sculta.primitives.make_bevel_gear(teeth, module, cone, width, pa, a.num("bore")?, op)?
+    }
+    let h = a.num("h")?
+    let pa = a.num("pressure_angle")?
+    if a.flag("internal", false)? {
+        return sculta.primitives.make_gear_internal(teeth, module, h, pa, a.num_or("rim", 2.5 * module)?, op)?
+    }
+    let bore = a.num("bore")?
+    let helix = a.num("helix")?
+    let steps: Option<u64> = .None
+    if a.at("helix_steps") is .Some(v) { steps = .Some(whole(num(v)?)?) }
+    sculta.primitives.make_gear_helical(teeth, module, h, pa, bore, helix, steps, op)?
+}
+
+fn heightfield(sc: sculta.scene.Scene, a: Args, op: u32) -> sculta.mesh.PolyMesh needs { std.sys.Fs } fails { sculta.Error } {
+    let src = a.need("source", "missing elevation grid or .asc file path")?
+    let cell = a.some_num("cell")?
+    let base = a.num("base")?
+    let z_scale = a.num("z_scale")?
+    let rows: Vec<Vec<f64>> = []
+    let size = 1.0
+    match src {
+        .Str(path) => {
+            let words = utf8_asset(sc, path)?
+            if lower(words).contains("ncols") {
+                let parsed = sculta.primitives.parse_esri_ascii_grid(words)?
+                size = parsed.1
+                rows = std.mem.take(mut parsed.0)
+            } else {
+                for raw in words.lines() {
+                    let l = raw.trim()
+                    if l.is_empty() || l.starts_with("#") { continue }
+                    let one: Vec<f64> = []
+                    for w in l.replace(",", " ").replace("\t", " ").split(" ") {
+                        if w.is_empty() { continue }
+                        let t: view str = if w.starts_with("+") { w[1..] } else { w[0..] }
+                        one.push(std.num.parse_f64(t) catch { _ => { fail bad("invalid elevation '$w'") } })
+                    }
+                    if !one.is_empty() { rows.push(move one) }
+                }
+            }
+        }
+        .List(xs) => { for x in xs { rows.push(num_list(x, "grid must be a 2D list of elevation numbers")?) } }
+        _ => { fail bad("expected file path string or 2D list of elevation numbers") }
+    }
+    let cx = a.num_or("cell_x", cell ?? size)?
+    let cy = a.num_or("cell_y", cell ?? size)?
+    sculta.primitives.make_heightfield_from_grid(rows, cx, cy, base, z_scale, op)?
+}
+
+fn import_mesh(mut sc: sculta.scene.Scene, key: str, a: Args, op: u32, ctx: str) -> sculta.mesh.PolyMesh needs { std.sys.Fs } fails { sculta.Error } {
+    let solid = key == "load_solid"
+    let path = text(a.need("path", if solid { "missing GLB path or asset" } else { "missing path/asset string" })?)?
+    let yup = a.some_flag("yup")?
+    let lost = sculta.import.GlbImportWarnings.default()
+    let unite = !solid && a.flag("union", false)?
+    let m = sculta.mesh.PolyMesh.new()
+    if solid {
+        let parts: Vec<sculta.import.GlbPart> = []
+        for p in sc.load_glb_parts_with_warnings(path, yup, mut lost)? { parts.push(sculta.import.GlbPart { name: p.0.clone(), group: "", mesh: p.1.clone() }) }
+        m = sculta.import.union_glb_parts(parts)?
+    } else {
+        m = sc.load_asset_mesh_with_warnings(path, yup, mut lost)?
+    }
+    if lost.message() is .Some(w) { sc.push_warning("$ctx: $w") }
+    if unite { m = sculta.boolean.union_components(m, op) catch { e => { fail bad("union failed: ${e.msg}") } } }
+    m
+}
+
+fn Run.import_scene(mut r: Run, mut sc: sculta.scene.Scene, a: Args, line: u32) needs { std.sys.Fs } fails { sculta.Error } {
+    let path = text(a.need("path", "missing GLB path or asset")?)?
+    let yup = a.some_flag("yup")?
+    let lost = sculta.import.GlbImportWarnings.default()
+    let frames = a.flag("frames", false)?
+    let names = sc.import_glb_scene_with_warnings(path, yup, frames, mut lost) catch { e => { fail r.scene_error("line $line: load_scene()", e) } }
+    if lost.message() is .Some(w) { sc.push_warning("line $line: load_scene(): $w") }
+    for n in names { let _ = r.vars.remove(n) }
+}
+
+/// One mesh from meshes, points and lists of them: their convex hull, or all of them side by side.
+fn Run.gather(mut r: Run, mut sc: sculta.scene.Scene, key: str, items: [Val]) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    r.gather_with(key, items, if key == "hull" { sc.next_op() } else { 0 })?
+}
+
+fn Run.gather_with(mut r: Run, key: str, items: [Val], op: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if key == "hull" {
+        let pts: Vec<sculta.math.Vec3> = []
+        for v in items { r.hull_points(v, mut pts)? }
+        return sculta.ops.convex_hull_points(pts, op)?
+    }
+    let out = sculta.mesh.PolyMesh.new()
+    let count: u64 = 0
+    for v in items { r.merge_into(v, mut out, mut count)? }
+    if count == 0 { fail bad("merge() requires at least one mesh") }
+    out
+}
+
+fn Run.hull_points(r: Run, v: Val, mut out: Vec<sculta.math.Vec3>) fails { sculta.Error } {
+    match v {
+        .Mesh(i) => { for p in r.pool.slots[i.to_u64()].mesh.verts { out.push(p) } }
+        .List(xs) => {
+            if xs.len() == 3 && xs[0] is .Num(_) && xs[1] is .Num(_) && xs[2] is .Num(_) {
+                out.push(vec3(v)?)
+                return
+            }
+            for x in xs { r.hull_points(x, mut out)? }
+        }
+        _ => { fail bad("hull() expects meshes, 3D points (x, y, z), or lists of them") }
+    }
+}
+
+fn Run.merge_into(r: Run, v: Val, mut out: sculta.mesh.PolyMesh, mut count: u64) fails { sculta.Error } {
+    match v {
+        .Mesh(i) => {
+            if count == 0 { out = r.pool.slots[i.to_u64()].mesh.clone() } else { out.append_mesh(r.pool.slots[i.to_u64()].mesh) }
+            count += 1
+        }
+        .List(xs) => { for x in xs { r.merge_into(x, mut out, mut count)? } }
+        _ => { fail bad("merge() expects meshes or lists of meshes") }
+    }
+}
+
+/// The meshes of a list that stands where a mesh is expected.
+fn Run.mesh_list(mut r: Run, xs: [Val]) -> Vec<sculta.mesh.PolyMesh> fails { sculta.Error } {
+    if xs.len() == 0 { fail bad("expected mesh, got an empty list") }
+    if xs.len() > MAX_BATCH_POINTS {
+        fail bad("list of ${xs.len()} meshes exceeds limit ($MAX_BATCH_POINTS). Split into batches of $MAX_BATCH_POINTS or fewer, or use inst(shape, at=[...]) for repeated copies")
+    }
+    let out = Vec.with_capacity<sculta.mesh.PolyMesh>(xs.len())
+    for i in 0..xs.len() {
+        let .Mesh(k) = xs[i] else { fail bad("expected mesh or list of meshes (item $i is not a mesh)") }
+        out.push(r.pool.take(k))
+    }
+    out
+}
+
+/// A mesh, or the union of a list of meshes.
+fn Run.one_mesh(mut r: Run, mut sc: sculta.scene.Scene, v: Val) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if v is .List(xs) {
+        let all = r.mesh_list(xs)?
+        let first = std.mem.replace(mut all[0], sculta.mesh.PolyMesh.new())
+        if all.len() == 1 { return first }
+        return sculta.boolean.boolean_batch(first, all.slice(1, all.len()), .Union, .None, sc.next_op())?
+    }
+    r.pool.take(mesh_id(v)?.to_u32())
+}
