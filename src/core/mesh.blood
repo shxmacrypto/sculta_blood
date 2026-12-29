@@ -1,0 +1,118 @@
+namespace sculta.mesh
+
+pub fn PolyMesh.new() -> PolyMesh {
+    PolyMesh {
+        verts: [], corners: [], faces: [], tagsets: [TagSet { names: [] }], uvs: [], colors: [],
+        materials: [], surfaces: [], smooth_angle_deg: .Some(DEFAULT_SMOOTH_ANGLE_DEG),
+        weighted_normals: true, pivot: .None, tangent_mode: .None, decal_anchors: [],
+        smooth_spans: [], placement_count: 1, intents: [], next_lineage: 1,
+        si_cert: (0, 0), manifold_cert: (0, 0),
+    }
+}
+
+/// The vertex indices of face `fi`.
+@inline pub fn PolyMesh.loop_of(m: PolyMesh, fi: u64) -> [u32] {
+    let f = m.faces[fi]
+    m.corners[f.start.to_u64()..f.start.to_u64() + f.n.to_u64()]
+}
+
+@inline pub fn PolyMesh.add_vert(mut m: PolyMesh, p: sculta.math.Vec3) -> u32 {
+    let i = m.verts.len().to_u32()
+    m.verts.push(p)
+    i
+}
+
+pub fn PolyMesh.alloc_lineage(mut m: PolyMesh) -> u64 {
+    let id = m.next_lineage
+    m.next_lineage += 1
+    id
+}
+
+/// Append a face without tags. Returns its index.
+pub fn PolyMesh.add_face(mut m: PolyMesh, verts: [u32], op_id: u32) -> u64 {
+    let start = m.corners.len().to_u32()
+    for v in verts { m.corners.push(v) }
+    let lineage = m.alloc_lineage()
+    m.faces.push(Face { start, n: verts.len().to_u32(), op_id, lineage })
+    m.faces.len() - 1
+}
+
+/// Index of the tag set holding exactly `names` in this order, added when missing.
+pub fn PolyMesh.intern_tags(mut m: PolyMesh, names: [str]) -> u32 {
+    for i in 0..m.tagsets.len() {
+        let have = m.tagsets[i].names.view_of()
+        if have.len() == names.len() {
+            let same = true
+            for k in 0..names.len() {
+                if have[k] != names[k] {
+                    same = false
+                    break
+                }
+            }
+            if same { return i.to_u32() }
+        }
+    }
+    let set: Vec<str> = [n.clone() for n in names]
+    m.tagsets.push(TagSet { names: set })
+    (m.tagsets.len() - 1).to_u32()
+}
+
+pub fn PolyMesh.add_face_with_tag(mut m: PolyMesh, verts: [u32], op_id: u32, tag: str) -> u64 {
+    let fi = m.add_face(verts, op_id)
+    m.add_tag(fi, tag)
+    fi
+}
+
+pub fn PolyMesh.has_tag(m: PolyMesh, fi: u64, tag: str) -> bool {
+    m.tagsets[m.faces[fi].tags.to_u64()].names.contains(tag)
+}
+
+pub fn PolyMesh.add_tag(mut m: PolyMesh, fi: u64, tag: str) {
+    if m.has_tag(fi, tag) { return }
+    let names = m.tagsets[m.faces[fi].tags.to_u64()].names.clone()
+    names.push(tag.clone())
+    let id = m.intern_tags(names)
+    m.faces[fi].tags = id
+}
+
+/// Newell normal, not normalized: its length is twice the area.
+@inline pub fn PolyMesh.newell(m: PolyMesh, fi: u64) -> sculta.math.Vec3 {
+    let l = m.loop_of(fi)
+    let n = sculta.math.ZERO
+    if l.len() == 0 { return n }
+    let a = m.verts[l[l.len() - 1].to_u64()]
+    for vi in l {
+        let b = m.verts[vi.to_u64()]
+        n.x += (a.y - b.y) * (a.z + b.z)
+        n.y += (a.z - b.z) * (a.x + b.x)
+        n.z += (a.x - b.x) * (a.y + b.y)
+        a = b
+    }
+    n
+}
+
+pub fn PolyMesh.face_normal(m: PolyMesh, fi: u64) -> sculta.math.Vec3 { m.newell(fi).normalized() }
+pub fn PolyMesh.face_area(m: PolyMesh, fi: u64) -> f64 { m.newell(fi).len() * 0.5 }
+
+pub fn PolyMesh.aabb(m: PolyMesh) -> sculta.math.Aabb {
+    let b = sculta.math.Aabb.empty()
+    for v in m.verts { b.include(v) }
+    b
+}
+
+/// Volume by the divergence theorem. Positive when faces point outward.
+pub fn PolyMesh.signed_volume(m: PolyMesh) -> f64 {
+    let sum = 0.0
+    if m.verts.len() == 0 { return sum }
+    let o = m.verts[0]
+    for fi in 0..m.faces.len() {
+        let l = m.loop_of(fi)
+        if l.len() >= 3 {
+            let a = m.verts[l[0].to_u64()].sub(o)
+            for k in 1..l.len() - 1 {
+                sum += a.dot(m.verts[l[k].to_u64()].sub(o).cross(m.verts[l[k + 1].to_u64()].sub(o)))
+            }
+        }
+    }
+    sum / 6.0
+}

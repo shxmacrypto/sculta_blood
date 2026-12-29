@@ -1,0 +1,33 @@
+namespace sculta.mesh
+
+priv fn tetra() -> PolyMesh {
+    let m = PolyMesh.new()
+    let _ = m.add_vert(sculta.math.ZERO)
+    let _ = m.add_vert(sculta.math.X)
+    let _ = m.add_vert(sculta.math.Y)
+    let _ = m.add_vert(sculta.math.Z)
+    let _ = m.add_face_with_tag([0, 2, 1], 1, "bottom")
+    let _ = m.add_face([0, 1, 3], 1)
+    let _ = m.add_face([1, 2, 3], 1)
+    let _ = m.add_face([2, 0, 3], 1)
+    m
+}
+
+test "tetrahedron has the exact volume, area and tags" {
+    let m = tetra()
+    assert (m.signed_volume() - 1.0 / 6.0).abs() < 1e-15
+    assert (m.face_area(0) - 0.5).abs() < 1e-15
+    assert m.face_normal(0) == sculta.math.v3(0.0, 0.0, -1.0)
+    assert m.has_tag(0, "bottom") && !m.has_tag(1, "bottom")
+    assert m.faces[1].lineage == 2
+    assert m.aabb().size() == sculta.math.v3(1.0, 1.0, 1.0)
+}
+
+test "tag sets are shared" {
+    let m = tetra()
+    m.add_tag(1, "side")
+    m.add_tag(2, "side")
+    m.add_tag(2, "side")
+    assert m.tagsets.len() == 3
+    assert m.faces[1].tags == m.faces[2].tags
+}

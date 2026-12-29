@@ -1,0 +1,11 @@
+namespace sculta.dev
+
+pub fn bench_volume(mut b: std.perf.Bencher) -> u64 {
+    let m = sculta.mesh.PolyMesh.new()
+    let n: u32 = 300
+    for y in 0..n { for x in 0..n { let _ = m.add_vert(sculta.math.v3(x.to_f64(), y.to_f64(), (x ^ y).to_f64())) } }
+    for y in 0..n - 1 { for x in 0..n - 1 { let i = y * n + x; let _ = m.add_face([i, i + 1, i + n + 1, i + n], 1) } }
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(m.signed_volume().to_bits()) }
+    acc
+}

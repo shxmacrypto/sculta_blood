@@ -1,0 +1,7 @@
+namespace sculta
+
+/// The one failure of the kernel: a sentence for the person or agent who wrote the script.
+@derive(Eq, Show)
+pub struct Error { pub msg: str }
+
+pub const VERSION: str = "0.7.0"

@@ -1,0 +1,92 @@
+namespace sculta.math
+
+@derive(Copy, Eq, Show)
+pub struct Vec3 { pub x: f64, pub y: f64, pub z: f64 }
+
+pub const ZERO: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+pub const X: Vec3 = Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+pub const Y: Vec3 = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+pub const Z: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+
+@inline pub fn v3(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x, y, z } }
+@inline pub fn Vec3.splat(s: f64) -> Vec3 { v3(s, s, s) }
+@inline pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 { v3(a.x + b.x, a.y + b.y, a.z + b.z) }
+@inline pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 { v3(a.x - b.x, a.y - b.y, a.z - b.z) }
+@inline pub fn Vec3.mul(a: Vec3, s: f64) -> Vec3 { v3(a.x * s, a.y * s, a.z * s) }
+@inline pub fn Vec3.div(a: Vec3, s: f64) -> Vec3 { v3(a.x / s, a.y / s, a.z / s) }
+@inline pub fn Vec3.neg(a: Vec3) -> Vec3 { v3(-a.x, -a.y, -a.z) }
+/// `a + b * s`
+@inline pub fn Vec3.add_scaled(a: Vec3, b: Vec3, s: f64) -> Vec3 { v3(a.x + b.x * s, a.y + b.y * s, a.z + b.z * s) }
+@inline pub fn Vec3.dot(a: Vec3, b: Vec3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+@inline pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+@inline pub fn Vec3.len_sq(a: Vec3) -> f64 { a.dot(a) }
+@inline pub fn Vec3.len(a: Vec3) -> f64 { a.dot(a).sqrt() }
+@inline pub fn Vec3.normalized(a: Vec3) -> Vec3 {
+    let l = a.len()
+    if l > 1e-15 { a.div(l) } else { ZERO }
+}
+@inline pub fn Vec3.lerp(a: Vec3, b: Vec3, t: f64) -> Vec3 { a.add_scaled(b.sub(a), t) }
+@inline pub fn Vec3.min(a: Vec3, b: Vec3) -> Vec3 { v3(a.x.min(b.x), a.y.min(b.y), a.z.min(b.z)) }
+@inline pub fn Vec3.max(a: Vec3, b: Vec3) -> Vec3 { v3(a.x.max(b.x), a.y.max(b.y), a.z.max(b.z)) }
+@inline pub fn Vec3.is_finite(a: Vec3) -> bool { a.x.is_finite() && a.y.is_finite() && a.z.is_finite() }
+/// Component by axis number: 0 = x, 1 = y, 2 = z.
+@inline pub fn Vec3.at(a: Vec3, axis: u64) -> f64 { if axis == 0 { a.x } else if axis == 1 { a.y } else { a.z } }
+
+@inline pub fn to_radians(deg: f64) -> f64 { deg * 0.017453292519943295 }
+@inline pub fn to_degrees(rad: f64) -> f64 { rad * 57.29577951308232 }
+
+/// `Rz * Ry * Rx`, angles in degrees.
+pub fn euler_xyz_deg_matrix(rx: f64, ry: f64, rz: f64) -> [[f64; 3]; 3] {
+    let (sx, cx) = std.f64.sin_cos(to_radians(rx))
+    let (sy, cy) = std.f64.sin_cos(to_radians(ry))
+    let (sz, cz) = std.f64.sin_cos(to_radians(rz))
+    [
+        [cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx],
+        [sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx],
+        [-sy, cy * sx, cy * cx],
+    ]
+}
+
+@inline pub fn Vec3.mul_mat3(a: Vec3, m: [[f64; 3]; 3]) -> Vec3 {
+    v3(
+        m[0][0] * a.x + m[0][1] * a.y + m[0][2] * a.z,
+        m[1][0] * a.x + m[1][1] * a.y + m[1][2] * a.z,
+        m[2][0] * a.x + m[2][1] * a.y + m[2][2] * a.z,
+    )
+}
+
+pub fn Vec3.rotate_euler_xyz_deg(a: Vec3, rx: f64, ry: f64, rz: f64) -> Vec3 {
+    a.mul_mat3(euler_xyz_deg_matrix(rx, ry, rz))
+}
+
+/// Transform a normal by the inverse transpose of the diagonal scale `s`, then renormalize.
+pub fn Vec3.scaled_normal(a: Vec3, s: Vec3) -> Vec3 {
+    let c = v3(
+        if s.x.abs() > 1e-12 { a.x / s.x } else { a.x },
+        if s.y.abs() > 1e-12 { a.y / s.y } else { a.y },
+        if s.z.abs() > 1e-12 { a.z / s.z } else { a.z },
+    )
+    if c.len_sq() > 1e-18 { c.normalized() } else { a }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Aabb { pub min: Vec3, pub max: Vec3 }
+
+pub fn Aabb.empty() -> Aabb {
+    let i = std.f64.INFINITY
+    Aabb { min: v3(i, i, i), max: v3(-i, -i, -i) }
+}
+@inline pub fn Aabb.include(mut b: Aabb, p: Vec3) {
+    b.min = b.min.min(p)
+    b.max = b.max.max(p)
+}
+pub fn Aabb.is_valid(b: Aabb) -> bool { b.min.x <= b.max.x && b.min.y <= b.max.y && b.min.z <= b.max.z }
+pub fn Aabb.size(b: Aabb) -> Vec3 { if b.is_valid() { b.max.sub(b.min) } else { ZERO } }
+pub fn Aabb.center(b: Aabb) -> Vec3 { if b.is_valid() { b.min.add(b.max).mul(0.5) } else { ZERO } }
+@inline pub fn Aabb.overlaps(a: Aabb, b: Aabb, eps: f64) -> bool {
+    a.min.x <= b.max.x + eps && a.max.x >= b.min.x - eps
+        && a.min.y <= b.max.y + eps && a.max.y >= b.min.y - eps
+        && a.min.z <= b.max.z + eps && a.max.z >= b.min.z - eps
+}

@@ -26,3 +26,9 @@ notes/
 
 # Local experimental workspace (independent Cargo workspace & git repo)
 caulker/
+
+# Blood
+/src/stubs_local.blood
+/out/
+*.exe
+*.pdb

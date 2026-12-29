@@ -1,0 +1,5 @@
+namespace sculta.cli
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out("sculta ${sculta.VERSION}\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
+}

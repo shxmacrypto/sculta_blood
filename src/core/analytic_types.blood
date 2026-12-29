@@ -1,0 +1,20 @@
+namespace sculta.analytic
+
+/// Curved primitives with fewer segments are tagged as flat faces.
+pub const MIN_ANALYTIC_CURVED_SEGS: u64 = 16
+
+/// Exact surface behind a face, as in STEP AP214. For a sphere or torus `origin` is the centre.
+/// `r0`: cylinder/sphere radius, cone base radius, torus major radius.
+/// `r1`: cone semi-angle in radians, torus minor radius.
+@derive(Copy, Eq, Show)
+pub enum Kind { Plane, Cylinder, Cone, Sphere, Torus }
+
+@derive(Copy, Eq, Show)
+pub struct Surface {
+    pub kind: Kind
+    pub origin: sculta.math.Vec3
+    pub axis: sculta.math.Vec3
+    pub ref_dir: sculta.math.Vec3
+    pub r0: f64 = 0.0
+    pub r1: f64 = 0.0
+}

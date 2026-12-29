@@ -1,0 +1,106 @@
+namespace sculta.mesh
+
+/// "No surface" in `Face.surf`.
+pub const NO_SURF: u32 = 0xFFFF_FFFF
+
+/// A polygon: `n` corners from `start` in `PolyMesh.corners`. Faces own no heap memory.
+@derive(Copy, Eq, Show)
+pub struct Face {
+    pub start: u32
+    pub n: u32
+    /// Index into `PolyMesh.tagsets`. 0 is the empty set.
+    pub tags: u32 = 0
+    /// Index into `PolyMesh.surfaces`, or `NO_SURF`.
+    pub surf: u32 = NO_SURF
+    pub lineage: u64 = 0
+    pub op_id: u32 = 0
+    pub mat_id: u16 = 0
+    /// The outward normal agrees with the surface's own normal.
+    pub same_sense: bool = true
+}
+
+/// Tags of a face, in the order they were added, without repeats.
+@derive(Eq, Show)
+pub struct TagSet { pub names: Vec<str> }
+
+/// An encoded PNG or JPEG carried unchanged from import to export.
+@derive(Eq)
+pub struct Texture {
+    pub name: str
+    pub mime: str
+    pub data: Vec<u8>
+    /// glTF magFilter, minFilter, wrapS, wrapT; 0 leaves one unset.
+    pub sampler: [u16; 4]
+}
+
+pub struct Material {
+    pub name: str
+    /// Display sRGB, then linear alpha.
+    pub color: [f32; 4]
+    pub metallic: f32 = 0.0
+    pub roughness: f32 = 0.55
+    pub emissive: [f32; 3]
+    pub emissive_strength: f32 = 1.0
+    pub transmission: f32 = 0.0
+    pub ior: f32 = 1.5
+    pub double_sided: bool = false
+    pub base_color_tex: Option<Texture> = .None
+    pub emissive_tex: Option<Texture> = .None
+}
+
+pub fn Material.default() -> Material {
+    Material { name: "default", color: [0.78, 0.80, 0.84, 1.0], emissive: [0.0, 0.0, 0.0] }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Pivot { Origin, Center, Base, Point { p: sculta.math.Vec3 } }
+
+/// Smoothing policy of the faces up to `face_end` (exclusive).
+@derive(Copy, Eq)
+pub struct SmoothSpan { pub face_end: u64, pub smooth_angle_deg: Option<f64>, pub weighted_normals: bool }
+
+@derive(Copy, Eq)
+pub enum TangentMode { Mikk, Radial { origin: sculta.math.Vec3, axis: sculta.math.Vec3 } }
+
+@derive(Eq)
+pub struct DecalAnchor {
+    pub name: str
+    pub origin: sculta.math.Vec3
+    pub normal: sculta.math.Vec3
+    pub up: sculta.math.Vec3
+    /// Width, height and depth of the projection box.
+    pub size: [f64; 3]
+    pub mode: Option<str> = .None
+}
+
+pub const DEFAULT_SMOOTH_ANGLE_DEG: f64 = 35.0
+
+/// A polygon mesh in flat arrays.
+pub struct PolyMesh {
+    pub verts: Vec<sculta.math.Vec3>
+    /// Vertex index of every face corner.
+    pub corners: Vec<u32>
+    pub faces: Vec<Face>
+    /// Interned tag sets. Entry 0 is always the empty set.
+    pub tagsets: Vec<TagSet>
+    /// Empty, or one per corner. NaN marks a corner without a UV.
+    pub uvs: Vec<[f32; 2]>
+    /// Empty, or one per corner. NaN marks a corner without a colour.
+    pub colors: Vec<[f32; 4]>
+    pub materials: Vec<Material>
+    pub surfaces: Vec<sculta.analytic.Surface>
+    pub smooth_angle_deg: Option<f64>
+    pub weighted_normals: bool
+    pub pivot: Option<Pivot>
+    pub tangent_mode: Option<TangentMode>
+    pub decal_anchors: Vec<DecalAnchor>
+    pub smooth_spans: Vec<SmoothSpan>
+    pub placement_count: u64
+    /// Sorted, without repeats.
+    pub intents: Vec<str>
+    pub next_lineage: u64
+    /// Geometry fingerprint at which the mesh was proven free of self-intersections (0, 0 = never).
+    pub si_cert: (u64, u64)
+    /// Geometry fingerprint at which the mesh was proven a closed oriented manifold (0, 0 = never).
+    pub manifold_cert: (u64, u64)
+}
