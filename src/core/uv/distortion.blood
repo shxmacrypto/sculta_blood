@@ -54,6 +54,7 @@ pub fn count_bad(tris: Tris, uvs: [[f64; 2]], area_3d: f64) -> u64 {
 }
 
 /// Area-weighted texel density statistics.
+@derive(Copy)
 pub struct Density { pub sum: f64 = 0.0, pub sq: f64 = 0.0, pub w: f64 = 0.0 }
 
 pub fn Density.cv(d: Density) -> f64 {

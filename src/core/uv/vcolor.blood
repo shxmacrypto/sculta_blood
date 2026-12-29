@@ -86,6 +86,7 @@ priv fn sat(x: f32) -> f32 { std.num.clamp(x, 0.0, 1.0) }
 priv fn shade_rgb(c: [f32; 4], k: f32) -> [f32; 4] { [c[0] * k, c[1] * k, c[2] * k, c[3]] }
 
 /// What one call needs for every corner.
+@derive(Copy)
 priv struct Bake {
     min: f64
     span: f64

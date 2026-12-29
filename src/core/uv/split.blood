@@ -205,7 +205,7 @@ priv fn centroid_of(ch: Chart, i: u64) -> [f64; 2] {
 pub fn cut_candidates(ch: Chart, face_a: [f64], ch_bb: f64, area3: f64, fill: f64, depth: u64, min_child: u64) -> Vec<Cut> {
     let nf = ch.faces.len()
     let max_wh = std.f64.max(std.f64.max(ch.w, ch.h), 1e-9)
-    let area3 = std.f64.max(area3, 1e-12)
+    let surface = std.f64.max(area3, 1e-12)
     let centres: Vec<[f64; 2]> = Vec.with_capacity(nf)
     for i in 0..nf { centres.push(centroid_of(ch, i)) }
 
@@ -271,14 +271,14 @@ pub fn cut_candidates(ch: Chart, face_a: [f64], ch_bb: f64, area3: f64, fill: f6
                 ((frac - 0.5).abs() * 2.0).to_f32(),
                 if axis >= 2 { 1.0 } else { 0.0 },
                 clamp(span_p / max_wh, 0.0, 1.5).to_f32(),
-                clamp(l_area / area3, 0.0, 1.0).to_f32(),
+                clamp(l_area / surface, 0.0, 1.0).to_f32(),
                 clamp(smaller.to_f64() / nf.to_f64() * 2.0, 0.0, 1.0).to_f32(),
                 clamp(l_bb / ch_bb, 0.0, 1.5).to_f32(),
                 clamp(r_bb / ch_bb, 0.0, 1.5).to_f32(),
                 gain.to_f32(),
                 clamp(l_area / l_bb, 0.0, 1.0).to_f32(),
                 clamp(r_area / r_bb, 0.0, 1.0).to_f32(),
-                clamp(slab / area3, 0.0, 1.0).to_f32(),
+                clamp(slab / surface, 0.0, 1.0).to_f32(),
                 cross_fill.to_f32(),
                 clamp(crossing.to_f64() / nf.to_f64(), 0.0, 1.0).to_f32(),
                 clamp(fill, 0.0, 1.0).to_f32(),
