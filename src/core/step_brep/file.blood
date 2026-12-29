@@ -1,0 +1,520 @@
+namespace sculta.step_brep
+
+/// Faces grouped into shells joined by edges: `faces[at[s]..at[s + 1]]`, in mesh order.
+priv struct Shells {
+    faces: Vec<u32>
+    at: Vec<u64>
+    /// Signed: a cavity is negative.
+    volume: Vec<f64>
+    bounds: Vec<sculta.math.Aabb>
+}
+
+priv fn root(mut parent: Vec<u32>, i: u32) -> u32 {
+    let x = i
+    while parent[x.to_u64()] != x {
+        parent[x.to_u64()] = parent[parent[x.to_u64()].to_u64()]
+        x = parent[x.to_u64()]
+    }
+    x
+}
+
+priv fn find_shells(m: sculta.mesh.PolyMesh) -> Shells {
+    let nf = m.faces.len()
+    let parent: Vec<u32> = [i.to_u32() for i in 0..nf]
+    let head: Vec<u32> = Vec.filled(m.verts.len(), NONE)
+    // Undirected edges, listed at their lower vertex: higher vertex, first face, next edge.
+    let sides: Vec<[u32; 3]> = Vec.with_capacity(m.corners.len() / 2 + 1)
+    for fi in 0..nf {
+        let l = m.loop_of(fi)
+        if l.len() < 2 { continue }
+        let a = l[l.len() - 1]
+        for b in l {
+            let lo = std.num.min(a, b).to_u64()
+            let hi = std.num.max(a, b)
+            a = b
+            if lo == hi.to_u64() { continue }
+            let cur = head[lo]
+            while cur != NONE && sides[cur.to_u64()][0] != hi { cur = sides[cur.to_u64()][2] }
+            if cur == NONE {
+                sides.push([hi, fi.to_u32(), head[lo]])
+                head[lo] = (sides.len() - 1).to_u32()
+            } else {
+                let ra = root(mut parent, sides[cur.to_u64()][1])
+                let rb = root(mut parent, fi.to_u32())
+                parent[rb.to_u64()] = ra
+            }
+        }
+    }
+    let shell: Vec<u32> = Vec.filled(nf, NONE)
+    let out = Shells { faces: Vec.filled(nf, 0), at: [0], volume: [], bounds: [] }
+    let size: Vec<u64> = []
+    for fi in 0..nf {
+        let r = root(mut parent, fi.to_u32()).to_u64()
+        // A root may come after other faces of its shell.
+        if shell[r] == NONE {
+            shell[r] = size.len().to_u32()
+            size.push(0)
+        }
+        size[shell[r].to_u64()] += 1
+    }
+    for n in size { out.at.push(out.at[out.at.len() - 1] + n) }
+    let fill = out.at.clone()
+    for fi in 0..nf {
+        let s = shell[root(mut parent, fi.to_u32()).to_u64()].to_u64()
+        out.faces[fill[s]] = fi.to_u32()
+        fill[s] += 1
+    }
+    for s in 0..size.len() {
+        let b = sculta.math.Aabb.empty()
+        let sum = 0.0
+        // Measured from a vertex of the shell, so that a small part far away stays exact.
+        let o = sculta.math.ZERO
+        for i in out.at[s]..out.at[s + 1] {
+            let l = m.loop_of(out.faces[i].to_u64())
+            for v in l {
+                let p = m.verts[v.to_u64()]
+                if !b.is_valid() { o = p }
+                b.include(p)
+            }
+            for k in 2..l.len() {
+                sum += m.verts[l[0].to_u64()].sub(o).dot(m.verts[l[k - 1].to_u64()].sub(o).cross(m.verts[l[k].to_u64()].sub(o)))
+            }
+        }
+        out.volume.push(sum / 6.0)
+        out.bounds.push(b)
+    }
+    out
+}
+
+/// `p` is inside shell `s`, by winding number.
+priv fn shell_holds(m: sculta.mesh.PolyMesh, sh: Shells, s: u64, p: sculta.math.Vec3) -> bool {
+    if !sh.bounds[s].overlaps(sculta.math.Aabb { min: p, max: p }, 0.0) { return false }
+    let sum = 0.0
+    for i in sh.at[s]..sh.at[s + 1] {
+        let l = m.loop_of(sh.faces[i].to_u64())
+        for k in 2..l.len() {
+            let a = m.verts[l[0].to_u64()].sub(p)
+            let b = m.verts[l[k - 1].to_u64()].sub(p)
+            let c = m.verts[l[k].to_u64()].sub(p)
+            let la = a.len()
+            let lb = b.len()
+            let lc = c.len()
+            sum += std.f64.atan2(a.dot(b.cross(c)), la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb)
+        }
+    }
+    sum.abs() > std.f64.PI
+}
+
+/// An edge or face too small for the 8 decimals of the file.
+priv fn has_specks(m: sculta.mesh.PolyMesh, limit: f64) -> bool {
+    for fi in 0..m.faces.len() {
+        let l = m.loop_of(fi)
+        if l.len() == 0 { continue }
+        let a = l[l.len() - 1]
+        for b in l {
+            if a != b && m.verts[a.to_u64()].sub(m.verts[b.to_u64()]).len_sq() < limit { return true }
+            a = b
+        }
+        if m.face_area(fi) < limit { return true }
+    }
+    false
+}
+
+/// Write every solid of `m`, exact where possible and faceted otherwise.
+priv fn write_solids(mut w: Writer, m: sculta.mesh.PolyMesh, name: str) -> Vec<Solid> fails { sculta.Error } {
+    let bb = m.aabb()
+    let tiny = (bb.size().len().max(1e-6) * 1e-7).max(1e-7).min(1e-5)
+    if has_specks(m, tiny * tiny) {
+        let c = m.clone()
+        c.weld_and_clean(tiny)
+        if c.faces.len() > 0 && sculta.invariants.MeshInvariants.compute(c).is_valid_solid() { return write_clean_solids(mut w, c, name)? }
+    }
+    write_clean_solids(mut w, m, name)?
+}
+
+priv fn write_clean_solids(mut w: Writer, m: sculta.mesh.PolyMesh, name: str) -> Vec<Solid> fails { sculta.Error } {
+    let sh = find_shells(m)
+    let n = sh.volume.len()
+    let solid_shells = true
+    for v in sh.volume { if !(v > 0.0) { solid_shells = false } }
+    if solid_shells && m.surfaces.len() > 0 {
+        let out: Vec<Solid> = Vec.with_capacity(n)
+        let len = w.out.len()
+        let id = w.next_id
+        let vmap: Vec<u32> = [v.to_u32() for v in 0..m.verts.len()]
+        if n == 1 {
+            if lift_solid(mut w, m, sh.faces, m.verts, vmap, name) is .Some(s) {
+                out.push(s.clone())
+                return out
+            }
+        } else {
+            for v in mut vmap { v = NONE }
+            for s in 0..n {
+                let faces = sh.faces.view_of()[sh.at[s]..sh.at[s + 1]]
+                let pts: Vec<sculta.math.Vec3> = []
+                for fi in faces {
+                    for v in m.loop_of(fi.to_u64()) {
+                        if vmap[v.to_u64()] == NONE {
+                            vmap[v.to_u64()] = pts.len().to_u32()
+                            pts.push(m.verts[v.to_u64()])
+                        }
+                    }
+                }
+                if lift_solid(mut w, m, faces, pts, vmap, "${name}_$s") is .Some(one) { out.push(one.clone()) } else { break }
+                // Shells may touch at a vertex.
+                for fi in faces { for v in m.loop_of(fi.to_u64()) { vmap[v.to_u64()] = NONE } }
+            }
+            if out.len() == n { return out }
+            w.out.truncate(len)
+            w.next_id = id
+        }
+    }
+    write_facets(mut w, m, sh, name)?
+}
+
+/// Flat faces only: planar polygons as they are, others as triangles.
+priv fn write_facets(mut w: Writer, m: sculta.mesh.PolyMesh, sh: Shells, name: str) -> Vec<Solid> fails { sculta.Error } {
+    let first = w.next_id
+    for p in m.verts { let _ = vertex(mut w, p) }
+    // Polygons as ranges of `loops`, with their shell and material.
+    let loops: Vec<u32> = Vec.with_capacity(m.corners.len())
+    let ends: Vec<u64> = Vec.with_capacity(m.faces.len())
+    let mats: Vec<u16> = Vec.with_capacity(m.faces.len())
+    let shell_ends: Vec<u64> = []
+    let cut: Vec<[u32; 3]> = []
+    let n_shells = sh.volume.len()
+    for s in 0..n_shells {
+        // The wall of a cavity is written facing out and used the other way around.
+        let flip = sh.volume[s] < 0.0
+        for i in sh.at[s]..sh.at[s + 1] {
+            let fi = sh.faces[i].to_u64()
+            let l = m.loop_of(fi)
+            let mat = m.faces[fi].mat_id
+            if l.len() < 3 { continue }
+            let flat = true
+            if l.len() > 3 {
+                let nrm = m.face_normal(fi)
+                let o = m.verts[l[0].to_u64()]
+                flat = nrm.len_sq() >= 0.5
+                for v in l { if m.verts[v.to_u64()].sub(o).dot(nrm).abs() > 1e-6 { flat = false } }
+            }
+            cut.clear()
+            if flat { push_loop(mut loops, l, flip) } else {
+                m.triangulate_face_into(fi, mut cut)
+                for t in cut {
+                    push_loop(mut loops, t, flip)
+                    ends.push(loops.len())
+                    mats.push(mat)
+                }
+            }
+            if flat {
+                ends.push(loops.len())
+                mats.push(mat)
+            }
+        }
+        shell_ends.push(ends.len())
+    }
+    // Edges run from the lower to the higher vertex: higher vertex, next at the lower, number.
+    let head: Vec<u32> = Vec.filled(m.verts.len(), NONE)
+    let sides: Vec<[u32; 2]> = Vec.with_capacity(loops.len() / 2 + 1)
+    let side_ids: Vec<u64> = Vec.with_capacity(loops.len() / 2 + 1)
+    let side_of: Vec<u32> = Vec.with_capacity(loops.len())
+    let at: u64 = 0
+    for end in ends {
+        for i in at..end {
+            let a = loops[i]
+            let b = loops[if i + 1 < end { i + 1 } else { at }]
+            let lo = std.num.min(a, b)
+            let hi = std.num.max(a, b)
+            let cur = head[lo.to_u64()]
+            while cur != NONE && sides[cur.to_u64()][0] != hi { cur = sides[cur.to_u64()][1] }
+            if cur == NONE {
+                let p = m.verts[lo.to_u64()]
+                let q = m.verts[hi.to_u64()]
+                if a != b && q.sub(p).len_sq() > 1e-18 {
+                    let cp = first + 2 * lo.to_u64()
+                    let c = line(mut w, cp, p, q)
+                    cur = sides.len().to_u32()
+                    sides.push([hi, head[lo.to_u64()]])
+                    side_ids.push(edge_curve(mut w, cp + 1, first + 2 * hi.to_u64() + 1, c))
+                    head[lo.to_u64()] = cur
+                }
+            }
+            side_of.push(cur)
+        }
+        at = end
+    }
+    let refs: Vec<u64> = []
+    let shells: Vec<Solid> = Vec.with_capacity(n_shells)
+    at = 0
+    let fi: u64 = 0
+    for s in 0..n_shells {
+        let one = Solid { id: 0, faces: [], mats: [] }
+        while fi < shell_ends[s] {
+            let l = loops.view_of()[at..ends[fi]]
+            let from = at
+            at = ends[fi]
+            fi += 1
+            let o = m.verts[l[0].to_u64()]
+            let sum = sculta.math.ZERO
+            for k in 2..l.len() { sum = sum.add(m.verts[l[k - 1].to_u64()].sub(o).cross(m.verts[l[k].to_u64()].sub(o))) }
+            let n = sum.normalized()
+            if n.len_sq() < 0.5 { continue }
+            let ref_dir = sculta.analytic.ortho_ref_dir(n, .None)
+            for k in 0..l.len() {
+                let e = m.verts[l[if k + 1 < l.len() { k + 1 } else { 0 }].to_u64()].sub(m.verts[l[k].to_u64()])
+                let flat = e.add_scaled(n, -e.dot(n))
+                if flat.len_sq() > 1e-20 {
+                    ref_dir = flat.normalized()
+                    break
+                }
+            }
+            refs.clear()
+            for k in 0..l.len() {
+                let side = side_of[from + k]
+                if side != NONE { refs.push(oriented_edge(mut w, side_ids[side.to_u64()], l[k] < l[if k + 1 < l.len() { k + 1 } else { 0 }])) }
+            }
+            if refs.len() < 3 { continue }
+            let b = bound(mut w, refs, true)
+            let z = direction(mut w, n)
+            let x = direction(mut w, ref_dir)
+            let ax = ent(mut w, "AXIS2_PLACEMENT_3D('',@,@,@)", [first + 2 * l[0].to_u64(), z, x])
+            let pl = ent(mut w, "PLANE('',@)", [ax])
+            one.faces.push(face(mut w, [b, pl], true))
+            one.mats.push(mats[fi - 1])
+        }
+        shells.push(one)
+    }
+    for s in mut shells {
+        if s.faces.len() == 0 { fail sculta.Error { msg: "empty STEP shell in '$name'" } }
+        s.id = ent(mut w, "CLOSED_SHELL('',(&))", s.faces)
+    }
+    let voids: Vec<Vec<u64>> = [[] for _ in 0..n_shells]
+    let outers: u64 = 0
+    for s in 0..n_shells {
+        if sh.volume[s] > 0.0 { outers += 1 }
+        if !(sh.volume[s] < 0.0) { continue }
+        let p = m.verts[m.loop_of(sh.faces[sh.at[s]].to_u64())[0].to_u64()]
+        // The smallest shell around the cavity owns it.
+        let owner = n_shells
+        for o in 0..n_shells {
+            if sh.volume[o] > 0.0 && (owner == n_shells || sh.volume[o] < sh.volume[owner]) && shell_holds(m, sh, o, p) { owner = o }
+        }
+        if owner == n_shells { fail sculta.Error { msg: "orphan inward STEP shell in '$name'" } }
+        voids[owner].push(ent(mut w, "ORIENTED_CLOSED_SHELL('',*,@,.F.)", [shells[s].id]))
+        let inner = shells[s].clone()
+        shells[owner].faces.append_copy(inner.faces)
+        shells[owner].mats.append_copy(inner.mats)
+    }
+    let out: Vec<Solid> = Vec.with_capacity(outers)
+    for s in 0..n_shells {
+        if sh.volume[s] < 0.0 { continue }
+        if !(sh.volume[s] > 0.0) { fail sculta.Error { msg: "zero-volume STEP shell in '$name'" } }
+        let label = if outers > 1 { "${name}_${out.len()}" } else { name.clone() }
+        let one = shells[s].clone()
+        refs.clear()
+        refs.push(one.id)
+        for v in voids[s] { refs.push(v) }
+        one.id = put(mut w, if refs.len() == 1 { "MANIFOLD_SOLID_BREP('~',@)" } else { "BREP_WITH_VOIDS('~',@,(&))" }, refs, [], label)
+        out.push(one)
+    }
+    out
+}
+
+priv fn push_loop(mut out: Vec<u32>, l: [u32], flip: bool) {
+    let n = l.len()
+    for i in 0..n { out.push(if flip { l[n - 1 - i] } else { l[i] }) }
+}
+
+/// Colours of the solids, or of single faces when a solid has several materials.
+priv fn write_styles(mut w: Writer, solids: [Solid], owner: [u64], parts: [(str, Option<str>, view sculta.mesh.PolyMesh)]) {
+    // Colour in 1/10000, name and number of the styles written so far.
+    let known: Vec<([i32; 3], str, u64)> = []
+    let items: Vec<u64> = []
+    for i in 0..solids.len() {
+        let m = parts[owner[i]].2
+        let s = solids[i]
+        if m.materials.len() == 0 || s.faces.len() == 0 { continue }
+        let uniform = true
+        for mat in s.mats { if mat != s.mats[0] { uniform = false } }
+        for k in 0..if uniform { 1 } else { s.faces.len() } {
+            let mat = m.materials[std.num.min(s.mats[k].to_u64(), m.materials.len() - 1)]
+            let rgb: [f64; 3] = [0.0; 3]
+            let key: [i32; 3] = [0; 3]
+            for c in 0..3 {
+                rgb[c] = mat.color[c].to_f64().max(0.0).min(1.0)
+                key[c] = (rgb[c] * 10000.0).round().to_i32()
+            }
+            let style: u64 = 0
+            for old in known { if old.0 == key && old.1 == mat.name { style = old.2 } }
+            if style == 0 {
+                let id = w.next_id
+                w.next_id += 1
+                w.out.push_byte('#')
+                w.out.push_u64(id)
+                w.out.push_str("=COLOUR_RGB('")
+                push_name(mut w.out, mat.name)
+                w.out.push_byte('\'')
+                for c in rgb {
+                    w.out.push_byte(',')
+                    push_fixed(mut w.out, c, 6)
+                }
+                w.out.push_str(");\n")
+                style = id
+                for fmt in ["FILL_AREA_STYLE_COLOUR('',@)", "FILL_AREA_STYLE('',(@))", "SURFACE_STYLE_FILL_AREA(@)", "SURFACE_SIDE_STYLE('',(@))", "SURFACE_STYLE_USAGE(.BOTH.,@)", "PRESENTATION_STYLE_ASSIGNMENT((@))"] {
+                    style = ent(mut w, fmt, [style])
+                }
+                known.push((key, mat.name.clone(), style))
+            }
+            items.push(put(mut w, "STYLED_ITEM('~',(@),@)", [style, if uniform { s.id } else { s.faces[k] }], [], mat.name))
+        }
+    }
+    if items.len() > 0 { let _ = ent(mut w, "MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',(&),#13)", items) }
+}
+
+/// Product, definition, representation and frame of one node of the assembly.
+@derive(Copy)
+priv struct Node { product: u64, definition: u64, rep: u64, frame: u64 }
+
+/// Add a part (with `solids`) or a group below `parent`.
+priv fn write_node(mut w: Writer, name: str, solids: [u64], parent: Node, origin: [u64; 3]) -> Node {
+    let product = put(mut w, "PRODUCT('~','~','',(#3))", [], [], name)
+    let formation = ent(mut w, "PRODUCT_DEFINITION_FORMATION('','',@)", [product])
+    let definition = ent(mut w, "PRODUCT_DEFINITION('design','',@,#6)", [formation])
+    let shape = ent(mut w, "PRODUCT_DEFINITION_SHAPE('','',@)", [definition])
+    let frame = put(mut w, "AXIS2_PLACEMENT_3D('~',@,@,@)", origin, [], name)
+    let refs: Vec<u64> = []
+    for s in solids { refs.push(s) }
+    refs.push(frame)
+    let rep = put(mut w, if solids.len() > 0 { "ADVANCED_BREP_SHAPE_REPRESENTATION('~',(&),#13)" } else { "SHAPE_REPRESENTATION('~',(&),#13)" }, refs, [], name)
+    let _ = ent(mut w, "SHAPE_DEFINITION_REPRESENTATION(@,@)", [shape, rep])
+    let move_id = ent(mut w, "ITEM_DEFINED_TRANSFORMATION('','',@,@)", [parent.frame, frame])
+    let relation = ent(mut w, "(REPRESENTATION_RELATIONSHIP('','',@,@)REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(@)SHAPE_REPRESENTATION_RELATIONSHIP())", [rep, parent.rep, move_id])
+    let usage = put(mut w, "NEXT_ASSEMBLY_USAGE_OCCURRENCE('~','~','',@,@,$$)", [parent.definition, definition], [], name)
+    let placed = ent(mut w, "PRODUCT_DEFINITION_SHAPE('','',@)", [usage])
+    let _ = ent(mut w, "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(@,@)", [relation, placed])
+    Node { product, definition, rep, frame }
+}
+
+/// Length unit `#9` and the helpers it needs, then the accuracy: 1e-6 m in that unit.
+priv fn write_units(mut w: Writer, unit: sculta.units.Unit) {
+    let (name, size, accuracy) = match unit {
+        .Meter => ("$$", "", "1.000000E-6"),
+        .Centimeter => (".CENTI.", "", "1.000000E-4"),
+        .Millimeter => (".MILLI.", "", "1.000000E-3"),
+        .Micrometer => (".MICRO.", "", "1.000000E0"),
+        .Inch => ("INCH", "25.4", "3.937008E-5"),
+        .Foot => ("FOOT", "304.8", "3.280840E-6"),
+    }
+    if size == "" {
+        w.out.push_str("#9=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($name,.METRE.));\n")
+    } else {
+        w.out.push_str("#9=(CONVERSION_BASED_UNIT('$name',#14)LENGTH_UNIT()NAMED_UNIT(#15));\n")
+        w.out.push_str("#14=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE($size),#16);\n#15=DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.);\n")
+        w.out.push_str("#16=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n")
+    }
+    w.out.push_str("#10=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($$,.RADIAN.));\n#11=(NAMED_UNIT(*)SI_UNIT($$,.STERADIAN.)SOLID_ANGLE_UNIT());\n")
+    w.out.push_str("#12=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE($accuracy),#9,'distance_accuracy_value','');\n")
+    w.out.push_str("#13=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#12))GLOBAL_UNIT_ASSIGNED_CONTEXT((#9,#10,#11))REPRESENTATION_CONTEXT('Context3D','3D Context'));\n")
+}
+
+/// Several parts in one AP214 file. A group path such as `a/b` becomes nested sub-assemblies.
+pub fn write_grouped_scene_step_bytes_with_unit(parts: [(str, Option<str>, view sculta.mesh.PolyMesh)], unit: sculta.units.Unit) -> Vec<u8> fails { sculta.Error } {
+    let used: u64 = 0
+    let grouped = false
+    let size: u64 = 4096
+    for p in parts {
+        if p.2.verts.len() == 0 || p.2.faces.len() == 0 { continue }
+        used += 1
+        size += if p.2.surfaces.len() > 0 { p.2.surfaces.len() * 1600 } else { p.2.verts.len() * 120 + p.2.faces.len() * 700 }
+        if p.1 is .Some(g) { for seg in g.split("/") { if seg.trim() != "" { grouped = true } } }
+    }
+    if used == 0 { fail sculta.Error { msg: "cannot export empty scene to STEP" } }
+    let title = if used > 1 || grouped { "sculta_scene" } else { "sculta_part" }
+    let w = Writer { out: std.bytes.Bytes.with_capacity(size), next_id: 20 }
+    w.out.push_str("ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('Sculta Manifold Solid B-Rep'),'2;1');\nFILE_NAME('$title.step','2026-12-03T00:00:00',('sculta'),('sculta ${sculta.VERSION}'),'sculta','sculta','');\n")
+    w.out.push_str("FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\nENDSEC;\nDATA;\n#1=APPLICATION_CONTEXT('automotive design');\n")
+    w.out.push_str("#2=APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#1);\n#3=PRODUCT_CONTEXT('',#1,'mechanical');\n#4=PRODUCT('$title','$title','',(#3));\n")
+    w.out.push_str("#5=PRODUCT_DEFINITION_FORMATION('','',#4);\n#6=PRODUCT_DEFINITION_CONTEXT('part definition',#1,'design');\n#7=PRODUCT_DEFINITION('design','',#5,#6);\n#8=PRODUCT_DEFINITION_SHAPE('','',#7);\n")
+    write_units(mut w, unit)
+    let solids: Vec<Solid> = []
+    let owner: Vec<u64> = []
+    for i in 0..parts.len() {
+        if parts[i].2.verts.len() == 0 || parts[i].2.faces.len() == 0 { continue }
+        let made = write_solids(mut w, parts[i].2, parts[i].0)?
+        for _ in made { owner.push(i) }
+        solids.append_move(made)
+    }
+    if solids.len() == 0 { fail sculta.Error { msg: "cannot export empty scene to STEP" } }
+    let ids: Vec<u64> = []
+    if owner[0] == owner[owner.len() - 1] && !grouped {
+        for s in solids { ids.push(s.id) }
+        let rep = put(mut w, "ADVANCED_BREP_SHAPE_REPRESENTATION('~',(&),#13)", ids, [], title)
+        let _ = ent(mut w, "SHAPE_DEFINITION_REPRESENTATION(#8,@)", [rep])
+        let _ = ent(mut w, "PRODUCT_RELATED_PRODUCT_CATEGORY('part','',(#4))", [])
+    } else {
+        let origin = [point(mut w, sculta.math.ZERO), direction(mut w, sculta.math.Z), direction(mut w, sculta.math.X)]
+        let frame = ent(mut w, "AXIS2_PLACEMENT_3D('world',@,@,@)", origin)
+        let rep = put(mut w, "SHAPE_REPRESENTATION('~',(@),#13)", [frame], [], title)
+        let _ = ent(mut w, "SHAPE_DEFINITION_REPRESENTATION(#8,@)", [rep])
+        let top = Node { product: 4, definition: 7, rep, frame }
+        let products: Vec<u64> = [4]
+        let groups: Vec<(str, Node)> = []
+        let at: u64 = 0
+        while at < solids.len() {
+            let part = owner[at]
+            ids.clear()
+            while at < solids.len() && owner[at] == part {
+                ids.push(solids[at].id)
+                at += 1
+            }
+            let parent = top
+            if parts[part].1 is .Some(g) {
+                let path = ""
+                for raw in g.split("/") {
+                    let seg = raw.trim()
+                    if seg == "" { continue }
+                    if path != "" { path.push("/") }
+                    path.push(seg)
+                    let known = false
+                    for old in groups {
+                        if old.0 == path {
+                            parent = old.1
+                            known = true
+                        }
+                    }
+                    if !known {
+                        parent = write_node(mut w, seg, [], parent, origin)
+                        products.push(parent.product)
+                        groups.push((path.clone(), parent))
+                    }
+                }
+            }
+            products.push(write_node(mut w, parts[part].0, ids, parent, origin).product)
+        }
+        let _ = ent(mut w, "PRODUCT_RELATED_PRODUCT_CATEGORY('part','',(&))", products)
+    }
+    write_styles(mut w, solids, owner, parts)
+    w.out.push_str("ENDSEC;\nEND-ISO-10303-21;\n")
+    std.bytes.Bytes.into_vec(move w.out)
+}
+
+pub fn write_scene_step_bytes_with_unit(parts: [(str, view sculta.mesh.PolyMesh)], unit: sculta.units.Unit) -> Vec<u8> fails { sculta.Error } {
+    let all: Vec<(str, Option<str>, view sculta.mesh.PolyMesh)> = [(parts[i].0.clone(), Option<str>.None, parts[i].1) for i in 0..parts.len()]
+    write_grouped_scene_step_bytes_with_unit(all, unit)?
+}
+
+pub fn write_step_bytes_with_unit(m: sculta.mesh.PolyMesh, unit: sculta.units.Unit) -> Vec<u8> fails { sculta.Error } {
+    if m.faces.len() == 0 || m.verts.len() == 0 { fail sculta.Error { msg: "cannot export empty mesh to STEP" } }
+    write_scene_step_bytes_with_unit([("sculta_solid", m)], unit)?
+}
+
+/// Coordinates are taken to be metres.
+pub fn write_step_bytes(m: sculta.mesh.PolyMesh) -> Vec<u8> fails { sculta.Error } { write_step_bytes_with_unit(m, .Meter)? }
+
+pub fn write_step(m: sculta.mesh.PolyMesh, path: str) needs { std.sys.Fs } fails { sculta.Error } { write_step_with_unit(m, path, .Meter)? }
+
+pub fn write_step_with_unit(m: sculta.mesh.PolyMesh, path: str, unit: sculta.units.Unit) needs { std.sys.Fs } fails { sculta.Error } {
+    let bytes = write_step_bytes_with_unit(m, unit)?
+    std.sys.Fs.write(path, bytes) catch { std.sys.IoError { kind, .. } => fail sculta.Error { msg: "create $path: ${std.text.show(kind)}" } }
+}

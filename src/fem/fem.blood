@@ -1,0 +1,772 @@
+/// Static linear-elastic stress and deflection check on a voxel grid of 8-node bricks with
+/// incompatible bending modes, solved by Jacobi-preconditioned conjugate gradients.
+namespace sculta.fem
+
+/// Isotropic linear-elastic properties. Moduli and strengths in MPa, density in kg/m^3.
+@derive(Eq, Show)
+pub struct FemMaterial {
+    pub id: str
+    pub name: str
+    pub youngs_modulus_mpa: f64
+    pub poissons_ratio: f64
+    pub yield_strength_mpa: f64
+    pub density_kg_m3: f64
+}
+
+priv fn material(id: str, name: str, e: f64, nu: f64, yield_mpa: f64, density: f64) -> FemMaterial {
+    FemMaterial { id: id.clone(), name: name.clone(), youngs_modulus_mpa: e, poissons_ratio: nu, yield_strength_mpa: yield_mpa, density_kg_m3: density }
+}
+
+pub fn list_materials() -> Vec<FemMaterial> {
+    [
+        material("alu6061", "Aluminum 6061-T6", 68900.0, 0.33, 276.0, 2700.0),
+        material("steel1018", "Mild Steel 1018", 205000.0, 0.29, 370.0, 7870.0),
+        material("steel304", "Stainless Steel 304", 193000.0, 0.29, 215.0, 8000.0),
+        material("ti6al4v", "Titanium Ti-6Al-4V", 113800.0, 0.342, 880.0, 4430.0),
+        material("pla", "PLA (3D Printed)", 3500.0, 0.36, 50.0, 1240.0),
+        material("petg", "PETG (3D Printed)", 2100.0, 0.38, 45.0, 1270.0),
+        material("abs", "ABS", 2300.0, 0.35, 40.0, 1040.0),
+        material("nylon", "Nylon PA12", 2700.0, 0.39, 60.0, 1140.0),
+        material("delrin", "Acetal (Delrin / POM)", 3100.0, 0.35, 68.0, 1410.0),
+    ]
+}
+
+pub fn lookup_material(id: str) -> FemMaterial fails { sculta.Error } {
+    let key = std.text.ascii_lower_str(id.trim())
+    for m in list_materials() {
+        if m.id == key { return m.clone() }
+    }
+    fail sculta.Error { msg: "unknown material '$id'" }
+}
+
+priv fn invalid(what: str) -> sculta.Error { sculta.Error { msg: "invalid FEM parameter: $what" } }
+priv fn solver(what: str) -> sculta.Error { sculta.Error { msg: "solver error: $what" } }
+
+/// A face of the part's bounding box that carries the support or the load.
+@derive(Copy, Eq, Show)
+pub enum BoundaryPlane { MinX, MaxX, MinY, MaxY, MinZ, MaxZ }
+
+pub fn BoundaryPlane.parse(s: str) -> BoundaryPlane fails { sculta.Error } {
+    let t = std.text.ascii_lower_str(s.trim())
+    if t == "min_x" || t == "-x" || t == "left" { return .MinX }
+    if t == "max_x" || t == "+x" || t == "x" || t == "right" { return .MaxX }
+    if t == "min_y" || t == "-y" || t == "front" { return .MinY }
+    if t == "max_y" || t == "+y" || t == "y" || t == "back" { return .MaxY }
+    if t == "min_z" || t == "-z" || t == "bottom" { return .MinZ }
+    if t == "max_z" || t == "+z" || t == "z" || t == "top" { return .MaxZ }
+    fail invalid("unknown boundary plane '$t' (use min_x, max_x, min_y, max_y, min_z, max_z)")
+}
+
+/// Default grid cells along the longest side.
+pub const DEFAULT_GRID_CELLS: u64 = 32
+/// Default grid cells across a thin side. The bending modes make two layers enough.
+pub const DEFAULT_MIN_GRID_CELLS: u64 = 2
+/// Default displacement limit, as a fraction of the longest side.
+pub const DEFAULT_DISPLACEMENT_RATIO: f64 = 0.01
+
+/// PCG stops once its updated residual falls below this.
+priv const PCG_TOLERANCE: f64 = 1e-7
+/// A solve has converged when the residual recomputed from the solution is below this.
+priv const CONVERGED_RESIDUAL: f64 = 1e-6
+
+/// Settings of one check. Coordinates are millimetres unless `scale_to_mm` says otherwise.
+pub struct FemOptions {
+    pub material: str
+    pub fixed: BoundaryPlane
+    pub load_face: BoundaryPlane
+    /// Total force in newtons.
+    pub force_n: [f64; 3]
+    /// Cells along the longest side, clamped to 4..=48.
+    pub max_grid_cells: u64 = DEFAULT_GRID_CELLS
+    /// Fewest cells along a side, clamped to 2..=8.
+    pub min_grid_cells: u64 = DEFAULT_MIN_GRID_CELLS
+    pub scale_to_mm: f64 = 1.0
+    pub target_safety_factor: f64 = 2.0
+    pub displacement_limit_mm: Option<f64> = .None
+}
+
+pub struct FemReport {
+    pub material: str
+    pub grid_dims: [u64; 3]
+    pub active_elements: u64
+    pub active_nodes: u64
+    pub dof_count: u64
+    pub pcg_iterations: u64
+    /// `|f - K u| / |f|`, recomputed from the returned solution.
+    pub relative_residual: f64
+    pub converged: bool
+    pub max_displacement_mm: f64
+    pub max_displacement_xyz_mm: [f64; 3]
+    pub displacement_limit_mm: f64
+    /// Largest nodal von Mises stress. At a clamped edge or sharp inside corner it grows with the
+    /// grid.
+    pub max_von_mises_mpa: f64
+    pub yield_strength_mpa: f64
+    pub safety_factor: f64
+    pub target_safety_factor: f64
+    /// Converged, strong enough and stiff enough.
+    pub pass: bool
+    pub summary: str
+}
+
+// ---- element ------------------------------------------------------------------------------
+
+/// Corner signs of the brick, three per corner.
+priv const SIGNS: [i64; 24] = [
+    -1, -1, -1, 1, -1, -1, 1, 1, -1, -1, 1, -1,
+    -1, -1, 1, 1, -1, 1, 1, 1, 1, -1, 1, 1,
+]
+
+priv fn sign(corner: u64, axis: u64) -> f64 { SIGNS[corner * 3 + axis].to_f64() }
+
+/// A 6-row matrix in row-major order.
+priv fn zeros(n: u64) -> Vec<f64> { Vec.filled(n, 0.0f64) }
+
+/// Strain columns of one shape function from its gradient: rows `xx, yy, zz, xy, yz, zx`.
+priv fn set_strain(mut b: Vec<f64>, width: u64, col: u64, dx: f64, dy: f64, dz: f64) {
+    b[col] = dx
+    b[width + col + 1] = dy
+    b[2 * width + col + 2] = dz
+    b[3 * width + col] = dy
+    b[3 * width + col + 1] = dx
+    b[4 * width + col + 1] = dz
+    b[4 * width + col + 2] = dy
+    b[5 * width + col] = dz
+    b[5 * width + col + 2] = dx
+}
+
+/// Strain from the 24 nodal displacements at a point of the reference cube.
+priv fn strain_disp(point: [f64; 3], h: [f64; 3]) -> Vec<f64> {
+    let b = zeros(144)
+    for i in 0..8u64 {
+        let sx = sign(i, 0)
+        let sy = sign(i, 1)
+        let sz = sign(i, 2)
+        let gx = 0.25 * sx * (1.0 + sy * point[1]) * (1.0 + sz * point[2]) / h[0]
+        let gy = 0.25 * (1.0 + sx * point[0]) * sy * (1.0 + sz * point[2]) / h[1]
+        let gz = 0.25 * (1.0 + sx * point[0]) * (1.0 + sy * point[1]) * sz / h[2]
+        set_strain(mut b, 24, 3 * i, gx, gy, gz)
+    }
+    b
+}
+
+/// Strain from the 9 internal bending modes `1 - xi^2`, `1 - eta^2`, `1 - zeta^2`.
+priv fn strain_modes(point: [f64; 3], h: [f64; 3]) -> Vec<f64> {
+    let g = zeros(54)
+    set_strain(mut g, 9, 0, -4.0 * point[0] / h[0], 0.0, 0.0)
+    set_strain(mut g, 9, 3, 0.0, -4.0 * point[1] / h[1], 0.0)
+    set_strain(mut g, 9, 6, 0.0, 0.0, -4.0 * point[2] / h[2])
+    g
+}
+
+/// `out += weight * a^T D b`, with `a` of `rows` columns and `b` of `cols`.
+priv fn add_atdb(mut out: Vec<f64>, a: [f64], rows: u64, d: [f64], b: [f64], cols: u64, weight: f64) {
+    let db: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for c in 0..cols {
+        for r in 0..6u64 {
+            let s = 0.0f64
+            for k in 0..6u64 { s += d[r * 6 + k] * b[k * cols + c] }
+            db[r] = s
+        }
+        for r in 0..rows {
+            let s = 0.0f64
+            for k in 0..6u64 { s += a[k * rows + r] * db[k] }
+            out[r * cols + c] += weight * s
+        }
+    }
+}
+
+priv fn constitutive(e_mpa: f64, nu: f64) -> Vec<f64> {
+    let lam = e_mpa * nu / ((1.0 + nu) * (1.0 - 2.0 * nu))
+    let mu = e_mpa / (2.0 * (1.0 + nu))
+    let d = zeros(36)
+    for r in 0..3u64 {
+        for c in 0..3u64 { d[r * 6 + c] = if r == c { lam + 2.0 * mu } else { lam } }
+        d[(r + 3) * 6 + r + 3] = mu
+    }
+    d
+}
+
+/// One brick with Wilson-Taylor incompatible modes, eliminated per element.
+priv struct Element {
+    /// 24 x 24.
+    stiffness: Vec<f64>
+    /// Strain at each corner from the nodal displacements: 8 matrices of 6 x 24.
+    corner_strain: Vec<f64>
+}
+
+priv fn element(h: [f64; 3], d: [f64]) -> Element {
+    let gp = 1.0 / std.f64.sqrt(3.0)
+    let weight = 0.125 * h[0] * h[1] * h[2]
+    let k = zeros(576)
+    let k_mu = zeros(216)
+    let k_mm = zeros(81)
+    for i in 0..8u64 {
+        let point: [f64; 3] = [gp * sign(i, 0), gp * sign(i, 1), gp * sign(i, 2)]
+        let b = strain_disp(point, h)
+        let g = strain_modes(point, h)
+        add_atdb(mut k, b, 24, d, b, 24, weight)
+        add_atdb(mut k_mu, g, 9, d, b, 24, weight)
+        add_atdb(mut k_mm, g, 9, d, g, 9, weight)
+    }
+    // modes = -k_mm^-1 k_mu; k_mm is positive definite, so no pivoting.
+    let modes = zeros(216)
+    for i in 0..216u64 { modes[i] = -k_mu[i] }
+    let k_row = zeros(9)
+    let m_row = zeros(24)
+    for i in 0..9u64 {
+        for c in 0..9u64 { k_row[c] = k_mm[i * 9 + c] }
+        for c in 0..24u64 { m_row[c] = modes[i * 24 + c] }
+        for r in 0..9u64 {
+            if r == i { continue }
+            let factor = k_mm[r * 9 + i] / k_row[i]
+            for c in 0..9u64 { k_mm[r * 9 + c] -= factor * k_row[c] }
+            for c in 0..24u64 { modes[r * 24 + c] -= factor * m_row[c] }
+        }
+    }
+    for i in 0..9u64 {
+        let pivot = k_mm[i * 9 + i]
+        for c in 0..24u64 { modes[i * 24 + c] /= pivot }
+    }
+    for r in 0..24u64 {
+        for c in 0..24u64 {
+            let s = 0.0f64
+            for m in 0..9u64 { s += k_mu[m * 24 + r] * modes[m * 24 + c] }
+            k[r * 24 + c] += s
+        }
+    }
+    let corners: Vec<f64> = Vec.with_capacity(1152)
+    for i in 0..8u64 {
+        let point: [f64; 3] = [sign(i, 0), sign(i, 1), sign(i, 2)]
+        let strain = strain_disp(point, h)
+        let g = strain_modes(point, h)
+        for row in 0..6u64 {
+            for c in 0..24u64 {
+                let s = 0.0f64
+                for m in 0..9u64 { s += g[row * 9 + m] * modes[m * 24 + c] }
+                corners.push(strain[row * 24 + c] + s)
+            }
+        }
+    }
+    Element { stiffness: k, corner_strain: corners }
+}
+
+// ---- voxels -------------------------------------------------------------------------------
+
+/// Offset of corner `a` of a brick from its lowest corner, one bit per axis.
+@inline priv fn offset(a: u64, axis: u64) -> u64 {
+    if sign(a, axis) > 0.0 { 1 } else { 0 }
+}
+
+/// The mesh triangles, scaled, with a 2D bucket grid in the plane across the casting ray so each
+/// cell centre only meets the triangles its ray can cross.
+priv struct Soup {
+    tris: Vec<sculta.math.Vec3>
+    starts: Vec<u32>
+    items: Vec<u32>
+    lo_y: f64
+    lo_z: f64
+    step_y: f64
+    step_z: f64
+}
+
+priv const BUCKETS: u64 = 64
+
+priv fn ray() -> sculta.math.Vec3 { sculta.math.v3(1.0, 1.317e-4, 2.719e-4).normalized() }
+
+/// Where the ray through `p` crosses the plane x = 0.
+@inline priv fn shear(p: sculta.math.Vec3, dir: sculta.math.Vec3) -> (f64, f64) {
+    (p.y - p.x * (dir.y / dir.x), p.z - p.x * (dir.z / dir.x))
+}
+
+priv fn bucket(x: f64, lo: f64, step: f64) -> u64 {
+    let t = (x - lo) / step
+    if !(t > 0.0) { return 0 }
+    if t >= BUCKETS.to_f64() { return BUCKETS - 1 }
+    t.to_u64()
+}
+
+priv fn soup(m: sculta.mesh.PolyMesh, scale: f64) -> Soup {
+    let tris: Vec<sculta.math.Vec3> = []
+    for f in m.faces {
+        if f.n < 3 { continue }
+        let start = f.start.to_u64()
+        let v0 = m.verts[m.corners[start].to_u64()].mul(scale)
+        for k in 1..f.n.to_u64() - 1 {
+            tris.push(v0)
+            tris.push(m.verts[m.corners[start + k].to_u64()].mul(scale))
+            tris.push(m.verts[m.corners[start + k + 1].to_u64()].mul(scale))
+        }
+    }
+    let dir = ray()
+    let n = tris.len() / 3
+    let lo_y = std.f64.INFINITY
+    let lo_z = std.f64.INFINITY
+    let hi_y = -std.f64.INFINITY
+    let hi_z = -std.f64.INFINITY
+    for p in tris {
+        let (y, z) = shear(p, dir)
+        lo_y = lo_y.min(y)
+        lo_z = lo_z.min(z)
+        hi_y = hi_y.max(y)
+        hi_z = hi_z.max(z)
+    }
+    let margin = 1e-7 * ((hi_y - lo_y).abs() + (hi_z - lo_z).abs()) + 1e-9
+    let step_y = (hi_y - lo_y + 2.0 * margin) / BUCKETS.to_f64()
+    let step_z = (hi_z - lo_z + 2.0 * margin) / BUCKETS.to_f64()
+    let ranges: Vec<u32> = Vec.with_capacity(n * 4)
+    let counts: Vec<u32> = Vec.filled(BUCKETS * BUCKETS + 1, 0u32)
+    for t in 0..n {
+        let (ay, az) = shear(tris[3 * t], dir)
+        let (by, bz) = shear(tris[3 * t + 1], dir)
+        let (cy, cz) = shear(tris[3 * t + 2], dir)
+        let y0 = bucket(ay.min(by).min(cy) - margin, lo_y, step_y)
+        let y1 = bucket(ay.max(by).max(cy) + margin, lo_y, step_y)
+        let z0 = bucket(az.min(bz).min(cz) - margin, lo_z, step_z)
+        let z1 = bucket(az.max(bz).max(cz) + margin, lo_z, step_z)
+        ranges.push(y0.to_u32())
+        ranges.push(y1.to_u32())
+        ranges.push(z0.to_u32())
+        ranges.push(z1.to_u32())
+        for y in y0..=y1 {
+            for z in z0..=z1 { counts[y * BUCKETS + z + 1] += 1 }
+        }
+    }
+    for i in 1..counts.len() { counts[i] += counts[i - 1] }
+    let fill = counts.clone()
+    let items: Vec<u32> = Vec.filled(counts[counts.len() - 1].to_u64(), 0u32)
+    for t in 0..n {
+        for y in ranges[4 * t].to_u64()..=ranges[4 * t + 1].to_u64() {
+            for z in ranges[4 * t + 2].to_u64()..=ranges[4 * t + 3].to_u64() {
+                let b = y * BUCKETS + z
+                items[fill[b].to_u64()] = t.to_u32()
+                fill[b] += 1
+            }
+        }
+    }
+    Soup { tris, starts: counts, items, lo_y, lo_z, step_y, step_z }
+}
+
+/// Odd number of crossings along the ray.
+priv fn inside(s: Soup, p: sculta.math.Vec3) -> bool {
+    let dir = ray()
+    let (y, z) = shear(p, dir)
+    let b = bucket(y, s.lo_y, s.step_y) * BUCKETS + bucket(z, s.lo_z, s.step_z)
+    let hits: u64 = 0
+    for i in s.starts[b].to_u64()..s.starts[b + 1].to_u64() {
+        let t = 3 * s.items[i].to_u64()
+        let v0 = s.tris[t]
+        let e1 = s.tris[t + 1].sub(v0)
+        let e2 = s.tris[t + 2].sub(v0)
+        let h = dir.cross(e2)
+        let a = e1.dot(h)
+        if a.abs() < 1e-12 { continue }
+        let f = 1.0 / a
+        let from = p.sub(v0)
+        let u = f * from.dot(h)
+        if !(u >= 0.0 && u <= 1.0) { continue }
+        let q = from.cross(e1)
+        let v = f * dir.dot(q)
+        if v < 0.0 || u + v > 1.0 { continue }
+        if f * e2.dot(q) > 1e-9 { hits += 1 }
+    }
+    hits % 2 == 1
+}
+
+priv const NO_NODE: u32 = 0xFFFF_FFFF
+
+/// The active bricks of the grid and their nodes, numbered in order of first use.
+priv struct Grid {
+    nx: u64
+    ny: u64
+    nz: u64
+    /// Grid position of every node, three per node.
+    pos: Vec<u32>
+    /// Eight node ids per element.
+    elements: Vec<u32>
+    /// 27 neighbour ids per node (node 0 where there is none: its block is zero).
+    near: Vec<u32>
+    /// Per node, bit `a` set when the node is corner `a` of an active element.
+    mask: Vec<u32>
+}
+
+priv fn voxelise(s: Soup, origin: sculta.math.Vec3, size: sculta.math.Vec3, nx: u64, ny: u64, nz: u64) -> Grid {
+    let hx = size.x / nx.to_f64()
+    let hy = size.y / ny.to_f64()
+    let hz = size.z / nz.to_f64()
+    let sy = ny + 1
+    let sz = nz + 1
+    let ids: Vec<u32> = Vec.filled((nx + 1) * sy * sz, NO_NODE)
+    let pos: Vec<u32> = []
+    let elements: Vec<u32> = []
+    for ix in 0..nx {
+        let cx = origin.x + (ix.to_f64() + 0.5) * hx
+        for iy in 0..ny {
+            let cy = origin.y + (iy.to_f64() + 0.5) * hy
+            for iz in 0..nz {
+                let cz = origin.z + (iz.to_f64() + 0.5) * hz
+                if !inside(s, sculta.math.v3(cx, cy, cz)) { continue }
+                for a in 0..8u64 {
+                    let x = ix + offset(a, 0)
+                    let y = iy + offset(a, 1)
+                    let z = iz + offset(a, 2)
+                    let at = (x * sy + y) * sz + z
+                    if ids[at] == NO_NODE {
+                        ids[at] = (pos.len() / 3).to_u32()
+                        pos.push(x.to_u32())
+                        pos.push(y.to_u32())
+                        pos.push(z.to_u32())
+                    }
+                    elements.push(ids[at])
+                }
+            }
+        }
+    }
+    let n = pos.len() / 3
+    let mask: Vec<u32> = Vec.filled(n, 0u32)
+    for e in 0..elements.len() / 8 {
+        for a in 0..8u64 { mask[elements[8 * e + a].to_u64()] |= 1u32 << a.to_u32() }
+    }
+    let near: Vec<u32> = Vec.filled(n * 27, 0u32)
+    for i in 0..n {
+        let x = pos[3 * i].to_u64()
+        let y = pos[3 * i + 1].to_u64()
+        let z = pos[3 * i + 2].to_u64()
+        for d in 0..27u64 {
+            // Offsets are -1, 0, 1, held here shifted up by one.
+            let px = x + d / 9
+            let py = y + d / 3 % 3
+            let pz = z + d % 3
+            if px == 0 || py == 0 || pz == 0 || px > nx + 1 || py > ny + 1 || pz > nz + 1 { continue }
+            let id = ids[((px - 1) * sy + py - 1) * sz + pz - 1]
+            if id != NO_NODE { near[i * 27 + d] = id }
+        }
+    }
+    Grid { nx, ny, nz, pos, elements, near, mask }
+}
+
+// ---- sparse matrix ------------------------------------------------------------------------
+
+/// The stiffness matrix in 3 x 3 blocks. Every brick is the same, so a node's row of 27 blocks
+/// depends only on which of its eight bricks exist: one stored row per such pattern.
+priv struct Matrix {
+    /// Pattern of each node.
+    row: Vec<u32>
+    /// 243 values per pattern.
+    values: Vec<f64>
+    /// Per pattern, the blocks that are not zero.
+    used: Vec<u32>
+}
+
+priv fn assemble(g: Grid, ke: [f64]) -> Matrix {
+    let slot: Vec<u32> = Vec.filled(256, NO_NODE)
+    let row: Vec<u32> = Vec.with_capacity(g.mask.len())
+    let values: Vec<f64> = []
+    let used: Vec<u32> = []
+    for pattern in g.mask {
+        if slot[pattern.to_u64()] == NO_NODE {
+            slot[pattern.to_u64()] = used.len().to_u32()
+            let base = values.len()
+            for _ in 0..243u64 { values.push(0.0) }
+            let blocks: u32 = 0
+            for a in 0..8u64 {
+                if pattern >> a.to_u32() & 1 == 0 { continue }
+                for b in 0..8u64 {
+                    let dx = 1 + offset(b, 0) - offset(a, 0)
+                    let dy = 1 + offset(b, 1) - offset(a, 1)
+                    let dz = 1 + offset(b, 2) - offset(a, 2)
+                    let d = dx * 9 + dy * 3 + dz
+                    blocks |= 1u32 << d.to_u32()
+                    for r in 0..3u64 {
+                        for c in 0..3u64 { values[base + d * 9 + r * 3 + c] += ke[(3 * a + r) * 24 + 3 * b + c] }
+                    }
+                }
+            }
+            used.push(blocks)
+        }
+        row.push(slot[pattern.to_u64()])
+    }
+    Matrix { row, values, used }
+}
+
+/// `out = K p`, with the rows of fixed degrees of freedom left at zero.
+priv fn multiply(k: Matrix, near: [u32], fixed: [bool], p: [f64], mut out: Vec<f64>) {
+    for i in 0..k.row.len() {
+        if fixed[i] {
+            out[3 * i] = 0.0
+            out[3 * i + 1] = 0.0
+            out[3 * i + 2] = 0.0
+            continue
+        }
+        let r = k.row[i].to_u64()
+        let v: [f64] = k.values.view_of()[r * 243..r * 243 + 243]
+        let ids: [u32] = near[i * 27..i * 27 + 27]
+        let blocks = k.used[r]
+        let s0 = 0.0f64
+        let s1 = 0.0f64
+        let s2 = 0.0f64
+        for d in 0..27u64 {
+            if blocks >> d.to_u32() & 1 == 0 { continue }
+            let j = 3 * ids[d].to_u64()
+            let x = p[j]
+            let y = p[j + 1]
+            let z = p[j + 2]
+            let b: [f64] = v[d * 9..d * 9 + 9]
+            s0 += b[0] * x + b[1] * y + b[2] * z
+            s1 += b[3] * x + b[4] * y + b[5] * z
+            s2 += b[6] * x + b[7] * y + b[8] * z
+        }
+        out[3 * i] = s0
+        out[3 * i + 1] = s1
+        out[3 * i + 2] = s2
+    }
+}
+
+/// Is the node at grid position `pos` on `plane`?
+priv fn on_plane(g: Grid, node: u64, plane: BoundaryPlane) -> bool {
+    let p = 3 * node
+    match plane {
+        .MinX => g.pos[p] == 0,
+        .MaxX => g.pos[p].to_u64() == g.nx,
+        .MinY => g.pos[p + 1] == 0,
+        .MaxY => g.pos[p + 1].to_u64() == g.ny,
+        .MinZ => g.pos[p + 2] == 0,
+        .MaxZ => g.pos[p + 2].to_u64() == g.nz,
+    }
+}
+
+priv fn von_mises(s: [f64]) -> f64 {
+    let a = s[0] - s[1]
+    let b = s[1] - s[2]
+    let c = s[2] - s[0]
+    std.f64.sqrt((0.5 * (a * a + b * b + c * c) + 3.0 * (s[3] * s[3] + s[4] * s[4] + s[5] * s[5])).max(0.0))
+}
+
+priv fn cells(side: f64, longest: f64, most: u64, fewest: u64) -> u64 {
+    let n = std.f64.round(side / longest * most.to_f64()).max(fewest.to_f64())
+    if n < 1000.0 { n.to_u64() } else { most }
+}
+
+/// `{:.1e}` as Rust writes it: `1.2e-3`.
+priv fn short_exponent(x: f64) -> str {
+    if !x.is_finite() { return sculta.sheet.json.display(x) }
+    let s = std.text.fmt_f64_sci(x, 1)
+    let .Some(at) = (try s.find("e")).ok() else { return s }
+    let exp = (try std.num.parse_i64(s[at + 1..s.len()])).ok() ?? 0
+    "${s[0..at]}e$exp"
+}
+
+priv fn fixed_text(x: f64, decimals: u64) -> str {
+    if !x.is_finite() { return sculta.sheet.json.display(x) }
+    std.text.fmt_f64_fixed_ties_even(x, decimals)
+}
+
+// ---- solve --------------------------------------------------------------------------------
+
+/// Check a part under a static load. A solve that does not converge never passes.
+pub fn solve_static_fem(mesh: sculta.mesh.PolyMesh, opts: FemOptions) -> FemReport fails { sculta.Error } {
+    if mesh.faces.len() == 0 { fail invalid("mesh has no faces") }
+    if opts.fixed == opts.load_face { fail invalid("fixed support face and load face must be different") }
+    if !opts.scale_to_mm.is_finite() || opts.scale_to_mm <= 1e-9 { fail invalid("scale_to_mm must be > 0") }
+    let fv = opts.force_n
+    if !(fv[0].is_finite() && fv[1].is_finite() && fv[2].is_finite()) { fail invalid("force_n must be finite") }
+    if std.f64.sqrt(fv[0] * fv[0] + fv[1] * fv[1] + fv[2] * fv[2]) < 1e-12 { fail invalid("applied force cannot be zero") }
+    if opts.displacement_limit_mm is .Some(v) && (!v.is_finite() || v <= 0.0) { fail invalid("displacement_limit_mm must be > 0") }
+    let mat = lookup_material(opts.material)?
+    let bb = mesh.aabb()
+    if !bb.is_valid() { fail invalid("mesh has invalid bounding box") }
+
+    let scale = opts.scale_to_mm
+    let origin = bb.min.mul(scale)
+    let size = bb.size().mul(scale)
+    let longest = size.x.max(size.y).max(size.z)
+    if !(longest >= 1e-6) || !longest.is_finite() { fail invalid("degenerate zero-size mesh") }
+
+    let most = std.num.clamp(opts.max_grid_cells, 4, 48)
+    let fewest = std.num.clamp(opts.min_grid_cells, 2, 8)
+    let nx = cells(size.x, longest, most, fewest)
+    let ny = cells(size.y, longest, most, fewest)
+    let nz = cells(size.z, longest, most, fewest)
+    let g = voxelise(soup(mesh, scale), origin, size, nx, ny, nz)
+    let n_elements = g.elements.len() / 8
+    if n_elements == 0 { fail solver("voxelization produced 0 solid elements (mesh may be open or too thin for grid)") }
+
+    let n_nodes = g.pos.len() / 3
+    let n_dof = n_nodes * 3
+    let fixed: Vec<bool> = Vec.filled(n_nodes, false)
+    let held: u64 = 0
+    for i in 0..n_nodes {
+        if on_plane(g, i, opts.fixed) {
+            fixed[i] = true
+            held += 1
+        }
+    }
+    if held == 0 { fail solver("no active mesh nodes found on fixed boundary plane") }
+
+    // The force is spread by area: each loaded element face gives a quarter to its four nodes.
+    let share: Vec<f64> = Vec.filled(n_nodes, 0.0f64)
+    let loaded: u64 = 0
+    for e in 0..n_elements {
+        let on: u64 = 0
+        for a in 0..8u64 {
+            if on_plane(g, g.elements[8 * e + a].to_u64(), opts.load_face) { on += 1 }
+        }
+        if on != 4 { continue }
+        loaded += 1
+        for a in 0..8u64 {
+            let id = g.elements[8 * e + a].to_u64()
+            if on_plane(g, id, opts.load_face) { share[id] += 0.25 }
+        }
+    }
+    if loaded == 0 { fail solver("no active mesh nodes found on loaded boundary plane") }
+
+    let f: Vec<f64> = Vec.filled(n_dof, 0.0f64)
+    for i in 0..n_nodes {
+        if fixed[i] { continue }
+        for axis in 0..3u64 { f[3 * i + axis] = fv[axis] * share[i] / loaded.to_f64() }
+    }
+
+    let d = constitutive(mat.youngs_modulus_mpa, mat.poissons_ratio)
+    let h: [f64; 3] = [size.x / nx.to_f64(), size.y / ny.to_f64(), size.z / nz.to_f64()]
+    let el = element(h, d)
+    let k = assemble(g, el.stiffness)
+
+    let inverse: Vec<f64> = Vec.filled(n_dof, 0.0f64)
+    for i in 0..n_nodes {
+        if fixed[i] { continue }
+        let base = k.row[i].to_u64() * 243 + 13 * 9
+        for axis in 0..3u64 {
+            let diag = k.values[base + axis * 4]
+            if diag.abs() >= 1e-18 { inverse[3 * i + axis] = 1.0 / diag }
+        }
+    }
+
+    let u: Vec<f64> = Vec.filled(n_dof, 0.0f64)
+    let r = f.clone()
+    let z: Vec<f64> = Vec.filled(n_dof, 0.0f64)
+    for i in 0..n_dof { z[i] = r[i] * inverse[i] }
+    let p = z.clone()
+    let ap: Vec<f64> = Vec.filled(n_dof, 0.0f64)
+
+    let f_sq = 0.0f64
+    for v in f { f_sq += v * v }
+    let f_norm = std.f64.sqrt(f_sq)
+    if f_norm <= 0.0 { fail solver("the load acts only on fixed nodes, so there is nothing to solve") }
+    let rz = 0.0f64
+    for i in 0..n_dof { rz += r[i] * z[i] }
+    let limit = std.num.clamp(n_dof * 4, 400, 20000)
+    let iterations: u64 = 0
+    while iterations < limit {
+        iterations += 1
+        multiply(k, g.near, fixed, p, mut ap)
+        let pap = 0.0f64
+        for i in 0..n_dof { pap += p[i] * ap[i] }
+        if !(pap > 0.0) { break }
+        let alpha = rz / pap
+        let r_sq = 0.0f64
+        for i in 0..n_dof {
+            u[i] += alpha * p[i]
+            r[i] -= alpha * ap[i]
+            r_sq += r[i] * r[i]
+        }
+        if std.f64.sqrt(r_sq) / f_norm < PCG_TOLERANCE { break }
+        let next = 0.0f64
+        for i in 0..n_dof {
+            z[i] = r[i] * inverse[i]
+            next += r[i] * z[i]
+        }
+        let beta = next / rz
+        for i in 0..n_dof { p[i] = z[i] + beta * p[i] }
+        rz = next
+    }
+
+    // The updated residual drifts from the true one, most on a system that has no solution.
+    multiply(k, g.near, fixed, u, mut ap)
+    let left = 0.0f64
+    for i in 0..n_dof {
+        let e = f[i] - ap[i]
+        left += e * e
+    }
+    let residual = std.f64.sqrt(left) / f_norm
+    let converged = residual <= CONVERGED_RESIDUAL
+
+    let moved = 0.0f64
+    let moved_xyz: [f64; 3] = [0.0, 0.0, 0.0]
+    for i in 0..n_nodes {
+        let dx = u[3 * i]
+        let dy = u[3 * i + 1]
+        let dz = u[3 * i + 2]
+        let length = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+        if length > moved {
+            moved = length
+            moved_xyz = [dx, dy, dz]
+        }
+    }
+
+    // Stress is read at the element corners, where bending peaks, and averaged per node.
+    let stress: Vec<f64> = Vec.filled(n_nodes * 6, 0.0f64)
+    let touching: Vec<f64> = Vec.filled(n_nodes, 0.0f64)
+    let ue: Vec<f64> = Vec.filled(24, 0.0f64)
+    let strain: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for e in 0..n_elements {
+        for a in 0..8u64 {
+            let at = 3 * g.elements[8 * e + a].to_u64()
+            for axis in 0..3u64 { ue[3 * a + axis] = u[at + axis] }
+        }
+        for a in 0..8u64 {
+            let id = g.elements[8 * e + a].to_u64()
+            for row in 0..6u64 {
+                let base = a * 144 + row * 24
+                let s = 0.0f64
+                for c in 0..24u64 { s += el.corner_strain[base + c] * ue[c] }
+                strain[row] = s
+            }
+            for row in 0..6u64 {
+                let s = 0.0f64
+                for c in 0..6u64 { s += d[row * 6 + c] * strain[c] }
+                stress[6 * id + row] += s
+            }
+            touching[id] += 1.0
+        }
+    }
+    let peak = 0.0f64
+    let mean: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..n_nodes {
+        for c in 0..6u64 { mean[c] = stress[6 * i + c] / touching[i] }
+        peak = peak.max(von_mises(mean))
+    }
+
+    let safety = if peak > 1e-12 { mat.yield_strength_mpa / peak } else { std.f64.INFINITY }
+    let allowed = opts.displacement_limit_mm ?? (longest * DEFAULT_DISPLACEMENT_RATIO)
+    let strong = safety >= opts.target_safety_factor
+    let stiff = moved <= allowed
+    let summary = if converged {
+        let verdict = if strong && stiff { "PASS" }
+            else if stiff { "FAIL (safety factor)" }
+            else if strong { "FAIL (displacement)" }
+            else { "FAIL (safety factor, displacement)" }
+        "${mat.name}: max disp=${fixed_text(moved, 4)} mm (limit ${fixed_text(allowed, 4)}), max von Mises=${fixed_text(peak, 2)} MPa (yield ${fixed_text(mat.yield_strength_mpa, 0)} MPa), SF=${fixed_text(safety, 2)} (target ${fixed_text(opts.target_safety_factor, 2)}) -> $verdict"
+    } else {
+        "${mat.name}: solver did not converge (residual ${short_exponent(residual)} after $iterations iterations), so stress and displacement are not reliable; check that the loaded face is connected to the fixed face, or try a smaller max_grid_cells -> FAIL (not converged)"
+    }
+
+    FemReport {
+        material: mat.id.clone(),
+        grid_dims: [nx, ny, nz],
+        active_elements: n_elements,
+        active_nodes: n_nodes,
+        dof_count: n_dof,
+        pcg_iterations: iterations,
+        relative_residual: residual,
+        converged,
+        max_displacement_mm: moved,
+        max_displacement_xyz_mm: moved_xyz,
+        displacement_limit_mm: allowed,
+        max_von_mises_mpa: peak,
+        yield_strength_mpa: mat.yield_strength_mpa,
+        safety_factor: safety,
+        target_safety_factor: opts.target_safety_factor,
+        pass: converged && strong && stiff,
+        summary,
+    }
+}

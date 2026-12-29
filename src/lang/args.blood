@@ -1,0 +1,325 @@
+namespace sculta.lang
+
+/// The arguments of one call, looked up through the parameter list of its operation. A parameter is
+/// named by its first keyword.
+pub struct Args {
+    params: str
+    pos: Vec<Val>
+    kw: Vec<Kw>
+    /// The call in the syntax tree.
+    node: u32
+}
+
+pub struct Kw {
+    pub name: str
+    pub val: Val
+}
+
+/// Where a parameter's value is: `i` in the keywords or in the positional arguments, and the
+/// default in the parameter list if there is one.
+@derive(Copy)
+struct Found {
+    how: How
+    i: u64 = 0
+    slot: u64 = 0
+    from: u64 = 0
+    to: u64 = 0
+}
+
+@derive(Copy, Eq)
+enum How { Kw, Pos, No }
+
+fn next_word(s: str, from: u64, sep: str) -> u64 { s.find_from(sep, from) catch { _ => s.len() } }
+
+fn Args.keyword(a: Args, name: str) -> Option<u64> {
+    for i in 0..a.kw.len() { if a.kw[i].name == name { return .Some(i) } }
+    .None
+}
+
+fn Args.find(a: Args, key: str) -> Found {
+    let p: view str = a.params
+    let slot: u64 = 0
+    let i: u64 = 0
+    while i < p.len() {
+        let end = next_word(p, i, " ")
+        let mark = p.byte(i)
+        let from = if mark == '*' || mark == '^' { i + 1 } else { i }
+        let names = from
+        while names < end && p.byte(names) != '=' { names += 1 }
+        let first = from
+        while first < names && p.byte(first) != ',' { first += 1 }
+        let head: view str = p[from..first]
+        if head == key {
+            let f = Found { how: .No, slot, from: if names < end { names + 1 } else { end }, to: end }
+            let given = mark != '*' && slot < a.pos.len()
+            if given && (mark == '^' || a.kw.is_empty()) { return Found { how: .Pos, i: slot, ..f } }
+            let k = from
+            while k < names && !a.kw.is_empty() {
+                let stop = k
+                while stop < names && p.byte(stop) != ',' { stop += 1 }
+                let alias: view str = p[k..stop]
+                if a.keyword(alias) is .Some(at) { return Found { how: .Kw, i: at, ..f } }
+                k = stop + 1
+            }
+            return if given { Found { how: .Pos, i: slot, ..f } } else { f }
+        }
+        if mark != '*' { slot += 1 }
+        i = end + 1
+    }
+    Found { how: .No }
+}
+
+pub fn Args.at(a: Args, key: str) -> Option<view Val> {
+    let f = a.find(key)
+    match f.how {
+        .Kw => .Some(a.kw[f.i].val)
+        .Pos => .Some(a.pos[f.i])
+        .No => .None
+    }
+}
+
+fn Args.has(a: Args, key: str) -> bool { !(a.find(key).how is .No) }
+
+/// Whether this exact keyword was written.
+fn Args.has_kw(a: Args, name: str) -> bool { a.keyword(name).is_some() }
+
+pub fn Args.num(a: Args, key: str) -> f64 fails { sculta.Error } {
+    let f = a.find(key)
+    match f.how {
+        .Kw => num(a.kw[f.i].val)?
+        .Pos => num(a.pos[f.i])?
+        .No => {
+            if f.from == f.to { fail bad("missing argument '$key' (pos ${f.slot})") }
+            let d: view str = a.params[f.from..f.to]
+            std.num.parse_f64(d) catch { _ => 0.0 }
+        }
+    }
+}
+
+fn Args.num_or(a: Args, key: str, default: f64) -> f64 fails { sculta.Error } {
+    if a.at(key) is .Some(v) { return num(v)? }
+    default
+}
+
+fn Args.some_num(a: Args, key: str) -> Option<f64> fails { sculta.Error } {
+    if a.at(key) is .Some(v) { return .Some(num(v)?) }
+    .None
+}
+
+fn Args.count(a: Args, key: str) -> u64 fails { sculta.Error } { whole(a.num(key)?)? }
+
+fn Args.flag(a: Args, key: str, default: bool) -> bool fails { sculta.Error } {
+    if a.at(key) is .Some(v) { return flag(v)? }
+    default
+}
+
+fn Args.some_flag(a: Args, key: str) -> Option<bool> fails { sculta.Error } {
+    if a.at(key) is .Some(v) { return .Some(flag(v)?) }
+    .None
+}
+
+fn Args.text(a: Args, key: str, default: str) -> str fails { sculta.Error } {
+    if a.at(key) is .Some(v) { return text(v)? }
+    default.clone()
+}
+
+fn Args.some_text(a: Args, key: str) -> Option<str> fails { sculta.Error } {
+    if a.at(key) is .Some(v) { return .Some(text(v)?) }
+    .None
+}
+
+fn Args.vec3(a: Args, key: str, default: sculta.math.Vec3) -> sculta.math.Vec3 fails { sculta.Error } {
+    if a.at(key) is .Some(v) { return vec3(v)? }
+    default
+}
+
+/// A value that must be given; `missing` is the message when it is not.
+fn Args.need(a: Args, key: str, missing: str) -> view Val fails { sculta.Error } {
+    let f = a.find(key)
+    if f.how is .No { fail bad(missing) }
+    if f.how is .Kw { return a.kw[f.i].val }
+    a.pos[f.i]
+}
+
+/// Checks the keywords and the number of positional arguments against the operation.
+fn Args.check(a: Args, max: u8) fails { sculta.Error } {
+    if a.params == "?" { return }
+    if !a.kw.is_empty() { a.check_keywords()? }
+    if a.pos.len() <= max.to_u64() || max == NO_MAX { return }
+    let names = allowed(a.params)
+    let list = if names.is_empty() { "" } else { "; keywords: ${std.text.join(names, ", ")}" }
+    fail bad("takes at most $max positional argument(s), got ${a.pos.len()}$list")
+}
+
+fn Args.check_keywords(a: Args) fails { sculta.Error } {
+    for k in a.kw {
+        let known = false
+        for w in 0..2 {
+            let p: view str = if w == 0 { a.params } else { PLACEMENT }
+            if w == 1 && !a.params.ends_with("@") { break }
+            if spec_has(p, k.name) { known = true }
+        }
+        if !known { fail unknown_keyword(a.kw, allowed(a.params)) }
+    }
+}
+
+fn is_name_byte(c: u8) -> bool { c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// Whether a parameter list accepts the keyword `name`.
+fn spec_has(params: str, name: str) -> bool {
+    let i: u64 = 0
+    while i < params.len() {
+        i = params.find_from(name, i) catch { _ => { return false } }
+        let end = i + name.len()
+        let before = i == 0 || !(is_name_byte(params.byte(i - 1)) || params.byte(i - 1) == '=' || params.byte(i - 1) == '-' || params.byte(i - 1) == '.')
+        if before && (end == params.len() || !is_name_byte(params.byte(end))) { return true }
+        i += 1
+    }
+    false
+}
+
+/// Every keyword of a parameter list, in order.
+@cold
+fn allowed(params: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for group in params.replace("@", PLACEMENT).split(" ") {
+        for n in group.replace("=", ",=").split(",") {
+            if n.starts_with("=") { break }
+            let name = n.replace("*", "").replace("^", "")
+            if !name.is_empty() { out.push(name) }
+        }
+    }
+    out
+}
+
+@cold
+fn unknown_keyword(kw: [Kw], names: Vec<str>) -> sculta.Error {
+    let first = ""
+    for k in kw {
+        if !names.contains(k.name) && (first.is_empty() || k.name < first) { first = k.name.clone() }
+    }
+    if names.is_empty() { return bad("unknown keyword argument '$first' (accepts positional arguments only)") }
+    let best: u64 = 3
+    let hint = ""
+    for n in names {
+        let d = edit_distance(first, n)
+        if d < best {
+            best = d
+            hint = " — did you mean '$n'?"
+        }
+    }
+    bad("unknown keyword argument '$first'$hint (valid: ${std.text.join(names, ", ")})")
+}
+
+/// `slots` names the parameter each positional argument fills. Fails when there are more arguments
+/// than slots, or when the parameter of a filled slot is also given by keyword.
+fn Args.check_slots(a: Args, slots: Vec<str>) fails { sculta.Error } {
+    let n = a.pos.len()
+    let order = std.text.join(slots, ", ")
+    if n > slots.len() { fail bad("takes at most ${slots.len()} positional argument(s) ($order), got $n") }
+    for i in 0..n {
+        if a.has_kw(slots[i]) {
+            fail bad("parameter '${slots[i]}' passed both positionally and by keyword (positional order: $order)")
+        }
+    }
+}
+
+fn find_op(table: [Op], name: str) -> u32 {
+    for i in 0..table.len() {
+        let names: view str = table[i].names
+        if has_op_name(names, name) { return i.to_u32() }
+    }
+    NONE
+}
+
+/// Whether `name` is one of the space separated `names`, hidden (`-name`) or not.
+fn has_op_name(names: str, name: str) -> bool {
+    let i: u64 = 0
+    while i < names.len() {
+        let end = next_word(names, i, " ")
+        if names.byte(i) == '-' { i += 1 }
+        if end - i == name.len() {
+            let w: view str = names[i..end]
+            if w == name { return true }
+        }
+        i = end + 1
+    }
+    false
+}
+
+/// The names of a table that messages list.
+fn shown_names(table: [Op], mut out: Vec<str>) {
+    for op in table {
+        for n in op.names.split(" ") { if !n.starts_with("-") && !out.contains(n) { out.push(n.clone()) } }
+    }
+}
+
+fn is_builtin_name(name: str) -> bool {
+    if name == "def" || name == "assert" || name == "for" || name == "in" || name == "range" || is_reserved_constant(name) { return true }
+    for op in CALLS { if has_name(op.names, name) { return true } }
+    for op in PIPES { if has_name(op.names, name) { return true } }
+    false
+}
+
+/// Names from OpenSCAD, CadQuery, build123d and bpy: (names, the name here), or a hint after `?`.
+/// Edit distance gets them wrong: `cube` is closest to `tube`, but it means `box`.
+const SYNONYMS: [(str, str); 24] = [
+    ("cube cuboid block", "box"),
+    ("ball", "sphere"),
+    ("donut doughnut", "torus"),
+    ("difference subtract minus", "cut"),
+    ("intersection", "intersect"),
+    ("fuse join merge combine", "add"),
+    ("translated moved", "move"),
+    ("rotated", "rot"),
+    ("scaled", "scale"),
+    ("mirrored", "mirror"),
+    ("fillet chamfer", "bevel"),
+    ("hollow", "shell"),
+    ("subdivide", "subsurf"),
+    ("colour", "color"),
+    ("linear_pattern", "array"),
+    ("polar_pattern circular_pattern polar_array", "radial"),
+    ("hole cbore_hole csk_hole cborehole cskhole", "?no hole op: | cut(cyl(r, h)) with h taller than the part"),
+    ("linear_extrude polygon polyline", "?use extrude2d([(x,y),...], z0, z1)"),
+    ("rotate_extrude", "?use revolve([(r,z),...])"),
+    ("hull", "?no hull op; use loft([(z,[(x,y),...]),...]) or revolve(...)"),
+    ("minkowski", "?no minkowski op; use bevel(edges, w, segs=3) or shell(t)"),
+    ("workplane", "?no workplanes: name = box(...) | cut(...)"),
+    ("camera light lamp sun spot point_light spot_light sun_light area_light env sky world", "!frame a preview with the native CLI `sculta render --camera frame.json --out preview.png scene.sculta`. Add lights in a renderer such as Jolteon"),
+    ("lean tilt slant skew shear", "!use rot(rx, ry, rz) to tilt rigidly, or | deform(\"shear\", axis=z, angle=15, dir=x) / | deform(\"bend\", axis=z, angle=30) to slant or curve geometry"),
+]
+
+/// The name here for a foreign name, or a hint after `?`.
+fn synonym(name: str) -> str {
+    let s = row(SYNONYMS, lower(name)) ?? ""
+    if s.starts_with("!") { "" } else { s }
+}
+
+/// What to add to an unknown-name error: a suggestion where there is one, then the accepted names.
+/// `repair` reads the text after `did you mean '` and cuts the list at `; accepted: `.
+@cold
+fn unknown_name_hint(name: str, known: Vec<str>) -> str {
+    let accepted = "; accepted: ${std.text.join(known, ", ")}"
+    let l = lower(name)
+    if row(SYNONYMS, l) is .Some(s) {
+        if s.starts_with("?") { return " (${s[1..]})" }
+        if s.starts_with("!") { return " (${s[1..]})$accepted" }
+        return " (did you mean '$s'?)$accepted"
+    }
+    if l == "bend" || l == "twist" || l == "taper" {
+        return " (use | deform(\"$l\", axis=z, ...); run inspect(topic=\"deform\") for options)$accepted"
+    }
+    // Ties go to the alphabetically first name.
+    let limit = std.num.max(name.len() / 3, 2)
+    let best = limit + 1
+    let found = ""
+    for k in known {
+        let d = edit_distance(l, k)
+        if d < best || (d == best && d <= limit && k < found) {
+            best = d
+            found = k.clone()
+        }
+    }
+    if found.is_empty() { accepted } else { " (did you mean '$found'?)$accepted" }
+}

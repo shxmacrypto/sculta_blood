@@ -1,0 +1,200 @@
+namespace sculta.scene
+
+// Expected texts come from the Rust programs `sculta eval` and `sculta-mcp`.
+
+priv fn mm_scene() -> Scene fails { SceneError } {
+    let s = Scene.new()
+    s.set_unit(.Millimeter)
+    let _ = s.add_box("plate", 40.0, 30.0, 5.0, sculta.math.v3(0.0, 0.0, 2.5))?
+    let _ = s.add_cyl("pin", 2.0, 10.0, 32, sculta.math.v3(0.0, 0.0, 10.0), 'z')?
+    let _ = s.add_sphere("ball", 3.0, 32, 16, sculta.math.v3(60.0, 0.0, 0.0))?
+    let _ = s.add_box("tiny", 0.012, 0.010, 0.008, sculta.math.v3(100.0, 0.0, 0.0))?
+    let two = sculta.primitives.make_box(1.0, 1.0, 1.0, 1)
+    two.translate(sculta.math.v3(0.0, 80.0, 0.0))
+    let other = sculta.primitives.make_box(1.0, 1.0, 1.0, 1)
+    other.translate(sculta.math.v3(5.0, 80.0, 0.0))
+    two.append_mesh(other)
+    let _ = s.set_part("two", two)?
+    s.push_section("plate", s.section_z("plate", 2.0)?)
+    s
+}
+
+const MM_BODY: str = """
+ parts=5 unit=mm
+- ball: V=482 F=512 WT=ok NM=0 B=0 g=0 vol=111.292 bbox=[57.00,-3.00,-3.00]..[63.00,3.00,3.00] size=[6.00,6.00,6.00]
+  tags: surface(512)
+- pin: V=64 F=34 WT=ok NM=0 B=0 g=0 vol=124.858 bbox=[-2.00,-2.00,5.00]..[2.00,2.00,15.00] size=[4.00,4.00,10.00]
+  tags: bottom(1) side(32) top(1)
+- plate: V=8 F=6 WT=ok NM=0 B=0 g=0 vol=6000.000 bbox=[-20.00,-15.00,0.00]..[20.00,15.00,5.00] size=[40.00,30.00,5.00]
+  tags: back(1) bottom(1) front(1) left(1) right(1) top(1)
+- tiny: V=8 F=6 WT=ok NM=0 B=0 g=0 vol=9.60e-7 bbox=[99.99,-0.01,-0.00]..[100.01,0.01,0.00] size=[0.01,0.01,0.01]
+  tags: back(1) bottom(1) front(1) left(1) right(1) top(1)
+- two: V=16 F=12 WT=ok NM=0 B=0 g=0 vol=2.000 bbox=[-0.50,79.50,-0.50]..[5.50,80.50,0.50] size=[6.00,1.00,1.00]
+  tags: back(2) bottom(2) front(2) left(2) right(2) top(2)
+diff: +ball (vol=111.292); +pin (vol=124.858); +plate (vol=6000.000); +tiny (vol=9.60e-7); +two (vol=2.000)
+query: section(plate, z=2.000): loops=1 area=1200.0000 perim=140.0000 xy=[-20.000,-15.000]..[20.000,15.000] size=[40.000,30.000]
+"""
+
+test "scene observe: the text of a first evaluation is the reference text" {
+    let s = mm_scene()?
+    let none: Vec<(str, PartObserveSnap)> = []
+    let o = s.observe_with_snapshot(1.2, none)
+    assert o.ok
+    assert o.text == "OK [1.20ms] ${MM_BODY.trim()}"
+}
+
+test "scene observe: the JSON of a first evaluation is the reference JSON" {
+    let s = mm_scene()?
+    let none: Vec<(str, PartObserveSnap)> = []
+    let j = s.observe_with_snapshot(1.5858, none).to_json()
+    assert j.starts_with(r#"{"ok":true,"boolean_approximate":false,"elapsed_ms":1.5858,"parts":{"ball":{"verts":482,"edges":992,"faces":512,"tris":960,"euler":2,"genus":0,"watertight":true,"consistent_winding":true,"non_manifold_edges":0,"non_manifold_verts":0,"boundary_edges":0,"degenerate_faces":0,"nan_verts":0,"components":1,"signed_volume":111.29242700121766,"volume":111.29242700121766,"#)
+    assert j.contains(r#""plate":{"verts":8,"edges":12,"faces":6,"tris":12,"euler":2,"genus":0,"watertight":true,"consistent_winding":true,"non_manifold_edges":0,"non_manifold_verts":0,"boundary_edges":0,"degenerate_faces":0,"nan_verts":0,"components":1,"signed_volume":6000.0,"volume":6000.0,"surface_area":3100.0,"bbox_min":[-20.0,-15.0,0.0],"bbox_max":[20.0,15.0,5.0],"size":[40.0,30.0,5.0],"tags":{"back":1,"bottom":1,"front":1,"left":1,"right":1,"top":1}}"#)
+    assert j.contains(r#""signed_volume":9.600000000000365e-7,"volume":9.600000000000365e-7,"surface_area":0.0005920000000000163,"bbox_min":[99.994,-0.005,-0.004],"#)
+    assert j.contains(r#""warnings":[],"sections":[{"part":"plate","z":2.0,"area":1200.0,"perimeter":140.0,"loops":1,"bbox_min":[-20.0,-15.0],"bbox_max":[20.0,15.0],"size":[40.0,30.0]}],"text":"OK [1.59ms] parts=5 unit=mm\n- ball: V=482"#)
+    let parsed = std.json.Value.parse(j)?
+    assert parsed.is_object()
+}
+
+pub fn t_row(mut s: Scene) fails { SceneError } {
+    for i in 0..16 {
+        let name = if i < 10 { "p0$i" } else { "p$i" }
+        let _ = s.add_box(name, 2.0, 2.0, 2.0, sculta.math.v3(i.to_f64() * 4.0, 0.0, 0.0))?
+    }
+}
+
+test "scene observe: the text after an edit lists changes and folds the rest" {
+    let s = Scene.new()
+    t_row(mut s)?
+    let prev = s.observe_snapshot()
+    let prev_map = s.invariants_map()
+    let _ = s.add_box("p00", 2.0, 2.0, 5.0, sculta.math.ZERO)?
+    let _ = s.add_box("p01", 2.0, 2.0, 2.0, sculta.math.v3(4.0, 3.0, 0.0))?
+    s.remove_part("p02")?
+    let _ = s.add_cyl("z_new", 1.0, 4.0, 16, sculta.math.v3(0.0, 10.0, 0.0), 'z')?
+    let o = s.observe_with_snapshot(1.54, prev)
+    assert o.text == """
+OK [1.54ms] parts=16
+- p00: V=8 F=6 WT=ok NM=0 B=0 g=0 vol=20.000 bbox=[-1.00,-1.00,-2.50]..[1.00,1.00,2.50] size=[2.00,2.00,5.00]
+  tags: back(1) bottom(1) front(1) left(1) right(1) top(1)
+- p01: V=8 F=6 WT=ok NM=0 B=0 g=0 vol=8.000 bbox=[3.00,2.00,-1.00]..[5.00,4.00,1.00] size=[2.00,2.00,2.00]
+  tags: back(1) bottom(1) front(1) left(1) right(1) top(1)
+- z_new: V=32 F=18 WT=ok NM=0 B=0 g=0 vol=12.246 bbox=[-1.00,9.00,-2.00]..[1.00,11.00,2.00] size=[2.00,2.00,4.00]
+  tags: bottom(1) side(16) top(1)
+unchanged(13): p03, p04, p05, p06, p07, p08, p09, p10, p11, p12, p13, p14, +1 more (all WT=ok)
+diff: p00: vol +12.000 -> 20.000 | F +0; p01: bbox=[3.00,2.00,-1.00]..[5.00,4.00,1.00]; +z_new (vol=12.246); -p02
+""".trim()
+    let from_map = s.observe(1.54, .Some(prev_map.view_of()))
+    assert from_map.text == o.text && from_map.diff == o.diff && from_map.ok == o.ok
+}
+
+test "scene observe: a transaction reports against the state before it" {
+    let s = Scene.new()
+    t_row(mut s)?
+    let _ = s.add_cyl("z_new", 1.0, 4.0, 16, sculta.math.v3(0.0, 10.0, 0.0), 'z')?
+    let before = s.invariants_map()
+    let (_, pre) = s.with_transaction_observe<(), SceneError> { t =>
+        let _ = t.add_box("p03", 1.0, 1.0, 1.0, sculta.math.v3(12.0, 0.0, 0.0))?
+        t.remove_part("p04")?
+        t.remove_part("z_new")?
+        let _ = t.add_box("w_added", 1.0, 1.0, 1.0, sculta.math.v3(0.0, -5.0, 0.0))?
+    }?
+    let a = s.observe(2.5, .Some(before.view_of()))
+    let b = s.observe_with_pre_snapshot(2.5, pre)
+    assert a.text == b.text && a.diff == b.diff && a.warnings == b.warnings
+    assert b.diff.contains("-p04") && b.diff.contains("-z_new")
+    assert b.diff.contains("p03: vol -7.000 -> 1.000 | F +0")
+    s.undo()?
+    assert s.has_part("p04") && s.has_part("z_new") && !s.has_part("w_added")
+}
+
+test "scene observe: many new parts are counted, instances are summed up" {
+    let s = Scene.new()
+    t_row(mut s)?
+    let none: Vec<(str, PartObserveSnap)> = []
+    assert s.observe_with_snapshot(0.0, none).diff == "+16 parts"
+    let prev = s.observe_snapshot()
+    let _ = s.add_box("g", 1.0, 1.0, 1.0, sculta.math.v3(0.0, 30.0, 0.0))?
+    let peg = sculta.primitives.make_cylinder(0.2, 1.0, 32, 1)
+    let at = [sculta.instancing.Trs.from_translation(sculta.math.v3(0.0, 40.0, 0.0)), sculta.instancing.Trs.from_translation(sculta.math.v3(2.0, 40.0, 0.0))]
+    let _ = s.add_instances("peg", peg, at, .None)?
+    assert s.observe_with_snapshot(1.2, prev).text == """
+OK [1.20ms] parts=17 insts=2
+- g: V=8 F=6 WT=ok NM=0 B=0 g=0 vol=1.000 bbox=[-0.50,29.50,-0.50]..[0.50,30.50,0.50] size=[1.00,1.00,1.00]
+  tags: back(1) bottom(1) front(1) left(1) right(1) top(1)
+unchanged(16): p00, p01, p02, p03, p04, p05, p06, p07, p08, p09, p10, p11, +4 more (all WT=ok)
+instances: 2 (1 proto: peg x2)
+diff: +g (vol=1.000)
+""".trim()
+    assert s.observe_part("peg_1")?.starts_with("- peg_1: V=64 F=34 WT=ok NM=0 B=0 g=0 vol=0.125 bbox=[1.80,39.80,-0.50]..[2.20,40.20,0.50] size=[0.40,0.40,1.00]\n  tags: bottom(1) side(32) top(1)\nsync: rev=r")
+    assert (try s.observe_part("nope")) is .Err(e) && e.text().starts_with("unknown part 'nope' (existing parts: g, p00, p01,")
+}
+
+test "scene observe: small volumes stay visible" {
+    let s = Scene.new()
+    let empty = s.invariants_map()
+    let _ = s.add_box("part", 0.012, 0.010, 0.008, sculta.math.ZERO)?
+    assert s.observe_part("part")?.contains("vol=9.60e-7 ")
+    assert s.observe(0.0, .Some(empty.view_of())).diff == "+part (vol=9.60e-7)"
+    let small = s.invariants_map()
+    let _ = s.add_box("part", 0.02, 0.1, 0.1, sculta.math.ZERO)?
+    let larger = s.invariants_map()
+    assert s.observe(0.0, .Some(small.view_of())).diff == "part: vol +1.99e-4 -> 2.00e-4 | F +0"
+    let _ = s.add_box("part", 0.012, 0.010, 0.008, sculta.math.ZERO)?
+    assert s.observe(0.0, .Some(larger.view_of())).diff == "part: vol -1.99e-4 -> 9.60e-7 | F +0"
+    let _ = s.add_box("part", 1.0, 1.0, 1.0, sculta.math.ZERO)?
+    assert s.observe_part("part")?.contains("vol=1.000 ")
+}
+
+test "scene observe: volume changes are judged at the size of the part" {
+    let s = Scene.new()
+    let _ = s.add_box("part", 0.1, 0.1, 0.15, sculta.math.ZERO)?
+    assert s.observe_part("part")?.contains("vol=0.00150 ")
+    let prev = s.invariants_map()
+    let _ = s.add_box("part", 0.1, 0.1, 0.145, sculta.math.ZERO)?
+    assert s.observe(0.0, .Some(prev.view_of())).diff == "part: vol -5.00e-5 -> 0.00145 | F +0"
+    let _ = s.add_box("part", 300.0, 200.0, 100.0, sculta.math.ZERO)?
+    let near = s.observe_snapshot()
+    near[0].1.volume -= 9.31e-10
+    assert s.observe_with_snapshot(0.0, near).diff.is_empty()
+    near[0].1.faces -= 1
+    assert s.observe_with_snapshot(0.0, near).diff == "part: vol +0.000 -> 6000000.000 | F +1"
+}
+
+test "scene observe: a rigid move shows the new bounds" {
+    let s = Scene.new()
+    let _ = s.add_box("b", 1.0, 1.0, 1.0, sculta.math.ZERO)?
+    let prev = s.observe_snapshot()
+    let _ = s.transform("b", sculta.math.v3(5.0, 0.0, 0.0), sculta.math.ZERO, sculta.math.v3(1.0, 1.0, 1.0))?
+    assert s.observe_with_snapshot(0.1, prev).diff.contains("b: bbox=")
+}
+
+/// A block whose lower left front corner is dragged out through its right wall: closed, in one
+/// piece, and passing through itself.
+pub fn t_crossed() -> sculta.mesh.PolyMesh {
+    let m = sculta.primitives.make_box(4.0, 2.0, 3.0, 1)
+    for i in 0..m.verts.len() {
+        if m.verts[i].x < 0.0 && m.verts[i].y < 0.0 && m.verts[i].z < 0.0 { m.verts[i] = sculta.math.v3(5.0, 0.3, 0.4) }
+    }
+    m
+}
+
+test "scene observe: an unverified overlap does not hide a self-intersection" {
+    let s = Scene.new()
+    let _ = s.set_part("bad", t_crossed())?
+    let id = s.part_id("bad").unwrap_or(0).to_u64()
+    s.entries[id].inv.components = 2
+    s.entries[id].checks.set(Checks { overlap: .Some(.Unverified) })
+    let o = s.observe(1.0, .None)
+    assert !o.ok
+    assert o.text.starts_with("ERR [1.00ms]")
+    let all = std.text.join(o.warnings, "\n")
+    assert all.contains("unverified") && all.contains("self-intersecting")
+    assert s.entries[id].checks.get().self_ix == .Some(.Overlap)
+}
+
+test "scene observe: an empty scene" {
+    let s = Scene.new()
+    let o = s.observe(0.0, .None)
+    assert o.ok && o.text.starts_with("OK [0.00ms] parts=0")
+    assert std.json.Value.parse(o.to_json())?.is_object()
+}

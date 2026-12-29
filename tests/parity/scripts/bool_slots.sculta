@@ -1,0 +1,1 @@
+p = box(20,10,3,z0=0) | cut([box(1,8,4,at=(i*3-6,0,2)) for i in range(5)])

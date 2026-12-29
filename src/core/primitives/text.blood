@@ -1,0 +1,139 @@
+namespace sculta.primitives
+
+/// Characters of the built-in 5x7 font, in the order of `GLYPHS`.
+priv const FONT: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._:!?,;/\\+*=()[]#%&@'\"<>$$"
+
+/// Seven rows of five pixels per character of `FONT`, packed five bits per row, top row highest.
+priv const GLYPHS: [u64; 62] = [
+    0x3A31FC631, 0x7A31F463E, 0x3E108420F, 0x7A318C63E, 0x7E10F421F, 0x7E10F4210,
+    0x3E10BC62E, 0x4631FC631, 0x7C842109F, 0x1C4214A4C, 0x4654C5251, 0x42108421F,
+    0x4775AC631, 0x47359C631, 0x3A318C62E, 0x7A31F4210, 0x3A318D64D, 0x7A31F5251,
+    0x3E107043E, 0x7C8421084, 0x46318C62E, 0x46318C544, 0x4631AD771, 0x462A22A31,
+    0x462A21084, 0x7C222221F, 0x3A33AE62E, 0x11842108E, 0x3A213221F, 0x78217043E,
+    0x4A52F8842, 0x7E1E0862E, 0x3A1E8C62E, 0x7C2222108, 0x3A317462E, 0x3A317842E,
+    0x0000F8000, 0x00000018C, 0x00000001F, 0x008401080, 0x108421004, 0x3A2131004,
+    0x000003088, 0x018C03088, 0x044222110, 0x410820841, 0x0084F9080, 0x02AE23AA0,
+    0x001F07C00, 0x088842082, 0x208210888, 0x39084210E, 0x38421084E, 0x015F57D40,
+    0x674222173, 0x325264E4D, 0x3A37ADE0F, 0x108000000, 0x294000000, 0x006C83060,
+    0x030609B00, 0x3E94714BE,
+]
+
+priv fn glyph(c: std.text.Char) -> u64 {
+    let up: u32 = if c >= 97 && c <= 122 { c - 32 } else { c }
+    if up > 127 { return 0 }
+    let key = up.to_u8()
+    for i in 0..FONT.len() { if FONT.byte(i) == key { return GLYPHS[i] } }
+    0
+}
+
+/// The ASCII letters an accented or typographic character stands for, or an empty string.
+priv fn fold(c: std.text.Char) -> str {
+    let groups: [(str, str); 18] = [
+        ("ÀÁÂÃÄÅàáâãäå", "A"), ("Çç", "C"), ("ÈÉÊËèéêë", "E"), ("ÌÍÎÏìíîï", "I"), ("Ññ", "N"), ("ÒÓÔÕÖØòóôõöø", "O"),
+        ("ÙÚÛÜùúûü", "U"), ("Ýýÿ", "Y"), ("ß", "SS"), ("Ææ", "AE"), ("Œœ", "OE"), ("Þþ", "TH"), ("Ðð", "D"),
+        ("–—", "-"), ("’‘", "'"), ("“”", "\""), (" ", " "), ("", ""),
+    ]
+    for g in groups { for x in g.0.chars() { if x == c { return g.1.clone() } } }
+    ""
+}
+
+priv fn escaped(c: std.text.Char) -> str {
+    if c == 9 { return "\\t" }
+    if c == 10 { return "\\n" }
+    if c == 13 { return "\\r" }
+    let out = "\\u{"
+    let digits = "0123456789abcdef"
+    let shift: u32 = 28
+    let started = false
+    loop (s: u32 = shift) {
+        let d = (c >> s) & 15
+        if d != 0 || started || s == 0 {
+            out.push(digits[d.to_u64()..d.to_u64() + 1])
+            started = true
+        }
+        if s == 0 { break }
+        continue(s - 4)
+    }
+    out.push("}")
+    out
+}
+
+/// Extruded block typography centred in XY, standing on z in [0, depth].
+pub fn make_text_3d(text: str, height: f64, depth: f64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if text.trim().is_empty() { fail sculta.Error { msg: "text3d requires non-empty text" } }
+    let total = 0u64
+    for _ in text.chars() { total += 1 }
+    if total > 64 { fail sculta.Error { msg: "text3d exceeds maximum of 64 characters" } }
+    if !height.is_finite() || !depth.is_finite() || height <= 1e-5 || depth <= 1e-5 { fail sculta.Error { msg: "text3d height and depth must be positive" } }
+    let chars: Vec<std.text.Char> = []
+    let missing: Vec<std.text.Char> = []
+    for c in text.chars() {
+        let folded = fold(c)
+        if !folded.is_empty() {
+            for x in folded.chars() { chars.push(x) }
+        } else if glyph(c) != 0 {
+            chars.push(c)
+        } else {
+            let seen = false
+            for x in missing { if x == c { seen = true } }
+            if !seen { missing.push(c) }
+        }
+    }
+    if missing.len() > 0 {
+        let listed = ""
+        for i in 0..missing.len() {
+            let c = missing[i]
+            if i > 0 { listed.push(" ") }
+            listed.push("'")
+            if c < 32 || (c >= 127 && c < 160) { listed.push(escaped(c)) } else { std.text.push_char(mut listed, c) }
+            listed.push("'")
+        }
+        fail sculta.Error { msg: "text3d: unsupported character(s) $listed (built-in 5x7 font supports ASCII A-Z, 0-9, punctuation, and Latin-1 accents; transliterate to ASCII)" }
+    }
+    let cell = height / 7.0
+    let pitch = cell * 6.0
+    let x_off = -0.5 * (chars.len().to_f64() * pitch - cell)
+    let y_off = -0.5 * height
+    let gap = cell * 0.04
+    let out = sculta.mesh.PolyMesh.new()
+    // One bar per horizontal pixel run, with a gap between rows so bars never share edges.
+    for ci in 0..chars.len() {
+        let bits = glyph(chars[ci])
+        let gx = x_off + ci.to_f64() * pitch
+        for ry in 0..7u64 {
+            let row = (bits >> (5 * (6 - ry))) & 31
+            let col = 0u64
+            while col < 5 {
+                if (row >> (4 - col)) & 1 == 0 {
+                    col += 1
+                    continue
+                }
+                let start = col
+                while col < 5 && (row >> (4 - col)) & 1 != 0 { col += 1 }
+                let w = (col - start).to_f64()
+                let at = sculta.math.v3(gx + (start.to_f64() + 0.5 * w) * cell, y_off + ((6 - ry).to_f64() + 0.5) * cell, depth * 0.5)
+                push_bar(mut out, at, w * cell - gap, cell - gap, depth, op_id)
+            }
+        }
+    }
+    if out.faces.len() == 0 { fail sculta.Error { msg: "text3d produced no visible glyphs" } }
+    for fi in 0..out.faces.len() { out.add_tag(fi, "text") }
+    out
+}
+
+/// One box of the given size at `at`, with the tags and planes of `make_box`.
+priv fn push_bar(mut m: sculta.mesh.PolyMesh, at: sculta.math.Vec3, sx: f64, sy: f64, sz: f64, op_id: u32) {
+    let bar = make_box_raw(sx, sy, sz, op_id)
+    let base = m.verts.len().to_u32()
+    let surf = m.surfaces.len().to_u32()
+    for v in bar.verts { m.verts.push(v.add(at)) }
+    for s in bar.surfaces {
+        let moved = s
+        moved.origin = s.origin.add(at)
+        m.surfaces.push(moved)
+    }
+    for fi in 0..bar.faces.len() {
+        let t = m.intern_tags(bar.tagsets[bar.faces[fi].tags.to_u64()].names)
+        let _ = face(mut m, [base + v for v in bar.loop_of(fi)], op_id, t, surf + bar.faces[fi].surf)
+    }
+}

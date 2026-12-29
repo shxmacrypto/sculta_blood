@@ -1,0 +1,59 @@
+/// The scene's side of `sculta.op_cache`. Off unless enabled: it pays only in a session that
+/// evaluates similar scripts again and again, like MCP.
+namespace sculta.scene
+
+/// Start remembering operation results, in at most `max_bytes` of meshes.
+pub fn Scene.enable_op_cache(mut s: Scene, max_bytes: u64) { s.cache = sculta.op_cache.OpCache.new(max_bytes) }
+
+pub fn Scene.has_op_cache(s: Scene) -> bool { s.cache.enabled }
+
+/// An empty default scene that takes over this scene's cache.
+pub fn Scene.fresh_with_same_cache(mut s: Scene) -> Scene {
+    let out = Scene.new()
+    out.cache = std.mem.replace(mut s.cache, sculta.op_cache.OpCache.off())
+    out
+}
+
+/// Complete `key` with what operations read from the scene, before the operation takes its id.
+/// `None`: the operation cannot be cached.
+pub fn Scene.op_key(s: Scene, move key: sculta.op_cache.OpKeyBuilder) -> Option<sculta.op_cache.OpKey> {
+    if !s.cache.enabled { return .None }
+    key.word(s.max_faces_per_part)
+    key.finish(s.now.op_counter)
+}
+
+/// Answer an operation from memory, leaving the counter and the notes as a real run would.
+pub fn Scene.cached_op(mut s: Scene, key: sculta.op_cache.OpKey) -> Option<sculta.op_cache.OpResult> {
+    if key.counter != s.now.op_counter { return .None }
+    let .Some((result, counter)) = s.cache.replay(key, mut s.query_notes) else { return .None }
+    s.now.op_counter = counter
+    .Some(result)
+}
+
+/// Take this right before running an operation whose result may be stored.
+pub fn Scene.op_mark(s: Scene) -> OpMark { OpMark { notes: s.query_notes.len(), warnings: s.eval_warnings.len() + s.subsurf_seam_warnings.len() } }
+
+/// Remember a successful operation, unless it raised a warning. The caller must not offer results of
+/// operations that shifted a Boolean tool.
+pub fn Scene.store_op(mut s: Scene, move key: sculta.op_cache.OpKey, mark: OpMark, result: sculta.op_cache.OpResult) {
+    if s.op_mark().warnings != mark.warnings || s.query_notes.len() < mark.notes { return }
+    s.cache.put_op(key, s.now.op_counter, s.query_notes[mark.notes..], result)
+}
+
+/// A stored mesh with the same content key.
+pub fn Scene.entry_with_content(s: Scene, key: (u64, u64)) -> Option<u64> {
+    for i in 0..s.entries.len() {
+        if s.entries[i].live && s.entries[i].content == .Some(key) { return .Some(i) }
+    }
+    .None
+}
+
+/// `mesh` with everything found out about its equal `e`.
+pub fn Entry.recall(e: Entry, move mesh: sculta.mesh.PolyMesh) -> Entry {
+    mesh.si_cert = e.mesh.si_cert
+    mesh.manifold_cert = e.mesh.manifold_cert
+    Entry {
+        mesh, inv: e.inv.clone(), certs: e.certs, checks: std.cell.Cell.new(e.checks.get()),
+        sealed: std.cell.Cell.new(e.sealed.get()), content: e.content,
+    }
+}

@@ -1,0 +1,6 @@
+units("mm")
+bracket = box(80, 40, 10, z0=0)
+  | add(box(10, 40, 60, at=(-35, 0, 30)))
+  | bevel(vertical, 4, segs=2)
+  | cut(cyl(5, 30, segs=20, at=(20, 0, 5)))
+  | cut(cyl(5, 30, segs=20, axis=x, at=(-35, 0, 42)))

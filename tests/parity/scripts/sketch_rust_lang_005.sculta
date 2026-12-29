@@ -1,0 +1,4 @@
+p_rrect = extrude2d(rrect(4, 2, 0.4, segs=6), 0, 1)
+p_super = extrude2d(superellipse(2, 1.5, 4.0, segs=48), 0, 1)
+p_lens = extrude2d(lens(4, 1.6, segs=32), 0, 1)
+p_ell = extrude2d(ellipse(2, 1, segs=32), 0, 1)

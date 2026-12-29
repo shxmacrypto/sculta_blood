@@ -1,0 +1,55 @@
+namespace sculta.units
+
+/// Length unit of a model's coordinates. Scenes default to metres.
+@derive(Copy, Eq, Show)
+pub enum Unit { Micrometer, Millimeter, Centimeter, Meter, Inch, Foot }
+
+/// Parse a symbol or an English unit name, ignoring case and surrounding whitespace.
+pub fn Unit.parse(s: str) -> Unit fails { sculta.Error } {
+    let name: str = s.trim().lower()
+    match name {
+        "um" | "micron" | "microns" | "micrometer" | "micrometers" | "micrometre" | "micrometres" => .Micrometer,
+        "mm" | "millimeter" | "millimeters" | "millimetre" | "millimetres" => .Millimeter,
+        "cm" | "centimeter" | "centimeters" | "centimetre" | "centimetres" => .Centimeter,
+        "m" | "meter" | "meters" | "metre" | "metres" => .Meter,
+        "in" | "inch" | "inches" => .Inch,
+        "ft" | "foot" | "feet" => .Foot,
+        _ => fail sculta.Error { msg: "unknown unit '$name' (valid: m, cm, mm, um, in, ft)" },
+    }
+}
+
+/// Length of one unit in metres.
+pub fn Unit.meters_per_unit(u: Unit) -> f64 {
+    match u {
+        .Micrometer => 1e-6,
+        .Millimeter => 1e-3,
+        .Centimeter => 1e-2,
+        .Meter => 1.0,
+        .Inch => 0.0254,
+        .Foot => 0.3048,
+    }
+}
+
+/// Short symbol, as accepted by `Unit.parse`.
+pub fn Unit.symbol(u: Unit) -> str {
+    match u {
+        .Micrometer => "um",
+        .Millimeter => "mm",
+        .Centimeter => "cm",
+        .Meter => "m",
+        .Inch => "in",
+        .Foot => "ft",
+    }
+}
+
+/// Value of the `unit` attribute of a 3MF `<model>`.
+pub fn Unit.threemf_name(u: Unit) -> str {
+    match u {
+        .Micrometer => "micron",
+        .Millimeter => "millimeter",
+        .Centimeter => "centimeter",
+        .Meter => "meter",
+        .Inch => "inch",
+        .Foot => "foot",
+    }
+}

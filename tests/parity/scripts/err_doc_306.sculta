@@ -1,0 +1,4 @@
+top = box("top", 2.4, 1.4, 0.12, (0, 0, 0.94))
+for sx in (-1.04, 1.04):
+    for sy in (-0.54, 0.54):
+        bool_op(top, box("leg", 0.12, 0.12, 0.88, (sx, sy, 0.44)), 'UNION')

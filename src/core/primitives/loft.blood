@@ -1,0 +1,386 @@
+namespace sculta.primitives
+
+/// Check a loft profile and make it CCW, keeping point 0 first.
+priv fn normalize_ccw_2d(raw: [(f64, f64)]) -> Vec<(f64, f64)> fails { sculta.Error } {
+    let n = raw.len()
+    if n < 3 { fail sculta.Error { msg: "loft profile requires at least 3 2D points" } }
+    for p in raw {
+        if !p.0.is_finite() || !p.1.is_finite() { fail sculta.Error { msg: "loft profile contains non-finite coordinates" } }
+    }
+    let flip = area2(raw) < 0.0
+    let pts: Vec<(f64, f64)> = [raw[if flip { (n - i) % n } else { i }] for i in 0..n]
+    let total = 0.0
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        total += std.f64.hypot(b.0 - a.0, b.1 - a.1)
+    }
+    if total < 1e-9 { fail sculta.Error { msg: "loft profile has zero perimeter" } }
+    pts
+}
+
+/// Resample a closed polygon to `n` vertices: keeps every corner when it has fewer, else samples
+/// uniformly by arc length.
+priv fn resample_closed_2d(raw: [(f64, f64)], n: u64) -> Vec<(f64, f64)> fails { sculta.Error } {
+    let pts = normalize_ccw_2d(raw)?
+    let m = pts.len()
+    if m == n { return pts }
+    let lens: Vec<f64> = []
+    for i in 0..m {
+        let a = pts[i]
+        let b = pts[(i + 1) % m]
+        lens.push(std.f64.hypot(b.0 - a.0, b.1 - a.1))
+    }
+    let out: Vec<(f64, f64)> = Vec.with_capacity(n)
+    if m < n {
+        let counts: Vec<u64> = Vec.filled(m, 1u64)
+        for _ in m..n {
+            let best = 0u64
+            let step: f64 = -1.0
+            for i in 0..m {
+                let s = lens[i] / counts[i].to_f64()
+                if s > step {
+                    step = s
+                    best = i
+                }
+            }
+            counts[best] += 1
+        }
+        for i in 0..m {
+            let a = pts[i]
+            let b = pts[(i + 1) % m]
+            for k in 0..counts[i] {
+                let t = k.to_f64() / counts[i].to_f64()
+                out.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t))
+            }
+        }
+        return out
+    }
+    let cum: Vec<f64> = [0.0]
+    let total = 0.0
+    for l in lens {
+        total += l
+        cum.push(total)
+    }
+    let seg = 0u64
+    for k in 0..n {
+        let target = total * k.to_f64() / n.to_f64()
+        while seg + 1 < m && cum[seg + 1] < target { seg += 1 }
+        let s0 = cum[seg]
+        let s1 = cum[seg + 1]
+        let t = if s1 - s0 > 1e-12 { (target - s0) / (s1 - s0) } else { 0.0 }
+        let a = pts[seg]
+        let b = pts[(seg + 1) % m]
+        out.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t))
+    }
+    out
+}
+
+/// Rotate `curr` to the cyclic shift with the least centred squared distance to `prev`.
+priv fn align_ring_to_prev(prev: [(f64, f64)], mut curr: Vec<(f64, f64)>) {
+    let n = prev.len()
+    if n == 0 || curr.len() != n { return }
+    let inv = 1.0 / n.to_f64()
+    let px = 0.0
+    let py = 0.0
+    let cx = 0.0
+    let cy = 0.0
+    for i in 0..n {
+        px += prev[i].0
+        py += prev[i].1
+        cx += curr[i].0
+        cy += curr[i].1
+    }
+    px *= inv
+    py *= inv
+    cx *= inv
+    cy *= inv
+    let best = 0u64
+    let best_cost: f64 = std.f64.INFINITY
+    for shift in 0..n {
+        let cost = 0.0
+        for i in 0..n {
+            let c = curr[(i + shift) % n]
+            let dx = (c.0 - cx) - (prev[i].0 - px)
+            let dy = (c.1 - cy) - (prev[i].1 - py)
+            cost += dx * dx + dy * dy
+            if cost >= best_cost { break }
+        }
+        if cost < best_cost - 1e-12 {
+            best_cost = cost
+            best = shift
+        }
+    }
+    if best == 0 { return }
+    let turned: Vec<(f64, f64)> = [curr[(i + best) % n] for i in 0..n]
+    curr = turned
+}
+
+/// Axial interpolation between loft stations: straight, monotone cubic Hermite, or natural spline.
+@derive(Copy, Eq, Show)
+pub enum LoftInterp { Linear, Pchip, Spline }
+
+/// Parse a loft interpolation mode name.
+pub fn LoftInterp.parse(s: str) -> LoftInterp fails { sculta.Error } {
+    let name = std.text.ascii_lower_str(s.trim())
+    if name == "linear" || name == "none" { return LoftInterp.Linear }
+    if name == "pchip" || name == "hermite" || name == "monotone" { return LoftInterp.Pchip }
+    if name == "spline" || name == "cubic" || name == "natural" { return LoftInterp.Spline }
+    fail sculta.Error { msg: "unknown loft interp '$name' (expected \"linear\", \"pchip\", or \"spline\")" }
+}
+
+/// A cross-section at height `z`.
+pub struct Station {
+    pub z: f64
+    pub ring: Vec<(f64, f64)>
+}
+
+priv fn end_slope(h0: f64, h1: f64, d0: f64, d1: f64) -> f64 {
+    let s = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1)
+    if s * d0 <= 0.0 {
+        s = 0.0
+    } else if d0 * d1 <= 0.0 && s.abs() > 3.0 * d0.abs() {
+        s = 3.0 * d0
+    }
+    s
+}
+
+/// Fritsch-Carlson monotone cubic Hermite slopes.
+priv fn pchip_slopes(xs: [f64], ys: [f64]) -> Vec<f64> {
+    let n = xs.len()
+    let m: Vec<f64> = Vec.filled(n, 0.0)
+    if n < 2 { return m }
+    let h: Vec<f64> = []
+    let d: Vec<f64> = []
+    for i in 0..n - 1 {
+        h.push(xs[i + 1] - xs[i])
+        d.push((ys[i + 1] - ys[i]) / h[i])
+    }
+    if n == 2 { return [d[0], d[0]] }
+    for i in 1..n - 1 {
+        if d[i - 1] * d[i] > 0.0 {
+            let w1 = 2.0 * h[i] + h[i - 1]
+            let w2 = h[i] + 2.0 * h[i - 1]
+            m[i] = (w1 + w2) / (w1 / d[i - 1] + w2 / d[i])
+        }
+    }
+    m[0] = end_slope(h[0], h[1], d[0], d[1])
+    m[n - 1] = end_slope(h[n - 2], h[n - 3], d[n - 2], d[n - 3])
+    m
+}
+
+/// Natural cubic spline second derivatives (Thomas algorithm).
+priv fn spline_derivs(xs: [f64], ys: [f64]) -> Vec<f64> {
+    let n = xs.len()
+    let c: Vec<f64> = Vec.filled(n, 0.0)
+    if n <= 2 { return c }
+    let h: Vec<f64> = []
+    for i in 0..n - 1 { h.push(xs[i + 1] - xs[i]) }
+    let m = n - 2
+    let diag: Vec<f64> = []
+    let rhs: Vec<f64> = []
+    for i in 0..m {
+        let k = i + 1
+        diag.push(2.0 * (h[k - 1] + h[k]))
+        rhs.push(6.0 * ((ys[k + 1] - ys[k]) / h[k] - (ys[k] - ys[k - 1]) / h[k - 1]))
+    }
+    for i in 1..m {
+        // lower[i] = h[i], upper[i - 1] = h[i]
+        let f = h[i] / diag[i - 1]
+        diag[i] -= f * h[i]
+        rhs[i] -= f * rhs[i - 1]
+    }
+    c[n - 2] = rhs[m - 1] / diag[m - 1]
+    let i = m - 1
+    while i > 0 {
+        i -= 1
+        c[i + 1] = (rhs[i] - h[i + 1] * c[i + 2]) / diag[i]
+    }
+    c
+}
+
+priv fn eval_span(interp: LoftInterp, y0: f64, y1: f64, k0: f64, k1: f64, h: f64, t: f64) -> f64 {
+    match interp {
+        .Pchip => {
+            let t2 = t * t
+            let t3 = t2 * t
+            (2.0 * t3 - 3.0 * t2 + 1.0) * y0 + (t3 - 2.0 * t2 + t) * h * k0 + (-2.0 * t3 + 3.0 * t2) * y1 + (t3 - t2) * h * k1
+        },
+        .Spline => {
+            let a = 1.0 - t
+            a * y0 + t * y1 + ((a * a * a - a) * k0 + (t * t * t - t) * k1) * (h * h) / 6.0
+        },
+        .Linear => y0 + (y1 - y0) * t,
+    }
+}
+
+priv fn interpolate_loft_rings(st: [Station], interp: LoftInterp, steps: u64) -> Vec<Station> {
+    let m = st.len()
+    let segs = st[0].ring.len()
+    let zs: Vec<f64> = [s.z for s in st]
+    // Coefficients of vertex `vi` at station `s`: coef[vi * m + s].
+    let xc: Vec<f64> = Vec.filled(segs * m, 0.0)
+    let yc: Vec<f64> = Vec.filled(segs * m, 0.0)
+    for vi in 0..segs {
+        let xv: Vec<f64> = [s.ring[vi].0 for s in st]
+        let yv: Vec<f64> = [s.ring[vi].1 for s in st]
+        if interp != LoftInterp.Linear {
+            let cx = if interp == LoftInterp.Pchip { pchip_slopes(zs, xv) } else { spline_derivs(zs, xv) }
+            let cy = if interp == LoftInterp.Pchip { pchip_slopes(zs, yv) } else { spline_derivs(zs, yv) }
+            for s in 0..m {
+                xc[vi * m + s] = cx[s]
+                yc[vi * m + s] = cy[s]
+            }
+        }
+    }
+    let out: Vec<Station> = []
+    for s in 0..m - 1 {
+        out.push(Station { z: st[s].z, ring: st[s].ring.clone() })
+        let z0 = zs[s]
+        let h = zs[s + 1] - z0
+        for step in 1..steps {
+            let t = step.to_f64() / steps.to_f64()
+            let ring: Vec<(f64, f64)> = Vec.with_capacity(segs)
+            for vi in 0..segs {
+                let (x0, y0) = st[s].ring[vi]
+                let (x1, y1) = st[s + 1].ring[vi]
+                let k = vi * m + s
+                ring.push((eval_span(interp, x0, x1, xc[k], xc[k + 1], h, t), eval_span(interp, y0, y1, yc[k], yc[k + 1], h, t)))
+            }
+            // Cubic overshoot must not collapse or invert a ring.
+            let a = area2(ring)
+            if !a.is_finite() || a <= 1e-12 {
+                for vi in 0..segs {
+                    let (x0, y0) = st[s].ring[vi]
+                    let (x1, y1) = st[s + 1].ring[vi]
+                    ring[vi] = (x0 + (x1 - x0) * t, y0 + (y1 - y0) * t)
+                }
+            }
+            out.push(Station { z: z0 + t * h, ring })
+        }
+    }
+    out.push(Station { z: st[m - 1].z, ring: st[m - 1].ring.clone() })
+    out
+}
+
+/// Watertight loft through 2D cross-sections at elevations.
+pub fn make_loft(sections: [(f64, Vec<(f64, f64)>)], segs: u64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    make_loft_interp(sections, segs, 0.0, true, LoftInterp.Linear, 1, op_id)?
+}
+
+/// Loft with cyclic ring alignment and, when `thickness > 0`, an open-ended hollow shell.
+pub fn make_loft_ext(sections: [(f64, Vec<(f64, f64)>)], segs: u64, thickness: f64, align: bool, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    make_loft_interp(sections, segs, thickness, align, LoftInterp.Linear, 1, op_id)?
+}
+
+/// Loft with smooth axial interpolation, `steps` subdivisions per span.
+pub fn make_loft_interp(sections: [(f64, Vec<(f64, f64)>)], segs_in: u64, thickness: f64, align: bool, interp: LoftInterp, steps: u64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if sections.len() < 2 { fail sculta.Error { msg: "loft requires at least 2 (z, profile) sections" } }
+    if !thickness.is_finite() || thickness < 0.0 { fail sculta.Error { msg: "loft thickness must be finite and >= 0 (got $thickness)" } }
+    for s in sections { if !s.0.is_finite() { fail sculta.Error { msg: "loft section z elevation must be finite" } } }
+    let order: Vec<u64> = [i for i in 0..sections.len()]
+    order.sort_by { a, b =>
+        let x = sections[a].0
+        let y = sections[b].0
+        if x < y { .Less } else if x > y { .Greater } else { a.cmp(b) }
+    }
+    for i in 1..order.len() {
+        let z = sections[order[i - 1]].0
+        if z == sections[order[i]].0 { fail sculta.Error { msg: "loft requires distinct section elevations (z=$z is repeated)" } }
+    }
+    let k0 = sections[order[0]].1.len()
+    let same = k0 >= 3
+    for s in sections { if s.1.len() != k0 { same = false } }
+    if segs_in == 0 && !same { fail sculta.Error { msg: "loft exact=true requires all cross-section profiles to have the same vertex count" } }
+    // Equal-size rings already correspond one to one; resampling them would round off corners.
+    let segs = if same { k0 } else { clamp_count(segs_in, 8, 128) }
+    let rings: Vec<Station> = []
+    for i in order {
+        let prof: [(f64, f64)] = sections[i].1
+        let pts = if same { normalize_ccw_2d(prof)? } else { resample_closed_2d(prof, segs)? }
+        if align && rings.len() > 0 { align_ring_to_prev(rings[rings.len() - 1].ring, mut pts) }
+        rings.push(Station { z: sections[i].0, ring: pts })
+    }
+    if interp != LoftInterp.Linear && rings.len() >= 2 {
+        let sub = clamp_count(steps, 1, 64)
+        if sub > 1 { rings = interpolate_loft_rings(rings, interp, sub) }
+    }
+    let n = rings.len()
+    let m = sculta.mesh.PolyMesh.new()
+    let none = sculta.mesh.NO_SURF
+    let t_loft = tag(mut m, "loft")
+    let w = segs.to_u32()
+    if thickness > 1e-9 {
+        // Outward vertex normals from all incident outer quads.
+        let outer: Vec<sculta.math.Vec3> = Vec.with_capacity(n * segs)
+        for s in rings { for p in s.ring { outer.push(sculta.math.v3(p.0, p.1, s.z)) } }
+        let normals: Vec<sculta.math.Vec3> = Vec.filled(n * segs, sculta.math.ZERO)
+        for s in 0..n - 1 {
+            for i in 0..segs {
+                let j = (i + 1) % segs
+                let a = s * segs + i
+                let b = s * segs + j
+                let c = b + segs
+                let d = a + segs
+                let q = outer[b].sub(outer[a]).cross(outer[c].sub(outer[a])).add(outer[c].sub(outer[a]).cross(outer[d].sub(outer[a])))
+                if q.len_sq() > 1e-24 {
+                    for v in [a, b, c, d] { normals[v] = normals[v].add(q) }
+                }
+            }
+        }
+        for s in 0..n {
+            let cx = 0.0
+            let cy = 0.0
+            for i in 0..segs {
+                cx += outer[s * segs + i].x
+                cy += outer[s * segs + i].y
+            }
+            cx /= segs.to_f64()
+            cy /= segs.to_f64()
+            for i in 0..segs {
+                let p = outer[s * segs + i]
+                let nn = normals[s * segs + i]
+                if nn.len_sq() <= 1e-24 { nn = sculta.math.v3(p.x - cx, p.y - cy, 0.0) }
+                let unit = if nn.len_sq() > 1e-24 { nn.normalized() } else { sculta.math.X }
+                let _ = m.add_vert(p)
+                let _ = m.add_vert(p.sub(unit.mul(thickness)))
+            }
+        }
+        let t_inner = tag(mut m, "inner")
+        for s in 0..n - 1 {
+            for i in 0..segs {
+                let o = (2 * (s * segs + i)).to_u32()
+                let oj = (2 * (s * segs + (i + 1) % segs)).to_u32()
+                let up = 2 * w
+                let _ = face(mut m, [o, oj, oj + up, o + up], op_id, t_loft, none)
+                let _ = face(mut m, [o + 1, o + up + 1, oj + up + 1, oj + 1], op_id, t_inner, none)
+            }
+        }
+        let t_bot = tag(mut m, "bottom")
+        let t_top = tag(mut m, "top")
+        for i in 0..segs {
+            let j = (i + 1) % segs
+            let o = (2 * i).to_u32()
+            let oj = (2 * j).to_u32()
+            let l = (2 * (n - 1) * segs).to_u32()
+            let _ = face(mut m, [o, o + 1, oj + 1, oj], op_id, t_bot, none)
+            let _ = face(mut m, [l + o, l + oj, l + oj + 1, l + o + 1], op_id, t_top, none)
+        }
+    } else {
+        for s in rings { for p in s.ring { let _ = m.add_vert(sculta.math.v3(p.0, p.1, s.z)) } }
+        for s in 0..n - 1 {
+            for i in 0..segs {
+                let a = (s * segs + i).to_u32()
+                let b = (s * segs + (i + 1) % segs).to_u32()
+                let _ = face(mut m, [a, b, b + w, a + w], op_id, t_loft, none)
+            }
+        }
+        let t_bot = tag(mut m, "bottom")
+        let _ = face(mut m, run(0, segs, 1, true), op_id, t_bot, none)
+        let t_top = tag(mut m, "top")
+        let _ = face(mut m, run(((n - 1) * segs).to_u32(), segs, 1, false), op_id, t_top, none)
+    }
+    let _ = m.ensure_outward_winding()
+    tag_sweep_or_loft_planar_surfaces(mut m)
+    m
+}

@@ -1,0 +1,458 @@
+namespace sculta.ops
+
+/// A line to draw on flat faces without changing their shape.
+pub enum ImprintCurve {
+    /// Points in the plane of the face, or world x and y for level faces.
+    Poly2D { pts: Vec<(f64, f64)>, closed: bool }
+    /// Points thrown square onto the face.
+    Poly3D { pts: Vec<sculta.math.Vec3>, closed: bool }
+    /// Outlines as separate segments. A point is inside when an odd number of them lies to its right.
+    Segments2D(Vec<((f64, f64), (f64, f64))>)
+}
+
+priv fn seg_len(a: (f64, f64), b: (f64, f64)) -> f64 { (b.0 - a.0).hypot(b.1 - a.1) }
+
+/// The point at `t` between the ends of `s`.
+priv fn along(s: ((f64, f64), (f64, f64)), t: f64) -> (f64, f64) { (s.0.0 + (s.1.0 - s.0.0) * t, s.0.1 + (s.1.1 - s.0.1) * t) }
+
+/// Outline of the upper caps of `m` seen from above, or of the lower ones if it has no upper ones.
+pub fn extract_mesh_imprint_segments(m: sculta.mesh.PolyMesh) -> Vec<((f64, f64), (f64, f64))> fails { sculta.Error } {
+    if m.faces.len() == 0 || m.verts.len() == 0 { fail refuse("imprint: source mesh is empty") }
+    let caps: Vec<u64> = []
+    let below: Vec<u64> = []
+    for fi in 0..m.faces.len() {
+        let z = m.face_normal(fi).z
+        if z > 0.7 { caps.push(fi) }
+        if z < -0.7 { below.push(fi) }
+    }
+    if caps.len() == 0 { caps = below }
+    if caps.len() == 0 { fail refuse("imprint: source mesh has no horizontal cap faces to project") }
+    // Corners at the same place count as one, numbered in order of appearance.
+    let flat = sculta.mesh.PolyMesh.new()
+    let ids: Map<(i64, i64), u32> = Map.new()
+    let l: Vec<u32> = []
+    for fi in caps {
+        l.clear()
+        for v in m.loop_of(fi) {
+            let p = m.verts[v.to_u64()]
+            let key = (fn_cell(p.x * 1e7), fn_cell(p.y * 1e7))
+            let id = ids.lookup(key) ?? NONE
+            if id == NONE {
+                id = flat.add_vert(sculta.math.v3(p.x, p.y, 0.0))
+                ids.insert(key, id)
+            }
+            push_new(mut l, id)
+        }
+        close_loop(mut l)
+        if l.len() > 1 { let _ = new_face(mut flat, l, 0, 0) }
+    }
+    let out: Vec<((f64, f64), (f64, f64))> = []
+    let last: Option<u64> = .None
+    for e in open_edges(flat, [f for f in 0..flat.faces.len()]) {
+        if last == .Some(e) { continue }
+        last = .Some(e)
+        let (a, b) = (flat.verts[key_hi(e).to_u64()], flat.verts[key_lo(e).to_u64()])
+        if seg_len((a.x, a.y), (b.x, b.y)) > 1e-9 { out.push(((a.x, a.y), (b.x, b.y))) }
+    }
+    if out.len() == 0 { fail refuse("imprint: source mesh produced no boundary edges") }
+    out
+}
+
+/// A new vertex `w` on the directed edge `edge`, at `t` from its start.
+@derive(Copy)
+priv struct EdgeSplit { edge: u64, t: f64, w: u32 }
+
+/// Draw curves on flat faces. The faces are cut along them, the shape stays the same. Regions that
+/// closed curves surround get the tags `imprint` and `tag`.
+pub fn imprint_curves_on_faces(m: sculta.mesh.PolyMesh, curves: [ImprintCurve], selector: Option<sculta.selector.FaceSelector>, tag: str, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if m.faces.len() == 0 || m.verts.len() == 0 { fail refuse("imprint: target mesh is empty") }
+    if curves.len() == 0 { fail refuse("imprint: no curves provided") }
+    let chosen = if selector is .Some(s) { s.select(m) } else { faces_for(m, curves) }
+    if chosen.len() == 0 { fail refuse("imprint: face selector matched 0 faces") }
+    let target: Vec<bool> = Vec.filled(m.faces.len(), false)
+    for f in chosen { target[f] = true }
+
+    let out = shell_of(m)
+    take_policy(mut out, m)
+    out.placement_count = m.placement_count
+    out.verts = m.verts.clone()
+    let splits: Vec<EdgeSplit> = []
+    // Old faces that were kept whole, by their index in `out`.
+    let whole: Vec<bool> = []
+    let cut = false
+    for fi in 0..m.faces.len() {
+        if target[fi] && imprint_face(m, fi, curves, tag, op_id, mut out, mut splits)? {
+            cut = true
+            while whole.len() < out.faces.len() { whole.push(false) }
+            continue
+        }
+        copy_face(mut out, m, m.faces[fi])
+        whole.push(true)
+    }
+    if !cut { fail refuse("imprint: curves did not intersect any selected planar face") }
+    pad_corners(mut out)
+    if splits.len() == 0 { return out }
+
+    // Give the new vertices to the faces across the split edges, from start to end of the edge there.
+    splits.sort_by { a, b => if a.edge != b.edge { a.edge.cmp(b.edge) } else if a.t > b.t { .Less } else if a.t < b.t { .Greater } else { a.w.cmp(b.w) } }
+    let old = out.clone()
+    out.faces.clear()
+    out.corners.clear()
+    out.uvs.clear()
+    out.colors.clear()
+    for fi in 0..old.faces.len() {
+        let f = old.faces[fi]
+        if !whole[fi] {
+            copy_face(mut out, old, f)
+            continue
+        }
+        let at = out.corners.len()
+        let start = f.start.to_u64()
+        let n = f.n.to_u64()
+        for i in 0..n {
+            let (a, b) = (start + i, start + (i + 1) % n)
+            push_corner(mut out, old, a, b, 0.0, old.corners[a])
+            let back = pack(old.corners[b], old.corners[a])
+            let (lo, hi): (u64, u64) = (0, splits.len())
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if splits[mid].edge < back { lo = mid + 1 } else { hi = mid }
+            }
+            while lo < splits.len() && splits[lo].edge == back {
+                push_corner(mut out, old, a, b, 1.0 - splits[lo].t, splits[lo].w)
+                lo += 1
+            }
+        }
+        f.start = at.to_u32()
+        f.n = (out.corners.len() - at).to_u32()
+        out.faces.push(f)
+    }
+    out
+}
+
+/// Append corner vertex `v` with the UV and colour at `t` between the corners `a` and `b` of `old`.
+priv fn push_corner(mut out: sculta.mesh.PolyMesh, old: sculta.mesh.PolyMesh, a: u64, b: u64, t: f64, v: u32) {
+    out.corners.push(v)
+    let k = t.to_f32()
+    if old.uvs.len() > 0 {
+        let (x, y) = (old.uvs[a], old.uvs[b])
+        out.uvs.push(if t == 0.0 { x } else { [x[0] + (y[0] - x[0]) * k, x[1] + (y[1] - x[1]) * k] })
+    }
+    if old.colors.len() > 0 { out.colors.push(if t == 0.0 { old.colors[a] } else { mix(old.colors[a], old.colors[b], k) }) }
+}
+
+/// The faces to draw on when none are named: those in the plane of the 3D points, or the nearest one,
+/// and the top without 3D points.
+priv fn faces_for(m: sculta.mesh.PolyMesh, curves: [ImprintCurve]) -> Vec<u64> {
+    let points: Vec<sculta.math.Vec3> = []
+    for c in curves {
+        if c is .Poly3D { pts, closed } {
+            for p in pts { points.push(p) }
+        }
+    }
+    if points.len() == 0 { return sculta.selector.FaceSelector.Top.select(m) }
+    let tol = 1e-3 * m.aabb().size().len().max(1.0)
+    let out: Vec<u64> = []
+    let best = std.f64.INFINITY
+    let nearest: Vec<u64> = []
+    for fi in 0..m.faces.len() {
+        let n = m.face_normal(fi)
+        if n.len_sq() < 0.5 || m.faces[fi].n < 3 { continue }
+        let o = m.verts[m.loop_of(fi)[0].to_u64()]
+        let far: f64 = 0.0
+        for p in points { far = far.max(p.sub(o).dot(n).abs()) }
+        if far <= tol { out.push(fi) }
+        if far < best {
+            best = far
+            nearest = [fi]
+        }
+    }
+    if out.len() > 0 { out } else { nearest }
+}
+
+/// The plane of one face with axes: world x and y for level faces.
+@derive(Copy)
+priv struct FacePlane { o: sculta.math.Vec3, u: sculta.math.Vec3, v: sculta.math.Vec3 }
+
+priv fn FacePlane.flat(p: FacePlane, x: sculta.math.Vec3) -> (f64, f64) { (x.sub(p.o).dot(p.u), x.sub(p.o).dot(p.v)) }
+
+priv fn plane_of(m: sculta.mesh.PolyMesh, fi: u64, n: sculta.math.Vec3) -> FacePlane {
+    let z = m.verts[m.loop_of(fi)[0].to_u64()].z
+    if n.z.abs() > 0.99 { return FacePlane { o: sculta.math.v3(0.0, 0.0, z), u: sculta.math.X, v: if n.z > 0.0 { sculta.math.Y } else { sculta.math.Y.neg() } } }
+    let u = (if n.z.abs() < 0.9 { sculta.math.Z } else { sculta.math.X }).cross(n).normalized()
+    FacePlane { o: m.face_centroid(fi), u, v: n.cross(u).normalized() }
+}
+
+/// Append the segments of a polyline, and to `rings` too if it is closed.
+priv fn push_line(pts: [(f64, f64)], closed: bool, mut segs: Vec<((f64, f64), (f64, f64))>, mut rings: Vec<((f64, f64), (f64, f64))>) {
+    let n = pts.len()
+    if n < 2 { return }
+    let ring = closed && n >= 3
+    for i in 0..if ring { n } else { n - 1 } {
+        let s = (pts[i], pts[(i + 1) % n])
+        if seg_len(s.0, s.1) <= 1e-9 { continue }
+        segs.push(s)
+        if ring { rings.push(s) }
+    }
+}
+
+/// Parameters on `s` and on `c`-`d` where the two lines cross.
+priv fn crossing(s: ((f64, f64), (f64, f64)), c: (f64, f64), d: (f64, f64)) -> Option<(f64, f64)> {
+    let (ax, ay) = (s.1.0 - s.0.0, s.1.1 - s.0.1)
+    let (cx, cy) = (d.0 - c.0, d.1 - c.1)
+    let den = ax * cy - ay * cx
+    if den.abs() <= 1e-18 { return .None }
+    let (x, y) = (c.0 - s.0.0, c.1 - s.0.1)
+    .Some(((x * cy - y * cx) / den, (x * ay - y * ax) / den))
+}
+
+priv fn sort_floats(mut xs: Vec<f64>) { xs.sort_by { a, b => sculta.invariants.total_cmp(a, b) } }
+
+/// The parts of the segments inside `poly` or on its edge.
+priv fn inside_parts(segs: [((f64, f64), (f64, f64))], poly: [(f64, f64)], tol: f64) -> Vec<((f64, f64), (f64, f64))> {
+    let out: Vec<((f64, f64), (f64, f64))> = []
+    let ts: Vec<f64> = []
+    for s in segs {
+        let len = seg_len(s.0, s.1)
+        if len <= tol { continue }
+        ts.clear()
+        ts.push(0.0)
+        ts.push(1.0)
+        for i in 0..poly.len() {
+            if crossing(s, poly[i], poly[(i + 1) % poly.len()]) is .Some(x) {
+                if x.0 > 1e-9 && x.0 < 1.0 - 1e-9 && x.1 >= -1e-9 && x.1 <= 1.0 + 1e-9 { ts.push(x.0) }
+            }
+        }
+        sort_floats(mut ts)
+        for i in 1..ts.len() {
+            if (ts[i] - ts[i - 1]) * len <= tol { continue }
+            let mid = along(s, 0.5 * (ts[i] + ts[i - 1]))
+            if sculta.curves.pt_in_poly_2d(mid, poly) || outline_distance(mid, poly) <= tol { out.push((along(s, ts[i - 1]), along(s, ts[i]))) }
+        }
+    }
+    out
+}
+
+/// The segments cut where they cross each other.
+priv fn uncrossed(segs: [((f64, f64), (f64, f64))], tol: f64) -> Vec<((f64, f64), (f64, f64))> {
+    let cuts: Vec<Vec<f64>> = []
+    for s in segs { cuts.push([0.0, 1.0]) }
+    for i in 0..segs.len() {
+        for j in i + 1..segs.len() {
+            if crossing(segs[i], segs[j].0, segs[j].1) is .Some(x) {
+                if x.0 < 0.0 || x.0 > 1.0 || x.1 < 0.0 || x.1 > 1.0 { continue }
+                if x.0 > 1e-7 && x.0 < 1.0 - 1e-7 { cuts[i].push(x.0) }
+                if x.1 > 1e-7 && x.1 < 1.0 - 1e-7 { cuts[j].push(x.1) }
+            }
+        }
+    }
+    let out: Vec<((f64, f64), (f64, f64))> = Vec.with_capacity(segs.len())
+    for i in 0..segs.len() {
+        sort_floats(mut cuts[i])
+        let len = seg_len(segs[i].0, segs[i].1)
+        for k in 1..cuts[i].len() {
+            if (cuts[i][k] - cuts[i][k - 1]) * len > tol { out.push((along(segs[i], cuts[i][k - 1]), along(segs[i], cuts[i][k]))) }
+        }
+    }
+    out
+}
+
+/// Whether an odd number of `segs` lies to the right of `p`.
+priv fn odd_inside(p: (f64, f64), segs: [((f64, f64), (f64, f64))]) -> bool {
+    let inside = false
+    for s in segs {
+        let (a, b) = s
+        if (a.1 > p.1) != (b.1 > p.1) && p.0 < a.0 + (p.1 - a.1) * (b.0 - a.0) / (b.1 - a.1) { inside = !inside }
+    }
+    inside
+}
+
+/// The triangulation of one face, and the mesh vertex of each of its points.
+priv struct Sheet {
+    cdt: sculta.cdt.Cdt
+    ids: Vec<u32>
+    /// Points in the order they came, with their number in `cdt`.
+    points: Vec<((f64, f64), u32)>
+    reach: f64
+}
+
+/// The number of the point `p`, or of one no further than `reach` from it. A new point is vertex
+/// `known` of the mesh, or a new vertex.
+priv fn Sheet.point(mut s: Sheet, p: (f64, f64), known: Option<u32>, plane: FacePlane, mut out: sculta.mesh.PolyMesh) -> u32 fails { sculta.Error } {
+    for q in s.points {
+        let (x, y) = (q.0.0 - p.0, q.0.1 - p.1)
+        if x * x + y * y <= s.reach * s.reach { return q.1 }
+    }
+    let .Some(v) = s.cdt.insert([p.0, p.1]) else { fail refuse("imprint: failed to insert planar vertex into CDT") }
+    while s.ids.len() <= v.to_u64() { s.ids.push(NONE) }
+    if s.ids[v.to_u64()] == NONE { s.ids[v.to_u64()] = known ?? out.add_vert(plane.o.add(plane.u.mul(p.0)).add(plane.v.mul(p.1))) }
+    s.points.push((p, v))
+    v
+}
+
+/// The nearest point of the outline within `reach` of `p` and away from its corners, with the edge
+/// and the position on it.
+priv fn on_outline(p: (f64, f64), poly: [(f64, f64)], reach: f64) -> Option<((f64, f64), u64, f64)> {
+    let best = std.f64.INFINITY
+    let out: Option<((f64, f64), u64, f64)> = .None
+    for i in 0..poly.len() {
+        let (a, b) = (poly[i], poly[(i + 1) % poly.len()])
+        let (x, y) = (b.0 - a.0, b.1 - a.1)
+        let l2 = x * x + y * y
+        if l2 <= 1e-24 { continue }
+        let t = ((p.0 - a.0) * x + (p.1 - a.1) * y) / l2
+        if t <= 1e-6 || t >= 1.0 - 1e-6 { continue }
+        let q = (a.0 + x * t, a.1 + y * t)
+        let d = seg_len(p, q)
+        if d <= reach && d < best {
+            best = d
+            out = .Some((q, i, t))
+        }
+    }
+    out
+}
+
+/// Cut face `fi` along the curves and append its parts to `out`. False if the face is not flat or no
+/// curve reaches it.
+priv fn imprint_face(m: sculta.mesh.PolyMesh, fi: u64, curves: [ImprintCurve], tag: str, op_id: u32, mut out: sculta.mesh.PolyMesh, mut splits: Vec<EdgeSplit>) -> bool fails { sculta.Error } {
+    let f = m.faces[fi]
+    let normal = m.face_normal(fi)
+    if f.n < 3 || normal.len_sq() < 0.5 { return false }
+    let rim: Vec<u32> = [v for v in m.loop_of(fi)]
+    let p0 = m.verts[rim[0].to_u64()]
+    let bb = sculta.math.Aabb.empty()
+    for v in rim { bb.include(m.verts[v.to_u64()]) }
+    let size = bb.size().len().max(1e-6)
+    for v in rim {
+        if m.verts[v.to_u64()].sub(p0).dot(normal).abs() > 1e-4 * size { return false }
+    }
+    let plane = plane_of(m, fi, normal)
+    let poly: Vec<(f64, f64)> = [plane.flat(m.verts[v.to_u64()]) for v in rim]
+    let area = sculta.curves.poly_area_2d(poly)
+    if area.abs() <= 1e-12 { return false }
+    if area < 0.0 {
+        poly.reverse()
+        rim.reverse()
+    }
+
+    let segs: Vec<((f64, f64), (f64, f64))> = []
+    let rings: Vec<((f64, f64), (f64, f64))> = []
+    for c in curves {
+        match c {
+            .Poly2D { pts, closed } => push_line(pts, closed, mut segs, mut rings),
+            .Poly3D { pts, closed } => push_line([plane.flat(p) for p in pts], closed, mut segs, mut rings),
+            .Segments2D(l) => {
+                for s in l { push_line([s.0, s.1], false, mut segs, mut rings) }
+                for s in l {
+                    if seg_len(s.0, s.1) > 1e-9 { rings.push(s) }
+                }
+            },
+        }
+    }
+    let lines = uncrossed(inside_parts(segs, poly, 1e-8 * size), 1e-8 * size)
+    if lines.len() == 0 { return false }
+
+    let (lo, hi) = (poly[0], poly[0])
+    for p in poly {
+        lo = (lo.0.min(p.0), lo.1.min(p.1))
+        hi = (hi.0.max(p.0), hi.1.max(p.1))
+    }
+    let span = (hi.0 - lo.0).max(hi.1 - lo.1).max(1e-3)
+    let (cu, cv) = (0.5 * (lo.0 + hi.0), 0.5 * (lo.1 + hi.1))
+    let points = poly.len() + lines.len() * 2 + 8
+    let s = Sheet { cdt: sculta.cdt.Cdt.with_capacity(points, points * 3), ids: [NONE, NONE, NONE], points: [], reach: (1e-6 * span).max(1e-9) }
+    if !s.cdt.reset([[cu - 8.0 * span, cv - 4.0 * span], [cu + 8.0 * span, cv - 4.0 * span], [cu, cv + 10.0 * span]], (1e-8 * span).max(1e-11)) {
+        fail refuse("imprint: failed to initialize planar CDT")
+    }
+    let n = poly.len()
+    let edge_ids: Vec<u32> = []
+    for i in 0..n { edge_ids.push(s.point(poly[i], .Some(rim[i]), plane, mut out)?) }
+    for i in 0..n {
+        let (a, b) = (edge_ids[i], edge_ids[(i + 1) % n])
+        if a != b && s.cdt.constrain(a, b).is_none() { fail refuse("imprint: failed to constrain face boundary edge") }
+    }
+    let drawn: Vec<u64> = []
+    for line in lines {
+        let ends: [u32; 2] = [0, 0]
+        for k in 0..2 {
+            let p = if k == 0 { line.0 } else { line.1 }
+            let hit = on_outline(p, poly, s.reach)
+            if hit is .Some(h) { p = h.0 }
+            ends[k] = s.point(p, .None, plane, mut out)?
+            if hit is .Some(h) {
+                let (a, b) = (rim[h.1], rim[(h.1 + 1) % n])
+                let w = s.ids[ends[k].to_u64()]
+                let known = w == a || w == b
+                for x in splits { known = known || (x.w == w && x.edge == pack(a, b)) }
+                if !known { splits.push(EdgeSplit { edge: pack(a, b), t: h.2, w }) }
+            }
+        }
+        if ends[0] == ends[1] { continue }
+        if s.cdt.constrain(ends[0], ends[1]).is_none() { fail refuse("imprint: failed to recover imprint curve constraint") }
+        drawn.push(edge_key(ends[0], ends[1]))
+    }
+
+    // Decide for the largest triangle of every region where the region lies.
+    let regions = s.cdt.compute_regions()
+    let widest: Vec<(f64, u64)> = Vec.filled(regions, (0.0, std.u64.MAX))
+    for t in 0..s.cdt.tri_count() {
+        let v = s.cdt.tri(t)
+        if v[0] < 3 || v[1] < 3 || v[2] < 3 { continue }
+        let a = s.cdt.area2(t)
+        let r = s.cdt.label[t].to_u64()
+        if a > 1e-18 && a > widest[r].0 { widest[r] = (a, t) }
+    }
+    let surfs: Vec<u32> = Vec.filled(regions, sculta.mesh.NO_SURF)
+    let kept: Vec<bool> = Vec.filled(regions, false)
+    let marked: Vec<bool> = Vec.filled(regions, false)
+    let outer_done = false
+    let count: u64 = 0
+    for r in 0..regions {
+        if widest[r].1 == std.u64.MAX { continue }
+        let v = s.cdt.tri(widest[r].1)
+        let (a, b, c) = (s.cdt.p[v[0].to_u64()], s.cdt.p[v[1].to_u64()], s.cdt.p[v[2].to_u64()])
+        let mid = ((a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0)
+        if !sculta.curves.pt_in_poly_2d(mid, poly) { continue }
+        kept[r] = true
+        count += 1
+        marked[r] = rings.len() > 0 && odd_inside(mid, rings)
+        // The first region outside the curves stays part of the old surface; every other region
+        // gets a plane of its own, so that STEP writes it as a face of its own.
+        if !marked[r] && !outer_done {
+            outer_done = true
+            if f.surf != sculta.mesh.NO_SURF {
+                surfs[r] = f.surf
+                continue
+            }
+        }
+        surfs[r] = out.add_surface(sculta.analytic.Surface.plane(p0, normal))
+    }
+    // An open curve that does not divide the face marks the triangles along it.
+    let beside = rings.len() == 0 && count <= 1
+    drawn.sort()
+    let marks = tags_plus(mut out, f.tags, "imprint")
+    if !tag.is_empty() { marks = tags_plus(mut out, marks, tag) }
+    let split = tags_plus(mut out, f.tags, "imprint_split")
+    let first = out.faces.len()
+    for t in 0..s.cdt.tri_count() {
+        let v = s.cdt.tri(t)
+        let r = s.cdt.label[t].to_u64()
+        if v[0] < 3 || v[1] < 3 || v[2] < 3 || !kept[r] { continue }
+        let l: [u32; 3] = [s.ids[v[0].to_u64()], s.ids[v[1].to_u64()], s.ids[v[2].to_u64()]]
+        if l[0] == l[1] || l[1] == l[2] || l[2] == l[0] { continue }
+        let turn = out.newell_of(l)
+        if turn.len_sq() <= 1e-24 { continue }
+        if turn.dot(normal) < 0.0 { l = [l[0], l[2], l[1]] }
+        let mark = marked[r]
+        if beside {
+            for k in 0..3 { mark = mark || find(drawn, edge_key(v[k], v[(k + 1) % 3])).is_some() }
+        }
+        let same = surfs[r] == f.surf
+        let g = push_face(mut out, l, f)
+        out.faces[g].op_id = op_id
+        out.faces[g].surf = surfs[r]
+        out.faces[g].same_sense = if same { f.same_sense } else { true }
+        out.faces[g].tags = if mark { marks } else if same { f.tags } else { split }
+    }
+    out.faces.len() > first
+}

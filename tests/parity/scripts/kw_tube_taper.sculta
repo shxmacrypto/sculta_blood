@@ -1,0 +1,2 @@
+a = tube(pts=[(0,0,0),(0,0,2)], radius=0.2, taper=0.5)
+b = sweep(profile=circle2d(0.2), path=[(3,0,0),(3,0,2)], taper=0.5, twist_deg=45)

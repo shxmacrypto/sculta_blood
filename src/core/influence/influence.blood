@@ -1,0 +1,100 @@
+namespace sculta.influence
+
+// Soft-selection weights for proportional editing.
+
+/// How the distance to a seed is measured.
+@derive(Copy, Eq, Show)
+pub enum Distance {
+    /// Shortest path along polygon edges.
+    Edges,
+    /// Straight through space.
+    Volume,
+}
+
+priv fn falloff(dist: f64, radius: f64) -> f64 {
+    if dist <= 0.0 { return 1.0 }
+    if dist >= radius { return 0.0 }
+    let t = dist / radius
+    1.0 - t * t * (3.0 - 2.0 * t)
+}
+
+@derive(Copy, Eq, Ord)
+priv struct Node { key: u64, rid: u64 }
+
+priv fn node(dist: f64, v: u64) -> Node { Node { key: std.u64.MAX - std.f64.to_bits(dist), rid: std.u64.MAX - v } }
+
+/// Smoothstep weights in `[0, 1]` for every vertex relative to the nearest seed, 0 from `radius`
+/// on. Without seeds every weight is 0.
+pub fn soft_weights(mesh: sculta.mesh.PolyMesh, seeds: [u64], radius: f64, mode: Distance) -> Vec<f64> fails { sculta.Error } {
+    if !radius.is_finite() || radius <= 0.0 {
+        fail sculta.Error { msg: "soft_weights: radius must be finite and positive (got ${sculta.deform.num(radius)})" }
+    }
+    let nv = mesh.verts.len()
+    for s in seeds {
+        if s >= nv { fail sculta.Error { msg: "soft_weights: seed index $s out of range (verts=$nv)" } }
+    }
+    for i in 0..nv {
+        if !mesh.verts[i].is_finite() { fail sculta.Error { msg: "soft_weights: vertex $i has non-finite position" } }
+    }
+    if seeds.is_empty() { return Vec.filled(nv, 0.0) }
+    match mode {
+        .Volume => by_space(mesh, seeds, radius),
+        .Edges => by_edges(mesh, seeds, radius),
+    }
+}
+
+priv fn by_space(mesh: sculta.mesh.PolyMesh, seeds: [u64], radius: f64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(mesh.verts.len())
+    for p in mesh.verts {
+        let near = std.f64.INFINITY
+        for s in seeds { near = std.f64.min(near, p.sub(mesh.verts[s]).len()) }
+        out.push(falloff(near, radius))
+    }
+    out
+}
+
+/// Every edge of every face, in both directions.
+priv fn neighbours(mesh: sculta.mesh.PolyMesh) -> Vec<Vec<u32>> {
+    let nv = mesh.verts.len()
+    let out: Vec<Vec<u32>> = Vec.with_capacity(nv)
+    for _ in 0..nv { out.push([]) }
+    for fi in 0..mesh.faces.len() {
+        let l = mesh.loop_of(fi)
+        for i in 0..l.len() {
+            let u = l[i]
+            let v = l[(i + 1) % l.len()]
+            if u == v || u.to_u64() >= nv || v.to_u64() >= nv { continue }
+            out[u.to_u64()].push(v)
+            out[v.to_u64()].push(u)
+        }
+    }
+    out
+}
+
+priv fn by_edges(mesh: sculta.mesh.PolyMesh, seeds: [u64], radius: f64) -> Vec<f64> {
+    let adj = neighbours(mesh)
+    let dist: Vec<f64> = Vec.filled(mesh.verts.len(), std.f64.INFINITY)
+    let heap: std.BinaryHeap<Node> = std.BinaryHeap.new()
+    for s in seeds {
+        if dist[s] > 0.0 {
+            dist[s] = 0.0
+            heap.push(node(0.0, s))
+        }
+    }
+    while heap.pop() is .Some(top) {
+        let d = std.f64.from_bits(std.u64.MAX - top.key)
+        let u = std.u64.MAX - top.rid
+        if d > dist[u] || d >= radius { continue }
+        for v in adj[u].view_of() {
+            let at = v.to_u64()
+            let nd = d + mesh.verts[at].sub(mesh.verts[u]).len()
+            if nd < dist[at] && nd < radius {
+                dist[at] = nd
+                heap.push(node(nd, at))
+            }
+        }
+    }
+    let out: Vec<f64> = Vec.with_capacity(dist.len())
+    for d in dist { out.push(falloff(d, radius)) }
+    out
+}

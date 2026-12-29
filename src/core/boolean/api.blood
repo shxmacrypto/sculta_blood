@@ -1,0 +1,217 @@
+namespace sculta.boolean
+
+/// Shift, scale and Euler degrees of the tool, tried in turn when nothing else gives a closed result.
+const NUDGES: u64 = 4
+priv fn nudge_step(i: u64) -> (sculta.math.Vec3, f64, sculta.math.Vec3) {
+    if i == 0 { (sculta.math.v3(1.37e-5, -2.11e-5, 1.73e-5), 1.0 + 1.9e-5, sculta.math.ZERO) }
+    else if i == 1 { (sculta.math.v3(-2.91e-5, 1.63e-5, -1.49e-5), 1.0 - 2.3e-5, sculta.math.ZERO) }
+    else if i == 2 { (sculta.math.v3(3.13e-5, 2.71e-5, -2.29e-5), 1.0 + 3.7e-5, sculta.math.v3(0.013, -0.017, 0.011)) }
+    else { (sculta.math.v3(-4.19e-5, -3.53e-5, 2.81e-5), 1.0 - 4.1e-5, sculta.math.v3(-0.019, 0.014, -0.016)) }
+}
+
+/// Copy of tool `b` moved by nudge `i`, and the largest distance a vertex moved. `unit` is the size
+/// the shifts are relative to.
+priv fn shifted_tool(b: sculta.mesh.PolyMesh, i: u64, unit: f64) -> (sculta.mesh.PolyMesh, Option<f64>) {
+    let (move_by, scale, turn) = nudge_step(i)
+    let shift = move_by.mul(unit)
+    let c = b.aabb().center()
+    let rot = sculta.math.euler_xyz_deg_matrix(turn.x, turn.y, turn.z)
+    let out = b.clone()
+    let far: f64 = 0.0
+    for k in 0..out.verts.len() {
+        let p = b.verts[k]
+        let q = c.add(p.sub(c).mul(scale).mul_mat3(rot)).add(shift)
+        out.verts[k] = q
+        far = far.max(q.sub(p).len())
+    }
+    for k in 0..out.surfaces.len() {
+        let s = out.surfaces[k]
+        s.origin = c.add(s.origin.sub(c).mul(scale).mul_mat3(rot)).add(shift)
+        s.axis = s.axis.mul_mat3(rot)
+        s.ref_dir = s.ref_dir.mul_mat3(rot)
+        s.r0 = s.r0 * scale
+        if s.kind == .Torus { s.r1 = s.r1 * scale }
+        out.surfaces[k] = s
+    }
+    (out, if far.is_finite() { .Some(far) } else { .None })
+}
+
+/// The boxes share more than a face, edge or corner.
+@inline priv fn share_volume(a: sculta.math.Aabb, b: sculta.math.Aabb) -> bool {
+    let lo = a.min.max(b.min)
+    let hi = a.max.min(b.max)
+    lo.x < hi.x && lo.y < hi.y && lo.z < hi.z
+}
+
+/// Wall thickness of a sheet or shell, `2 * volume / area`, whichever way it is turned.
+priv fn effective_thickness(m: sculta.mesh.PolyMesh) -> f64 {
+    let area: f64 = 0.0
+    for fi in 0..m.faces.len() { area += m.face_area(fi) }
+    if area > 0.0 { 2.0 * m.signed_volume().abs() / area } else { 0.0 }
+}
+
+/// Numbers for the faces of each connected part, joined through shared vertices of an edge.
+priv fn face_parts(m: sculta.mesh.PolyMesh) -> (Vec<u32>, u64) {
+    let parent = Vec.with_capacity<u32>(m.faces.len())
+    for fi in 0..m.faces.len() { parent.push(fi.to_u32()) }
+    let rim = KeyMap.new(m.corners.len() / 2 + 8)
+    let first: Vec<u32> = []
+    for fi in 0..m.faces.len() {
+        let l = m.loop_of(fi)
+        for i in 0..l.len() {
+            let e = rim.add(edge_key(l[i], l[if i + 1 == l.len() { 0 } else { i + 1 }])).to_u64()
+            if e == first.len() { first.push(fi.to_u32()) } else { join_sets(mut parent, first[e], fi.to_u32()) }
+        }
+    }
+    let count: u64 = 0
+    let part = Vec.filled<u32>(m.faces.len(), 0)
+    for fi in 0..m.faces.len() {
+        let r = find_root(mut parent, fi.to_u32()).to_u64()
+        if r == fi {
+            part[fi] = count.to_u32()
+            count += 1
+        } else {
+            part[fi] = part[r]
+        }
+    }
+    (part, count)
+}
+
+/// Faces of each part that hangs together through shared edges, in the order of their first faces.
+pub fn connected_face_groups(m: sculta.mesh.PolyMesh) -> Vec<Vec<u64>> {
+    let (part, count) = face_parts(m)
+    let out: Vec<Vec<u64>> = []
+    for _ in 0..count { out.push([]) }
+    for fi in 0..part.len() { out[part[fi].to_u64()].push(fi) }
+    out
+}
+
+/// Where a boolean failed, for the warning text.
+@derive(Copy)
+priv struct Hint { spot: Option<[f64; 3]>, plane: Option<(u8, f64)>, delta: Option<f64> }
+
+priv fn failure_hint(box_a: sculta.math.Aabb, box_b: sculta.math.Aabb, spot: sculta.math.Aabb) -> Hint {
+    let ext = box_a.max.max(box_b.max).sub(box_a.min.min(box_b.min))
+    let scale = ext.x.max(ext.y).max(ext.z).max(1e-9)
+    let tol = 1e-4 * scale
+    let letters: [u8; 3] = [120, 121, 122]
+    let plane: Option<(u8, f64)> = .None
+    let c = spot.center()
+    if spot.is_valid() {
+        let s = spot.size()
+        let order: [u64; 3] = [2, 0, 1]
+        for k in order {
+            if plane.is_none() && s.at(k) <= tol && (s.at((k + 1) % 3) > tol || s.at((k + 2) % 3) > tol) { plane = .Some((letters[k], c.at(k))) }
+        }
+    } else {
+        c = box_a.min.max(box_b.min).add(box_a.max.min(box_b.max)).mul(0.5)
+    }
+    for k in 0..3 {
+        if plane.is_some() { break }
+        let lo = box_a.min.at(k)
+        let hi = box_a.max.at(k)
+        if (lo - box_b.min.at(k)).abs() <= tol || (lo - box_b.max.at(k)).abs() <= tol { plane = .Some((letters[k], lo)) }
+        else if (hi - box_b.max.at(k)).abs() <= tol || (hi - box_b.min.at(k)).abs() <= tol { plane = .Some((letters[k], hi)) }
+    }
+    Hint { spot: if c.is_finite() { .Some([c.x, c.y, c.z]) } else { .None }, plane, delta: .Some((0.02 * scale).max(1e-3).min(1.0)) }
+}
+
+/// Result of a boolean, whether every edge of it is closed, and how many of its first faces are
+/// copies of faces of `a`. `foreign`: untouched faces of `b` follow somewhere.
+pub struct Outcome { mesh: sculta.mesh.PolyMesh, clean: bool, copied: u64 = 0, foreign: bool = false }
+
+/// `a` or `b` as it is.
+priv fn unchanged(m: sculta.mesh.PolyMesh, is_a: bool) -> Outcome { Outcome { mesh: m.clone(), clean: true, copied: if is_a { m.faces.len() } else { 0 }, foreign: !is_a } }
+
+/// `a op b` without looking for a lost result. Always gives a mesh.
+priv fn combine(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op: BoolOp, b_name: Option<str>, wanted_id: u32) -> Outcome {
+    let op_id = wanted_id
+    for f in a.faces { if f.op_id >= op_id { op_id = if f.op_id == 0xFFFF_FFFF { f.op_id } else { f.op_id + 1 } } }
+    let box_a = a.aabb()
+    let box_b = b.aabb()
+    if !box_a.is_valid() || !box_b.is_valid() {
+        if op == .Intersect { return Outcome { mesh: sculta.mesh.PolyMesh.new(), clean: true } }
+        let use_a = op == .Difference || box_a.is_valid()
+        return if use_a { unchanged(a, true) } else { unchanged(b, false) }
+    }
+    let ext = box_a.max.max(box_b.max).sub(box_a.min.min(box_b.min))
+    let scale = ext.x.max(ext.y).max(ext.z).max(1e-9)
+    if !box_a.overlaps(box_b, 1e-5 * scale) || (op != .Union && !share_volume(box_a, box_b)) {
+        if op == .Intersect { return Outcome { mesh: sculta.mesh.PolyMesh.new(), clean: true } }
+        let r = unchanged(a, true)
+        if op == .Union {
+            r.mesh.append_mesh(b)
+            r.mesh.nudges.append_copy(b.nudges)
+            r.foreign = true
+            for fi in r.copied..r.mesh.faces.len() { r.mesh.faces[fi].op_id = op_id }
+        }
+        return r
+    }
+    let solid_a = Solid.new(a)
+    let solid_b = Solid.new(b)
+    let reach = box_a.min.min(box_b.min).neg().max(box_a.max.max(box_b.max))
+    let ulps = 1.5e-14 * reach.x.max(reach.y).max(reach.z)
+    let best = Pass { mesh: sculta.mesh.PolyMesh.new(), bad: NEVER + 1, spot: sculta.math.Aabb.empty(), copied: 0, foreign: false }
+    let steps: [f64; 5] = [1e-11, 1e-10, 1e-9, 1e-8, 1e-7]
+    for s in steps {
+        let r = run_pass(a, b, mut solid_a, mut solid_b, box_a, box_b, op, b_name, op_id, (s * scale).max(ulps))
+        if r.bad == 0 { return Outcome { mesh: std.mem.replace(mut r.mesh, sculta.mesh.PolyMesh.new()), clean: true, copied: r.copied, foreign: r.foreign } }
+        if r.bad < best.bad { best = r }
+    }
+    retry_shifted(a, b, mut solid_a, box_a, box_b, op, b_name, op_id, scale, ulps, move best)
+}
+
+/// Last resort: move the tool a little, and report it.
+@cold priv fn retry_shifted(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, mut solid_a: Solid, box_a: sculta.math.Aabb, box_b: sculta.math.Aabb, op: BoolOp, b_name: Option<str>, op_id: u32, scale: f64, ulps: f64, move first: Pass) -> Outcome {
+    let best = first
+    let unit = if scale >= 0.25 && scale <= 8.0 { 1.0 } else { scale }
+    let h = failure_hint(box_a, box_b, best.spot)
+    let event = ToolNudge { op_id, attempt: 0, kind: .Global, displacement: .None, failure_centroid: h.spot, coplanar_plane: h.plane, suggested_delta: h.delta, op: .Some(op) }
+    let best_event: Option<ToolNudge> = .None
+    let detached: Option<sculta.mesh.PolyMesh> = .None
+    let detached_event = event
+    let parts = if op == .Union { face_parts(a).1 + face_parts(b).1 } else { 0 }
+    for i in 0..NUDGES {
+        let (tool, moved) = shifted_tool(b, i, unit)
+        let solid_b = Solid.new(tool)
+        let r = run_pass(a, tool, mut solid_a, mut solid_b, box_a, tool.aabb(), op, b_name, op_id, (1e-11 * scale).max(ulps))
+        event.attempt = i
+        event.displacement = moved
+        if r.bad == 0 && r.mesh.faces.len() > 0 {
+            if op == .Union && face_parts(r.mesh).1 >= parts {
+                if detached.is_none() {
+                    detached = .Some(std.mem.replace(mut r.mesh, sculta.mesh.PolyMesh.new()))
+                    detached_event = event
+                    detached_event.kind = .Detached
+                }
+                continue
+            }
+            event.kind = .Global
+            let size = tool.aabb().size()
+            // No thicker than the shift itself: an artefact of the shift.
+            if op != .Union && effective_thickness(r.mesh) < 5e-4 * size.x.max(size.y).max(size.z) + 1e-4 * unit {
+                event.kind = .ThinResultSuppressed
+                r.mesh = sculta.mesh.PolyMesh.new()
+            }
+            r.mesh.nudges.push(event)
+            return Outcome { mesh: std.mem.replace(mut r.mesh, sculta.mesh.PolyMesh.new()), clean: true, copied: r.copied, foreign: r.foreign }
+        }
+        if r.bad < best.bad {
+            best = r
+            event.kind = .BestEffort
+            best_event = .Some(event)
+        }
+    }
+    if std.mem.replace(mut detached, .None) is .Some(m) {
+        let out = m
+        out.nudges.push(detached_event)
+        return Outcome { mesh: out, clean: true, foreign: true }
+    }
+    if best.bad >= NEVER { return Outcome { mesh: if op == .Intersect { sculta.mesh.PolyMesh.new() } else { a.clone() }, clean: false } }
+    if best_event is .Some(e) { best.mesh.nudges.push(e) }
+    Outcome { mesh: std.mem.replace(mut best.mesh, sculta.mesh.PolyMesh.new()), clean: false }
+}
+
+/// Remove and return the tool shifts recorded on `m` since the last call.
+pub fn take_tool_nudges(mut m: sculta.mesh.PolyMesh) -> Vec<ToolNudge> { std.mem.replace(mut m.nudges, []) }
+

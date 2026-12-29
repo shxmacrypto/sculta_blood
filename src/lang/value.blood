@@ -1,0 +1,391 @@
+namespace sculta.lang
+
+const MAX_BATCH_POINTS: u64 = 512
+const MAX_COMP_ITERS: u64 = 2048
+
+/// A value of the language. Errors of the functions below hold only the reason: the call that
+/// uses the value puts `line N: name(): ` in front.
+pub enum Val {
+    Num(f64)
+    Bool(bool)
+    Str(str)
+    /// A bare `x`, `y` or `z`. It works as a string, but a numeric error should say that the name is not set.
+    Axis(str)
+    /// Lists and tuples are the same.
+    List(Vec<Val>)
+    /// A mesh in the `Pool`.
+    Mesh(u32)
+    /// A function: its index in `Code.fns`.
+    Fn(u32)
+}
+
+pub fn num(v: Val) -> f64 fails { sculta.Error } {
+    match v {
+        .Num(n) => n
+        .Axis(s) => { fail bad("expected number, got axis name '$s' (assign a number to '$s' before use)") }
+        _ => { fail bad("expected number") }
+    }
+}
+
+pub fn flag(v: Val) -> bool fails { sculta.Error } {
+    match v {
+        .Bool(b) => b
+        .Num(n) => n != 0.0
+        _ => { fail bad("expected bool") }
+    }
+}
+
+pub fn text(v: Val) -> str fails { sculta.Error } {
+    match v {
+        .Str(s) => s.clone()
+        .Axis(s) => s.clone()
+        _ => { fail bad("expected string") }
+    }
+}
+
+pub fn vec3(v: Val) -> sculta.math.Vec3 fails { sculta.Error } {
+    if v is .List(xs) {
+        if xs.len() == 3 { return sculta.math.v3(num(xs[0])?, num(xs[1])?, num(xs[2])?) }
+    }
+    fail bad("expected 3-tuple (x, y, z)")
+}
+
+pub fn vec2(v: Val) -> (f64, f64) fails { sculta.Error } {
+    if v is .List(xs) {
+        if xs.len() == 2 { return (num(xs[0])?, num(xs[1])?) }
+    }
+    fail bad("expected 2-tuple (x, y)")
+}
+
+/// A color as red, green, blue and alpha.
+pub fn rgba(v: Val) -> [f32; 4] fails { sculta.Error } {
+    if v is .List(xs) {
+        if xs.len() == 3 || xs.len() == 4 {
+            let alpha = if xs.len() == 4 { num(xs[3])? } else { 1.0 }
+            return [num(xs[0])?.to_f32(), num(xs[1])?.to_f32(), num(xs[2])?.to_f32(), alpha.to_f32()]
+        }
+    }
+    fail bad("expected RGB (r, g, b) or RGBA (r, g, b, a) tuple")
+}
+
+/// One point or a list of points.
+pub fn vec3_list(v: Val) -> Vec<sculta.math.Vec3> fails { sculta.Error } {
+    let .List(xs) = v else { fail bad("expected (x,y,z) or [(x,y,z), ...]") }
+    if xs.len() == 3 {
+        // Three elements with no tuple among them can only be one point, so a wrong element is
+        // reported as such, wherever it sits.
+        let nested = false
+        for x in xs { if x is .List(_) { nested = true } }
+        if xs[0] is .Num(_) || !nested { return [vec3(v)?] }
+    }
+    let out = Vec.with_capacity<sculta.math.Vec3>(xs.len())
+    for x in xs { out.push(vec3(x)?) }
+    out
+}
+
+pub fn vec2_list(v: Val) -> Vec<(f64, f64)> fails { sculta.Error } {
+    let .List(xs) = v else { fail bad("expected list of (a, b) pairs") }
+    let out = Vec.with_capacity<(f64, f64)>(xs.len())
+    for x in xs {
+        let .List(p) = x else { fail bad("expected list of (a, b) pairs") }
+        if p.len() != 2 { fail bad("expected list of (a, b) pairs") }
+        out.push((num(p[0])?, num(p[1])?))
+    }
+    out
+}
+
+/// One 2D loop, or a list of loops.
+pub fn loops_2d(v: Val) -> Vec<Vec<(f64, f64)>> fails { sculta.Error } {
+    let .List(xs) = v else { fail bad("expected 2D loop [(x,y),...] or region [[(x,y),...], ...]") }
+    if xs.is_empty() { return [] }
+    if xs[0] is .List(first) {
+        if first.len() == 2 && first[0] is .Num(_) && first[1] is .Num(_) { return [vec2_list(v)?] }
+    }
+    let out = Vec.with_capacity<Vec<(f64, f64)>>(xs.len())
+    for x in xs { out.push(vec2_list(x)?) }
+    out
+}
+
+pub fn num_list(v: Val, wrong: str) -> Vec<f64> fails { sculta.Error } {
+    let .List(xs) = v else { fail bad(wrong) }
+    let out = Vec.with_capacity<f64>(xs.len())
+    for x in xs { out.push(num(x)?) }
+    out
+}
+
+pub fn pivot(v: Val) -> sculta.mesh.Pivot fails { sculta.Error } {
+    if v is .List(_) {
+        return .Point { p: vec3(v)? }
+    }
+    sculta.mesh.Pivot.parse(text(v)?)?
+}
+
+pub fn point3(p: sculta.math.Vec3) -> Val { .List([.Num(p.x), .Num(p.y), .Num(p.z)]) }
+
+fn point2(p: (f64, f64)) -> Val { .List([.Num(p.0), .Num(p.1)]) }
+
+fn loop_value(pts: [(f64, f64)]) -> Val {
+    let out = Vec.with_capacity<Val>(pts.len())
+    for p in pts { out.push(point2(p)) }
+    .List(move out)
+}
+
+/// A region as a value: a single loop without the list around it.
+fn region_value(loops: [Vec<(f64, f64)>]) -> Val {
+    if loops.len() == 1 { return loop_value(loops[0]) }
+    let out = Vec.with_capacity<Val>(loops.len())
+    for l in loops { out.push(loop_value(l)) }
+    .List(move out)
+}
+
+pub fn truthy(v: Val) -> bool {
+    match v {
+        .Bool(b) => b
+        .Num(n) => n != 0.0
+        .Str(s) => !s.is_empty()
+        .List(xs) => !xs.is_empty()
+        _ => true
+    }
+}
+
+/// A mesh, or a list with a mesh at any depth.
+pub fn has_mesh(v: Val) -> bool {
+    match v {
+        .Mesh(_) => true
+        .List(xs) => {
+            for x in xs { if has_mesh(x) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+/// What a message calls a value that is not a list. `quote` goes around numbers and bools.
+@cold
+fn describe_value(v: Val, quote: str) -> str {
+    match v {
+        .Num(n) => "number $quote${num_text(n)}$quote"
+        .Bool(b) => "bool $quote$b$quote"
+        .Str(s) => "string \"$s\""
+        .Axis(s) => "string \"$s\""
+        .Mesh(_) => "a mesh"
+        .Fn(_) => "a function"
+        .List(_) => "a list"
+    }
+}
+
+pub fn finite(v: f64) -> f64 fails { sculta.Error } {
+    if !std.f64.is_finite(v) { fail bad("non-finite numeric result (${num_text(v)})") }
+    v
+}
+
+/// The result of a maths function: an error if it is not finite, and `0.0` for `-0.0`.
+fn result(v: f64) -> Val fails { sculta.Error } { .Num(no_neg_zero(finite(v)?)) }
+
+/// Counts must be whole numbers.
+fn whole_named(v: f64, param: str) -> u64 fails { sculta.Error } {
+    if !(v >= 0.0 && v <= 1e9) || v != std.f64.floor(v) {
+        fail bad("$param must be whole numbers >= 0 and at most 1e9 (got ${num_text(v)})")
+    }
+    v.to_u64()
+}
+
+fn whole(v: f64) -> u64 fails { sculta.Error } { whole_named(v, "counts such as segs, levels, n and degree")? }
+
+/// A `rand` argument. Maths functions can differ in the last bit between platforms; below 2^32 that
+/// cannot turn one whole number into another. The message leaves the value out for the same reason.
+fn seed_arg(v: f64, arg: str) -> f64 fails { sculta.Error } {
+    if v == std.f64.floor(v) && std.f64.abs(v) <= 4294967296.0 { return v }
+    fail bad("$arg must be a whole number from -2^32 to 2^32, such as a loop index or a literal seed")
+}
+
+@overflow(wrap)
+fn mix64(v: u64) -> u64 {
+    let x = v + 0x9E37_79B9_7F4A_7C15
+    x = (x ^ (x >> 30)) * 0xBF58_476D_1CE4_E5B9
+    x = (x ^ (x >> 27)) * 0x94D0_49BB_1331_11EB
+    x ^ (x >> 31)
+}
+
+/// A number in `[0, 1)` fixed by both arguments, the same on every run and platform.
+fn seeded_rand(i: f64, seed: f64) -> f64 {
+    let h = mix64(std.f64.to_bits(no_neg_zero(i)) ^ mix64(std.f64.to_bits(no_neg_zero(seed))))
+    (h >> 11).to_f64() / 9007199254740992.0
+}
+
+/// The numbers of `range(stop)`, `range(start, stop)` or `range(start, stop, step)`.
+fn expand_range(args: [Val], has_keywords: bool) -> Vec<Val> fails { sculta.Error } {
+    if has_keywords { fail bad("range() takes positional arguments only: range(stop) or range(start, stop, step)") }
+    if args.len() == 0 || args.len() > 3 { fail bad("range() takes 1 to 3 arguments, got ${args.len()}") }
+    let v: [i64; 3] = [0, 0, 1]
+    for i in 0..args.len() {
+        let n = num(args[i])?
+        if n != std.f64.floor(n) || std.f64.abs(n) > 1e9 {
+            fail bad("range() arguments must be whole integers from -1e9 to 1e9 (got ${num_text(n)})")
+        }
+        v[i] = n.to_i64()
+    }
+    if args.len() == 1 {
+        v[1] = v[0]
+        v[0] = 0
+    }
+    let step = v[2]
+    if step == 0 { fail bad("range() step must not be 0") }
+    let span = if step > 0 { v[1] - v[0] } else { v[0] - v[1] }
+    let stride = if step > 0 { step } else { -step }
+    let count: i64 = if span > 0 { (span + stride - 1) / stride } else { 0 }
+    if count > MAX_COMP_ITERS.to_i64() {
+        fail bad("range count ($count) exceeds limit ($MAX_COMP_ITERS). Split into ranges of $MAX_COMP_ITERS or fewer, one call each")
+    }
+    let out = Vec.with_capacity<Val>(count.to_u64())
+    for i in 0..count { out.push(.Num((v[0] + i * step).to_f64())) }
+    out
+}
+
+/// `==`, `<` and the others: the answer, and how a failed `assert` shows the comparison.
+fn compare(op: T, a: Val, b: Val) -> (bool, str) fails { sculta.Error } {
+    let sym = symbol(op)
+    let equal = false
+    let shown = ""
+    let kind = ""
+    if a is .Num(x) {
+        if b is .Num(y) {
+            if !std.f64.is_finite(x) || !std.f64.is_finite(y) {
+                fail bad("non-finite number in comparison (${num_text(x)} $sym ${num_text(y)})")
+            }
+            return (compare_nums(op, x, y), "")
+        }
+        if b is .Axis(s) { fail bad("expected number, got axis name '$s' (assign a number to '$s' before use)") }
+    }
+    if a is .Bool(x) {
+        if b is .Bool(y) {
+            equal = x == y
+            kind = "booleans"
+            shown = "expected $x $sym $y"
+        }
+    }
+    if a is .List(xs) {
+        if b is .List(ys) {
+            equal = xs.len() == ys.len()
+            let i: u64 = 0
+            while equal && i < xs.len() {
+                equal = compare(.EqEq, xs[i], ys[i])?.0
+                i += 1
+            }
+            kind = "lists"
+            shown = "expected list (len ${xs.len()}) $sym list (len ${ys.len()})"
+        }
+    }
+    if a is .Str(_) | .Axis(_) {
+        if b is .Str(_) | .Axis(_) {
+            let x = text(a)?
+            let y = text(b)?
+            equal = x == y
+            kind = "strings"
+            shown = "expected \"$x\" $sym \"$y\""
+        }
+        if a is .Axis(s) {
+            if b is .Num(_) { fail bad("expected number, got axis name '$s' (assign a number to '$s' before use)") }
+        }
+    }
+    if kind.is_empty() { fail bad("cannot compare incompatible values with '$sym'") }
+    if op is .EqEq { return (equal, shown) }
+    if op is .BangEq { return (!equal, shown) }
+    fail bad("operator '$sym' is not valid for $kind (use '==' or '!=')")
+}
+
+/// Compares with the tolerance that hides rounding.
+fn compare_nums(op: T, a: f64, b: f64) -> bool {
+    let tol = 1e-9 * (1.0 + std.f64.max(std.f64.abs(a), std.f64.abs(b)))
+    match op {
+        .EqEq => std.f64.abs(a - b) <= tol
+        .BangEq => std.f64.abs(a - b) > tol
+        .Lt => a < b
+        .Le => a <= b + 1e-12
+        .Gt => a > b
+        _ => a >= b - 1e-12
+    }
+}
+
+@cold
+fn compare_detail(op: T, a: Val, b: Val, shown: str) -> str {
+    if a is .Num(x) {
+        if b is .Num(y) {
+            let d = x - y
+            let sign = if d >= 0.0 { "+" } else { "" }
+            return "expected ${fixed(x, 6)} ${symbol(op)} ${fixed(y, 6)} (delta=$sign${fixed(d, 6)})"
+        }
+    }
+    shown.clone()
+}
+
+/// Meshes that values refer to. A mesh that a name holds is pinned: an operation that changes it
+/// works on a copy. Every other mesh has one user, which may take it.
+pub struct Pool {
+    slots: Vec<Slot>
+    free: Vec<u32>
+}
+
+struct Slot {
+    mesh: sculta.mesh.PolyMesh
+    state: u8
+}
+
+const FREE: u8 = 0
+const LOOSE: u8 = 1
+const PINNED: u8 = 2
+
+pub fn Pool.put(mut p: Pool, move m: sculta.mesh.PolyMesh) -> Val {
+    if p.free.is_empty() {
+        p.slots.push(Slot { mesh: move m, state: LOOSE })
+        return .Mesh((p.slots.len() - 1).to_u32())
+    }
+    let i = p.free[p.free.len() - 1]
+    p.free.truncate(p.free.len() - 1)
+    p.slots[i.to_u64()].mesh = move m
+    p.slots[i.to_u64()].state = LOOSE
+    .Mesh(i)
+}
+
+pub fn Pool.take(mut p: Pool, i: u32) -> sculta.mesh.PolyMesh {
+    let k = i.to_u64()
+    if p.slots[k].state == PINNED { return p.slots[k].mesh.clone() }
+    p.free.push(i)
+    p.slots[k].state = FREE
+    std.mem.replace(mut p.slots[k].mesh, sculta.mesh.PolyMesh.new())
+}
+
+pub fn Pool.pin(mut p: Pool, v: Val) {
+    match v {
+        .Mesh(i) => { p.slots[i.to_u64()].state = PINNED }
+        .List(xs) => { for x in xs { p.pin(x) } }
+        _ => {}
+    }
+}
+
+/// Frees the meshes of a value that nothing else uses.
+pub fn Pool.done(mut p: Pool, v: Val) {
+    match v {
+        .Mesh(i) => {
+            if p.slots[i.to_u64()].state == LOOSE {
+                p.free.push(i)
+                p.slots[i.to_u64()].state = FREE
+                p.slots[i.to_u64()].mesh = sculta.mesh.PolyMesh.new()
+            }
+        }
+        .List(xs) => { for x in xs { p.done(x) } }
+        _ => {}
+    }
+}
+
+/// Frees every mesh that no variable holds.
+fn Pool.sweep(mut p: Pool, vars: Map<str, Val>) {
+    if p.free.len() == p.slots.len() { return }
+    for i in 0..p.slots.len() { if p.slots[i].state == PINNED { p.slots[i].state = LOOSE } }
+    for name in vars.keys_view() {
+        if vars.get_view(name) is .Some(v) { p.pin(v) }
+    }
+    for i in 0..p.slots.len() {
+        if p.slots[i].state == LOOSE { p.done(.Mesh(i.to_u32())) }
+    }
+}

@@ -1,0 +1,1 @@
+a = tube(curve([(1,0,0),(0,1,0),(-1,0,0),(0,-1,0)], closed=true, n=8), r=0.05, closed=true)

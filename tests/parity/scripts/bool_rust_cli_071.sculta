@@ -1,0 +1,4 @@
+units("mm")
+flange = cyl(24, 8, segs=48)
+  | cut(cyl(10, 16, segs=32))
+  | cut(cyl(2.5, 16, segs=24), at=[(18*cos(2*pi*i/4), 18*sin(2*pi*i/4), 0) for i in range(4)])

@@ -1,0 +1,113 @@
+namespace sculta.primitives
+
+priv fn edge_key(a: u32, b: u32) -> u64 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    lo.to_u64() << 32 | hi.to_u64()
+}
+
+priv fn all_near_plane(m: sculta.mesh.PolyMesh, fi: u64, p0: sculta.math.Vec3, n: sculta.math.Vec3, tol: f64) -> bool {
+    for vi in m.loop_of(fi) { if m.verts[vi.to_u64()].sub(p0).dot(n).abs() > tol { return false } }
+    true
+}
+
+priv fn put_plane(mut m: sculta.mesh.PolyMesh, faces: [u64], p0: sculta.math.Vec3, n: sculta.math.Vec3) {
+    let surf = sculta.analytic.Surface.plane(p0, n)
+    if !surf.is_valid() { return }
+    let id = m.add_surface(surf)
+    for fi in faces { m.faces[fi].surf = id }
+}
+
+/// Planes for the flat end caps and the sharp-creased flat walls of lofts and sweeps, leaving
+/// smooth curved mantles untouched.
+pub fn tag_sweep_or_loft_planar_surfaces(mut m: sculta.mesh.PolyMesh) {
+    let nf = m.faces.len()
+    if nf == 0 || m.verts.len() == 0 { return }
+    let box = m.aabb()
+    let diag = box.max.sub(box.min).len().max(1e-6)
+    let plane_tol = 1e-5 * diag
+    let none = sculta.mesh.NO_SURF
+    for cap_tag in ["bottom", "top", "cap_start", "cap_end"] {
+        let caps: Vec<u64> = []
+        for fi in 0..nf {
+            if m.faces[fi].surf == none && m.has_tag(fi, cap_tag) && m.face_area(fi) > 1e-14 { caps.push(fi) }
+        }
+        if caps.len() == 0 { continue }
+        let n0 = m.face_normal(caps[0])
+        if n0.len_sq() < 0.25 { continue }
+        let p0 = m.face_centroid(caps[0])
+        let flat = true
+        for fi in caps {
+            if !(m.face_normal(fi).dot(n0) >= 1.0 - 1e-5 && all_near_plane(m, fi, p0, n0, plane_tol)) {
+                flat = false
+                break
+            }
+        }
+        if flat { put_plane(mut m, caps, p0, n0) }
+    }
+
+    // Sharp-bounded flat walls. Edge -> incident faces as a linked list over corners.
+    let head: Map<u64, u64> = Map.new()
+    let next: Vec<u64> = []
+    let owner: Vec<u64> = []
+    let normals: Vec<sculta.math.Vec3> = Vec.with_capacity(nf)
+    let planar: Vec<bool> = Vec.filled(nf, false)
+    for fi in 0..nf {
+        let n = m.face_normal(fi)
+        normals.push(n)
+        let l = m.loop_of(fi)
+        if m.faces[fi].surf == none && l.len() >= 3 && m.face_area(fi) > 1e-14 && n.len_sq() > 0.25 {
+            planar[fi] = all_near_plane(m, fi, m.verts[l[0].to_u64()], n, 1e-6 * diag)
+        }
+        for k in 0..l.len() {
+            let key = edge_key(l[k], l[(k + 1) % l.len()])
+            let at = owner.len()
+            owner.push(fi)
+            next.push(head.lookup(key) ?? std.u64.MAX)
+            head.insert(key, at)
+        }
+    }
+    let cos_sharp: f64 = std.f64.cos(sculta.math.to_radians(35.0))
+    let visited: Vec<bool> = Vec.filled(nf, false)
+    // Component number of each face, 0 = not yet in one.
+    let part: Vec<u64> = Vec.filled(nf, 0)
+    for start in 0..nf {
+        if visited[start] || !planar[start] { continue }
+        let n0 = normals[start]
+        let p0 = m.verts[m.loop_of(start)[0].to_u64()]
+        visited[start] = true
+        let comp: Vec<u64> = [start]
+        let at = 0u64
+        while at < comp.len() {
+            let fi = comp[at]
+            at += 1
+            part[fi] = start + 1
+            let l = m.loop_of(fi)
+            for k in 0..l.len() {
+                let e = head.lookup(edge_key(l[k], l[(k + 1) % l.len()])) ?? std.u64.MAX
+                while e != std.u64.MAX {
+                    let nb = owner[e]
+                    if !visited[nb] && planar[nb] && normals[nb].dot(n0) >= 1.0 - 1e-6 && all_near_plane(m, nb, p0, n0, 1e-5 * diag) {
+                        visited[nb] = true
+                        comp.push(nb)
+                    }
+                    e = next[e]
+                }
+            }
+        }
+        let sharp = true
+        for fi in comp {
+            let l = m.loop_of(fi)
+            for k in 0..l.len() {
+                let e = head.lookup(edge_key(l[k], l[(k + 1) % l.len()])) ?? std.u64.MAX
+                while e != std.u64.MAX {
+                    let nb = owner[e]
+                    if part[nb] != start + 1 && normals[nb].dot(n0) > cos_sharp { sharp = false }
+                    e = next[e]
+                }
+            }
+            if !sharp { break }
+        }
+        if sharp { put_plane(mut m, comp, m.face_centroid(comp[0]), n0) }
+    }
+}

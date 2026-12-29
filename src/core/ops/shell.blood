@@ -1,0 +1,88 @@
+namespace sculta.ops
+
+/// Hollow a closed solid to walls of `thickness`, with an open top if asked: enclosures and cups.
+pub fn shell_solid(m: sculta.mesh.PolyMesh, thickness: f64, open_top: bool, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if !thickness.is_finite() || thickness <= 1e-9 { fail refuse("shell thickness must be positive") }
+    let size = m.aabb().size()
+    if left_over(size.x, thickness) <= 0.01 || left_over(size.y, thickness) <= 0.01 { fail refuse("shell thickness exceeds part dimensions") }
+    if if open_top { thickness >= size.z * 0.99 } else { left_over(size.z, thickness) <= 0.01 } { fail refuse("shell thickness exceeds part height") }
+    let .Some(print) = footprint_of(m) else { return sculta.deform.solidify_mesh(m, thickness, -1.0, open_top, op_id)? }
+
+    let .Some(outer) = offset_polygon(print.outer, thickness) else { fail refuse("shell thickness exceeds wall or notch width") }
+    let holes: Vec<Vec<(f64, f64)>> = []
+    for h in print.holes {
+        let .Some(inner) = offset_polygon(h, thickness) else { fail refuse("shell thickness exceeds hole offset clearance") }
+        if !contains_outline(outer, inner) { fail refuse("shell thickness exceeds wall clearance around hole") }
+        for other in holes {
+            if outlines_overlap(other, inner) { fail refuse("shell thickness exceeds clearance between adjacent holes") }
+        }
+        holes.push(inner)
+    }
+    let top = if open_top { print.z1 + thickness.max(0.05 * size.z.max(1e-6)) } else { print.z1 - thickness }
+    let cavity = extrude_outline(outer, holes, print.z0 + thickness, top, op_id)?
+    round_cavity(mut cavity, m, thickness)
+    sculta.boolean.boolean_op(m, cavity, .Difference, .Some("cavity"), op_id)?
+}
+
+/// Share of `size` that two walls leave.
+priv fn left_over(size: f64, thickness: f64) -> f64 { (size - 2.0 * thickness) / size.max(1e-9) }
+
+/// Put the corners of `cavity` that follow a round wall of `m` onto the exact inner cylinder, and tag
+/// its faces with it. Moving the edges of an inscribed polygon inwards leaves the corners slightly
+/// off that radius.
+priv fn round_cavity(mut cavity: sculta.mesh.PolyMesh, m: sculta.mesh.PolyMesh, thickness: f64) {
+    let walls: Vec<Wall> = []
+    let old_radius: Vec<f64> = []
+    for w in upright_cylinders(m) {
+        if w.surf.offset(if w.same_sense { -thickness } else { thickness }) is .Some(surf) {
+            walls.push(Wall { surf, same_sense: w.same_sense })
+            old_radius.push(w.surf.r0)
+        }
+    }
+    if walls.len() == 0 { return }
+    let around = Spokes.of(cavity)
+    let normals: Vec<sculta.math.Vec3> = Vec.from_fn(cavity.faces.len()) { f => cavity.face_normal(f) }
+    let sides: Vec<sculta.math.Vec3> = []
+    for v in 0..cavity.verts.len() {
+        sides.clear()
+        for s in around.at(v) {
+            let n = normals[s.face.to_u64()]
+            if n.len_sq() > 0.5 && n.z.abs() < 0.25 { sides.push(n) }
+        }
+        if sides.len() == 0 { continue }
+        for i in 0..walls.len() {
+            if snapped(cavity.verts[v], sides, walls[i], old_radius[i], thickness) is .Some(p) {
+                cavity.verts[v] = p
+                break
+            }
+        }
+    }
+    tag_matching_surfaces(mut cavity, walls)
+}
+
+/// Where `p`, between side faces with the normals `sides`, belongs on the cylinder `w`.
+priv fn snapped(p: sculta.math.Vec3, sides: [sculta.math.Vec3], w: Wall, old_radius: f64, thickness: f64) -> Option<sculta.math.Vec3> {
+    let o = w.surf.origin
+    let (dx, dy) = (p.x - o.x, p.y - o.y)
+    let r = dx.hypot(dy)
+    let off = (r - w.surf.r0).abs()
+    if r < 1e-9 || off < 1e-12 || off > (0.12 * thickness).min(0.25 * old_radius).max(1e-4) { return .None }
+    if (r < w.surf.r0) == w.same_sense {
+        // An inscribed corner: push it out along its radius if both faces belong to the arc.
+        let radial = sculta.math.v3(dx / r, dy / r, 0.0)
+        for n in sides {
+            if n.dot(radial) * (if w.same_sense { 1.0 } else { -1.0 }) <= 0.85 { return .None }
+        }
+        return .Some(sculta.math.v3(o.x + radial.x * w.surf.r0, o.y + radial.y * w.surf.r0, p.z))
+    }
+    // Where a flat wall runs into the arc, slide along the wall so that it stays flat.
+    if sides.len() != 2 { return .None }
+    for n in sides {
+        let d = p.sub(o).dot(n)
+        if (d.abs() - w.surf.r0).abs() < 1e-6 {
+            let reach = if d >= 0.0 { w.surf.r0 } else { -w.surf.r0 }
+            return .Some(sculta.math.v3(o.x + n.x * reach, o.y + n.y * reach, p.z))
+        }
+    }
+    .None
+}

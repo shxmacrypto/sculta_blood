@@ -1,0 +1,375 @@
+namespace sculta.boolean
+
+/// Buffers shared by all calls that triangulate a flat region.
+pub struct Region {
+    cdt: sculta.cdt.Cdt
+    /// Directed outline, inside on the left, and inner segments. Both name points.
+    outline: Vec<(u32, u32)>
+    inner: Vec<(u32, u32)>
+    /// Points used, in the order of the triangulation's vertices, and the inverse map.
+    ids: Vec<u32>
+    local: Vec<u32>
+    order: Vec<u64>
+    wall: Vec<bool>
+    inside: Vec<u32>
+    stack: Vec<u32>
+}
+
+pub fn Region.new(points: u64) -> Region {
+    Region {
+        cdt: sculta.cdt.Cdt.with_capacity(64, 128), outline: [], inner: [], ids: [], local: Vec.filled<u32>(points, NONE),
+        order: [], wall: [], inside: [], stack: [],
+    }
+}
+
+/// Triangulate the region into `r.cdt`. `r.inside[t]` becomes 0 for its triangles, else `NONE`.
+/// Returns `false` when outline and segments do not fit together.
+pub fn Region.fill(mut r: Region, k: Arr, f: Facet) -> bool {
+    r.ids.clear()
+    let inf = std.f64.INFINITY
+    let lo: [f64; 2] = [inf, inf]
+    let hi: [f64; 2] = [-inf, -inf]
+    for list in 0..2 {
+        let n = if list == 0 { r.outline.len() } else { r.inner.len() }
+        for i in 0..n {
+            let (a, b) = if list == 0 { r.outline[i] } else { r.inner[i] }
+            for v in [a, b] {
+                if r.local[v.to_u64()] == NONE {
+                    r.local[v.to_u64()] = 0
+                    r.ids.push(v)
+                    let p = k.flat_of(f, v)
+                    lo = [lo[0].min(p[0]), lo[1].min(p[1])]
+                    hi = [hi[0].max(p[0]), hi[1].max(p[1])]
+                }
+            }
+        }
+    }
+    let ok = r.fill_points(k, f, lo, hi)
+    for v in r.ids { r.local[v.to_u64()] = NONE }
+    ok
+}
+
+fn Region.fill_points(mut r: Region, k: Arr, f: Facet, lo: [f64; 2], hi: [f64; 2]) -> bool {
+    let span = (hi[0] - lo[0]).max(hi[1] - lo[1])
+    if !(span > 0.0 && span.is_finite()) { return false }
+    let cx = 0.5 * (lo[0] + hi[0])
+    let cy = 0.5 * (lo[1] + hi[1])
+    if !r.cdt.reset([[cx - 20.0 * span, cy - 10.0 * span], [cx + 20.0 * span, cy - 10.0 * span], [cx, cy + 25.0 * span]], 0.0) { return false }
+    if r.ids.len() > 24 {
+        // Neighbours in space first, so that finding each point's triangle takes a few steps.
+        let cells = (r.ids.len().to_f64() * 0.5).sqrt().ceil()
+        r.order.clear()
+        for i in 0..r.ids.len() {
+            let p = k.flat_of(f, r.ids[i])
+            let row = ((p[1] - lo[1]) / span * cells).to_u64()
+            let col = ((p[0] - lo[0]) / span * cells).to_u64()
+            r.order.push((row << 48) | ((if row % 2 == 0 { col } else { 0xFFFF - col }) << 32) | r.ids[i].to_u64())
+        }
+        r.order.sort_unstable()
+        for i in 0..r.ids.len() { r.ids[i] = (r.order[i] & 0xFFFF_FFFF).to_u32() }
+    }
+    for i in 0..r.ids.len() {
+        let v = (i + 3).to_u32()
+        if r.cdt.insert(k.flat_of(f, r.ids[i])) != .Some(v) { return false }
+        r.local[r.ids[i].to_u64()] = v
+    }
+    for s in r.outline { if r.cdt.constrain(r.local[s.0.to_u64()], r.local[s.1.to_u64()]).is_none() { return false } }
+    for s in r.inner { if r.cdt.constrain(r.local[s.0.to_u64()], r.local[s.1.to_u64()]).is_none() { return false } }
+    let nt = r.cdt.tri_count()
+    r.wall.clear()
+    for _ in 0..3 * nt { r.wall.push(false) }
+    r.inside.clear()
+    for _ in 0..nt { r.inside.push(NONE) }
+    r.stack.clear()
+    for s in r.outline {
+        let e = r.cdt.find_edge(r.local[s.0.to_u64()], r.local[s.1.to_u64()])
+        if e == NONE { return false }
+        r.wall[e.to_u64()] = true
+        r.wall[r.cdt.adj[e.to_u64()].to_u64()] = true
+        r.stack.push(e / 3)
+    }
+    while r.stack.len() > 0 {
+        let t = r.stack[r.stack.len() - 1]
+        r.stack.truncate(r.stack.len() - 1)
+        if r.inside[t.to_u64()] != NONE { continue }
+        r.inside[t.to_u64()] = 0
+        for e in 3 * t..3 * t + 3 {
+            if r.cdt.v[e.to_u64()] < 3 { return false }
+            if !r.wall[e.to_u64()] { r.stack.push(r.cdt.adj[e.to_u64()] / 3) }
+        }
+    }
+    true
+}
+
+@inline priv fn point_of(r: Region, e: u64) -> u32 { r.ids[r.cdt.v[e].to_u64() - 3] }
+
+/// Outline of facet `f`, through all points on its edges, into `out`.
+pub fn Arr.outline(k: Arr, f: Facet, mut out: Vec<(u32, u32)>) {
+    out.clear()
+    for h in f.h0..f.h1 {
+        let he = k.half[h.to_u64()]
+        let e = k.edges[he.edge.to_u64()]
+        let last = k.weld[he.org.to_u64()]
+        for j in 0..e.p1 - e.p0 {
+            let p = k.chain[(if he.org == e.a { e.p0 + j } else { e.p1 - 1 - j }).to_u64()]
+            if p != last { out.push((last, p)) }
+            last = p
+        }
+        let end = k.weld[he.dst.to_u64()]
+        if end != last { out.push((last, end)) }
+    }
+}
+
+/// Cut every touched facet into pieces.
+pub fn Arr.cut_facets(mut k: Arr, mut r: Region) -> bool {
+    for fi in 0..k.facets.len() {
+        let f = k.facets[fi]
+        let first = k.pieces.len()
+        let touched = f.seams != NONE
+        for h in f.h0..f.h1 {
+            let e = k.edges[k.half[h.to_u64()].edge.to_u64()]
+            if e.p1 > e.p0 { touched = true }
+        }
+        if touched {
+            k.outline(f, mut r.outline)
+            r.inner.clear()
+            let l = f.seams
+            while l != NONE {
+                r.inner.push((k.links[l.to_u64()].v, k.links[l.to_u64()].w))
+                l = k.links[l.to_u64()].next
+            }
+            if !r.fill(k, f) { return false }
+            let nt = r.cdt.tri_count()
+            let count: u32 = 0
+            for t in 0..nt {
+                if r.inside[t] != NONE {
+                    r.inside[t] = first.to_u32() + count
+                    count += 1
+                }
+            }
+            for t in 0..nt {
+                if r.inside[t] != NONE {
+                    let pc = Piece { v: [0; 3], adj: [NONE; 3], cut: [false; 3], facet: fi.to_u32() }
+                    for s in 0..3 {
+                        pc.v[s] = point_of(r, 3 * t + s)
+                        if !r.wall[3 * t + s] {
+                            pc.adj[s] = r.inside[(r.cdt.adj[3 * t + s] / 3).to_u64()]
+                            pc.cut[s] = r.cdt.fixed[3 * t + s]
+                        }
+                    }
+                    k.pieces.push(pc)
+                }
+            }
+        }
+        k.facets[fi].s0 = first.to_u32()
+        k.facets[fi].s1 = k.pieces.len().to_u32()
+    }
+    true
+}
+
+/// Crossings of a ray from `p` along `+axis` through the triangle `a`, `b`, `c`: +1 when it leaves
+/// through the front, -1 through the back. `sure` drops when `p` is too close to tell.
+priv fn ray_crossing(p: sculta.math.Vec3, axis: u64, a: sculta.math.Vec3, b: sculta.math.Vec3, c: sculta.math.Vec3, tiny: f64, mut sure: bool) -> i64 {
+    let q = flat(axis, false, p)
+    let v: [[f64; 2]; 3] = [flat(axis, false, a), flat(axis, false, b), flat(axis, false, c)]
+    let turns: i64 = 0
+    for i in 0..3 {
+        let s = v[i]
+        let e = v[if i == 2 { 0 } else { i + 1 }]
+        if (s[1] <= q[1]) != (e[1] <= q[1]) {
+            // The same answer for both directions of an edge keeps shared edges watertight.
+            let o = if s[1] <= q[1] { sculta.cdt.orient2d(s, e, q) } else { -sculta.cdt.orient2d(e, s, q) }
+            if s[1] <= q[1] {
+                if o > 0.0 { turns += 1 }
+            } else if o < 0.0 { turns -= 1 }
+        }
+    }
+    if turns == 0 { return 0 }
+    let n = b.sub(a).cross(c.sub(a))
+    let h = a.sub(p).dot(n)
+    let na = n.at(axis)
+    if !(h.abs() > tiny * n.len()) || na.abs() < 1e-7 * n.len() { sure = false }
+    if (h > 0.0) == (na > 0.0) { turns } else { 0 }
+}
+
+/// Closed mesh to test points against.
+pub struct Solid { boxes: Vec<sculta.math.Aabb>, tree: sculta.bvh4.Bvh4 }
+
+pub fn Solid.new(m: sculta.mesh.PolyMesh) -> Solid {
+    let boxes = Vec.with_capacity<sculta.math.Aabb>(m.faces.len())
+    for fi in 0..m.faces.len() {
+        let b = sculta.math.Aabb.empty()
+        for v in m.loop_of(fi) { b.include(m.verts[v.to_u64()]) }
+        boxes.push(b)
+    }
+    Solid { boxes, tree: sculta.bvh4.Bvh4.empty() }
+}
+
+pub fn Solid.grow_tree(mut s: Solid) { if s.tree.is_empty() { s.tree = sculta.bvh4.Bvh4.from_boxes(s.boxes) } }
+
+/// Add the crossings of the ray with face `fi` to `sum`.
+@inline priv fn cross_face(b: sculta.math.Aabb, m: sculta.mesh.PolyMesh, fi: u64, p: sculta.math.Vec3, axis: u64, tiny: f64, mut sum: i64, mut sure: bool) {
+    let u = if axis == 2 { 0 } else { axis + 1 }
+    let v = if axis == 0 { 2 } else { axis - 1 }
+    if b.min.at(u) <= p.at(u) && b.max.at(u) >= p.at(u) && b.min.at(v) <= p.at(v) && b.max.at(v) >= p.at(v) && b.max.at(axis) >= p.at(axis) {
+        let l = m.loop_of(fi)
+        for i in 2..l.len() { sum += ray_crossing(p, axis, m.verts[l[0].to_u64()], m.verts[l[i - 1].to_u64()], m.verts[l[i].to_u64()], tiny, mut sure) }
+    }
+}
+
+/// `p` is inside the closed mesh `m`.
+pub fn Solid.contains(s: Solid, m: sculta.mesh.PolyMesh, p: sculta.math.Vec3, tiny: f64) -> bool {
+    let votes: i64 = 0
+    for k in 0..3 {
+        let axis: u64 = (k + 2) % 3
+        let sure = true
+        let sum: i64 = 0
+        if s.tree.is_empty() {
+            for fi in 0..s.boxes.len() { cross_face(s.boxes[fi], m, fi, p, axis, tiny, mut sum, mut sure) }
+        } else {
+            let _ = s.tree.traverse_axis_ray(p, axis, true, 0.0, { leaf =>
+                for fi in leaf { cross_face(s.boxes[fi.to_u64()], m, fi.to_u64(), p, axis, tiny, mut sum, mut sure) }
+                true
+            })
+        }
+        if sure { return sum > 0 }
+        votes += if sum > 0 { 1 } else { -1 }
+    }
+    votes > 0
+}
+
+/// Where a part of one surface lies relative to the other solid.
+@derive(Copy, Eq)
+pub enum Place { Unknown, Outside, Inside, Same, Opposite }
+
+/// A point well inside facet `f`.
+pub fn Arr.inner_point(k: Arr, f: Facet) -> sculta.math.Vec3 {
+    let pr = k.prims[f.rep.to_u64()]
+    let l = k.corners[pr.c0.to_u64()..(pr.c0 + pr.n).to_u64()]
+    let tris: Vec<[u32; 3]> = []
+    split_loop(k.pos, l, mut tris)
+    let best = sculta.math.ZERO
+    let area: f64 = -1.0
+    for t in tris {
+        let a = k.point(l[t[0].to_u64()])
+        let b = k.point(l[t[1].to_u64()])
+        let c = k.point(l[t[2].to_u64()])
+        let s = b.sub(a).cross(c.sub(a)).len_sq()
+        if s > area {
+            area = s
+            best = a.add(b).add(c).div(3.0)
+        }
+    }
+    best
+}
+
+/// Place every facet (numbers below `facets.len()`) and piece (the numbers after).
+pub fn Arr.place_parts(mut k: Arr, a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, mut solid_a: Solid, mut solid_b: Solid, box_a: sculta.math.Aabb, box_b: sculta.math.Aabb) -> Vec<Place> {
+    let nf = k.facets.len()
+    let total = nf + k.pieces.len()
+    let parent = Vec.with_capacity<u32>(total)
+    for i in 0..total { parent.push(i.to_u32()) }
+    let place = Vec.filled<Place>(total, .Unknown)
+    for i in 0..k.pieces.len() {
+        let pc = k.pieces[i]
+        for s in 0..3 { if pc.adj[s] != NONE && !pc.cut[s] { join_sets(mut parent, (nf + i).to_u32(), nf.to_u32() + pc.adj[s]) } }
+    }
+    // Across the edges between facets, except where the surfaces meet.
+    for side in 0..2 {
+        let f0 = if side == 0 { 0 } else { k.facet_b.to_u64() }
+        let f1 = if side == 0 { k.facet_b.to_u64() } else { nf }
+        let rim = KeyMap.new(k.half.len() / 2 + 8)
+        let node: Vec<u32> = []
+        let alone: Vec<bool> = []
+        let bb = if side == 0 { box_b } else { box_a }
+        let pad = 2.0 * k.eps
+        for fi in f0..f1 {
+            let f = k.facets[fi]
+            if f.s0 == f.s1 {
+                for h in f.h0..f.h1 {
+                    let he = k.half[h.to_u64()]
+                    if beyond(bb, k.point(he.org), pad) { place[fi] = .Outside }
+                    let key = edge_key(k.weld[he.org.to_u64()], k.weld[he.dst.to_u64()])
+                    k.join_across(key, fi.to_u32(), mut rim, mut node, mut alone, mut parent)
+                }
+            } else {
+                for i in f.s0.to_u64()..f.s1.to_u64() {
+                    let pc = k.pieces[i]
+                    for s in 0..3 {
+                        if beyond(bb, k.point(pc.v[s]), pad) { place[nf + i] = .Outside }
+                        if pc.adj[s] == NONE { k.join_across(edge_key(pc.v[s], pc.v[if s == 2 { 0 } else { s + 1 }]), (nf + i).to_u32(), mut rim, mut node, mut alone, mut parent) }
+                    }
+                }
+            }
+        }
+        // The face on the other side of a lone edge was left out for being clear of the other solid.
+        for i in 0..node.len() { if alone[i] { place[node[i].to_u64()] = .Outside } }
+    }
+    let best = Vec.filled<f64>(total, -1.0)
+    let pick = Vec.filled<u32>(total, NONE)
+    for i in 0..total { if place[i] == .Outside { place[find_root(mut parent, i.to_u32()).to_u64()] = .Outside } }
+    let open: u64 = 0
+    for i in 0..total {
+        if i < nf && k.facets[i].s0 != k.facets[i].s1 { continue }
+        let r = find_root(mut parent, i.to_u32()).to_u64()
+        if place[r] != .Outside {
+            let area = if i < nf {
+                let pr = k.prims[k.facets[i].rep.to_u64()]
+                loop_normal(k.pos, k.corners[pr.c0.to_u64()..(pr.c0 + pr.n).to_u64()]).0.len_sq()
+            } else {
+                let pc = k.pieces[i - nf]
+                k.point(pc.v[1]).sub(k.point(pc.v[0])).cross(k.point(pc.v[2]).sub(k.point(pc.v[0]))).len_sq()
+            }
+            if best[r] < 0.0 { open += 1 }
+            if area > best[r] {
+                best[r] = area
+                pick[r] = i.to_u32()
+            }
+        }
+    }
+    if open > 8 {
+        if solid_a.boxes.len() > 200 { solid_a.grow_tree() }
+        if solid_b.boxes.len() > 200 { solid_b.grow_tree() }
+    }
+    for r in 0..total {
+        if pick[r] == NONE { continue }
+        let i = pick[r].to_u64()
+        let f = k.facets[if i < nf { i } else { k.pieces[i - nf].facet.to_u64() }]
+        let p = if i < nf {
+            k.inner_point(f)
+        } else {
+            let pc = k.pieces[i - nf]
+            k.point(pc.v[0]).add(k.point(pc.v[1])).add(k.point(pc.v[2])).div(3.0)
+        }
+        let found = Place.Unknown
+        let l = f.coplanar
+        while l != NONE && found == .Unknown {
+            let g = k.facets[k.links[l.to_u64()].v.to_u64()]
+            if k.in_facet(g, p) { found = if g.n.dot(f.n) > 0.0 { .Same } else { .Opposite } }
+            l = k.links[l.to_u64()].next
+        }
+        if found == .Unknown {
+            let inside = if f.side == 0 { solid_b.contains(b, p, k.eps) } else { solid_a.contains(a, p, k.eps) }
+            found = if inside { .Inside } else { .Outside }
+        }
+        place[r] = found
+    }
+    for i in 0..total { place[i] = place[find_root(mut parent, i.to_u32()).to_u64()] }
+    place
+}
+
+@inline priv fn beyond(b: sculta.math.Aabb, p: sculta.math.Vec3, pad: f64) -> bool {
+    p.x < b.min.x - pad || p.x > b.max.x + pad || p.y < b.min.y - pad || p.y > b.max.y + pad || p.z < b.min.z - pad || p.z > b.max.z + pad
+}
+
+@inline pub fn Arr.join_across(k: Arr, key: u64, i: u32, mut rim: KeyMap, mut node: Vec<u32>, mut alone: Vec<bool>, mut parent: Vec<u32>) {
+    if k.seams.find(key) != NONE { return }
+    let id = rim.add(key).to_u64()
+    if id == node.len() {
+        node.push(i)
+        alone.push(true)
+    } else {
+        alone[id] = false
+        join_sets(mut parent, node[id], i)
+    }
+}

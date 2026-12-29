@@ -1,0 +1,143 @@
+namespace sculta.spatial
+
+pub struct SectionReport {
+    pub z: f64
+    pub area: f64 = 0.0
+    pub perimeter: f64 = 0.0
+    pub loops: u64 = 0
+    pub bbox_min: [f64; 2]
+    pub bbox_max: [f64; 2]
+    pub size: [f64; 2]
+}
+
+pub fn SectionReport.summary(r: SectionReport, name: str) -> str {
+    let f3: fn(f64) -> str = { v => std.text.fmt_f64_fixed_ties_even(v, 3) }
+    "section($name, z=${f3(r.z)}): loops=${r.loops} area=${std.text.fmt_f64_fixed_ties_even(r.area, 4)} perim=${std.text.fmt_f64_fixed_ties_even(r.perimeter, 4)} xy=[${f3(r.bbox_min[0])},${f3(r.bbox_min[1])}]..[${f3(r.bbox_max[0])},${f3(r.bbox_max[1])}] size=[${f3(r.size[0])},${f3(r.size[1])}]"
+}
+
+/// A cross-section segment with the solid on its left.
+@derive(Copy)
+priv struct Seg { ax: f64, ay: f64, bx: f64, by: f64 }
+
+@inline priv fn dist2(dx: f64, dy: f64) -> f64 { dx * dx + dy * dy }
+
+/// The segments where the plane `Z = z` cuts the faces.
+priv fn cut_segments(mesh: sculta.mesh.PolyMesh, z: f64, min_len: f64) -> Vec<Seg> {
+    let segs: Vec<Seg> = []
+    for fi in 0..mesh.faces.len() {
+        let l = mesh.loop_of(fi)
+        if l.len() < 3 { continue }
+        // Faces wholly on one side need no triangulation.
+        let above = false
+        let below = false
+        for vi in l {
+            if mesh.verts[vi.to_u64()].z >= z { above = true } else { below = true }
+        }
+        if !above || !below { continue }
+        let tris = Tris.new(l.len())
+        add_face_tris(mut tris, mesh, fi)
+        for v in tris.v {
+            let d: [f64; 3] = [v[0].z - z, v[1].z - z, v[2].z - z]
+            let xs: [f64; 2] = [0.0, 0.0]
+            let ys: [f64; 2] = [0.0, 0.0]
+            let k: u64 = 0
+            for i: u64 in 0..3 {
+                let j = (i + 1) % 3
+                // Half-open: `>= 0` is above, so a face lying in the plane is not counted twice.
+                if (d[i] >= 0.0) != (d[j] >= 0.0) && k < 2 {
+                    let p = v[i].lerp(v[j], d[i] / (d[i] - d[j]))
+                    xs[k] = p.x
+                    ys[k] = p.y
+                    k += 1
+                }
+            }
+            if k != 2 { continue }
+            let dx = xs[1] - xs[0]
+            let dy = ys[1] - ys[0]
+            if !(std.f64.hypot(dx, dy) > min_len) { continue }
+            // Outward 2D normal of a counter-clockwise segment (dx, dy) is (dy, -dx).
+            let n = v[1].sub(v[0]).cross(v[2].sub(v[0]))
+            if dy * n.x - dx * n.y >= 0.0 {
+                segs.push(Seg { ax: xs[0], ay: ys[0], bx: xs[1], by: ys[1] })
+            } else {
+                segs.push(Seg { ax: xs[1], ay: ys[1], bx: xs[0], by: ys[0] })
+            }
+        }
+    }
+    segs
+}
+
+/// Closed chains: from each end, the unused segment starting nearest, lowest index on ties.
+priv fn count_loops(segs: [Seg], close_tol: f64, match_tol: f64) -> u64 {
+    let by_x: Vec<(f64, u32)> = Vec.with_capacity(segs.len())
+    for i in 0..segs.len() { by_x.push((segs[i].ax, i.to_u32())) }
+    by_x.sort_by { a, b => match sculta.invariants.total_cmp(a.0, b.0) { .Equal => a.1.cmp(b.1), o => o } }
+    let used: Vec<bool> = Vec.filled(segs.len(), false)
+    let loops: u64 = 0
+    for start in 0..segs.len() {
+        if used[start] { continue }
+        loops += 1
+        used[start] = true
+        let x = segs[start].bx
+        let y = segs[start].by
+        for step in 0..segs.len() {
+            if step >= 1 && dist2(x - segs[start].ax, y - segs[start].ay) < close_tol * close_tol { break }
+            let lo: u64 = 0
+            let hi = by_x.len()
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if by_x[mid].0 < x - match_tol { lo = mid + 1 } else { hi = mid }
+            }
+            let next: Option<u64> = .None
+            let best = match_tol * match_tol
+            for k in lo..by_x.len() {
+                if by_x[k].0 > x + match_tol { break }
+                let j = by_x[k].1.to_u64()
+                if used[j] { continue }
+                let d2 = dist2(by_x[k].0 - x, segs[j].ay - y)
+                let lower = if next is .Some(n) { d2 == best && j < n } else { false }
+                if d2 < best || lower {
+                    best = d2
+                    next = .Some(j)
+                }
+            }
+            let .Some(j) = next else { break }
+            used[j] = true
+            x = segs[j].bx
+            y = segs[j].by
+        }
+    }
+    loops
+}
+
+/// Exact horizontal cross-section at elevation `z`.
+pub fn section_z(mesh: sculta.mesh.PolyMesh, z: f64) -> SectionReport {
+    let bb = mesh.aabb()
+    let mesh_scale = if bb.is_valid() { std.f64.hypot(bb.max.x - bb.min.x, bb.max.y - bb.min.y).max(1e-12) } else { 1.0 }
+    let segs = cut_segments(mesh, z, (mesh_scale * 1e-9).max(std.f64.EPSILON * 1000.0))
+    if segs.len() == 0 { return SectionReport { z, bbox_min: [0.0, 0.0], bbox_max: [0.0, 0.0], size: [0.0, 0.0] } }
+    let area2 = 0.0
+    let perimeter = 0.0
+    let min_x = std.f64.INFINITY
+    let min_y = std.f64.INFINITY
+    let max_x = std.f64.NEG_INFINITY
+    let max_y = std.f64.NEG_INFINITY
+    let shortest = std.f64.INFINITY
+    for s in segs {
+        min_x = min_x.min(s.ax).min(s.bx)
+        min_y = min_y.min(s.ay).min(s.by)
+        max_x = max_x.max(s.ax).max(s.bx)
+        max_y = max_y.max(s.ay).max(s.by)
+        area2 += s.ax * s.by - s.bx * s.ay
+        let len = std.f64.hypot(s.bx - s.ax, s.by - s.ay)
+        perimeter += len
+        shortest = shortest.min(len)
+    }
+    let diag = std.f64.hypot(max_x - min_x, max_y - min_y).max(mesh_scale)
+    let close_tol = (diag * 1e-5).min(shortest * 0.25).max(diag * 1e-9)
+    SectionReport {
+        z, area: 0.5 * area2.abs(), perimeter,
+        loops: count_loops(segs, close_tol, (diag * 1e-4).max(close_tol * 4.0)),
+        bbox_min: [min_x, min_y], bbox_max: [max_x, max_y], size: [max_x - min_x, max_y - min_y],
+    }
+}

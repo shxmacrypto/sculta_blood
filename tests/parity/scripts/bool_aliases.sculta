@@ -1,0 +1,1 @@
+a = box(2,2,2) | union(box(1,1,1, at=(1,0,0))) | sub(cyl(0.3,4)) | diff(cyl(0.2,4,axis=x))

@@ -1,0 +1,2 @@
+include("lib/palette.sculta")
+base = box(20, 20, 4, z0=0)

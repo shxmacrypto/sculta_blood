@@ -1,0 +1,198 @@
+namespace sculta.uv
+
+// Fold counting, stretch measures and relaxation of one chart's parameterization.
+
+/// An image triangle smaller than this share of its chart counts as collapsed.
+const SLIVER_SHARE: f64 = 1e-10
+const COLLAPSE_RATIO: f64 = 1e-4
+
+@inline pub fn signed_uv_area(uvs: [[f64; 2]], t: [u32; 3]) -> f64 {
+    let o = uvs[t[0].to_u64()]
+    let p = uvs[t[1].to_u64()]
+    let q = uvs[t[2].to_u64()]
+    0.5 * ((p[0] - o[0]) * (q[1] - o[1]) - (q[0] - o[0]) * (p[1] - o[1]))
+}
+
+/// The triangles of a chart in local vertices, with their surface areas.
+pub struct Tris { pub t: Vec<[u32; 3]>, pub area: Vec<f64> }
+
+pub fn chart_tris(m: sculta.mesh.PolyMesh, faces: [u64], lv: [Vec<u32>]) -> Tris {
+    let out = Tris { t: Vec.with_capacity(faces.len() * 2), area: Vec.with_capacity(faces.len() * 2) }
+    for i in 0..faces.len() {
+        let l = m.loop_of(faces[i])
+        let local = lv[i].view_of()
+        for c in m.triangulate_face_corners(faces[i]) {
+            out.t.push([local[c[0].to_u64()], local[c[1].to_u64()], local[c[2].to_u64()]])
+            let a = m.verts[l[c[0].to_u64()].to_u64()]
+            let b = m.verts[l[c[1].to_u64()].to_u64()]
+            let d = m.verts[l[c[2].to_u64()].to_u64()]
+            out.area.push(0.5 * b.sub(a).cross(d.sub(a)).len())
+        }
+    }
+    out
+}
+
+/// Triangles with a surface area whose image is flipped or collapsed. Areas are compared as shares
+/// of the chart, so neither the UV scale nor the model scale matters.
+pub fn count_bad(tris: Tris, uvs: [[f64; 2]], area_3d: f64) -> u64 {
+    let total = 0.0
+    for i in 0..tris.t.len() { total += signed_uv_area(uvs, tris.t[i]).abs() }
+    let bad: u64 = 0
+    for i in 0..tris.t.len() {
+        let uv_share = if total > 0.0 { signed_uv_area(uvs, tris.t[i]) / total } else { 0.0 }
+        let area_share = if area_3d > 0.0 { tris.area[i] / area_3d } else { 0.0 }
+        let is_bad = if !uv_share.is_finite() {
+            true
+        } else if area_share > SLIVER_SHARE {
+            uv_share <= area_share * COLLAPSE_RATIO
+        } else {
+            uv_share < -SLIVER_SHARE
+        }
+        if is_bad { bad += 1 }
+    }
+    bad
+}
+
+/// Area-weighted texel density statistics.
+@derive(Copy)
+pub struct Density { pub sum: f64 = 0.0, pub sq: f64 = 0.0, pub w: f64 = 0.0 }
+
+pub fn Density.cv(d: Density) -> f64 {
+    if !(d.w > 1e-12 && d.sum > 1e-12) { return 0.0 }
+    let mean = d.sum / d.w
+    std.f64.max(d.sq / d.w - mean * mean, 0.0).sqrt() / mean
+}
+
+/// The conformal stretch of one triangle from its corners and their image, at least 1.
+pub fn stretch_of(a: sculta.math.Vec3, b: sculta.math.Vec3, c: sculta.math.Vec3, ua: [f64; 2], ub: [f64; 2], uc: [f64; 2], a3: f64, a2: f64) -> f64 {
+    let e3 = b.sub(a).len_sq() + c.sub(a).len_sq() + c.sub(b).len_sq()
+    let e2 = side_sq(ua, ub) + side_sq(ua, uc) + side_sq(ub, uc)
+    let norm: f64 = 6.928203230275509
+    let q3 = e3 / (norm * a3)
+    let q2 = e2 / (norm * a2)
+    let ratio = std.f64.max(q2 / std.f64.max(q3, 1e-9), q3 / std.f64.max(q2, 1e-9))
+    std.f64.min(std.f64.max(ratio, 1.0), 20.0)
+}
+
+@inline priv fn side_sq(a: [f64; 2], b: [f64; 2]) -> f64 {
+    let x = b[0] - a[0]
+    let y = b[1] - a[1]
+    x * x + y * y
+}
+
+/// `(mean conformal stretch, texel density variation)` of a chart.
+pub fn chart_distortion(m: sculta.mesh.PolyMesh, global: [u32], tris: [[u32; 3]], uvs: [[f64; 2]]) -> (f64, f64) {
+    let sum = 0.0
+    let count: u64 = 0
+    let d = Density {}
+    for t in tris {
+        let a = m.verts[global[t[0].to_u64()].to_u64()]
+        let b = m.verts[global[t[1].to_u64()].to_u64()]
+        let c = m.verts[global[t[2].to_u64()].to_u64()]
+        let a3 = 0.5 * b.sub(a).cross(c.sub(a)).len()
+        let a2 = signed_uv_area(uvs, t).abs()
+        if a3 > 1e-12 && a2 > 1e-12 {
+            let rho = (a2 / a3).sqrt()
+            d.sum += a3 * rho
+            d.sq += a3 * rho * rho
+            d.w += a3
+            sum += stretch_of(a, b, c, uvs[t[0].to_u64()], uvs[t[1].to_u64()], uvs[t[2].to_u64()], a3, a2)
+            count += 1
+        }
+    }
+    (if count > 0 { sum / count.to_f64() } else { 1.0 }, d.cv())
+}
+
+@inline priv fn twice_area(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+/// Local-global as-rigid-as-possible relaxation. It stops at the first step that would flip a
+/// triangle and reports whether any step was taken.
+pub fn relax_arap(m: sculta.mesh.PolyMesh, global: [u32], tris: [[u32; 3]], mut uv: Vec<[f64; 2]>, area_3d: f64, iters: u64) -> bool {
+    let nv = uv.len()
+    if nv < 3 || tris.is_empty() { return false }
+    let init = 0.0
+    for t in tris { init += twice_area(uv[t[0].to_u64()], uv[t[1].to_u64()], uv[t[2].to_u64()]) }
+    if init.abs() < 1e-12 { return false }
+    let flipped = init < 0.0
+    // Scale to the surface area so the rest shapes start at the right size.
+    let scale = (area_3d / (0.5 * init.abs())).sqrt()
+    if !scale.is_finite() || scale <= 0.0 { return false }
+    for i in 0..nv { uv[i] = [uv[i][0] * scale, uv[i][1] * scale] }
+
+    // Each rest triangle is (0, 0), (l, 0), (x, y); weight 0 marks a degenerate one.
+    let rest: Vec<[f64; 4]> = Vec.with_capacity(tris.len())
+    for t in tris {
+        let p = m.verts[global[t[0].to_u64()].to_u64()]
+        let e1 = m.verts[global[t[1].to_u64()].to_u64()].sub(p)
+        let e2 = m.verts[global[t[2].to_u64()].to_u64()].sub(p)
+        let l = e1.len()
+        let a = 0.5 * e1.cross(e2).len()
+        if l < 1e-10 || a < 1e-12 {
+            rest.push([0.0, 0.0, 0.0, 0.0])
+        } else {
+            let y = std.f64.max(2.0 * a / l, 1e-10)
+            rest.push([l, e1.dot(e2) / l, if flipped { -y } else { y }, a])
+        }
+    }
+
+    let acc: Vec<[f64; 3]> = Vec.filled(nv, [0.0, 0.0, 0.0])
+    let accepted = false
+    for _ in 0..iters {
+        for v in 0..nv { acc[v] = [0.0, 0.0, 0.0] }
+        for i in 0..tris.len() {
+            let r = rest[i]
+            let w = r[3]
+            if w <= 0.0 { continue }
+            let t = tris[i]
+            let qx: [f64; 3] = [0.0, r[0], r[1]]
+            let qy: [f64; 3] = [0.0, 0.0, r[2]]
+            let qcx = (qx[0] + qx[1] + qx[2]) / 3.0
+            let qcy = (qy[0] + qy[1] + qy[2]) / 3.0
+            let u0 = uv[t[0].to_u64()]
+            let u1 = uv[t[1].to_u64()]
+            let u2 = uv[t[2].to_u64()]
+            let u: [[f64; 2]; 3] = [u0, u1, u2]
+            let ucx = (u0[0] + u1[0] + u2[0]) / 3.0
+            let ucy = (u0[1] + u1[1] + u2[1]) / 3.0
+            let c = 0.0
+            let s = 0.0
+            for k in 0..3 {
+                let ax = qx[k] - qcx
+                let ay = qy[k] - qcy
+                let bx = u[k][0] - ucx
+                let by = u[k][1] - ucy
+                c += ax * bx + ay * by
+                s += ax * by - ay * bx
+            }
+            let norm = (c * c + s * s).sqrt()
+            if norm < 1e-12 { continue }
+            let cos = c / norm
+            let sin = s / norm
+            for k in 0..3 {
+                let ax = qx[k] - qcx
+                let ay = qy[k] - qcy
+                let v = t[k].to_u64()
+                let a = acc[v]
+                acc[v] = [a[0] + w * (ucx + cos * ax - sin * ay), a[1] + w * (ucy + sin * ax + cos * ay), a[2] + w]
+            }
+        }
+        let cand = uv.clone()
+        for v in 0..nv {
+            let a = acc[v]
+            if a[2] > 1e-14 {
+                cand[v] = [uv[v][0] + 0.65 * (a[0] / a[2] - uv[v][0]), uv[v][1] + 0.65 * (a[1] / a[2] - uv[v][1])]
+            }
+        }
+        for i in 0..tris.len() {
+            if rest[i][3] <= 0.0 { continue }
+            let t = tris[i]
+            let a2 = twice_area(cand[t[0].to_u64()], cand[t[1].to_u64()], cand[t[2].to_u64()])
+            if !a2.is_finite() || (!flipped && a2 <= 1e-11) || (flipped && a2 >= -1e-11) { return accepted }
+        }
+        for v in 0..nv { uv[v] = cand[v] }
+        accepted = true
+    }
+    accepted
+}

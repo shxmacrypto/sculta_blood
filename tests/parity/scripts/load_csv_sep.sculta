@@ -1,0 +1,2 @@
+d = load_csv(file="fixtures/points_semi.csv", sep=";")
+a = extrude2d(d, 0, 1)

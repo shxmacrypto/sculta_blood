@@ -1,0 +1,112 @@
+// `--time`: start, bench/csg eval+glb and a render, the two programs taking turns.
+namespace sculta.parity
+
+const MIN_RUNS: u64 = 9
+const MAX_RUNS: u64 = 101
+/// Stop adding runs after this long.
+const BUDGET_NS: u64 = 50000000000
+
+pub fn median(mut v: Vec<u64>) -> u64 {
+    if v.is_empty() { return 0 }
+    v.sort()
+    let n = v.len()
+    if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2 }
+}
+
+/// "1.234 ms" from nanoseconds.
+pub fn millis(ns: u64) -> str {
+    let us = (ns + 500) / 1000
+    let frac = us % 1000
+    let pad = if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }
+    "${us / 1000}.$pad$frac ms"
+}
+
+/// "0.50x" for tested/reference.
+pub fn ratio(tested: u64, reference: u64) -> str {
+    if reference == 0 { return "n/a" }
+    let h = (tested * 100 + reference / 2) / reference
+    let pad = if h % 100 < 10 { "0" } else { "" }
+    "${h / 100}.$pad${h % 100}x"
+}
+
+struct Work {
+    name: str
+    args: Vec<str>
+    ref_ns: Vec<u64> = []
+    new_ns: Vec<u64> = []
+    failed: u64 = 0
+}
+
+/// Wall time of one run in ns, and whether it exited 0.
+fn once(exe: str, args: Vec<str>) -> (u64, bool) needs { std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = command(exe, args, "")
+    let start = std.sys.Clock.now()
+    let out = std.sys.run_bytes(cmd, 0)?
+    let ns = std.sys.Clock.now() - start
+    let ok = match out.status { .Code { code } => code == 0, _ => false }
+    (ns, ok)
+}
+
+fn bench_dir(corpus: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("bench/csg")? { return std.path.resolve("bench/csg")? }
+    // The corpus is <repo>/tests/parity/scripts.
+    std.path.resolve(std.path.join(corpus, "../../../bench/csg"))?
+}
+
+fn run_time(reference: str, tested: str, corpus: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let dir = bench_dir(corpus)?
+    std.sys.Fs.make_dir_all("out/parity-time")?
+    let out = std.path.resolve("out/parity-time")?
+    let scripts: Vec<str> = []
+    for e in std.sys.Fs.list(dir)? { if e.name.ends_with(".sculta") { scripts.push(e.name.clone()) } }
+    scripts.sort()
+    let works: Vec<Work> = [Work { name: "start (spec)", args: ["spec"] }]
+    for s in scripts {
+        let glb = std.path.join(out, "${s[0..s.len() - 7]}.glb")
+        works.push(Work { name: s[0..s.len() - 7].clone(), args: ["eval", "--out", glb, std.path.join(dir, s)] })
+    }
+    if !scripts.is_empty() {
+        let png = std.path.join(out, "render.png")
+        works.push(Work { name: "render", args: ["eval", "--render", png, std.path.join(dir, scripts[0])] })
+    }
+    let begin = std.sys.Clock.now()
+    let runs: u64 = 0
+    while runs < MIN_RUNS || (runs < MAX_RUNS && std.sys.Clock.now() - begin < BUDGET_NS) {
+        for i in 0..works.len() {
+            // Who goes first changes each round, so neither side always gets the warm cache.
+            for turn in 0..2u64 {
+                let is_ref = (turn + runs) % 2 == 0
+                let exe = if is_ref { reference } else { tested }
+                let (ns, ok) = once(exe, works[i].args)?
+                if is_ref { works[i].ref_ns.push(ns) } else { works[i].new_ns.push(ns) }
+                if !ok { works[i].failed += 1 }
+            }
+        }
+        runs += 1
+    }
+    let report = std.bytes.Bytes.new()
+    report.push_str("time: medians of $runs runs each\n")
+    let ref_csg: u64 = 0
+    let new_csg: u64 = 0
+    let failed: u64 = 0
+    for i in 0..works.len() {
+        let sa = works[i].ref_ns.clone()
+        let a = median(mut sa)
+        let sb = works[i].new_ns.clone()
+        let b = median(mut sb)
+        let note = if works[i].failed > 0 { "  (${works[i].failed} runs did not exit 0)" } else { "" }
+        report.push_str("  ${works[i].name}: ref ${millis(a)}  new ${millis(b)}  new/ref ${ratio(b, a)}$note\n")
+        failed += works[i].failed
+        if i > 0 && works[i].name != "render" {
+            ref_csg += a
+            new_csg += b
+        }
+    }
+    report.push_str("  bench/csg total: ref ${millis(ref_csg)}  new ${millis(new_csg)}  new/ref ${ratio(new_csg, ref_csg)}\n")
+    let ref_size = std.sys.Fs.lstat(reference)?.len
+    let new_size = std.sys.Fs.lstat(tested)?.len
+    report.push_str("  exe size: ref $ref_size bytes  new $new_size bytes  new/ref ${ratio(new_size, ref_size)}\n")
+    std.sys.Stdio.write_out(report.view_of())?
+    std.sys.Fs.write("out/parity-time.txt", std.bytes.Bytes.into_vec(move report))?
+    if failed > 0 { 1 } else { 0 }
+}

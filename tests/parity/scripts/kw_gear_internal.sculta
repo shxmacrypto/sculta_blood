@@ -1,0 +1,1 @@
+a = gear(n=30, m=1, h=1, internal=true, rim_thickness=3)

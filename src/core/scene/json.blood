@@ -1,0 +1,117 @@
+/// The observation as JSON, with the field order of the Rust program.
+namespace sculta.scene
+
+/// A number as serde_json prints it; NaN and infinities are null.
+pub fn push_json_f64(mut out: str, x: f64) {
+    if std.f64.is_finite(x) { out.push_f64_shortest(x) } else { out.push("null") }
+}
+
+priv fn json_num(mut out: str, key: str, x: f64) {
+    out.push(",\"$key\":")
+    push_json_f64(mut out, x)
+}
+
+priv fn list(mut out: str, key: str, xs: [f64]) {
+    out.push(",\"$key\":[")
+    for i in 0..xs.len() {
+        if i > 0 { out.push(",") }
+        push_json_f64(mut out, xs[i])
+    }
+    out.push("]")
+}
+
+pub fn push_json_str(mut out: str, s: str) {
+    out.push("\"")
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 32 && c != '"' && c != '\\' { continue }
+        out.push(s[from..i])
+        from = i + 1
+        match c {
+            '"' => out.push("\\\""),
+            '\\' => out.push("\\\\"),
+            10 => out.push("\\n"),
+            13 => out.push("\\r"),
+            9 => out.push("\\t"),
+            8 => out.push("\\b"),
+            12 => out.push("\\f"),
+            _ => {
+                let hex = "0123456789abcdef"
+                out.push("\\u00")
+                out.push(hex[(c / 16).to_u64()..(c / 16).to_u64() + 1])
+                out.push(hex[(c % 16).to_u64()..(c % 16).to_u64() + 1])
+            },
+        }
+    }
+    out.push(s[from..])
+    out.push("\"")
+}
+
+pub fn push_json_invariants(mut out: str, v: sculta.invariants.MeshInvariants) {
+    out.push("{\"verts\":${v.verts},\"edges\":${v.edges},\"faces\":${v.faces},\"tris\":${v.tris},\"euler\":${v.euler},\"genus\":${v.genus}")
+    out.push(",\"watertight\":${v.watertight},\"consistent_winding\":${v.consistent_winding},\"non_manifold_edges\":${v.non_manifold_edges}")
+    out.push(",\"non_manifold_verts\":${v.non_manifold_verts},\"boundary_edges\":${v.boundary_edges},\"degenerate_faces\":${v.degenerate_faces}")
+    out.push(",\"nan_verts\":${v.nan_verts},\"components\":${v.components}")
+    json_num(mut out, "signed_volume", v.signed_volume)
+    json_num(mut out, "volume", v.volume)
+    json_num(mut out, "surface_area", v.surface_area)
+    list(mut out, "bbox_min", v.bbox_min)
+    list(mut out, "bbox_max", v.bbox_max)
+    list(mut out, "size", v.size)
+    out.push(",\"tags\":{")
+    for i in 0..v.tags.len() {
+        if i > 0 { out.push(",") }
+        push_json_str(mut out, v.tags[i].name)
+        out.push(":${v.tags[i].count}")
+    }
+    out.push("}}")
+}
+
+pub fn Observation.to_json(o: Observation) -> str {
+    let out = "{\"ok\":${o.ok},\"boolean_approximate\":${o.boolean_approximate}"
+    json_num(mut out, "elapsed_ms", o.elapsed_ms)
+    out.push(",\"parts\":{")
+    for i in 0..o.parts.len() {
+        if i > 0 { out.push(",") }
+        push_json_str(mut out, o.parts[i].0)
+        out.push(":")
+        push_json_invariants(mut out, o.parts[i].1)
+    }
+    out.push("},\"diff\":")
+    push_json_str(mut out, o.diff)
+    out.push(",\"warnings\":[")
+    for i in 0..o.warnings.len() {
+        if i > 0 { out.push(",") }
+        push_json_str(mut out, o.warnings[i])
+    }
+    out.push("]")
+    for i in 0..o.sections.len() {
+        out.push(if i == 0 { ",\"sections\":[{\"part\":" } else { ",{\"part\":" })
+        let r = o.sections[i].report
+        push_json_str(mut out, o.sections[i].part)
+        json_num(mut out, "z", r.z)
+        json_num(mut out, "area", r.area)
+        json_num(mut out, "perimeter", r.perimeter)
+        out.push(",\"loops\":${r.loops}")
+        list(mut out, "bbox_min", r.bbox_min)
+        list(mut out, "bbox_max", r.bbox_max)
+        list(mut out, "size", r.size)
+        out.push(if i + 1 == o.sections.len() { "}]" } else { "}" })
+    }
+    for i in 0..o.chord_features.len() {
+        let c: view ChordFeatureReport = o.chord_features[i]
+        out.push(if i == 0 { ",\"chord_features\":[{\"part\":" } else { ",{\"part\":" })
+        push_json_str(mut out, c.part)
+        out.push(",\"kind\":\"${c.kind}\"")
+        json_num(mut out, "radius", c.radius)
+        json_num(mut out, "target_tol", c.target_tol)
+        json_num(mut out, "achieved_dev", c.achieved_dev)
+        out.push(",\"met\":${c.met}")
+        out.push(if i + 1 == o.chord_features.len() { "}]" } else { "}" })
+    }
+    out.push(",\"text\":")
+    push_json_str(mut out, o.text)
+    out.push("}")
+    out
+}

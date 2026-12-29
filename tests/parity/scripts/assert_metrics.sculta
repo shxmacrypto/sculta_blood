@@ -1,0 +1,8 @@
+a = box(2,3,4)
+assert volume(a) == 24
+assert size_x(a) == 2
+assert size_y(a) == 3
+assert size_z(a) == 4
+assert volume(a) != 1
+assert size_x(a) <= 2
+assert size_z(a) < 5

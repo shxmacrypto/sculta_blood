@@ -1,0 +1,1 @@
+p = box(1,1,1) | radial(6,r=4,union=false)

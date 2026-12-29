@@ -1,0 +1,4 @@
+units("mm")
+enclosure = box(100, 60, 25, z0=0)
+  | bevel(vertical, 4)
+  | shell(2.4, open_top=true)

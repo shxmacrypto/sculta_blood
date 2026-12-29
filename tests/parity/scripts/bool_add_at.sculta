@@ -1,0 +1,1 @@
+a = box(10,10,1,z0=0) | add(cyl(0.5,2,z0=0), at=[(i*2-4,0,1) for i in range(5)])

@@ -1,0 +1,6 @@
+bowl = revolve([
+  (18, 0), (26, 0), (30, 8), (28, 8), (24, 1.5), (18, 1.5), (18, 0)
+], segs=48)
+assert section_loops(bowl, 4.0) == 2
+assert section_area(bowl, 4.0) > 100
+assert section_area(bowl, 4.0) < 900

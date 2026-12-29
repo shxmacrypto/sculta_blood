@@ -1,0 +1,6 @@
+bm = bmesh.new()
+bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=6, radius1=1.0, radius2=1.0, depth=0.8, matrix=Matrix.Rotation(math.pi/6, 4, 'Z'))
+rim_edges = [e for e in bm.edges if abs(e.verts[0].co.z - e.verts[1].co.z) < 1e-4]
+bmesh.ops.bevel(bm, geom=rim_edges, offset=0.1, offset_type='OFFSET', segments=1, profile=0.5, affect='EDGES')
+nut = make_obj("nut", bm)
+bool_op(nut, cyl("bore", 0.5, 1.2, 32, (0, 0, 0)), 'DIFFERENCE')

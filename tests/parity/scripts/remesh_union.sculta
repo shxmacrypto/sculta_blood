@@ -1,0 +1,1 @@
+a = merge([box(2,2,2), box(2,2,2, at=(1,1,1))]) | remesh(voxel_size=0.2)

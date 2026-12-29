@@ -1,0 +1,3 @@
+#! --scene
+a = box(1,1,1)
+b = sphere(0.5,segs=8,at=(3,0,0))

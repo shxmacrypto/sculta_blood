@@ -1,0 +1,1 @@
+a = box(2,2,2) | smooth_intersect(sphere(1.3,segs=16), 0.2, voxel_size=0.2)

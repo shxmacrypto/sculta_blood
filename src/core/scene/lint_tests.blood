@@ -1,0 +1,164 @@
+namespace sculta.scene
+
+priv fn box_at(sx: f64, sy: f64, sz: f64, x: f64) -> sculta.mesh.PolyMesh {
+    let m = sculta.primitives.make_box(sx, sy, sz, 1)
+    m.translate(sculta.math.v3(x, 0.0, 0.0))
+    m
+}
+
+priv fn along(axis: u64, pitch: f64, n: u64) -> Vec<sculta.instancing.Trs> {
+    let out: Vec<sculta.instancing.Trs> = []
+    for i in 0..n {
+        let d = pitch * i.to_f64()
+        out.push(sculta.instancing.Trs.from_translation(if axis == 0 { sculta.math.v3(d, 0.0, 0.0) } else { sculta.math.v3(0.0, d, 0.0) }))
+    }
+    out
+}
+
+priv fn codes(r: sculta.invariants.LintReport) -> str {
+    std.text.join([f.code.clone() for f in r.findings], " ")
+}
+
+test "scene lint: a sealed void is not an inside-out shell outside the body" {
+    let body = sculta.primitives.make_box(2.0, 2.0, 2.0, 0)
+    let void_ = sculta.primitives.make_box(1.0, 1.0, 1.0, 0)
+    void_.flip_winding()
+    let hollow = body.clone()
+    hollow.append_mesh(void_)
+    // The same shell outside the body has no material around it.
+    void_.translate(sculta.math.v3(5.0, 0.0, 0.0))
+    body.append_mesh(void_)
+    let a = Scene.new()
+    let _ = a.set_part("p", hollow)?
+    assert !codes(a.lint(sculta.invariants.LintOptions {})).contains("FLOATING_SHELL")
+    let b = Scene.new()
+    let _ = b.set_part("p", body)?
+    assert codes(b.lint(sculta.invariants.LintOptions {})).contains("FLOATING_SHELL")
+}
+
+test "scene lint: a self-intersecting part is found in a permissive scene" {
+    let s = Scene.new()
+    let _ = s.set_part("bad", t_crossed())?
+    let r = s.lint(sculta.invariants.LintOptions {})
+    assert !r.clean && codes(r).contains("SELF_INTERSECTION")
+}
+
+test "scene lint: an empty scene" {
+    let s = Scene.new()
+    let r = s.lint(sculta.invariants.LintOptions {})
+    assert !r.clean && codes(r) == "EMPTY_SCENE" && r.contacts.is_empty()
+    assert r.findings[0].message == "no parts or instances to check"
+}
+
+test "scene lint: contacts are repeatable and equal the plain check of each pair" {
+    let s = Scene.new()
+    let xs = [0.0f64, 0.75, 1.75, 2.755, 4.2, 4.95, 5.955, 7.5]
+    for i in 0..8 {
+        let m = sculta.primitives.make_sphere(0.5, 20, 14, (i + 1).to_u32())
+        m.translate(sculta.math.v3(xs[i], 0.0, 0.0))
+        let _ = s.set_part("p$i", m)?
+    }
+    let once = s.lint(sculta.invariants.LintOptions {})
+    let twice = s.lint(sculta.invariants.LintOptions {})
+    assert once.contacts == twice.contacts && once.findings == twice.findings
+    let r = s.lint(sculta.invariants.LintOptions { report_disjoint: true })
+    assert r.contacts.len() == 28
+    let near = [c.clone() for c in r.contacts if c.kind != .Disjoint]
+    assert !near.is_empty() && once.contacts == near
+    for c in r.contacts {
+        let (kind, dist) = sculta.spatial.classify_contact(s.get_part(c.a)?, s.get_part(c.b)?, 0.0003, .None)
+        assert c.kind == kind && (c.min_distance - dist).abs() <= 1e-12
+    }
+}
+
+priv fn pair_at(x: f64) -> (sculta.spatial.ContactKind, str) fails { SceneError } {
+    let s = Scene.new()
+    let _ = s.set_part("a", box_at(2.0, 2.0, 1.0, 0.0))?
+    let _ = s.set_part("b", box_at(2.0, 2.0, 1.0, x))?
+    let r = s.lint(sculta.invariants.LintOptions {})
+    (r.contacts[0].kind, codes(r))
+}
+
+test "scene lint: flush, overlapping and nearly touching boxes" {
+    assert pair_at(2.0)? == (.FlushContact, "")
+    assert pair_at(1.0)? == (.Intersecting, "PART_INTERSECTION")
+    assert pair_at(2.0005)? == (.NearGap, "GRAZING_GAP")
+}
+
+test "scene lint: what is meant is only mentioned" {
+    let s = Scene.new()
+    let a = box_at(2.0, 2.0, 2.0, 0.0)
+    a.intents.push("seated")
+    let _ = s.set_part("a", a)?
+    let _ = s.set_part("b", box_at(2.0, 2.0, 2.0, 1.0))?
+    let r = s.lint(sculta.invariants.LintOptions {})
+    assert r.clean && r.findings.len() == 1 && r.findings[0].severity == .Info
+    assert r.findings[0].part == "a<->b" && r.findings[0].message == "parts volumetrically interpenetrate (intended: seated)"
+    let t = Scene.new()
+    let c = box_at(2.0, 2.0, 1.0, 0.0)
+    c.intents.push("reveal")
+    let _ = t.set_part("c", c)?
+    let _ = t.set_part("d", box_at(2.0, 2.0, 1.0, 2.0005))?
+    let q = t.lint(sculta.invariants.LintOptions {})
+    assert q.clean && q.findings[0].message == "micro-gap (min_dist=0.00050; intended: reveal)"
+}
+
+test "scene lint: tolerance and separate parts are opt-in" {
+    for gap in [0.02f64, 0.3, 4.0] {
+        let s = Scene.new()
+        s.set_unit(.Millimeter)
+        let _ = s.set_part("left", box_at(6.0, 8.0, 5.0, -3.0))?
+        let _ = s.set_part("right", box_at(4.0, 8.0, 5.0, 2.0 + gap))?
+        for tol in [0.0f64, 0.1, 0.5] {
+            for listed in [false, true] {
+                let r = s.lint(sculta.invariants.LintOptions { contact_tolerance: if tol > 0.0 { .Some(tol) } else { .None }, report_disjoint: listed })
+                let near = gap <= tol
+                assert r.contacts.len() == (if near || listed { 1 } else { 0 })
+                for c in r.contacts {
+                    assert c.kind == (if near { sculta.spatial.ContactKind.NearGap } else { sculta.spatial.ContactKind.Disjoint })
+                    assert (c.min_distance - gap).abs() < 1e-9
+                }
+                assert codes(r).contains("GRAZING_GAP") == near
+            }
+        }
+    }
+}
+
+test "scene lint: instances take part in contacts" {
+    let s = Scene.new()
+    let _ = s.set_part("body", box_at(3.0, 3.0, 3.0, 5.0))?
+    let _ = s.add_instances("pin", sculta.primitives.make_box(1.0, 1.0, 1.0, 1), [sculta.instancing.Trs.from_translation(sculta.math.v3(5.0, 0.0, 0.0))], .None)?
+    for i in 0..64 { let _ = s.set_part("other$i", box_at(1.0, 1.0, 1.0, 20.0 + 2.0 * i.to_f64()))? }
+    let r = s.lint(sculta.invariants.LintOptions {})
+    assert r.contacts.len() == 1 && r.contacts[0].a == "body" && r.contacts[0].b == "pin" && r.contacts[0].kind == .Intersecting
+    let t = Scene.new()
+    let _ = t.add_instances("p", sculta.primitives.make_box(1.0, 1.0, 1.0, 1), along(1, 3.0, 65), .None)?
+    let q = t.lint(sculta.invariants.LintOptions {})
+    assert q.clean && q.findings.is_empty()
+}
+
+priv fn crowd(axis: u64, pitch: f64, n: u64, listed: bool) -> str fails { SceneError } {
+    let s = Scene.new()
+    let _ = s.add_instances("p", sculta.primitives.make_box(1.0, 1.0, 1.0, 1), along(axis, pitch, n), .None)?
+    let r = s.lint(sculta.invariants.LintOptions { report_disjoint: listed })
+    if r.clean || r.contacts.len() != 4096 { return "" }
+    let text = ""
+    for f in r.findings { if f.code == "CONTACT_CHECK_INCOMPLETE" { text = "${f.part}: ${f.message}" } }
+    text
+}
+
+test "scene lint: a used up pair limit names what was skipped" {
+    let tail = " skipped. Contacts may be missing; lint fewer parts at a time"
+    assert crowd(1, 0.004, 120, false)? == "scene: 4096 of 7140 candidate pairs checked, 3044$tail"
+    assert crowd(1, 0.001, 450, false)? == "scene: 4096 candidate pairs checked, at least 65537$tail"
+    assert crowd(1, 2.5, 130, true)? == "scene: 4096 of 8385 candidate pairs checked, 4289$tail"
+}
+
+test "scene lint: helpers consumed by a Boolean are left out unless asked for" {
+    let s = Scene.new()
+    let _ = s.set_part("a", box_at(2.0, 2.0, 2.0, 0.0))?
+    let _ = s.set_part("b", box_at(2.0, 2.0, 2.0, 1.0))?
+    s.mark_consumed_operand("b")
+    assert s.lint(sculta.invariants.LintOptions {}).contacts.is_empty()
+    assert s.lint(sculta.invariants.LintOptions { include_consumed_helpers: true }).contacts.len() == 1
+}

@@ -1,0 +1,1 @@
+load_scene("fixtures/two_parts.glb", frames=true)

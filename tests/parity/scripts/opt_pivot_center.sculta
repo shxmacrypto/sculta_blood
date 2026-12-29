@@ -1,0 +1,2 @@
+#! --pivot center
+a = box(1,1,1,at=(2,2,2))

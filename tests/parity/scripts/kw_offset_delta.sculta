@@ -1,0 +1,1 @@
+a = rect2d(2,2) | offset2d(delta=0.3) | extrude2d(0,1)

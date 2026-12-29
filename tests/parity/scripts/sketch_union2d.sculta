@@ -1,0 +1,1 @@
+a = rect2d(4,2) | union2d(circle2d(1.5, at=(2,0))) | extrude2d(0,1)

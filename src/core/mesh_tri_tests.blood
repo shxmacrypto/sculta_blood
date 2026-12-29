@@ -1,0 +1,91 @@
+namespace sculta.mesh
+
+priv fn poly(points: [(f64, f64)]) -> PolyMesh {
+    let m = PolyMesh.new()
+    let ids: Vec<u32> = []
+    for p in points { ids.push(m.add_vert(sculta.math.v3(p.0, p.1, 0.0))) }
+    let _ = m.add_face(ids, 1)
+    m
+}
+
+priv fn expect(m: PolyMesh, want: [[u32; 3]]) {
+    let got = m.triangulate_face(0)
+    assert got.len() == want.len()
+    for i in 0..want.len() {
+        for k in 0..3u64 { assert got[i][k] == want[i][k] }
+    }
+}
+
+test "concave polygon resumes clipping after the first ear" {
+    let m = poly([(-1.0, 0.0), (0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (1.0, 0.8), (0.0, 2.0)])
+    expect(m, [[5, 0, 1], [2, 3, 4], [1, 2, 4], [1, 4, 5]])
+}
+
+test "dart quads use the diagonal inside them" {
+    expect(poly([(0.0, 0.0), (2.0, 0.0), (0.4, 0.4), (0.0, 2.0)]), [[0, 1, 2], [0, 2, 3]])
+    expect(poly([(2.0, 0.0), (0.4, 0.4), (0.0, 2.0), (0.0, 0.0)]), [[1, 2, 3], [1, 3, 0]])
+    assert poly([(0.0, 0.0), (1.0e-9, 0.0), (1.0e-9, 1.0e-9), (0.0, 1.0e-9)]).triangulate_face(0).len() == 2
+}
+
+test "large convex caps fan from the last corner" {
+    let points: Vec<(f64, f64)> = []
+    for i in 0..128u64 {
+        let (s, c) = std.f64.sin_cos(i.to_f64() / 128.0 * 6.283185307179586)
+        points.push((0.5 * c, 0.5 * s))
+    }
+    let tris = poly(points).triangulate_face(0)
+    assert tris.len() == 126
+    for k in 0..125u64 { assert tris[k][0] == 127 && tris[k][1].to_u64() == k && tris[k][2].to_u64() == k + 1 }
+    assert tris[125][0] == 125 && tris[125][1] == 126 && tris[125][2] == 127
+}
+
+test "fingerprint sees vertex, face and winding edits" {
+    let quad = api_box(2.0, 2.0, 2.0)
+    let base = quad.triangulated()
+    let fp = base.geometry_fingerprint()
+    let q = quad.geometry_fingerprint()
+    assert base.geometry_fingerprint() == fp && q != fp
+    let moved = base.clone()
+    moved.verts[0].x += 1.0e-12
+    assert moved.geometry_fingerprint() != fp
+    let extra = quad.clone()
+    let _ = extra.add_vert(sculta.math.v3(9.0, 9.0, 9.0))
+    let odd = extra.geometry_fingerprint()
+    assert odd != q
+    extra.verts[8].z += 1.0e-12
+    assert extra.geometry_fingerprint() != odd
+    let swapped = quad.clone()
+    let c = swapped.corners[1]
+    swapped.corners[1] = swapped.corners[3]
+    swapped.corners[3] = c
+    assert swapped.geometry_fingerprint() != q
+    base.reverse_face(0)
+    assert base.geometry_fingerprint() != fp
+}
+
+test "outward winding handles inverted flat and warped boxes" {
+    let m = api_box(2.0, 3.0, 4.0)
+    m.flip_winding()
+    assert m.signed_volume() < 0.0
+    m.ensure_outward_winding()
+    assert (m.signed_volume() - 24.0).abs() < 1.0e-9
+    let w = api_box(2.0, 2.0, 0.05)
+    w.verts[4].z += 0.25
+    w.verts[6].z += 0.25
+    let volume = w.signed_volume()
+    assert volume > 0.0
+    w.flip_winding()
+    w.ensure_outward_winding()
+    assert (w.signed_volume() - volume).abs() < 1.0e-9
+}
+
+test "translation keeps certificates unless the shift swamps the part" {
+    let b = api_box(2.0, 3.0, 1.0)
+    b.add_certificates(true, true)
+    b.translate(sculta.math.ZERO)
+    assert b.self_intersection_certified() && b.manifold_certified()
+    b.translate(sculta.math.v3(10.0, -20.0, 5.0))
+    assert b.self_intersection_certified() && b.manifold_certified()
+    b.translate(sculta.math.v3(100000000.0, 0.0, 0.0))
+    assert !b.self_intersection_certified() && b.manifold_certified()
+}

@@ -1,0 +1,121 @@
+namespace sculta.analytic
+
+priv fn near(a: f64, b: f64) -> bool { (a - b).abs() < 1e-11 }
+priv fn five() -> [Surface; 5] {
+    let o = sculta.math.v3(1.0, -2.0, 0.5)
+    let a = sculta.math.v3(0.3, 0.4, 0.8)
+    [Surface.plane(o, a), Surface.cylinder(o, a, 3.0), Surface.cone(o, a, 2.0, 0.4), Surface.sphere(o, 2.5), Surface.torus(o, a, 4.0, 1.0)]
+}
+const PROBE: sculta.math.Vec3 = sculta.math.Vec3 { x: 4.0, y: 1.5, z: 2.0 }
+
+test "a cylinder and two planes meet in an exact corner" {
+    let cyl = Surface.cylinder(sculta.math.ZERO, sculta.math.Z, 5.0)
+    let pz = Surface.plane(sculta.math.v3(0.0, 0.0, 2.0), sculta.math.Z)
+    let px = Surface.plane(sculta.math.v3(3.0, 0.0, 0.0), sculta.math.X)
+    let hit = snap_3_surfaces(cyl, pz, px, sculta.math.v3(3.05, 3.92, 2.02), 0.5)
+    assert hit is .Some(p) && near(p.x, 3.0) && near(p.y, 4.0) && near(p.z, 2.0)
+    assert snap_3_surfaces(cyl, pz, pz, sculta.math.v3(3.05, 3.92, 2.02), 0.5).is_none()
+    assert snap_3_surfaces(cyl, pz, px, sculta.math.v3(3.05, 3.0, 2.02), 0.5).is_none()
+    assert snap_3_surfaces(cyl, pz, px, sculta.math.v3(std.f64.NAN, 3.0, 2.02), 0.5).is_none()
+}
+
+test "equal crossed cylinders project smoothly at the saddle" {
+    let c1 = Surface.cylinder(sculta.math.ZERO, sculta.math.Z, 10.0)
+    let c2 = Surface.cylinder(sculta.math.ZERO, sculta.math.X, 10.0)
+    let p = project_2_surfaces(c1, c2, sculta.math.v3(0.01, 9.95, 0.01), 1.0)
+    assert p.is_finite()
+    assert c1.signed_distance(p).abs() < 1e-6 && c2.signed_distance(p).abs() < 1e-6
+    assert intersection_tangent(c1, c2, sculta.math.v3(0.0, 10.0, 0.0), sculta.math.v3(2.0, 0.0, 0.0)) == sculta.math.X
+}
+
+test "the cone distance and normal follow the STEP convention" {
+    let cone = Surface.cone(sculta.math.v3(0.0, 0.0, 5.0), sculta.math.Z.neg(), 2.0, std.f64.atan(0.2))
+    assert near(cone.signed_distance(sculta.math.v3(2.0, 0.0, 5.0)), 0.0)
+    assert near(cone.signed_distance(sculta.math.v3(4.0, 0.0, -5.0)), 0.0)
+    assert near(cone.signed_distance(sculta.math.v3(3.0, 0.0, 0.0)), 0.0)
+    let n = cone.unit_normal(sculta.math.v3(3.0, 0.0, 0.0))
+    assert n.x > 0.9 && n.z > 0.1
+}
+
+test "projection lands on every kind of surface" {
+    for s in five() {
+        assert s.is_valid()
+        assert near(s.signed_distance(s.project_point(PROBE)), 0.0)
+        assert near(s.unit_normal(PROBE).len(), 1.0)
+        assert s.oriented_normal(PROBE, false) == s.unit_normal(PROBE).neg()
+        assert s.unit_normal(s.origin).is_finite()
+    }
+}
+
+test "distance scales with a similarity transform and a reflection" {
+    let pivot = sculta.math.v3(1.0, 2.0, 3.0)
+    let shift = sculta.math.v3(-4.0, 0.5, 6.0)
+    let rot = sculta.math.euler_xyz_deg_matrix(20.0, -35.0, 70.0)
+    for s in five() {
+        let q = pivot.add(PROBE.sub(pivot).mul(2.5).mul_mat3(rot)).add(shift)
+        let t = s.similarity_transformed(pivot, 2.5, .Some(rot), shift)
+        assert t is .Some(r) && near(r.signed_distance(q), 2.5 * s.signed_distance(PROBE)) && near(r.axis.dot(r.ref_dir), 0.0)
+        let m = s.scaled(sculta.math.v3(-1.0, 1.0, 1.0))
+        assert m is .Some(r) && near(r.signed_distance(sculta.math.v3(-PROBE.x, PROBE.y, PROBE.z)), s.signed_distance(PROBE))
+    }
+}
+
+test "stretching keeps axis-aligned cylinders and cones only" {
+    let k = sculta.math.v3(2.0, 2.0, 3.0)
+    let o = sculta.math.v3(0.0, 0.0, 1.0)
+    let cyl = Surface.cylinder(o, sculta.math.Z, 1.5).scaled(k)
+    assert cyl is .Some(c) && c.r0 == 3.0 && c.origin.z == 3.0
+    let cone = Surface.cone(o, sculta.math.Z, 1.0, 0.5).scaled(k)
+    // A point on the cone: radius 1 + tan(0.5) at one unit up.
+    assert cone is .Some(c) && near(c.signed_distance(sculta.math.v3(2.0 * (1.0 + std.f64.tan(0.5)), 0.0, 6.0)), 0.0)
+    assert Surface.cylinder(o, sculta.math.X, 1.5).scaled(k).is_none()
+    assert Surface.sphere(o, 1.5).scaled(k).is_none()
+    assert Surface.torus(o, sculta.math.Z, 3.0, 1.0).scaled(k).is_none()
+    assert Surface.sphere(o, 1.5).scaled(sculta.math.v3(0.0, 1.0, 1.0)).is_none()
+    assert Surface.sphere(o, 1.5).scaled(sculta.math.v3(std.f64.NAN, 1.0, 1.0)).is_none()
+    let p = Surface.plane(o, sculta.math.v3(1.0, 0.0, 1.0)).scaled(k)
+    assert p is .Some(q) && near(q.signed_distance(sculta.math.v3(2.0, 5.0, 0.0)), 0.0)
+}
+
+test "an offset moves the surface by exactly that distance" {
+    for s in five() {
+        for d in [0.3f64, -0.4] {
+            assert s.offset(d) is .Some(r) && near(r.signed_distance(PROBE), s.signed_distance(PROBE) - d)
+        }
+        assert s.offset(std.f64.NAN).is_none()
+    }
+    let o = sculta.math.ZERO
+    assert Surface.cylinder(o, sculta.math.Z, 1.0).offset(-1.0).is_none()
+    assert Surface.torus(o, sculta.math.Z, 2.0, 1.0).offset(1.0).is_none()
+    let cone = Surface.cone(o, sculta.math.Z, 0.5, 0.4)
+    assert cone.offset(-2.0) is .Some(r) && r.r0 == 0.0 && near(r.signed_distance(sculta.math.v3(5.0, 0.0, 9.0)), cone.signed_distance(sculta.math.v3(5.0, 0.0, 9.0)) + 2.0)
+}
+
+test "equal surfaces are recognised whatever their origin and sense" {
+    let z = sculta.math.Z
+    let up = Surface.plane(sculta.math.v3(5.0, 1.0, 2.0), z)
+    let down = Surface.plane(sculta.math.v3(-3.0, 0.0, 2.0), z.neg())
+    assert up.same_oriented_plane(true, down, false, 1e-6) && !up.same_oriented_plane(true, down, true, 1e-6)
+    assert !up.same_oriented_plane(true, up.translated(z), true, 1e-6)
+    let c = Surface.cylinder(sculta.math.ZERO, z, 2.0)
+    let far = Surface.cylinder(sculta.math.v3(0.0, 0.0, 9.0), z.neg(), 2.0)
+    assert c.same_oriented_quadric(true, far, true, 1e-6) && !c.same_oriented_quadric(true, far, false, 1e-6)
+    assert !c.same_oriented_quadric(true, c.translated(sculta.math.X), true, 1e-6)
+    let t = Surface.torus(sculta.math.ZERO, z, 3.0, 1.0)
+    assert t.same_oriented_quadric(true, t, true, 1e-6) && !t.same_oriented_quadric(true, Surface { r1: 0.5, ..t }, true, 1e-6)
+    assert !up.same_oriented_quadric(true, up, true, 1e-6)
+}
+
+test "a 3 by 3 system needs a regular matrix" {
+    let x = solve_3x3([[0.0, 2.0, 1.0], [1.0, 0.0, 0.0], [3.0, 1.0, 4.0]], [7.0, 1.0, 17.0])
+    assert x is .Some(v) && near(v[0], 1.0) && near(2.0 * v[1] + v[2], 7.0) && near(v[1] + 4.0 * v[2], 14.0)
+    assert solve_3x3([[1.0, 2.0, 3.0], [2.0, 4.0, 6.0], [0.0, 1.0, 1.0]], [1.0, 2.0, 3.0]).is_none()
+}
+
+test "bad surfaces are not valid" {
+    let z = sculta.math.Z
+    assert !Surface.sphere(sculta.math.ZERO, 0.0).is_valid()
+    assert !Surface.sphere(sculta.math.v3(std.f64.NAN, 0.0, 0.0), 1.0).is_valid()
+    assert !Surface.torus(sculta.math.ZERO, z, 1.0, 1.0).is_valid()
+    assert !Surface.plane(sculta.math.ZERO, sculta.math.ZERO).is_valid()
+}

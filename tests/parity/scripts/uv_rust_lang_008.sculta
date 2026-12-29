@@ -1,0 +1,10 @@
+flange = box(4, 2, 0.4)
+  | bevel("vertical", 0.15, segs=3)
+  | cut(cyl(0.5, 1.0, segs=32))
+  | cut(cyl(0.2, 1.0, segs=24), at=[(-1.4, -0.5, 0), (-1.4, 0.5, 0), (1.4, -0.5, 0), (1.4, 0.5, 0)])
+flange_50 = flange | decimate(0.5)
+flange_25 = flange | decimate(0.25)
+
+dome = sphere(1.2, segs=32, rings=16) | cut(box(3, 3, 2, z0=-2)) | shell(0.12, open_top=false)
+dome_40 = dome | decimate(0.4)
+dome_20 = dome | decimate(0.2)

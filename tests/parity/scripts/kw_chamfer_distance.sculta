@@ -1,0 +1,1 @@
+a = rect2d(2,2) | chamfer2d(distance=0.3) | extrude2d(0,1)

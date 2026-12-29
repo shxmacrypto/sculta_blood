@@ -1,0 +1,1 @@
+a = cone(2,1,2) | bevel(all, 0.1)

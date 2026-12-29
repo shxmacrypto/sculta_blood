@@ -1,0 +1,2 @@
+chord_tol(error=0.05)
+a = torus(3,1)

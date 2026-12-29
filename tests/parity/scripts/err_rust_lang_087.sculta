@@ -1,0 +1,2 @@
+t = sphere(5)
+p = box(2,2,1) | map_surface(t, mode="wrap", span=-10)

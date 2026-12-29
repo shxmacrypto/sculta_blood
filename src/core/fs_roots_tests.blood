@@ -1,0 +1,82 @@
+namespace sculta.fs_roots
+
+test "fs_roots: --mcp accepts only root arguments" {
+    provide { std.sys.Host } {
+        let base = std.r#test.TempDir.with_prefix("sculta-roots")?.keep()
+        let dir = base.clone()
+        assert parse_mcp_root_args([], .None)?.is_empty()
+        assert parse_mcp_root_args(["--root", dir.clone()], .None)?.len() == 1
+        assert parse_mcp_root_args(["--root=$dir", "--root", dir.clone()], .None)?.len() == 2
+        assert parse_mcp_root_args([], .Some(dir.clone()))?.len() == 1
+        assert (try parse_mcp_root_args(["--roots", dir.clone()], .None)) is .Err(e) && e.msg == "--mcp only accepts --root DIR (got '--roots')"
+        assert (try parse_mcp_root_args(["--root"], .None)).is_err()
+        assert (try parse_mcp_root_args(["--root="], .None)).is_err()
+    }
+}
+
+test "fs_roots: every way of naming no folder is an error" {
+    provide { std.sys.Host } {
+        let base = std.r#test.TempDir.with_prefix("sculta-roots")?.keep()
+        let dir = base.clone()
+        let missing = std.path.join(dir, "no-such-folder")
+        let sep = if std.path.host_flavor() == .Windows { ";" } else { ":" }
+        assert parse_roots_from([], .None)?.is_empty()
+        assert parse_roots_from([], .Some(""))?.is_empty()
+        assert parse_roots_from(["--root", dir.clone()], .None)?.len() == 1
+        assert parse_roots_from([], .Some(dir.clone()))?.len() == 1
+        assert (try parse_roots_from(["--root"], .None)).is_err()
+        assert (try parse_roots_from(["--root", ""], .None)).is_err()
+        assert (try parse_roots_from(["--root", " "], .None)).is_err()
+        assert (try parse_roots_from(["--root="], .None)).is_err()
+        assert (try parse_roots_from(["--root", missing.clone()], .None)).is_err()
+        assert (try parse_roots_from(["--root", dir.clone(), "--root="], .None)).is_err()
+        let bad: Vec<str> = [sep.clone(), "$dir$sep", "$dir$sep$sep$dir", missing.clone()]
+        for env in bad {
+            assert (try parse_roots_from([], .Some(env.clone()))).is_err()
+            assert (try parse_mcp_root_args([], .Some(env.clone()))).is_err()
+        }
+        // A file is not a folder.
+        let f = std.path.join(dir, "f.txt")
+        std.sys.write_text(f, "x")?
+        assert (try parse_roots_from(["--root", f.clone()], .None)).is_err()
+    }
+}
+
+test "fs_roots: a path outside the root is refused" {
+    provide { std.sys.Host } {
+        let base = std.r#test.TempDir.with_prefix("sculta-roots")?.keep()
+        let inside = std.path.join(base, "in")
+        std.sys.Fs.make_dir_all(inside)?
+        std.sys.Fs.make_dir_all(std.path.join(base, "in2"))?
+        let roots = parse_roots_from(["--root", inside.clone()], .None)?
+        check_inside_roots([], "/anywhere", "output path")?
+        check_inside_roots(roots, inside, "output path")?
+        check_inside_roots(roots, std.path.join(inside, "new/part.glb"), "output path")?
+        check_inside_roots(roots, std.path.join(inside, "x/../part.glb"), "output path")?
+        check_inside_roots(roots, std.path.join(inside, "x/y/../.."), "output path")?
+        // A sibling whose name starts with the root's name is outside.
+        assert (try check_inside_roots(roots, std.path.join(base, "in2/a.glb"), "output path")).is_err()
+        assert (try check_inside_roots(roots, std.path.join(inside, "../a.glb"), "output path")).is_err()
+        assert (try check_inside_roots(roots, std.path.join(inside, "no/../../a.glb"), "output path")).is_err()
+        assert (try check_inside_roots(roots, std.path.join(inside, "a/b/../../../in2/c.glb"), "output path")).is_err()
+        let r = try check_inside_roots(roots, "../a.glb", "input path")
+        assert r is .Err(e) && e.msg.starts_with("input path '../a.glb' is outside the allowed --root folder(s): ")
+    }
+}
+
+test "fs_roots: a link that leaves the root is refused" {
+    provide { std.sys.Host } {
+        let base = std.r#test.TempDir.with_prefix("sculta-roots")?.keep()
+        let inside = std.path.join(base, "in")
+        let out = std.path.join(base, "out")
+        std.sys.Fs.make_dir_all(inside)?
+        std.sys.Fs.make_dir_all(out)?
+        let link = std.path.join(inside, "link")
+        std.r#test.make_dir_link(link, out)?
+        let roots = parse_roots_from(["--root", inside.clone()], .None)?
+        assert (try check_inside_roots(roots, std.path.join(link, "a.glb"), "output path")).is_err()
+        // The same link once its target is gone.
+        std.sys.Fs.remove_tree(out)?
+        assert (try check_inside_roots(roots, std.path.join(link, "a.glb"), "output path")).is_err()
+    }
+}

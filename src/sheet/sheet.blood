@@ -1,0 +1,546 @@
+/// Sheet metal bend math, layered R12 DXF flat pattern, and watertight 3D folding.
+namespace sculta.sheet
+
+/// Bend allowance and manufacturability data of a sheet material.
+@derive(Eq, Show)
+pub struct SheetMaterial {
+    pub id: str
+    pub name: str
+    pub default_k_factor: f64
+    pub min_bend_radius_ratio: f64
+    pub density_g_cm3: f64
+}
+
+priv fn material(id: str, name: str, k: f64, ratio: f64, density: f64) -> SheetMaterial {
+    SheetMaterial { id: id.clone(), name: name.clone(), default_k_factor: k, min_bend_radius_ratio: ratio, density_g_cm3: density }
+}
+
+pub fn list_materials() -> Vec<SheetMaterial> {
+    [
+        material("alu5052", "Aluminum 5052-H32", 0.40, 1.0, 2.68),
+        material("alu6061", "Aluminum 6061-T6", 0.42, 1.5, 2.70),
+        material("mild_steel", "Cold-Rolled Mild Steel (1018)", 0.44, 1.0, 7.87),
+        material("stainless304", "Stainless Steel 304", 0.45, 1.5, 8.00),
+        material("copper", "Copper C110", 0.38, 0.8, 8.96),
+        material("brass", "Brass C260", 0.40, 1.0, 8.53),
+    ]
+}
+
+/// Look up a built-in material by id, ignoring case.
+pub fn lookup_material(id: str) -> SheetMaterial fails { sculta.Error } {
+    let key = std.text.ascii_lower_str(id.trim())
+    for m in list_materials() {
+        if m.id == key { return m.clone() }
+    }
+    fail sculta.Error { msg: "unknown sheet material '$id'" }
+}
+
+priv fn invalid(what: str) -> sculta.Error { sculta.Error { msg: "invalid sheet parameter: $what" } }
+
+/// DIN 6935 / Machinery's Handbook bend values.
+@derive(Copy, Eq, Show)
+pub struct BendCalc {
+    pub thickness: f64
+    pub inside_radius: f64
+    pub angle_deg: f64
+    pub k_factor: f64
+    pub neutral_radius: f64
+    pub bend_allowance: f64
+    pub outside_setback: f64
+    pub bend_deduction: f64
+}
+
+priv fn check_k(k: f64) fails { sculta.Error } {
+    if !k.is_finite() || !(k >= 0.05 && k <= 0.95) {
+        fail invalid("k_factor must be in [0.05, 0.95] (got ${sculta.sheet.json.display(k)})")
+    }
+}
+
+/// Bend allowance, outside setback and bend deduction of one bend, `0 < |angle| < 179.5`.
+pub fn compute_bend(thickness: f64, inside_radius: f64, angle_deg: f64, k_factor: f64) -> BendCalc fails { sculta.Error } {
+    if !thickness.is_finite() || thickness <= 1e-6 {
+        fail invalid("thickness must be > 0 (got ${sculta.sheet.json.display(thickness)})")
+    }
+    if !inside_radius.is_finite() || inside_radius <= 1e-6 {
+        fail invalid("inside_radius must be > 0 (got ${sculta.sheet.json.display(inside_radius)})")
+    }
+    let abs_ang = angle_deg.abs()
+    if !abs_ang.is_finite() || abs_ang <= 1e-3 || abs_ang >= 179.5 {
+        fail invalid("angle_deg magnitude must be in (0, 179.5) (got ${sculta.sheet.json.display(angle_deg)})")
+    }
+    check_k(k_factor)?
+    let neutral_radius = inside_radius + k_factor * thickness
+    let rad = sculta.math.to_radians(abs_ang)
+    let bend_allowance = rad * neutral_radius
+    let outside_setback = (inside_radius + thickness) * std.f64.tan(0.5 * rad)
+    BendCalc {
+        thickness,
+        inside_radius,
+        angle_deg: abs_ang,
+        k_factor,
+        neutral_radius,
+        bend_allowance,
+        outside_setback,
+        bend_deduction: 2.0 * outside_setback - bend_allowance,
+    }
+}
+
+/// The edge of the base plate a flange hangs from.
+@derive(Copy, Eq, Show)
+pub enum FlangeEdge { East, West, North, South }
+
+pub fn FlangeEdge.label(e: FlangeEdge) -> str {
+    match e { .East => "east", .West => "west", .North => "north", .South => "south" }
+}
+
+@derive(Copy, Eq)
+pub struct BendFlange {
+    pub edge: FlangeEdge
+    /// Outside leg length from the outer mold line.
+    pub length: f64
+    /// Positive bends up (+Z), negative down.
+    pub angle_deg: f64 = 90.0
+    /// Inside radius, when not the part's.
+    pub bend_radius: Option<f64> = .None
+}
+
+/// A round hole in the base plate, relative to its centre.
+@derive(Copy, Eq)
+pub struct SheetHole { pub x: f64, pub y: f64, pub diameter: f64 }
+
+/// A sheet metal part, in millimetres.
+pub struct SheetPart {
+    pub name: str
+    pub width: f64
+    pub depth: f64
+    pub thickness: f64
+    pub bend_radius: f64
+    pub material: Option<str> = .None
+    pub k_factor: Option<f64> = .None
+    pub flanges: Vec<BendFlange>
+    pub holes: Vec<SheetHole>
+}
+
+/// The explicit K factor, else the material's, else 0.42.
+pub fn SheetPart.effective_k_factor(p: SheetPart) -> f64 fails { sculta.Error } {
+    if p.k_factor is .Some(k) {
+        check_k(k)?
+        return k
+    }
+    if p.material is .Some(id) { return lookup_material(id)?.default_k_factor }
+    0.42
+}
+
+priv fn too_small(x: f64) -> bool { !x.is_finite() || x <= 1e-3 }
+
+priv fn SheetPart.validate(p: SheetPart) -> f64 fails { sculta.Error } {
+    if too_small(p.width) || too_small(p.depth) { fail invalid("width and depth must be > 0") }
+    if too_small(p.thickness) { fail invalid("thickness must be > 0") }
+    if too_small(p.bend_radius) { fail invalid("bend_radius must be > 0") }
+    let k = p.effective_k_factor()?
+    for f in p.flanges {
+        let calc = compute_bend(p.thickness, f.bend_radius ?? p.bend_radius, f.angle_deg, k)?
+        if !f.length.is_finite() || f.length <= calc.outside_setback + 1e-3 {
+            let length = std.text.fmt_f64_fixed_ties_even(f.length, 3)
+            let setback = std.text.fmt_f64_fixed_ties_even(calc.outside_setback, 3)
+            let side = match f.edge { .East => "East", .West => "West", .North => "North", .South => "South" }
+            fail invalid("flange on $side length $length must exceed outside setback $setback")
+        }
+    }
+    for h in p.holes {
+        if too_small(h.diameter) { fail invalid("hole diameter must be > 0") }
+    }
+    k
+}
+
+@derive(Copy, Eq, Show)
+pub enum BendDirection { Up, Down }
+
+@derive(Copy, Eq)
+pub struct FlatBendLine {
+    pub edge: FlangeEdge
+    pub direction: BendDirection
+    pub angle_deg: f64
+    pub radius: f64
+    pub bend_allowance: f64
+    pub start: [f64; 2]
+    pub end: [f64; 2]
+}
+
+/// The unfolded plate, ready for laser cutting and a press brake.
+pub struct FlatPattern {
+    pub name: str
+    pub thickness: f64
+    pub k_factor: f64
+    pub flat_width: f64
+    pub flat_depth: f64
+    pub cut_perimeter: f64
+    pub outer_contour: Vec<[f64; 2]>
+    pub bend_lines: Vec<FlatBendLine>
+    pub holes: Vec<SheetHole>
+}
+
+priv fn push6(mut s: str, v: f64) { s.push(std.text.fmt_f64_fixed_ties_even(v, 6)) }
+
+priv fn push_line(mut s: str, layer: str, a: [f64; 2], b: [f64; 2]) {
+    s.push("0\nLINE\n8\n$layer\n10\n")
+    push6(mut s, a[0])
+    s.push("\n20\n")
+    push6(mut s, a[1])
+    s.push("\n30\n0.0\n11\n")
+    push6(mut s, b[0])
+    s.push("\n21\n")
+    push6(mut s, b[1])
+    s.push("\n31\n0.0\n")
+}
+
+/// AutoCAD R12 DXF with the layers `CUT`, `HOLE`, `BEND_UP` and `BEND_DOWN`.
+pub fn FlatPattern.to_r12_dxf(p: FlatPattern) -> str {
+    let s = "0\nSECTION\n2\nHEADER\n9\n$$ACADVER\n1\nAC1009\n9\n$$INSUNITS\n70\n4\n0\nENDSEC\n"
+    s.push("0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n4\n")
+    let layers = ["CUT", "HOLE", "BEND_UP", "BEND_DOWN"]
+    let colors = ["7", "3", "1", "5"]
+    for i in 0..4u64 {
+        s.push("0\nLAYER\n2\n${layers[i]}\n70\n0\n62\n${colors[i]}\n6\nCONTINUOUS\n")
+    }
+    s.push("0\nENDTAB\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n")
+    let n = p.outer_contour.len()
+    for i in 0..n { push_line(mut s, "CUT", p.outer_contour[i], p.outer_contour[(i + 1) % n]) }
+    for h in p.holes {
+        s.push("0\nCIRCLE\n8\nHOLE\n10\n")
+        push6(mut s, h.x)
+        s.push("\n20\n")
+        push6(mut s, h.y)
+        s.push("\n30\n0.0\n40\n")
+        push6(mut s, h.diameter * 0.5)
+        s.push("\n")
+    }
+    for bl in p.bend_lines {
+        let layer = if bl.direction == .Up { "BEND_UP" } else { "BEND_DOWN" }
+        push_line(mut s, layer, bl.start, bl.end)
+    }
+    s.push("0\nENDSEC\n0\nEOF\n")
+    s
+}
+
+priv fn push_point(mut c: Vec<[f64; 2]>, x: f64, y: f64) {
+    if c.len() > 0 {
+        let last = c[c.len() - 1]
+        if std.f64.hypot(last[0] - x, last[1] - y) < 1e-9 { return }
+    }
+    c.push([x, y])
+}
+
+/// Unfold a part into its K-factor flat pattern with bend centrelines and corner cutouts.
+pub fn unfold(part: SheetPart) -> FlatPattern fails { sculta.Error } {
+    let k = part.validate()?
+    let hw = part.width * 0.5
+    let hd = part.depth * 0.5
+    // East, west, north, south, as `FlangeEdge` is ordered.
+    let ext: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let bend_lines: Vec<FlatBendLine> = []
+    for f in part.flanges {
+        let r = f.bend_radius ?? part.bend_radius
+        let calc = compute_bend(part.thickness, r, f.angle_deg, k)?
+        let straight_leg = f.length - calc.outside_setback
+        let grow = (f.length - calc.bend_deduction).max(straight_leg)
+        let off = calc.outside_setback - 0.5 * calc.bend_allowance
+        let slot: u64 = match f.edge { .East => 0, .West => 1, .North => 2, .South => 3 }
+        ext[slot] = grow
+        let at = if f.edge == .East { hw - off }
+            else if f.edge == .West { -hw + off }
+            else if f.edge == .North { hd - off }
+            else { -hd + off }
+        let across_x = f.edge == .East || f.edge == .West
+        bend_lines.push(FlatBendLine {
+            edge: f.edge,
+            direction: if f.angle_deg >= 0.0 { .Up } else { .Down },
+            angle_deg: f.angle_deg.abs(),
+            radius: r,
+            bend_allowance: calc.bend_allowance,
+            start: if across_x { [at, -hd] } else { [-hw, at] },
+            end: if across_x { [at, hd] } else { [hw, at] },
+        })
+    }
+    let e = ext[0]
+    let w = ext[1]
+    let n = ext[2]
+    let s = ext[3]
+    // Counter-clockwise from the south-west corner.
+    let c: Vec<[f64; 2]> = []
+    push_point(mut c, -hw, -hd - s)
+    push_point(mut c, hw, -hd - s)
+    if s > 0.0 && e > 0.0 { push_point(mut c, hw, -hd) }
+    push_point(mut c, hw + e, -hd)
+    push_point(mut c, hw + e, hd)
+    if e > 0.0 && n > 0.0 { push_point(mut c, hw, hd) }
+    push_point(mut c, hw, hd + n)
+    push_point(mut c, -hw, hd + n)
+    if n > 0.0 && w > 0.0 { push_point(mut c, -hw, hd) }
+    push_point(mut c, -hw - w, hd)
+    push_point(mut c, -hw - w, -hd)
+    if w > 0.0 && s > 0.0 { push_point(mut c, -hw, -hd) }
+
+    let cut_perimeter: f64 = 0.0
+    for i in 0..c.len() {
+        let a = c[i]
+        let b = c[(i + 1) % c.len()]
+        cut_perimeter += std.f64.hypot(b[0] - a[0], b[1] - a[1])
+    }
+    for h in part.holes { cut_perimeter += std.f64.PI * h.diameter }
+    FlatPattern {
+        name: part.name.clone(),
+        thickness: part.thickness,
+        k_factor: k,
+        flat_width: part.width + e + w,
+        flat_depth: part.depth + n + s,
+        cut_perimeter,
+        outer_contour: c,
+        bend_lines,
+        holes: part.holes.clone(),
+    }
+}
+
+/// A folded part.
+pub struct FoldedSheet {
+    pub mesh: sculta.mesh.PolyMesh
+    pub analytic_cylinders: u64
+    pub analytic_planes: u64
+    pub watertight: bool
+    pub volume_mm3: f64
+}
+
+/// The folded solid as AP214 STEP, in millimetres.
+pub fn FoldedSheet.to_step_bytes(f: FoldedSheet) -> Vec<u8> fails { sculta.Error } {
+    sculta.step_brep.write_step_bytes_with_unit(f.mesh, sculta.units.Unit.Millimeter) catch {
+        sculta.Error { msg } => { fail sculta.Error { msg: "geometry error: $msg" } }
+    }
+}
+
+priv struct FlangeGeom {
+    edge_pos: f64
+    /// +1 for east and north, -1 for west and south.
+    sign: f64
+    span_min: f64
+    span_max: f64
+    thickness: f64
+    r_in: f64
+    length: f64
+    angle_deg: f64
+    /// True for north and south, whose bend axis is X.
+    swap_xy: bool
+}
+
+priv fn place(swap_xy: bool, u: f64, v: f64, z: f64) -> sculta.math.Vec3 {
+    if swap_xy { sculta.math.v3(v, u, z) } else { sculta.math.v3(u, v, z) }
+}
+
+priv fn put(mut m: sculta.mesh.PolyMesh, fi: u64, surf: u32, same: bool) {
+    m.faces[fi].surf = surf
+    m.faces[fi].same_sense = same
+}
+
+/// One flange: the cylindrical bend and its straight leg, with exact plane and cylinder surfaces.
+priv fn bent_flange(g: FlangeGeom, op_id: u32) -> sculta.mesh.PolyMesh {
+    let segs: u64 = 16
+    let abs_rad = sculta.math.to_radians(g.angle_deg.abs())
+    let up = g.angle_deg >= 0.0
+    let r_out = g.r_in + g.thickness
+    let ossb = r_out * std.f64.tan(0.5 * abs_rad)
+    let straight = (g.length - ossb).max(0.05)
+    // (u, z) with u running outward from the edge; the plate is u <= u_tan, z in [0, thickness].
+    let u_tan = g.edge_pos - g.sign * ossb
+    let cz = if up { g.thickness + g.r_in } else { -g.r_in }
+    let z_inner = if up { g.thickness } else { 0.0 }
+    let flip = if up { 1.0 } else { -1.0 }
+
+    let inner_u: Vec<f64> = []
+    let inner_z: Vec<f64> = []
+    let outer_u: Vec<f64> = []
+    let outer_z: Vec<f64> = []
+    for i in 0..=segs {
+        let th = abs_rad * i.to_f64() / segs.to_f64()
+        let (s, c) = std.f64.sin_cos(th)
+        inner_u.push(u_tan + g.sign * g.r_in * s)
+        inner_z.push(cz - flip * g.r_in * c)
+        outer_u.push(u_tan + g.sign * r_out * s)
+        outer_z.push(cz - flip * r_out * c)
+    }
+    let (s_end, c_end) = std.f64.sin_cos(abs_rad)
+    let tu = g.sign * c_end
+    let tz = flip * s_end
+    inner_u.push(inner_u[segs] + tu * straight)
+    inner_z.push(inner_z[segs] + tz * straight)
+    outer_u.push(outer_u[segs] + tu * straight)
+    outer_z.push(outer_z[segs] + tz * straight)
+
+    // A short anchor back into the plate, so the union has no grazing seam.
+    let overlap = (g.thickness * 0.5).min(ossb * 0.5).max(0.2)
+    let anchor_u = u_tan - g.sign * overlap
+    let z_outer = if up { 0.0 } else { g.thickness }
+
+    let pu: Vec<f64> = [anchor_u]
+    let pz: Vec<f64> = [z_inner]
+    let strip = inner_u.len()
+    for i in 0..strip {
+        pu.push(inner_u[i])
+        pz.push(inner_z[i])
+    }
+    for i in 0..strip {
+        pu.push(outer_u[strip - 1 - i])
+        pz.push(outer_z[strip - 1 - i])
+    }
+    pu.push(anchor_u)
+    pz.push(z_outer)
+
+    let n = pu.len()
+    let m = sculta.mesh.PolyMesh.new()
+    let bot: Vec<u32> = []
+    let top: Vec<u32> = []
+    for i in 0..n {
+        bot.push(m.add_vert(place(g.swap_xy, pu[i], g.span_min, pz[i])))
+        top.push(m.add_vert(place(g.swap_xy, pu[i], g.span_max, pz[i])))
+    }
+    let origin = place(g.swap_xy, u_tan, 0.5 * (g.span_min + g.span_max), cz)
+    let axis = if g.swap_xy { sculta.math.X } else { sculta.math.Y }
+    let inner_cyl = m.add_surface(sculta.analytic.Surface.cylinder(origin, axis, g.r_in))
+    let outer_cyl = m.add_surface(sculta.analytic.Surface.cylinder(origin, axis, r_out))
+
+    // Profile: 0 is the inner anchor, then the inner arc (segs edges), leg, tip, leg, outer arc.
+    let outer_start = segs + 4
+    for i in 0..n {
+        let j = (i + 1) % n
+        let fi = m.add_face_with_tag([bot[i], bot[j], top[j], top[i]], op_id, "bend")
+        if i >= 1 && i < 1 + segs {
+            put(mut m, fi, inner_cyl, false)
+        } else if i >= outer_start && i < outer_start + segs {
+            put(mut m, fi, outer_cyl, true)
+        } else {
+            let p0 = m.verts[bot[i].to_u64()]
+            let normal = m.face_normal(fi).normalized()
+            if normal.len_sq() > 1e-12 {
+                let sid = m.add_surface(sculta.analytic.Surface.plane(p0, normal))
+                put(mut m, fi, sid, true)
+            }
+        }
+    }
+
+    // End caps as quads across the strip, since a bend is not convex.
+    let cap_min = if g.swap_xy { sculta.math.X.neg() } else { sculta.math.Y.neg() }
+    let sid_min = m.add_surface(sculta.analytic.Surface.plane(place(g.swap_xy, u_tan, g.span_min, cz), cap_min))
+    let sid_max = m.add_surface(sculta.analytic.Surface.plane(place(g.swap_xy, u_tan, g.span_max, cz), cap_min.neg()))
+    for k in 0..strip {
+        let i0 = k
+        let i1 = k + 1
+        let o0 = n - 1 - k
+        let o1 = n - 2 - k
+        let f1 = m.add_face_with_tag([bot[i0], bot[o0], bot[o1], bot[i1]], op_id, "side")
+        put(mut m, f1, sid_min, true)
+        let f2 = m.add_face_with_tag([top[i0], top[i1], top[o1], top[o0]], op_id, "side")
+        put(mut m, f2, sid_max, true)
+    }
+
+    let _ = m.ensure_outward_winding()
+    // Surface sense follows the final face normals.
+    for fi in 0..m.faces.len() {
+        let normal = m.face_normal(fi).normalized()
+        if normal.len_sq() < 1e-12 { continue }
+        let face = m.faces[fi]
+        if face.surf == sculta.mesh.NO_SURF { continue }
+        let s = m.surfaces[face.surf.to_u64()]
+        if s.kind == .Plane {
+            m.faces[fi].same_sense = s.axis.dot(normal) >= 0.0
+        } else if s.kind == .Cylinder {
+            let rel = m.verts[m.corners[face.start.to_u64()].to_u64()].sub(s.origin)
+            let radial = rel.sub(s.axis.mul(rel.dot(s.axis))).normalized()
+            m.faces[fi].same_sense = radial.dot(normal) >= 0.0
+        }
+    }
+    m
+}
+
+priv fn combine(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op: sculta.boolean.BoolOp, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    sculta.boolean.boolean_op(a, b, op, .None, op_id) catch {
+        sculta.Error { msg } => { fail sculta.Error { msg: "geometry error: $msg" } }
+    }
+}
+
+/// Fold a part into a watertight solid with exact planes and cylinders.
+pub fn fold(part: SheetPart) -> FoldedSheet fails { sculta.Error } {
+    let k = part.validate()?
+    let hw = part.width * 0.5
+    let hd = part.depth * 0.5
+    // The plate is trimmed by the setback where a flange attaches, so the bend replaces the edge.
+    let x_min = -hw
+    let x_max = hw
+    let y_min = -hd
+    let y_max = hd
+    let has_e = false
+    let has_w = false
+    let has_n = false
+    let has_s = false
+    for f in part.flanges {
+        let calc = compute_bend(part.thickness, f.bend_radius ?? part.bend_radius, f.angle_deg, k)?
+        match f.edge {
+            .East => { x_max = hw - calc.outside_setback; has_e = true }
+            .West => { x_min = -hw + calc.outside_setback; has_w = true }
+            .North => { y_max = hd - calc.outside_setback; has_n = true }
+            .South => { y_min = -hd + calc.outside_setback; has_s = true }
+        }
+    }
+    if x_max <= x_min + 0.1 || y_max <= y_min + 0.1 {
+        fail invalid("base plate is too narrow for the requested bend radii/setbacks")
+    }
+
+    let solid = sculta.primitives.make_box(x_max - x_min, y_max - y_min, part.thickness, 1)
+    solid.translate(sculta.math.v3(0.5 * (x_min + x_max), 0.5 * (y_min + y_max), 0.5 * part.thickness))
+
+    let relief = part.bend_radius + part.thickness + 0.25
+    let op_id: u32 = 2
+    for f in part.flanges {
+        let east_west = f.edge == .East || f.edge == .West
+        let positive = f.edge == .East || f.edge == .North
+        let half = if east_west { hd } else { hw }
+        let low = if east_west { has_s } else { has_w }
+        let high = if east_west { has_n } else { has_e }
+        let reach = if east_west { hw } else { hd }
+        let flange = bent_flange(FlangeGeom {
+            edge_pos: if positive { reach } else { -reach },
+            sign: if positive { 1.0 } else { -1.0 },
+            span_min: if low { -half + relief } else { -half },
+            span_max: if high { half - relief } else { half },
+            thickness: part.thickness,
+            r_in: f.bend_radius ?? part.bend_radius,
+            length: f.length,
+            angle_deg: f.angle_deg,
+            swap_xy: !east_west,
+        }, op_id)
+        op_id += 1
+        solid = combine(solid, flange, .Union, op_id)?
+        op_id += 1
+    }
+    for h in part.holes {
+        let cyl = sculta.primitives.make_cylinder(h.diameter * 0.5, part.thickness * 4.0, 24, op_id)
+        cyl.translate(sculta.math.v3(h.x, h.y, 0.5 * part.thickness))
+        op_id += 1
+        solid = combine(solid, cyl, .Difference, op_id)?
+        op_id += 1
+    }
+
+    let inv = sculta.invariants.MeshInvariants.compute(solid)
+    let cylinders: u64 = 0
+    let planes: u64 = 0
+    for s in solid.surfaces {
+        if s.kind == .Cylinder { cylinders += 1 }
+        if s.kind == .Plane { planes += 1 }
+    }
+    let watertight = inv.watertight && inv.non_manifold_edges == 0
+    let volume = inv.volume
+    FoldedSheet {
+        mesh: move solid,
+        analytic_cylinders: cylinders,
+        analytic_planes: planes,
+        watertight,
+        volume_mm3: volume,
+    }
+}

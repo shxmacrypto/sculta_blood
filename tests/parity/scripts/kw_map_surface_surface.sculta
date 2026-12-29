@@ -1,0 +1,2 @@
+s = cyl(2,3)
+d = box(0.5,0.5,0.2) | map_surface(surface=s, mode="project", side="front")

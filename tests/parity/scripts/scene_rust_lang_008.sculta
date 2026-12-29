@@ -1,0 +1,2 @@
+a = box(2,2,2,at=(4,1,3)) | group("pair",pivot="center")
+        b = box(2,2,2,at=(8,1,3)) | group("pair")

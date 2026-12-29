@@ -1,0 +1,5 @@
+units("mm")
+        foot = box(2000,2000,2000,at=(1000,2000,3000)) | pivot("base") | group(" rig /",pivot="base")
+        top = box(2000,2000,2000,at=(-5000,4000,7000)) | mirror("x", union=false) | pivot("center")
+        group("rig/arm/head", ["top"], pivot=(4000,3000,6000))
+        far = box(1,1,1,at=(90000,0,0)) | group("rig2")

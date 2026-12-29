@@ -1,0 +1,152 @@
+namespace sculta.primitives
+
+/// Clamped uniform knots, or the plain integers of a periodic direction.
+priv fn knot_vector(n: u64, p: u64, periodic: bool) -> Vec<f64> {
+    let m = n + p
+    let out: Vec<f64> = []
+    let internal = m - 2 * p
+    for i in 0..=m {
+        out.push(if periodic {
+            i.to_f64()
+        } else if i <= p {
+            0.0
+        } else if i >= m - p {
+            1.0
+        } else {
+            (i - p).to_f64() / (if internal > 1 { internal } else { 1 }).to_f64()
+        })
+    }
+    out
+}
+
+priv fn basis_at(n: u64, p: u64, knots: [f64], raw: f64, hi: f64) -> Vec<f64> {
+    let t = if (raw - hi).abs() < 1e-13 { hi - 1e-12 * (hi - knots[0]).abs().max(1.0) } else { raw }
+    let basis: Vec<f64> = Vec.filled(n, 0.0)
+    for i in 0..n { if t >= knots[i] && t < knots[i + 1] { basis[i] = 1.0 } }
+    for d in 1..=p {
+        // Updating upward is safe: basis[i] only reads basis[i] and basis[i + 1].
+        for i in 0..n {
+            let d1 = knots[i + d] - knots[i]
+            let t1 = if d1.abs() > 1e-12 { ((t - knots[i]) / d1) * basis[i] } else { 0.0 }
+            let t2 = 0.0
+            if i + 1 < n {
+                let d2 = knots[i + d + 1] - knots[i + 1]
+                if d2.abs() > 1e-12 { t2 = ((knots[i + d + 1] - t) / d2) * basis[i + 1] }
+            }
+            basis[i] = t1 + t2
+        }
+    }
+    basis
+}
+
+struct Patch {
+    ctrl: Vec<Vec<sculta.math.Vec3>>
+    weights: Vec<Vec<f64>>
+    nu: u64
+    nv: u64
+    nu_eff: u64
+    pu: u64
+    pv: u64
+    ku: Vec<f64>
+    kv: Vec<f64>
+    u_min: f64
+    u_max: f64
+}
+
+priv fn patch_point(s: Patch, u_norm: f64, v_norm: f64) -> sculta.math.Vec3 {
+    let u = s.u_min + u_norm.clamp(0.0, 1.0) * (s.u_max - s.u_min)
+    let bu = basis_at(s.nu_eff, s.pu, s.ku, u, s.u_max)
+    let bv = basis_at(s.nv, s.pv, s.kv, v_norm.clamp(0.0, 1.0), 1.0)
+    let num = sculta.math.ZERO
+    let den = 0.0
+    for j in 0..s.nv {
+        if bv[j] == 0.0 { continue }
+        for i in 0..s.nu_eff {
+            if bu[i] == 0.0 { continue }
+            let ci = i % s.nu
+            let w = if s.weights.len() == 0 { 1.0 } else { s.weights[j][ci] }
+            let bw = bu[i] * bv[j] * w
+            num = num.add(s.ctrl[j][ci].mul(bw))
+            den += bw
+        }
+    }
+    if den.abs() > 1e-12 { num.mul(1.0 / den) } else { s.ctrl[0][0] }
+}
+
+/// Split the parameter spans whose chord error exceeds `tol`, probing across the other direction.
+priv fn refine(s: Patch, params: [f64], other: u64, tol: f64, along_u: bool) -> Vec<f64> {
+    let next: Vec<f64> = []
+    for i in 0..params.len() - 1 {
+        let a = params[i]
+        let b = params[i + 1]
+        next.push(a)
+        let mid = 0.5 * (a + b)
+        let err: f64 = 0.0
+        for k in 0..5u64 {
+            let c = k.to_f64() * 0.25
+            let p0 = if along_u { patch_point(s, a, c) } else { patch_point(s, c, a) }
+            let p1 = if along_u { patch_point(s, b, c) } else { patch_point(s, c, b) }
+            let pm = if along_u { patch_point(s, mid, c) } else { patch_point(s, c, mid) }
+            err = err.max(pm.sub(p0.add(p1).mul(0.5)).len())
+        }
+        if err > tol && (next.len() + params.len()) * other < 65_536 { next.push(mid) }
+    }
+    next.push(params[params.len() - 1])
+    next
+}
+
+/// Weighted tensor-product NURBS patch thickened into a watertight shell, refined to `tol`.
+pub fn make_nurbs_surface(ctrl: [Vec<sculta.math.Vec3>], weights: Option<[Vec<f64>]>, degree_u: u64, degree_v: u64, tol: f64, thickness: f64, wrap_u: bool, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let nv = ctrl.len()
+    if nv < 2 { fail sculta.Error { msg: "nurbs_surface requires at least 2 control rows (v direction)" } }
+    let nu = ctrl[0].len()
+    let min_u = if wrap_u { 3u64 } else { 2u64 }
+    if nu < min_u { fail sculta.Error { msg: "nurbs_surface requires at least $min_u control columns (got $nu)" } }
+    for r in 0..nv {
+        let have = ctrl[r].len()
+        if have != nu { fail sculta.Error { msg: "nurbs_surface row $r has $have points, expected $nu" } }
+        for p in ctrl[r] { if !p.is_finite() { fail sculta.Error { msg: "nurbs_surface control points must be finite" } } }
+    }
+    let ws: Vec<Vec<f64>> = []
+    if weights is .Some(list) {
+        let shape = list.len() == nv
+        for r in list { if r.len() != nu { shape = false } }
+        if !shape { fail sculta.Error { msg: "nurbs_surface weights must match control grid dimensions (${nv}x$nu)" } }
+        for r in list {
+            for w in r { if !w.is_finite() || w <= 0.0 { fail sculta.Error { msg: "nurbs_surface weights must be finite and > 0" } } }
+            ws.push(r.clone())
+        }
+    }
+    if !tol.is_finite() || tol <= 0.0 { fail sculta.Error { msg: "nurbs_surface tol must be finite and > 0 (got $tol)" } }
+    let pv = clamp_count(degree_v, 1, if nv - 1 < 5 { nv - 1 } else { 5 })
+    let pu = clamp_count(degree_u, 1, if nu - 1 < 5 { nu - 1 } else { 5 })
+    // A periodic direction repeats `pu` columns.
+    let nu_eff = if wrap_u { nu + pu } else { nu }
+    let ku = knot_vector(nu_eff, pu, wrap_u)
+    let u_min = if wrap_u { ku[pu] } else { 0.0 }
+    let u_max = if wrap_u { ku[nu_eff] } else { 1.0 }
+    let rows: Vec<Vec<sculta.math.Vec3>> = [r.clone() for r in ctrl]
+    let s = Patch { ctrl: rows, weights: ws, nu, nv, nu_eff, pu, pv, ku, kv: knot_vector(nv, pv, false), u_min, u_max }
+    let init_u = if wrap_u { if nu > 6 { nu } else { 6 } } else if pu == 1 || nu < 3 { nu - 1 + (if pu == 1 { 0 } else { 2 - (nu - 1) }) } else { nu - 1 }
+    let init_v = if pv == 1 { nv - 1 } else if nv < 3 { 2 } else { nv - 1 }
+    let us: Vec<f64> = [i.to_f64() / init_u.to_f64() for i in 0..=init_u]
+    let vs: Vec<f64> = [i.to_f64() / init_v.to_f64() for i in 0..=init_v]
+    for _ in 0..8 {
+        let changed = false
+        if pu > 1 {
+            let next = refine(s, us, vs.len(), tol, true)
+            changed = next.len() != us.len()
+            us = next
+        }
+        if pv > 1 {
+            let next = refine(s, vs, us.len(), tol, false)
+            if next.len() != vs.len() { changed = true }
+            vs = next
+        }
+        if !changed { break }
+    }
+    if wrap_u { us.truncate(us.len() - 1) }
+    let grid: Vec<Vec<sculta.math.Vec3>> = []
+    for v in vs { grid.push([patch_point(s, u, v) for u in us]) }
+    make_sheet(grid, thickness, wrap_u, op_id)?
+}
