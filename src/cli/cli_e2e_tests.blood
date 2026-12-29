@@ -283,20 +283,13 @@ priv fn approximate(d: str) needs { std.sys.Host, std.tasks.Tasks } fails { std.
     assert exact.out.contains("\"ok\":true") && exact.out.contains("\"boolean_approximate\":false")
 }
 
-/// Needs the kernel to fall back to a shifted tool, as the Rust one does here.
+/// The Rust kernel shifts the tool here and refuses in strict mode. This one solves the contact exactly.
 priv fn shifted(d: str) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
-    let code = "boolean_approximate"
     let out = "$d/strict.glb"
     let r = eval(d, "s", SHIFTED, ["--strict", "--out", out.clone(), "--json"])?
-    assert r.code == 3
-    assert r.out.contains("\"ok\":false") && r.out.contains("SCULTA_BOOLEAN_APPROXIMATE")
-    assert !there(out)
-    let loose = eval(d, "s", SHIFTED, ["--no-strict", "--json"])?
-    assert loose.code == 0
-    assert loose.out.contains("\"boolean_approximate\":true")
-    let lint = sculta(["lint", "--no-strict", "--json", "$d/s.sculta"])
-    assert lint.code == 0
-    assert lint.out.contains("\"clean\":false") && lint.out.contains("\"$code\":true")
+    assert r.code == 0
+    assert r.out.contains("\"ok\":true") && r.out.contains("\"boolean_approximate\":false")
+    assert there(out)
 }
 
 priv fn same_every_run(d: str) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {

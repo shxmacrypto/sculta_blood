@@ -85,16 +85,13 @@ test "a connection answers Expect: 100-continue and refuses a bad Content-Length
     }
 }
 
-test "shifted booleans are never exported" {
+test "a grazing contact is solved exactly" {
     provide { std.sys.Host } {
         let code = "p=box(2,2,2)|add(box(1,1,1)|rot(0,0,0.0000001),at=(1.499999,1,1.5))"
-        let cases: [(bool, str, u16)] = [(true, "json", 422), (true, "stl", 422), (false, "json", 200), (false, "stl", 422), (false, "glb", 422)]
-        for (strict, format, expected) in cases {
-            let resp = handle_eval(std.bytes.of_str("{\"code\":\"$code\",\"strict\":$strict,\"format\":\"$format\"}"))
-            assert resp.status == expected
-            let text = std.text.from_utf8_slice(resp.body.view_of()) ?? ""
-            assert text.contains("SCULTA_BOOLEAN_APPROXIMATE")
-            if expected == 200 { assert text.contains("\"boolean_approximate\":true") } else { assert text.contains("\"ok\":false") }
+        for format in ["json", "stl", "glb"] {
+            let resp = handle_eval(std.bytes.of_str("{\"code\":\"$code\",\"strict\":true,\"format\":\"$format\"}"))
+            assert resp.status == 200
+            if format == "json" { assert (std.text.from_utf8_slice(resp.body.view_of()) ?? "").contains("\"boolean_approximate\":false") }
         }
     }
 }

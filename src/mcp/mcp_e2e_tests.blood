@@ -19,16 +19,11 @@ priv fn there(path: str) -> bool needs { std.sys.Fs } {
 
 priv fn shifted_booleans() needs { std.sys.Host } {
     let code = "p=box(2,2,2)|add(box(1,1,1)|rot(0,0,0.0000001),at=(1.499999,1,1.5))"
-    let marker = "SCULTA_BOOLEAN_APPROXIMATE"
+    // The Rust kernel shifts the tool here and refuses. This one solves the contact exactly.
     let s = session()
     let strict = run_code(mut s, code, "")
-    assert strict.is_error && strict.text.contains(marker)
-    assert s.scene.part_names().is_empty()
-    let permissive = run_code(mut s, code, ",\"strict\":false")
-    assert !permissive.is_error && permissive.text.contains(marker)
-    let next = run_code(mut s, "q=box(1,1,1,at=(9,0,0))", "")
-    assert next.is_error && next.text.contains(marker)
-    assert !s.scene.has_part("q")
+    assert !strict.is_error && !strict.text.contains("SCULTA_BOOLEAN_APPROXIMATE")
+    assert strict.text.contains("WT=ok") && strict.text.contains("vol=9.000")
 }
 
 priv fn root_confinement(base: str) needs { std.sys.Host } fails { sculta.Error, std.sys.IoError } {
