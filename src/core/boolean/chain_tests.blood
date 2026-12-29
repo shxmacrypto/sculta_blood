@@ -29,6 +29,12 @@ test "random chains in free positions 1" { assert chain_faults(0, 1, 40) == "" }
 test "random chains in free positions 2" { assert chain_faults(0, 41, 40) == "" }
 test "random chains on a grid 1" { assert chain_faults(1, 1, 40) == "" }
 test "random chains on a grid 2" { assert chain_faults(1, 41, 40) == "" }
+test "random chains on a grid 3" { assert chain_faults(1, 81, 40) == "" }
+test "random chains on a grid 4" { assert chain_faults(1, 121, 40) == "" }
+test "random chains on a grid 5" { assert chain_faults(1, 161, 40) == "" }
+test "random chains on a grid 6" { assert chain_faults(1, 201, 40) == "" }
+test "random chains on a grid 7" { assert chain_faults(1, 241, 40) == "" }
+test "random chains on a grid 8" { assert chain_faults(1, 281, 40) == "" }
 
 priv fn rod(r: f64, h: f64, x: f64, y: f64) -> sculta.mesh.PolyMesh { placed(cylinder(r, h, 32), sculta.math.ZERO, sculta.math.v3(x, y, 0.0)) }
 

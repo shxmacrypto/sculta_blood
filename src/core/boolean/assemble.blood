@@ -246,6 +246,33 @@ priv fn wedge_order(k: Arr, o: Built, face_of: [u32], uses: [u32], lo: u32, hi: 
     order
 }
 
+/// Insert point `mid[h]` behind corner `h` where there is one. Triangles stay triangles.
+@cold priv fn Built.insert_points(mut o: Built, mid: [u32]) {
+    let old = std.mem.replace(mut o.faces, [])
+    let corners = std.mem.replace(mut o.corners, [])
+    let kept = o.kept
+    let l: Vec<u32> = []
+    for fi in 0..old.len() {
+        let f = old[fi]
+        l.clear()
+        let at: u64 = 0
+        for h in f.c0..f.c0 + f.n {
+            l.push(corners[h.to_u64()])
+            if mid[h.to_u64()] != NONE {
+                at = l.len()
+                l.push(mid[h.to_u64()])
+            }
+        }
+        if f.n == 3 && l.len() == 4 {
+            o.add(f.side, f.face, false, [l[at], l[(at + 1) % 4], l[(at + 2) % 4]])
+            o.add(f.side, f.face, false, [l[at], l[(at + 2) % 4], l[(at + 3) % 4]])
+            if fi < kept { o.kept += 1 }
+        } else {
+            o.add(f.side, f.face, false, l)
+        }
+    }
+}
+
 /// Check that every edge has one face on each side, and give solids that only touch along an edge or
 /// at a point their own copies of the shared points. Returns the number of bad edges, and
 /// grows `spot` around them.
@@ -328,24 +355,39 @@ pub fn Arr.close_up(mut k: Arr, mut o: Built, lone: KeyMap, mut pinned: Vec<bool
                 i = turn[i].to_u64()
             }
         }
-        if attempt == 1 || shared.len() == 0 { break }
-        // Copies of an edge that would still share both ends bound empty wedges instead.
+        if shared.len() == 0 { break }
+        // Copies of an edge that would still share both ends bound empty wedges instead. When that does
+        // not help, each copy but one gets a point in its middle.
         let again = false
+        let mid: Vec<u32> = []
         for i in 0..shared.len() {
             let m = shared[i].len()
+            let off: u64 = if gaps[i] { 1 } else { 0 }
             for t in 0..m / 2 {
                 for w in 0..t {
-                    let a = shared[i][2 * t].to_u64()
-                    let b = shared[i][2 * w].to_u64()
-                    if o.corners[a] != o.corners[b] { b = shared[i][2 * w + 1].to_u64() }
-                    if ring[a] == ring[b] && ring[after[a].to_u64()] == ring[after[b].to_u64()] {
-                        gaps[i] = true
+                    let a = shared[i][2 * t + off].to_u64()
+                    let b = shared[i][2 * w + off].to_u64()
+                    if o.corners[a] != o.corners[b] { b = shared[i][2 * w + 1 + off].to_u64() }
+                    let c = after[a].to_u64()
+                    let d = after[b].to_u64()
+                    if (ring[a] == ring[b] || pinned[o.corners[a].to_u64()]) && (ring[c] == ring[d] || pinned[o.corners[c].to_u64()]) {
                         again = true
+                        if attempt == 0 { gaps[i] = true } else {
+                            if mid.len() == 0 { mid = Vec.filled<u32>(nh, NONE) }
+                            mid[a] = k.new_point(k.point(o.corners[a]).add(k.point(o.corners[after[a].to_u64()])).mul(0.5))
+                            mid[shared[i][(2 * t + 1 + off) % m].to_u64()] = mid[a]
+                            pinned.push(false)
+                        }
+                        break
                     }
                 }
             }
         }
         if !again { break }
+        if attempt == 1 {
+            o.insert_points(mid)
+            return k.close_up(mut o, lone, mut pinned, mut spot)
+        }
     }
     // One copy of a point per ring of faces around it.
     let owner = Vec.filled<u32>(k.pos.len(), NONE)
