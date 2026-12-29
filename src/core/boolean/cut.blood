@@ -207,12 +207,14 @@ priv fn cancel_folds(mut outline: Vec<(u32, u32)>) {
     }
 }
 
-/// Points between `a` and `b` on a segment that goes through other points.
-priv fn Region.points_between(r: Region, a: u32, b: u32, depth: u64, mut out: Vec<u32>) {
+/// Points between `a` and `b` on a segment that goes through other points. Returns `false` when the
+/// segments run in circles: three points within the tolerance of a line can each seem to lie between the others.
+pub fn Region.points_between(r: Region, a: u32, b: u32, depth: u64, mut out: Vec<u32>) -> bool {
     let i = r.split.find(edge_key(a, b))
-    if i == NONE || depth == 0 { return }
+    if i == NONE { return true }
+    if depth == 0 { return false }
     let m = r.split_at[i.to_u64()]
-    r.points_between(a, m, depth - 1, mut out)
+    if !r.points_between(a, m, depth - 1, mut out) { return false }
     out.push(m)
     r.points_between(m, b, depth - 1, mut out)
 }
@@ -238,7 +240,8 @@ pub fn Arr.seams_past_points(k: Arr, mut r: Region) {
 }
 
 /// Split the edges and seams that `r.split` names, in all facets that use them.
-@cold priv fn Arr.split_segments(mut k: Arr, r: Region) {
+/// Returns `false` when they run in circles.
+@cold priv fn Arr.split_segments(mut k: Arr, r: Region) -> bool {
     let pts: Vec<u32> = []
     for i in 0..k.edges.len() {
         let e = k.edges[i]
@@ -246,7 +249,7 @@ pub fn Arr.seams_past_points(k: Arr, mut r: Region) {
         let last = k.weld[e.a.to_u64()]
         for j in 1..e.p1 - e.p0 + 2 {
             let p = k.on_edge(e, j)
-            r.points_between(last, p, 32, mut pts)
+            if !r.points_between(last, p, MAX_SPLITS, mut pts) { return false }
             if j <= e.p1 - e.p0 { pts.push(p) }
             last = p
         }
@@ -261,7 +264,7 @@ pub fn Arr.seams_past_points(k: Arr, mut r: Region) {
         while l != NONE {
             let s = k.links[l.to_u64()]
             pts.clear()
-            r.points_between(s.v, s.w, 32, mut pts)
+            if !r.points_between(s.v, s.w, MAX_SPLITS, mut pts) { return false }
             if pts.len() > 0 {
                 let last = s.v
                 for p in pts {
@@ -279,7 +282,11 @@ pub fn Arr.seams_past_points(k: Arr, mut r: Region) {
             l = s.next
         }
     }
+    true
 }
+
+/// Deepest nesting of split segments.
+const MAX_SPLITS: u64 = 32
 
 /// Join the points into edges and seams, and cut the facets. Where a surface touches itself, points of
 /// one part can lie on lines of the other: then these are split and all is cut again.
@@ -290,7 +297,7 @@ pub fn Arr.cut_all(mut k: Arr, mut r: Region) -> bool {
         k.build_chains()
         if !k.build_seams() { return false }
         k.seams_past_points(mut r)
-        if r.split_at.len() > 0 { k.split_segments(r) }
+        if r.split_at.len() > 0 { if !k.split_segments(r) { return false } }
         let known = r.split_at.len()
         if !k.cut_facets(mut r) { return false }
         if r.split_at.len() == known && r.twins.len() == 0 { return true }

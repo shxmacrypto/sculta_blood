@@ -217,6 +217,8 @@ pub fn Arr.collect(k: Arr, a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op:
                 }
                 tris.clear()
                 if q - p == 1 || all { if side == 0 { divide.cuts(0, a, pr.face.to_u64(), mut tris) } else { divide.cuts(1, b, pr.face.to_u64(), mut tris) } }
+                // A loop that lost a doubled corner has other corner numbers.
+                if tris.len() > 0 && tris.len() + 2 != pts.len() { split_loop(k.pos, pts, mut tris) }
                 if tris.len() == 0 { out.add(side, pr.face, NONE, flip, pts) }
                 for t in tris { out.add(side, pr.face, NONE, flip, [pts[t[0].to_u64()], pts[t[1].to_u64()], pts[t[2].to_u64()]]) }
             }
