@@ -314,7 +314,7 @@ pub fn LoadedConversion.from_scene(scene: sculta.scene.Scene, input_format_label
     let warnings: Vec<str> = []
     if opts.repair { repair_parts(mut parts, mut warnings) }
     let out = to_scene(move parts, target_unit, "")?
-    out.now.export_settings = if default_settings(opts.export_settings) { scene.now.export_settings } else { opts.export_settings }
+    out.now.export_settings = if default_settings(opts.export_settings) { scene.now.export_settings.clone() } else { opts.export_settings.clone() }
     LoadedConversion {
         scene: out,
         input_format_label: input_format_label.clone(),
@@ -490,7 +490,7 @@ priv fn load_internal(input: [u8], format: Format, ext: Externals, default_name:
     if opts.repair { repair_parts(mut parts, mut warnings) }
 
     let scene = to_scene(move parts, target_unit, default_name)?
-    scene.now.export_settings = opts.export_settings
+    scene.now.export_settings = opts.export_settings.clone()
     let source_up = if opts.from_up == .Auto && !detected_up.is_empty() { detected_up.clone() } else { opts.from_up.resolved_label(format) }
     LoadedConversion {
         scene: scene,
@@ -543,6 +543,12 @@ priv fn world_parts(scene: sculta.scene.Scene) -> Vec<(str, sculta.mesh.PolyMesh
     out
 }
 
+priv fn borrowed(parts: Vec<(str, sculta.mesh.PolyMesh)>) -> Vec<(str, view sculta.mesh.PolyMesh)> from { parts } {
+    let out: Vec<(str, view sculta.mesh.PolyMesh)> = Vec.with_capacity(parts.len())
+    for i in 0..parts.len() { out.push((parts[i].0.clone(), parts[i].1)) }
+    out
+}
+
 priv fn merged_of(scene: sculta.scene.Scene) -> sculta.mesh.PolyMesh fails { sculta.Error } {
     scene.merged_scene_mesh() catch { e => fail export_failed(e.text()) }
 }
@@ -553,7 +559,7 @@ priv fn glb_of(scene: sculta.scene.Scene, yup: bool) -> Vec<u8> fails { sculta.E
 
 priv fn yup_scene(scene: sculta.scene.Scene) -> sculta.scene.Scene {
     let out = scene.map_world_vertices({ v => sculta.formats.zup_to_yup(v) })
-    out.now.export_settings = scene.now.export_settings
+    out.now.export_settings = scene.now.export_settings.clone()
     out
 }
 
@@ -588,23 +594,23 @@ priv fn export_raw(scene: sculta.scene.Scene, format: Format, opts: ConvertOptio
         .Gltf => sculta.formats.glb_to_gltf_bytes(glb_of(scene, yup)?)?,
         .Usda => {
             let parts = world_parts(scene)?
-            sculta.formats.write_scene_usda_bytes_with_unit(parts, unit, yup)?
+            sculta.formats.write_scene_usda_bytes_with_unit(borrowed(parts), unit, yup)?
         },
         .Usdz => {
             let parts = world_parts(scene)?
-            sculta.formats.write_scene_usdz_bytes_with_unit(parts, unit, yup)?
+            sculta.formats.write_scene_usdz_bytes_with_unit(borrowed(parts), unit, yup)?
         },
         .Dae => {
             let parts = world_parts(scene)?
-            sculta.formats.write_scene_dae_bytes_with_unit(parts, unit, yup)?
+            sculta.formats.write_scene_dae_bytes_with_unit(borrowed(parts), unit, yup)?
         },
         .X3d => {
             let parts = world_parts(scene)?
-            sculta.formats.write_scene_x3d_bytes(parts, yup)?
+            sculta.formats.write_scene_x3d_bytes(borrowed(parts), yup)?
         },
         .Wrl => {
             let parts = world_parts(scene)?
-            sculta.formats.write_scene_wrl_bytes(parts, yup)?
+            sculta.formats.write_scene_wrl_bytes(borrowed(parts), yup)?
         },
         .Blend | .Fbx => fail export_failed(".${format.extension()} export requires an output file path via local Blender bridge (use convert_file or export_loaded_to_file)"),
         .Stl | .Ply | .Vox => if yup {

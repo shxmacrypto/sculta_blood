@@ -96,7 +96,7 @@ priv fn usda_header(mut out: std.bytes.Bytes, unit: sculta.units.Unit, yup: bool
 }
 
 /// OpenUSD ASCII of the parts that have geometry.
-pub fn write_scene_usda_bytes_with_unit(parts: [(str, sculta.mesh.PolyMesh)], unit: sculta.units.Unit, yup: bool) -> Vec<u8> fails { sculta.Error } {
+pub fn write_scene_usda_bytes_with_unit(parts: [(str, view sculta.mesh.PolyMesh)], unit: sculta.units.Unit, yup: bool) -> Vec<u8> fails { sculta.Error } {
     let keep: Vec<u64> = []
     for i in 0..parts.len() {
         if parts[i].1.verts.len() > 0 && parts[i].1.faces.len() > 0 { keep.push(i) }
@@ -133,7 +133,7 @@ priv fn usdz_of(move usda: Vec<u8>) -> Vec<u8> {
     sculta.codecs.write_zip_aligned_stored(entries, 64)
 }
 
-pub fn write_scene_usdz_bytes_with_unit(parts: [(str, sculta.mesh.PolyMesh)], unit: sculta.units.Unit, yup: bool) -> Vec<u8> fails { sculta.Error } {
+pub fn write_scene_usdz_bytes_with_unit(parts: [(str, view sculta.mesh.PolyMesh)], unit: sculta.units.Unit, yup: bool) -> Vec<u8> fails { sculta.Error } {
     usdz_of(write_scene_usda_bytes_with_unit(parts, unit, yup)?)
 }
 
@@ -400,7 +400,7 @@ priv fn xform_op(o: Own, op: [u8]) -> Option<[[f64; 4]; 4]> {
     }
     if op_is(op, "xformOp:rotateX") || op_is(op, "xformOp:rotateY") || op_is(op, "xformOp:rotateZ") {
         let deg = scalar_attr(o, op) ?? return .None
-        let which = op[15]
+        let which = op[14]
         let axis = if which == 'X' { sculta.math.X } else if which == 'Y' { sculta.math.Y } else { sculta.math.Z }
         return .Some(rotation(axis, deg))
     }

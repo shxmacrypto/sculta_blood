@@ -76,7 +76,7 @@ priv fn dae_end(mut out: std.bytes.Bytes) {
 }
 
 /// COLLADA 1.4.1 of the parts that have geometry.
-pub fn write_scene_dae_bytes_with_unit(parts: [(str, sculta.mesh.PolyMesh)], unit: sculta.units.Unit, yup: bool) -> Vec<u8> fails { sculta.Error } {
+pub fn write_scene_dae_bytes_with_unit(parts: [(str, view sculta.mesh.PolyMesh)], unit: sculta.units.Unit, yup: bool) -> Vec<u8> fails { sculta.Error } {
     let keep = keep_parts(parts)
     if keep.len() == 0 { fail sculta.Error { msg: "cannot export empty scene to DAE" } }
     let out = std.bytes.Bytes.with_capacity(4096)
