@@ -151,7 +151,7 @@ priv fn load_input(a: ConvertArgs, input: str, is_script: bool, from: Option<scu
     scene.strict_manifold = false
     if a.opts.from_unit is .Some(unit) { scene.now.unit = unit }
     try { let _ = sculta.lang.eval_script_typed(mut scene, a.dialect, src)? } catch {
-        sculta.lang.LangError { msg, .. } => fail sculta.Error { msg: "import failed: $msg" }
+        e => fail sculta.Error { msg: "import failed: ${e.text()}" }
     }
     sculta.convert.LoadedConversion.from_scene(scene, "sculta", a.opts)?
 }

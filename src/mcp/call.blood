@@ -307,7 +307,7 @@ priv fn eval(mut s: Session, args: sculta.cli.Json) -> ToolResult needs { std.sy
     let options = export_options(args, out)?
     s.scene.strict_manifold = opt_bool(args, "strict")? ?? true
     let obs = try { sculta.lang.eval_script_typed(mut s.scene, .Pipe, code)? } catch {
-        sculta.lang.LangError { msg, .. } => tool_error("ERR: $msg")?,
+        e => tool_error<sculta.scene.Observation>("ERR: ${e.text()}")?,
     }
     let lines: Vec<str> = [obs.text.clone()]
     if s.scene.lint(sculta.invariants.LintOptions.default()).critique_text() is .Some(text) { lines.push(text) }

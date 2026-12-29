@@ -309,7 +309,9 @@ priv fn script(args: [str]) -> u8 needs { std.sys.Host } fails { Exit } {
     if o.chord_tol is .Some(tol) { scene.set_chord_tol(.Some(tol)) }
 
     let obs = try { sculta.lang.eval_script_typed(mut scene, o.dialect, src)? } catch {
-        sculta.lang.LangError { msg, invariant } => {
+        e => {
+            let msg = e.text()
+            let invariant = e.is_invariant_violation()
             if o.as_json {
                 let _ = out_line("{\"error\":${quoted(msg)},\"ok\":false}")?
             } else {

@@ -14,7 +14,8 @@ struct Config {
 pub fn parse_worker_count(raw: Option<str>, fallback: u64) -> u64 {
     let n = fallback
     if raw is .Some(text) {
-        if (try std.num.parse_u64(text)) is .Ok(v) { n = v }
+        let parsed: Option<u64> = try std.num.parse_u64(text)
+        if parsed is .Some(v) { n = v }
     }
     std.num.clamp(n, 1, 64)
 }
@@ -53,24 +54,29 @@ priv fn parse_address(bind: str) -> std.sys.SocketAddr fails { std.Malformed } {
     std.sys.SocketAddr.parse(bind)?
 }
 
-pub fn serve_http(args: Vec<str>) -> u8 needs { std.sys.Host } fails { sculta.cli.Exit } {
-    provide { std.tasks.PoolTasks } { serve(args)? }
+pub fn serve_http(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { sculta.cli.Exit } {
+    serve(args)?
 }
 
 priv fn serve(args: [str]) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { sculta.cli.Exit } {
     let .Some(config) = parse_args(args)? else { return 0 }
     let listener = try { listen(config.bind)? } catch {
-        sculta.Error { msg } => sculta.cli.die_line(1, "ERR: failed to bind ${config.bind}: $msg")?
+        sculta.Error { msg } => {
+            sculta.cli.err_line("ERR: failed to bind ${config.bind}: $msg")
+            fail sculta.cli.Exit { code: 1 }
+        },
     }
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Stdio.eprintln("sculta-server ${sculta.VERSION} listening on http://${config.bind} (workers=${config.workers})")
     let queue: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(config.workers * 8)
     let workers = config.workers
     scope {
+        let pool = Vec.new_linear()
         for _ in 0..workers {
-            fork { work(queue, workers) }
+            pool.push_linear(fork { work(queue, workers) })
         }
-        loop {
+        let running = true
+        while running {
             let accepted = try std.sys.Net.accept(listener)
             match move accepted {
                 .Ok(stream) => match queue.try_send(move stream) {
@@ -82,11 +88,15 @@ priv fn serve(args: [str]) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails {
                 },
                 .Err(_) => {
                     std.sys.Stdio.eprintln("WARN: accept failed")
-                    std.sys.Clock.sleep(10000000)
+                    std.sys.Clock.sleep(std.time.millis(10))
                 },
             }
         }
+        queue.close()
+        pool.drain_with({ move task => std.tasks.Task.join_ok(move task) })
     }
+    queue.close_drain({ move fd => std.sys.Net.close_quiet(move fd) })
+    0
 }
 
 priv fn listen(bind: str) -> std.os.Fd needs { std.sys.Net } fails { sculta.Error } {
@@ -248,7 +258,8 @@ priv fn answer(mut r: Reader, mut poller: std.sys.Poller, stream: std.os.Fd, wor
     }
     let length: u64 = 0
     if header(names, values, "content-length") is .Some(text) {
-        let .Ok(n) = try std.num.parse_u64(text) else {
+        let parsed: Option<u64> = try std.num.parse_u64(text)
+        let .Some(n) = parsed else {
             return .Some(http_error(400, "Bad Request", "invalid Content-Length header"))
         }
         length = n

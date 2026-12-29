@@ -182,7 +182,7 @@ priv fn eval_request(body: [u8]) -> Response needs { std.sys.Clock } fails { scu
     }
 
     let obs = try { sculta.lang.eval_script_typed(mut scene, dialect, code)? } catch {
-        sculta.lang.LangError { msg, .. } => return unprocessable(msg)
+        e => return unprocessable(e.text())
     }
     let ms = sculta.cli.ms_since(t0)
 
@@ -217,13 +217,16 @@ priv fn eval_request(body: [u8]) -> Response needs { std.sys.Clock } fails { scu
     }
 }
 
+priv fn member_text(value: sculta.cli.Json, key: str) -> str {
+    if value.member(key) is .Some(v) { sculta.cli.json_text(v.to_owned()) } else { "null" }
+}
+
 priv fn observation_json(obs: sculta.scene.Observation, ms: f64) -> str {
     let full = obs.to_json()
     let value = (try sculta.cli.parse_json(std.bytes.of_str(full))).ok() ?? sculta.cli.Json.Null
-    let member = { key: str => if value.member(key) is .Some(v) { sculta.cli.json_text(v.to_owned()) } else { "null" } }
     let elapsed = ""
     sculta.cli.push_num(mut elapsed, std.f64.round(ms * 100.0) / 100.0)
-    let out = "{\"boolean_approximate\":${obs.boolean_approximate},\"diff\":${member("diff")},\"elapsed_ms\":$elapsed,\"ok\":${obs.ok},\"parts\":${member("parts")},\"text\":${sculta.cli.quoted(obs.text)},\"warnings\":"
+    let out = "{\"boolean_approximate\":${obs.boolean_approximate},\"diff\":${member_text(value, "diff")},\"elapsed_ms\":$elapsed,\"ok\":${obs.ok},\"parts\":${member_text(value, "parts")},\"text\":${sculta.cli.quoted(obs.text)},\"warnings\":"
     sculta.cli.push_list(mut out, obs.warnings)
     out.push("}")
     out
