@@ -225,22 +225,10 @@ pub fn fuzz_shapes(mut c: Case) {
         c.note("make_thread($minor, $major, $pitch, $turns, $segs)")
         c.expect_result("make_thread", try sculta.primitives.make_thread(minor, major, pitch, turns, segs, 1))
     } else if which == 12 {
-        let pool = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefgqy0123456789 .-_!?@#&%+=éß€\t"
-        let glyphs: Vec<u32> = []
-        for ch in pool.chars() { glyphs.push(ch) }
+        let pool = ["A", "B", "g", "q", "y", "Q", "W", "M", "i", "j", "0", "4", "8", " ", ".", "-", "_", "!", "?", "@", "#", "&", "%", "+", "=", "é", "ß", "€", "\t", "O", "e", "R"]
         let text = ""
         let n = c.count(1, 5)
-        for _ in 0..std.num.min(n, 8) {
-            let at = c.below(glyphs.len())
-            let k: u64 = 0
-            for ch in pool.chars() {
-                if k == at {
-                    text.push(std.text.from_char_code(ch))
-                    break
-                }
-                k += 1
-            }
-        }
+        for _ in 0..std.num.min(n, 8) { text.push(pool[c.below(pool.len())]) }
         let h = c.size(1.0, 10.0)
         let d = c.size(0.2, 3.0)
         c.note("make_text_3d('$text', $h, $d)")
