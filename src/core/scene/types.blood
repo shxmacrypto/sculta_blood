@@ -226,4 +226,5 @@ pub struct Scene {
     priv section_reports: Vec<SectionObservation>
     priv chord: Option<f64> = .None
     priv chord_cap_exceeded: bool = false
+    priv cache: sculta.op_cache.OpCache
 }

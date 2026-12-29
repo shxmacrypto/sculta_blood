@@ -253,18 +253,30 @@ priv fn Scene.store_part(mut s: Scene, name: str, move mesh: sculta.mesh.PolyMes
     if s.max_faces_per_part > 0 && mesh.faces.len() > s.max_faces_per_part {
         fail SceneError.OpFailed { msg: "part '$name' has ${mesh.faces.len()} faces, exceeding safety budget (${s.max_faces_per_part}). Lower segs/subsurf levels, decimate(), or split into separate parts / inst()" }
     }
-    let e = validate_part(name, mesh, known_certs, known, stamped, s.strict_manifold)?
+    let content: Option<(u64, u64)> = .None
+    if s.cache.enabled {
+        content = sculta.op_cache.part_key(mesh, s.strict_manifold, known_certs, known, stamped)
+        if content is .Some(key) && s.entry_with_content(key) is .Some(i) {
+            let e = s.entries[i].recall(mesh)
+            s.insert_part(name, e)
+            return
+        }
+    }
+    let e = validate_part(name, mesh, known_certs, known, stamped, s.strict_manifold, content)?
     s.insert_part(name, e)
 }
 
 /// Check a mesh that is to become part `name`, turning one that is inside out.
-priv fn validate_part(name: str, move mesh: sculta.mesh.PolyMesh, known_certs: Option<(bool, bool)>, known: Checks, stamped_in: bool, strict: bool) -> Entry fails { SceneError } {
+priv fn validate_part(name: str, move mesh: sculta.mesh.PolyMesh, known_certs: Option<(bool, bool)>, known: Checks, stamped_in: bool, strict: bool, content: Option<(u64, u64)>) -> Entry fails { SceneError } {
     let stamped = stamped_in || known_certs.is_none()
+    let key = content
     let (si, mf) = known_certs ?? mesh.certificates()
     let inv = sculta.invariants.MeshInvariants.compute(mesh)
     if inv.boundary_edges == 0 && inv.signed_volume < 0.0 {
         mesh.flip_winding()
         stamped = false
+        // It is no longer what the key describes.
+        key = .None
         if known_certs.is_none() {
             let again = mesh.certificates()
             si = again.0
@@ -285,7 +297,7 @@ priv fn validate_part(name: str, move mesh: sculta.mesh.PolyMesh, known_certs: O
         if inv.components <= 1 { checks.overlap = .Some(.Clear) }
         if si { checks.self_ix = .Some(.Clear) }
     }
-    Entry { mesh, inv, certs: (si, mf), checks: std.cell.Cell.new(checks), sealed: std.cell.Cell.new(Option<u64>.None) }
+    Entry { mesh, inv, certs: (si, mf), checks: std.cell.Cell.new(checks), sealed: std.cell.Cell.new(Option<u64>.None), content: key }
 }
 
 /// Store a checked part as the newest one, replacing any part of that name.
