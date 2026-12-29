@@ -109,3 +109,36 @@ test "vcolor refusals" {
     assert (try op_vcolor(cube, VColorParams { ao: -0.1, ..d.clone() })).is_err()
     assert (try op_vcolor(cube, VColorParams { sun: .Some(sculta.math.ZERO), ..d.clone() })).is_err()
 }
+
+/// Coloured and plain faces, or nothing when a corner strays from the gradient or a face of the
+/// tool has colours.
+priv fn painted_faces(m: sculta.mesh.PolyMesh, tool: str, tol: f64) -> Option<(u64, u64)> {
+    let (coloured, plain): (u64, u64) = (0, 0)
+    for f in 0..m.faces.len() {
+        if m.has_tag(f, tool) {
+            plain += 1
+            continue
+        }
+        coloured += 1
+        for k in m.faces[f].start.to_u64()..(m.faces[f].start + m.faces[f].n).to_u64() {
+            let t = ((m.verts[m.corners[k].to_u64()].z + 1.0) / 2.0).clamp(0.0, 1.0)
+            if !close(m.colors[k], mix(LOW, HIGH, t.to_f32()), tol) { return .None }
+        }
+    }
+    .Some((coloured, plain))
+}
+
+test "booleans interpolate the colours of split faces" {
+    let g = VColorParams { low: .Some(LOW), high: .Some(HIGH), ..VColorParams.default() }
+    let ball = op_vcolor(sculta.primitives.make_sphere(1.0, 32, 16, 1), g)?
+    let cube = op_vcolor(sculta.primitives.make_box(2.0, 2.0, 2.0, 1), g)?
+    let top = at(sculta.primitives.make_box(0.8, 0.8, 0.8, 2), 0.2, 0.1, 0.9)
+    let side = at(sculta.primitives.make_box(1.0, 1.0, 1.0, 2), 1.0, 0.0, 0.0)
+    for op in [sculta.boolean.BoolOp.Union, sculta.boolean.BoolOp.Difference, sculta.boolean.BoolOp.Intersect] {
+        for c in [(ball.clone(), top.clone(), 1e-4f64), (cube.clone(), side.clone(), 1e-6)] {
+            let m = sculta.boolean.boolean_op(c.0, c.1, op, .Some("box"), 3)?
+            let .Some(n) = painted_faces(m, "bool:box", c.2) else { fail sculta.Error { msg: "a corner has the wrong colour" } }
+            assert n.0 > 0 && n.1 > 0
+        }
+    }
+}
