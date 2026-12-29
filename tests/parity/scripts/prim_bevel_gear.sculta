@@ -1,1 +1,1 @@
-a = bevel_gear(16, module=1.0, cone=45.0, face_width=4.0, bore=2.0)
+a = bevel_gear(16, module=1)
