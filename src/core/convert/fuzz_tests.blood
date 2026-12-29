@@ -1,0 +1,345 @@
+namespace sculta.convert
+
+@derive(Copy)
+priv struct Rng { state: u64 }
+
+@overflow(wrap)
+priv fn Rng.next(mut r: Rng) -> u64 {
+    r.state += 0x9E3779B97F4A7C15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z ^ (z >> 31)
+}
+
+priv fn Rng.below(mut r: Rng, bound: u64) -> u64 { if bound == 0 { 0 } else { r.next() % bound } }
+priv fn Rng.unit(mut r: Rng) -> f64 { (r.next() >> 11).to_f64() / 9007199254740992.0 }
+priv fn Rng.range(mut r: Rng, lo: f64, hi: f64) -> f64 { lo + (hi - lo) * r.unit() }
+
+priv fn importable() -> Vec<Format> { [.Glb, .Gltf, .Obj, .Stl, .ThreeMf, .Ply, .Off, .Usda, .Usdz, .Dae, .Amf, .X3d, .Wrl, .Vox, .Dxf, .Svg] }
+
+/// Import `bytes`; a success must be a safe mesh, an error is fine.
+priv fn probe(bytes: [u8], f: Format) {
+    try {
+        assert_safe(sculta.import.import_mesh_bytes(bytes, f.extension())?)
+    } catch { sculta.Error => {} }
+}
+
+priv fn try_convert(bytes: [u8], from: Format, to: Format) {
+    try {
+        let _ = convert_bytes(bytes, from, to, ConvertOptions.new())?
+    } catch { sculta.Error => {} }
+}
+
+priv fn random_bytes(mut rng: Rng, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let word: u64 = 0
+    for i in 0..len {
+        if i % 8 == 0 { word = rng.next() }
+        out.push(((word >> ((i % 8) * 8)) & 255).to_u8())
+    }
+    out
+}
+
+priv fn copy_range(mut out: Vec<u8>, src: [u8], from: u64, to: u64) {
+    for i in from..to { out.push(src[i]) }
+}
+
+/// Truncation, bit flips, extreme words, insertion, deletion or a splice with `other`.
+priv fn mutate(mut rng: Rng, seed: [u8], other: [u8], kind: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n = seed.len()
+    match kind {
+        0 => copy_range(mut out, seed, 0, rng.below(n)),
+        1 => {
+            copy_range(mut out, seed, 0, n)
+            for _ in 0..rng.below(8) + 1 {
+                if n > 0 {
+                    let at = rng.below(n)
+                    let bit: u64 = 1
+                    out[at] = out[at] ^ (bit << rng.below(8)).to_u8()
+                }
+            }
+        },
+        2 => {
+            copy_range(mut out, seed, 0, n)
+            let patterns: [u32; 6] = [0, 0xFFFFFFFF, 0x7FC00000, 0x7F800000, 0xFF800000, 0x80000000]
+            if n >= 4 {
+                let at = rng.below(n - 3)
+                let p = patterns[rng.below(6)]
+                for k in 0..4 { out[at + k] = ((p >> (k.to_u32() * 8)) & 255).to_u8() }
+            }
+        },
+        3 => {
+            let at = rng.below(n + 1)
+            copy_range(mut out, seed, 0, at)
+            let extra = random_bytes(mut rng, rng.below(32) + 1)
+            for b in extra { out.push(b) }
+            copy_range(mut out, seed, at, n)
+        },
+        4 => {
+            if n > 2 {
+                let start = rng.below(n - 1)
+                let end = start + rng.below(n - start) + 1
+                copy_range(mut out, seed, 0, start)
+                copy_range(mut out, seed, std.num.min(end, n), n)
+            } else {
+                copy_range(mut out, seed, 0, n)
+            }
+        },
+        _ => {
+            copy_range(mut out, seed, 0, rng.below(n))
+            copy_range(mut out, other, rng.below(other.len()), other.len())
+        },
+    }
+    out
+}
+
+priv fn fuzz_seed(f: Format, m: sculta.mesh.PolyMesh) -> Vec<u8> fails { sculta.Error } {
+    if f == .Svg { return text_bytes("<svg xmlns=\"http://www.w3.org/2000/svg\"><rect x=\"0\" y=\"0\" width=\"4\" height=\"4\"/></svg>") }
+    sculta.export.export_mesh_bytes_with_unit(m, f.extension(), .Millimeter)?
+}
+
+priv fn fuzz_format(index: u64, f: Format, seed_value: u64) fails { sculta.Error } {
+    let mesh = test_box(2.0, 3.0, 4.0)
+    paint(mut mesh, "paint", [0.8, 0.25, 0.15, 1.0])
+    let formats = importable()
+    let seed = fuzz_seed(f, mesh)?
+    let other = fuzz_seed(formats[(index + 3) % formats.len()], mesh)?
+    let rng = Rng { state: seed_value }
+    for case in 0..100 {
+        let len = if case == 0 { 0 } else { rng.below(1024) + 1 }
+        probe(random_bytes(mut rng, len), f)
+    }
+    for case in 0..300 {
+        let bytes = mutate(mut rng, seed, other, case % 6)
+        probe(bytes, f)
+        if case % 5 == 0 { try_convert(bytes, f, formats[rng.below(formats.len())]) }
+    }
+    // Every prefix of a short file, and a stride of prefixes of a long one.
+    let step = seed.len() / 400 + 1
+    loop (n: u64 = 0) {
+        if n >= seed.len() { break }
+        probe(seed[0..n], f)
+        continue(n + step)
+    }
+}
+
+test "fuzz glb" { fuzz_format(0, .Glb, 0x5C017A42C0DEF022)? }
+test "fuzz gltf" { fuzz_format(1, .Gltf, 0x5C017A42C0DEF023)? }
+test "fuzz obj" { fuzz_format(2, .Obj, 0x5C017A42C0DEF024)? }
+test "fuzz stl" { fuzz_format(3, .Stl, 0x5C017A42C0DEF025)? }
+test "fuzz 3mf" { fuzz_format(4, .ThreeMf, 0x5C017A42C0DEF026)? }
+test "fuzz ply" { fuzz_format(5, .Ply, 0x5C017A42C0DEF027)? }
+test "fuzz off" { fuzz_format(6, .Off, 0x5C017A42C0DEF028)? }
+test "fuzz usda" { fuzz_format(7, .Usda, 0x5C017A42C0DEF029)? }
+test "fuzz usdz" { fuzz_format(8, .Usdz, 0x5C017A42C0DEF02A)? }
+test "fuzz dae" { fuzz_format(9, .Dae, 0x5C017A42C0DEF02B)? }
+test "fuzz amf" { fuzz_format(10, .Amf, 0x5C017A42C0DEF02C)? }
+test "fuzz x3d" { fuzz_format(11, .X3d, 0x5C017A42C0DEF02D)? }
+test "fuzz wrl" { fuzz_format(12, .Wrl, 0x5C017A42C0DEF02E)? }
+test "fuzz vox" { fuzz_format(13, .Vox, 0x5C017A42C0DEF02F)? }
+test "fuzz dxf" { fuzz_format(14, .Dxf, 0x5C017A42C0DEF030)? }
+test "fuzz svg" { fuzz_format(15, .Svg, 0x5C017A42C0DEF031)? }
+
+test "fuzz fbx ascii and binary" {
+    let text = text_bytes("Objects: { Geometry: 1, \"Geometry::t\", \"Mesh\" { Vertices: *12 { a: 0,0,0, 1,0,0, 0,1,0, 0,0,1 } PolygonVertexIndex: *12 { a: 0,2,-2, 0,1,-4, 1,2,-4, 0,3,-3 } } }")
+    let binary = binary_fbx()
+    let rng = Rng { state: 0xFB }
+    for case in 0..600 {
+        let bytes = if case % 2 == 0 { mutate(mut rng, text, binary, case / 2 % 6) } else { mutate(mut rng, binary, text, case / 2 % 6) }
+        probe(bytes, .Fbx)
+    }
+    for n in 0..binary.len() { probe(binary[0..n], .Fbx) }
+}
+
+priv fn import_fails(text: str, ext: str) -> bool {
+    try {
+        let _ = sculta.import.import_mesh_bytes(std.bytes.of_str(text), ext)?
+        return false
+    } catch { sculta.Error => return true }
+}
+
+test "hand-made hostile payloads fail cleanly" {
+    let cyclic = "<?xml version=\"1.0\"?><model unit=\"millimeter\"><resources><object id=\"1\"><components><component objectid=\"2\"/></components></object><object id=\"2\"><components><component objectid=\"1\"/></components></object></resources><build><item objectid=\"1\"/></build></model>"
+    let failed = false
+    try {
+        let _ = sculta.import.read_3mf_parts(stored_zip("3D/3dmodel.model", text_bytes(cyclic)))?
+    } catch { sculta.Error => failed = true }
+    assert failed
+    let head = "ply\nformat ascii 1.0\nelement vertex "
+    let tail = "\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n"
+    assert import_fails("${head}999999999$tail", "ply")
+    assert import_fails("${head}3${tail}NaN 0 0\n1 0 0\n0 1 0\n3 0 1 2\n", "ply")
+    assert import_fails("OFF\n999999999 1 0\n0 0 0\n", "off")
+    assert import_fails("OFF\n3 1 0\ninf 0 0\n1 0 0\n0 1 0\n3 0 1 2\n", "off")
+    assert import_fails("{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"uri\":\"data:application/octet-stream;base64,!!!NOTBASE64!!!\",\"byteLength\":12}]}", "gltf")
+    assert import_fails("{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"uri\":\"external.bin\",\"byteLength\":12}]}", "gltf")
+}
+
+/// A 3MF whose object `depth` reaches the mesh through `depth - 1` components.
+priv fn nested_3mf(depth: u64) -> Vec<u8> {
+    let xml = "<?xml version=\"1.0\"?><model unit=\"millimeter\"><resources><object id=\"1\"><mesh><vertices><vertex x=\"0\" y=\"0\" z=\"0\"/><vertex x=\"1\" y=\"0\" z=\"0\"/><vertex x=\"0\" y=\"1\" z=\"0\"/><vertex x=\"0\" y=\"0\" z=\"1\"/></vertices><triangles><triangle v1=\"0\" v2=\"2\" v3=\"1\"/><triangle v1=\"0\" v2=\"1\" v3=\"3\"/><triangle v1=\"1\" v2=\"2\" v3=\"3\"/><triangle v1=\"0\" v2=\"3\" v3=\"2\"/></triangles></mesh></object>"
+    for id in 2..=depth {
+        xml.push("<object id=\"$id\"><components><component objectid=\"${id - 1}\" transform=\"1 0 0 0 1 0 0 0 1 1 0 0\"/></components></object>")
+    }
+    xml.push("</resources><build><item objectid=\"$depth\"/></build></model>")
+    stored_zip("3D/3dmodel.model", std.bytes.of_str(xml))
+}
+
+test "deep 3MF components and PLY and OFF variants" {
+    let (_, parts) = sculta.import.read_3mf_parts(nested_3mf(20))?
+    assert parts.len() == 1
+    assert close_to(parts[0].1.aabb().min.x, 19.0, 1.0e-6)
+    let failed = false
+    try {
+        let _ = sculta.import.read_3mf_parts(nested_3mf(40))?
+    } catch { sculta.Error => failed = true }
+    assert failed
+
+    let ply = std.bytes.Bytes.new()
+    ply.push_str("ply\nformat binary_little_endian 1.0\nelement vertex 4\nproperty double x\nproperty double y\nproperty double z\nproperty float r\nproperty float g\nproperty float b\nelement face 4\nproperty list uchar ushort vertex_index\nelement edge 1\nproperty int v1\nproperty int v2\nend_header\n")
+    let verts: Vec<[f64; 3]> = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 2.0]]
+    let colour: [f64; 3] = [0.5, 0.25, 0.75]
+    for v in verts {
+        for k in 0..3 { ply.push_u64_le(v[k].to_bits()) }
+        for k in 0..3 { ply.push_u32_le(std.f32.to_bits(colour[k].to_f32())) }
+    }
+    let tris: Vec<[u16; 3]> = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]]
+    for t in tris {
+        ply.push_byte(3)
+        for k in 0..3 { ply.push_u16_le(t[k]) }
+    }
+    ply.push_u32_le(0)
+    ply.push_u32_le(1)
+    let inv = inv_of(sculta.import.read_ply_bytes(ply.view_of())?)
+    assert inv.watertight
+    assert close_to(inv.volume, 8.0 / 6.0, 1.0e-6)
+
+    let noff = sculta.import.read_off_bytes(text_bytes("NOFF\r\n# with CRLF and normals\r\n4 4 0\r\n0 0 0 0 0 -1\r\n1 0 0 1 0 0\r\n0 1 0 0 1 0\r\n0 0 1 0 0 1\r\n3 0 2 1 255 0 0\r\n3 0 1 3 0 255 0\r\n3 1 2 3 0 0 255\r\n3 0 3 2 255 255 0\r\n"))?
+    assert inv_of(noff).watertight
+    let off4 = sculta.import.read_off_bytes(text_bytes("4OFF\n4 4 0\n0 0 0 2\n2 0 0 2\n0 2 0 2\n0 0 2 2\n3 0 2 1\n3 0 1 3\n3 1 2 3\n3 0 3 2\n"))?
+    assert close_to(inv_of(off4).volume, 1.0 / 6.0, 1.0e-6)
+    let headless = sculta.import.read_off_bytes(text_bytes("4 4 0\n0 0 0\n1 0 0\n0 1 0\n0 0 1\n3 0 2 1\n3 0 1 3\n3 1 2 3\n3 0 3 2\n"))?
+    assert inv_of(headless).watertight
+    assert inv_of(sculta.import.read_ply_bytes(sculta.formats.write_ply_ascii_bytes(noff)?)?).watertight
+}
+
+priv fn known_unit_format(f: Format) -> bool {
+    match f {
+        .Glb | .Gltf | .ThreeMf | .Usda | .Usdz | .Dae | .Amf => true,
+        _ => false,
+    }
+}
+
+priv fn random_solid(mut rng: Rng, kind: u64) -> sculta.mesh.PolyMesh {
+    match kind {
+        0 => sculta.primitives.make_box(rng.range(0.5, 5.0), rng.range(0.5, 5.0), rng.range(0.5, 5.0), 1),
+        1 => sculta.primitives.make_cylinder(rng.range(0.4, 3.0), rng.range(0.8, 5.0), 16, 1),
+        2 => sculta.primitives.make_cone(rng.range(0.8, 3.0), rng.range(0.2, 0.7), rng.range(0.8, 4.0), 16, 1),
+        3 => sculta.primitives.make_sphere(rng.range(0.5, 2.5), 16, 10, 1),
+        _ => sculta.primitives.make_torus(rng.range(1.5, 3.0), rng.range(0.3, 0.7), 16, 10, 1),
+    }
+}
+
+/// Three hops through random formats and units keep a random solid closed and the same size.
+priv fn chain(first: u64, last: u64) fails { sculta.Error } {
+    let trip: Vec<Format> = [.Glb, .Gltf, .Obj, .Stl, .ThreeMf, .Ply, .Off, .Usda, .Usdz, .Dae, .Amf, .X3d, .Wrl]
+    let terminal: Vec<Format> = [.Step, .Svg, .Png, .Dxf, .Vox]
+    let units: Vec<sculta.units.Unit> = [.Micrometer, .Millimeter, .Centimeter, .Meter, .Inch, .Foot]
+    let rng = Rng { state: 0x00C0FFEE20261221 + first }
+    for episode in first..last {
+        let mesh = random_solid(mut rng, episode % 5)
+        mesh.translate(sculta.math.v3(rng.range(-4.0, 4.0), rng.range(-4.0, 4.0), rng.range(-4.0, 4.0)))
+        if episode % 3 == 0 { paint(mut mesh, "mat_$episode", [rng.range(0.1, 1.0).to_f32(), rng.range(0.1, 1.0).to_f32(), rng.range(0.1, 1.0).to_f32(), 1.0]) }
+        let base = inv_of(mesh)
+        assert base.watertight
+
+        let start = units[rng.below(units.len())]
+        let format = trip[rng.below(trip.len())]
+        let unit = start
+        let bytes = sculta.export.export_mesh_bytes_with_unit(mesh, format.extension(), unit)?
+        let scale = start.meters_per_unit()
+        let volume = base.volume * scale * scale * scale
+
+        for hop in 0..3 {
+            let next = trip[rng.below(trip.len())]
+            let next_unit = if start == .Micrometer { units[0] } else { units[1 + rng.below(5)] }
+            let opts = ConvertOptions.new()
+            if !known_unit_format(format) { opts.from_unit = .Some(unit) }
+            opts.to_unit = .Some(next_unit)
+            let pivot: sculta.mesh.Pivot = match rng.below(3) {
+                0 => .Origin,
+                1 => .Center,
+                _ => .Base,
+            }
+            opts.export_settings = sculta.export_opts.ExportSettings { pivot: pivot, smooth_deg: .Some(if rng.below(2) == 0 { 0.0 } else { 45.0 }) }
+            opts.parts = if rng.below(2) == 0 { .Preserve } else { .Merge }
+            let out = convert_bytes(bytes, format, next, opts)?
+            assert out.report.watertight
+            if episode % 10 == 0 && hop == 0 {
+                let again = convert_bytes(bytes, format, next, opts)?
+                assert again.bytes.len() == out.bytes.len()
+                for i in 0..again.bytes.len() { assert again.bytes[i] == out.bytes[i] }
+            }
+            bytes = out.bytes.clone()
+            format = next
+            unit = next_unit
+        }
+
+        let end = inv_of(sculta.import.import_mesh_bytes(bytes, format.extension())?)
+        assert end.watertight
+        let end_scale = if format == .Glb || format == .Gltf { 1.0 } else { unit.meters_per_unit() }
+        let end_volume = end.volume * end_scale * end_scale * end_scale
+        assert (end_volume - volume).abs() / std.num.max(volume, 1.0e-18) < 2.0e-2
+
+        if episode % 5 == 0 {
+            let term = terminal[(episode / 5) % terminal.len()]
+            let opts = ConvertOptions.new()
+            opts.render_size = 64
+            if !known_unit_format(format) { opts.from_unit = .Some(unit) }
+            assert !convert_bytes(bytes, format, term, opts)?.bytes.is_empty()
+        }
+    }
+}
+
+test "random multi-hop chains, first block" { chain(0, 62)? }
+test "random multi-hop chains, second block" { chain(62, 124)? }
+test "random multi-hop chains, third block" { chain(124, 186)? }
+test "random multi-hop chains, fourth block" { chain(186, 250)? }
+
+test "multipart names with special characters survive format and axis trips" {
+    let rng = Rng { state: 0xA115B00BCAFE0001 }
+    let names: Vec<str> = ["plate & bolt", "bracket <left>", "cover \"top\"", "pin 'A'", "part_αβγ"]
+    let meshes: Vec<sculta.mesh.PolyMesh> = []
+    for i in 0..names.len() {
+        let m = sculta.primitives.make_box(rng.range(5.0, 15.0), rng.range(5.0, 15.0), rng.range(3.0, 10.0), (i + 1).to_u32())
+        m.translate(sculta.math.v3(i.to_f64() * 25.0, 0.0, 0.0))
+        meshes.push(m)
+    }
+    let refs: Vec<(str, view sculta.mesh.PolyMesh)> = []
+    for i in 0..names.len() { refs.push((names[i].clone(), meshes[i])) }
+    let mf = sculta.export.write_scene_3mf_bytes_with_unit(refs, .Millimeter)?
+    let glb = convert_bytes(mf, .ThreeMf, .Glb, ConvertOptions.new())?
+    assert glb.report.parts == 5
+    let gltf = convert_bytes(glb.bytes, .Glb, .Gltf, ConvertOptions.new())?
+    assert gltf.report.parts == 5
+    let back = convert_bytes(gltf.bytes, .Gltf, .ThreeMf, ConvertOptions.new())?
+    assert back.report.parts == 5
+    let (_, parsed) = sculta.import.read_3mf_parts(back.bytes)?
+    assert parsed.len() == 5
+    for name in names {
+        let found = false
+        for p in parsed { if p.0 == name { found = true } }
+        assert found
+    }
+    let obj = sculta.export.write_scene_obj_bytes(refs)?
+    let to_y = ConvertOptions.new()
+    to_y.to_up = .YUp
+    let obj_y = convert_bytes(obj, .Obj, .Obj, to_y)?
+    let from_y = ConvertOptions.new()
+    from_y.from_up = .YUp
+    let out = convert_bytes(obj_y.bytes, .Obj, .Glb, from_y)?
+    assert out.report.parts == 5
+    assert out.report.watertight
+}
