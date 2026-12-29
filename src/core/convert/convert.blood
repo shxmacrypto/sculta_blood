@@ -147,6 +147,8 @@ pub struct ConvertOptions {
     pub export_settings: sculta.export_opts.ExportSettings
     pub render_size: u64 = 512
     pub render_view: str = "quad"
+    /// Size limits of the OBJ, STL and glTF readers (`SCULTA_MAX_IMPORT_BYTES`, `SCULTA_MAX_FACES`).
+    pub limits: sculta.import.Limits = sculta.import.Limits {}
 }
 
 pub fn ConvertOptions.default() -> ConvertOptions {
@@ -337,7 +339,7 @@ priv struct Externals {
 
 priv fn gltf_parts(input: [u8], format: Format, ext: Externals, opts: ConvertOptions, separate: bool) -> sculta.import.GlbImport fails { sculta.Error } {
     let yup: Option<bool> = if opts.from_up == .Auto { .None } else { .Some(opts.from_up == .YUp) }
-    let o = sculta.import.GltfOptions { yup: yup, separate_parts: separate, has_dir: ext.has_dir }
+    let o = sculta.import.GltfOptions { yup: yup, separate_parts: separate, has_dir: ext.has_dir, limits: opts.limits }
     if format == .Glb { sculta.import.read_glb(input, o)? } else { sculta.import.read_gltf(input, o, ext.files)? }
 }
 
@@ -421,14 +423,14 @@ priv fn read_parts(
                 let items = sculta.formats.read_obj_parts(input, .None)?
                 out = named(move items)
             } else {
-                out = single(default_name, sculta.import.read_obj_bytes(input)?)
+                out = single(default_name, sculta.import.read_obj_bytes_limited(input, .None, opts.limits)?)
             }
             override_axis(mut out, false, from_up)
             out
         },
         .Dxf => flat(default_name, sculta.formats.read_dxf_extruded(input, opts.extrude_depth)?, from_up),
         .Svg => flat(default_name, sculta.formats.read_svg_extruded(input, opts.extrude_depth)?, from_up),
-        .Stl => flat(default_name, sculta.import.read_stl_bytes(input)?, from_up),
+        .Stl => flat(default_name, sculta.import.read_stl_bytes_limited(input, opts.limits)?, from_up),
         .Ply => flat(default_name, sculta.formats.read_ply_bytes(input)?, from_up),
         .Off => flat(default_name, sculta.formats.read_off_bytes(input)?, from_up),
         .Blend => fail sculta.Error { msg: ".blend import requires a filesystem path (use convert_file or load_scene_from_file)" },
@@ -518,9 +520,9 @@ pub fn load_scene_from_file(input: str, format_override: Option<Format>, opts: C
     }
     let bytes = try { std.sys.Fs.read(input)? } catch { e => fail io_error(input, "$e") }
     let ext = Externals {}
-    if format == .Gltf && bytes.len() <= sculta.import.max_import_bytes() * 2 {
+    if format == .Gltf && bytes.len() <= opts.limits.max_bytes * 2 {
         ext.has_dir = true
-        ext.files = sculta.import.load_gltf_externals(bytes, sculta.import.parent_dir(input), sculta.import.Limits {}) catch {
+        ext.files = sculta.import.load_gltf_externals(bytes, sculta.import.parent_dir(input), opts.limits) catch {
             sculta.Error { msg } => fail import_failed(msg),
         }
     }

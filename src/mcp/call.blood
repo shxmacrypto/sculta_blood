@@ -1,0 +1,383 @@
+/// The four tools.
+namespace sculta.mcp
+
+pub struct ToolError {
+    pub msg: str
+}
+
+/// What a tool call returns. `images` holds the previews to embed.
+pub struct ToolResult {
+    pub is_error: bool
+    pub text: str
+    pub images: Vec<(sculta.render.PreviewFormat, Vec<u8>)>
+}
+
+/// The settings of one server session.
+pub struct Session {
+    pub scene: sculta.scene.Scene
+    /// Allowed roots; empty means no limit.
+    pub roots: Vec<str>
+    /// Folder relative paths start in, when the launch folder is outside every root.
+    pub base_dir: Option<str> = .None
+}
+
+priv struct ExportOptions {
+    part: Option<str>
+    is_scene: bool
+    size: u64
+    view: str
+    mode: sculta.render.RenderMode
+    inline: bool
+}
+
+@cold
+pub fn tool_error<T>(msg: str) -> T fails { ToolError } { fail ToolError { msg: msg.clone() } }
+
+priv fn scene_error(e: sculta.scene.SceneError) -> ToolError { ToolError { msg: "ERR: ${e.text()}" } }
+
+pub fn handle_tool_call(mut s: Session, name: str, args: sculta.cli.Json) -> ToolResult needs { std.sys.Host } {
+    try { tool_call(mut s, name, args)? } catch {
+        ToolError { msg } => ToolResult { is_error: true, text: msg.clone(), images: [] },
+    }
+}
+
+priv fn done(move text: str) -> ToolResult { ToolResult { is_error: false, text: text, images: [] } }
+
+/// The argument names of each tool, as in `tools_list` (a test keeps the two equal).
+pub fn tool_arguments(name: str) -> Vec<str> {
+    match name {
+        "eval" => ["code", "inline", "mode", "out", "part", "scene", "size", "strict", "view"],
+        "inspect" => ["lint", "part", "topic"],
+        "tx" => ["action", "tag"],
+        "export" => ["inline", "mode", "part", "path", "paths", "scene", "size", "view"],
+        _ => [],
+    }
+}
+
+/// Refuse an argument the tool does not declare, so a typo is an error instead of being ignored.
+priv fn check_known_arguments(name: str, args: sculta.cli.Json) fails { ToolError } {
+    let valid = tool_arguments(name)
+    if valid.is_empty() { return }
+    if args is .Obj { keys, .. } {
+        for k in keys {
+            if !valid.contains(k) {
+                let list = std.text.join(valid, ", ")
+                fail ToolError { msg: "ERR: $name: unknown argument '$k' (valid: $list)" }
+            }
+        }
+    }
+}
+
+priv fn bad_type<T>(key: str, kind: str, v: sculta.cli.Json) -> T fails { ToolError } {
+    tool_error("ERR: '$key' must be $kind, got ${sculta.cli.json_text(v)}")?
+}
+
+/// An optional argument: absent or `null` is `None`, any other type is an error.
+priv fn opt_bool(args: sculta.cli.Json, key: str) -> Option<bool> fails { ToolError } {
+    let .Some(v) = args.member(key) else { return .None }
+    match v {
+        .Null => .None,
+        .Bool { b } => .Some(b),
+        _ => bad_type<Option<bool>>(key, "a boolean", v.to_owned())?,
+    }
+}
+
+priv fn opt_string(args: sculta.cli.Json, key: str) -> Option<str> fails { ToolError } {
+    let .Some(v) = args.member(key) else { return .None }
+    match v {
+        .Null => .None,
+        .Str { s } => .Some(s.clone()),
+        _ => bad_type<Option<str>>(key, "a string", v.to_owned())?,
+    }
+}
+
+/// A non-empty trimmed string, or `None`.
+priv fn opt_str(args: sculta.cli.Json, key: str) -> Option<str> fails { ToolError } {
+    let .Some(s) = opt_string(args, key)? else { return .None }
+    let t = s.trim()
+    if t.is_empty() { .None } else { .Some(t.clone()) }
+}
+
+/// JSON numbers like 256.0 are integers too.
+priv fn opt_integer(args: sculta.cli.Json, key: str) -> Option<f64> fails { ToolError } {
+    let .Some(v) = args.member(key) else { return .None }
+    if v is .Null { return .None }
+    if v.float() is .Some(n) && std.f64.floor(n) == n { return .Some(n) }
+    bad_type<Option<f64>>(key, "an integer", v.to_owned())?
+}
+
+priv fn non_empty(v: sculta.cli.Json, problem: str) -> str fails { ToolError } {
+    let text: str = (v.text() ?? "").trim().clone()
+    if text.is_empty() { fail ToolError { msg: problem.clone() } }
+    text
+}
+
+priv fn push_unique(mut out: Vec<str>, move s: str) {
+    if !out.contains(s) { out.push(s) }
+}
+
+priv fn eval_out_paths(args: sculta.cli.Json) -> Vec<str> fails { ToolError } {
+    let out: Vec<str> = []
+    let .Some(val) = args.member("out") else { return out }
+    match val {
+        .Null => {},
+        .Str { .. } => out.push(non_empty(val.to_owned(), "ERR: 'out' path must be non-empty")?),
+        .Arr { items } => {
+            for item in items { push_unique(mut out, non_empty(item, "ERR: every entry in 'out' must be a non-empty string")?) }
+        },
+        _ => fail ToolError { msg: "ERR: 'out' must be a path string or array of path strings" },
+    }
+    out
+}
+
+priv fn export_path_list(args: sculta.cli.Json) -> Vec<str> fails { ToolError } {
+    let out: Vec<str> = []
+    if args.member("path") is .Some(p) { out.push(non_empty(p.to_owned(), "ERR: 'path' must be a non-empty string")?) }
+    if args.member("paths") is .Some(v) {
+        match v {
+            .Arr { items } => {
+                for item in items { push_unique(mut out, non_empty(item, "ERR: every entry in 'paths' must be a non-empty string")?) }
+            },
+            _ => fail ToolError { msg: "ERR: 'paths' must be an array of non-empty strings" },
+        }
+    }
+    if out.is_empty() { fail ToolError { msg: "ERR: missing 'path' or non-empty 'paths'" } }
+    out
+}
+
+/// Validate even fused export options before eval can change the scene.
+priv fn export_options(args: sculta.cli.Json, paths: [str]) -> ExportOptions fails { ToolError } {
+    let part = opt_str(args, "part")?
+    let is_scene = opt_bool(args, "scene")? ?? false
+    let inline = opt_bool(args, "inline")? ?? true
+    if !paths.is_empty() && part.is_some() && is_scene {
+        fail ToolError { msg: "ERR: Choose 'part' or 'scene=true' for export, not both" }
+    }
+    let size = opt_integer(args, "size")? ?? 512.0
+    let view: str = (opt_string(args, "view")? ?? "quad").trim().clone()
+    let mode_raw: str = (opt_string(args, "mode")? ?? "shaded").trim().clone()
+    let mode = try { sculta.render.RenderMode.parse(mode_raw)? } catch { sculta.Error { msg } => tool_error("ERR: $msg")? }
+    let previews = false
+    for p in paths {
+        let ext = sculta.cli.extension(p)
+        if !sculta.render.JPEG_ENABLED && (ext == "jpg" || ext == "jpeg") {
+            fail ToolError { msg: "ERR: JPEG previews require a native build with --features jpeg" }
+        }
+        if sculta.render.PreviewFormat.from_path(p).is_some() { previews = true }
+    }
+    if previews {
+        if !(size >= 0.0 && size <= 4294967295.0) {
+            fail ToolError { msg: "ERR: 'size' must be a non-negative 32-bit integer, got ${std.text.fmt_f64_fixed_ties_even(size, 0)}" }
+        }
+        match sculta.formats.lower_str(view) {
+            "quad" | "all" | "front" | "f" | "back" | "b" | "right" | "r" | "left" | "l" | "top" | "t" | "iso" | "hero" => {},
+            _ => fail ToolError { msg: "ERR: 'view' must name a preview angle: quad, front, back, right, left, top, or iso" },
+        }
+    }
+    let pixels = if size > 0.0 { std.num.min(size, 4294967295.0).to_u64() } else { 0 }
+    ExportOptions { part: part, is_scene: is_scene, size: pixels, view: view, mode: mode, inline: inline }
+}
+
+/// Where a path the client gave is found on disk.
+priv fn on_disk(s: Session, p: str) -> str {
+    if s.base_dir is .Some(dir) && !sculta.cli.is_absolute(p) { return "$dir/$p" }
+    p.clone()
+}
+
+priv fn check_out_paths(s: Session, paths: [str]) needs { std.sys.Fs } fails { ToolError } {
+    for p in paths {
+        let full = on_disk(s, p)
+        try { sculta.fs_roots.check_inside_roots(s.roots, full, "output path")? } catch {
+            // The message names the path as the client wrote it.
+            sculta.Error { msg } => tool_error<()>("ERR: ${msg.replace("'$full'", "'$p'")}")?,
+        }
+    }
+}
+
+priv fn export_single_path(mut s: Session, p: str, o: ExportOptions, mut images: Vec<(sculta.render.PreviewFormat, Vec<u8>)>) -> str needs { std.sys.Host } fails { ToolError } {
+    let path = on_disk(s, p)
+    let parent = sculta.cli.parent_dir(path)
+    if !parent.is_empty() {
+        try { std.sys.Fs.make_dir_all(parent)? } catch {
+            std.sys.IoError { kind, .. } => tool_error<()>("ERR: ${sculta.cli.os_reason(kind)}")?,
+        }
+    }
+    let ext = sculta.cli.extension(path)
+    if sculta.render.PreviewFormat.from_path(path) is .Some(format) {
+        let t0 = std.sys.Clock.now()
+        let options = sculta.render.PreviewOptions { mode: o.mode, unit_label: .Some(s.scene.unit().symbol()) }
+        let bytes: Vec<u8> = []
+        if o.is_scene {
+            bytes = s.scene.render_scene_preview(o.size, o.view, options, format) catch { e => fail scene_error(e) }
+        } else {
+            let view = try { s.scene.mesh_view(o.part)? } catch { e => tool_error("ERR: ${e.text()}")? }
+            bytes = try { sculta.render.render_view_png_with_options(view.mesh(), o.size, o.view, options)? } catch {
+                sculta.Error { msg } => tool_error("ERR: $msg")?,
+            }
+        }
+        try { sculta.cli.write_file(path, bytes.clone())? } catch { sculta.Error { msg } => tool_error<()>("ERR: $msg")? }
+        s.scene.mark_rendered()
+        let side = sculta.render.preview_size(o.size)
+        let scope = if o.is_scene { "scene " } else { "" }
+        let mode_tag = if o.mode == .Shaded { "" } else { " [${o.mode.as_str()}]" }
+        let parts = if o.is_scene { " (parts=${s.scene.part_names().len()})" } else { "" }
+        let ms = sculta.cli.fixed2(sculta.cli.ms_since(t0))
+        if o.inline { images.push((format, move bytes)) }
+        return "OK rendered ${side}x$side $scope${o.view}$mode_tag preview '$p'$parts [${ms}ms]"
+    }
+    let t0 = std.sys.Clock.now()
+    if o.is_scene {
+        if ext == "svg" {
+            s.scene.export_blueprint_svg_scene(path) catch { e => fail scene_error(e) }
+            s.scene.mark_exported()
+            return "OK drew scene engineering blueprint '$p' (parts=${s.scene.part_names().len()}) [${sculta.cli.fixed2(sculta.cli.ms_since(t0))}ms]"
+        }
+        let len = s.scene.export_scene_path(path) catch { e => fail scene_error(e) }
+        s.scene.mark_exported()
+        return "OK exported multi-node scene '$p' ($len bytes, parts=${s.scene.part_names().len()})"
+    }
+    if ext == "svg" {
+        s.scene.export_blueprint_svg(path, o.part) catch { e => fail scene_error(e) }
+        s.scene.mark_exported()
+        return "OK drew engineering blueprint '$p' [${sculta.cli.fixed2(sculta.cli.ms_since(t0))}ms]"
+    }
+    let inv = s.scene.export(path, o.part) catch { e => fail scene_error(e) }
+    s.scene.mark_exported()
+    let wt = if inv.watertight { "ok" } else { "BAD" }
+    "OK exported '$p' V=${inv.verts} F=${inv.faces} WT=$wt NM=${inv.non_manifold_edges} vol=${sculta.invariants.display_volume(inv.volume)}"
+}
+
+priv fn single_export_note(scene: sculta.scene.Scene, o: ExportOptions) -> Option<str> {
+    if o.is_scene || o.part.is_some() { return .None }
+    let .Some(left) = scene.implicit_single_export_omitted() else { return .None }
+    let (last, omitted, total) = left
+    let parts = scene.part_names().len()
+    let insts = scene.total_instance_count()
+    let listed = sculta.cli.omitted_list(omitted, total)
+    let counts = if insts == 0 { "parts=$parts" } else { "parts=$parts, instances=$insts" }
+    .Some("NOTE: exported last part '$last' only ($counts); pass scene=true for all parts [omitted: $listed]")
+}
+
+priv fn helper_export_note(scene: sculta.scene.Scene, o: ExportOptions) -> Option<str> {
+    if !o.is_scene { return .None }
+    let helpers = scene.consumed_helper_names()
+    if helpers.is_empty() { return .None }
+    .Some("note: scene includes ${helpers.len()} consumed helper(s) [${std.text.join(helpers, ", ")}]; prefix with '_' or del() to omit")
+}
+
+priv fn export_paths(mut s: Session, paths: [str], o: ExportOptions, move lines: Vec<str>) -> ToolResult needs { std.sys.Host } fails { ToolError } {
+    let after_eval = !lines.is_empty()
+    let images: Vec<(sculta.render.PreviewFormat, Vec<u8>)> = []
+    for p in paths {
+        try {
+            lines.push(export_single_path(mut s, p, o, mut images)?)
+        } catch {
+            ToolError { msg } => {
+                let detail = if msg.starts_with("ERR: ") { msg[5..msg.len()] } else { msg[0..msg.len()] }
+                let context = if after_eval { " after eval succeeded (scene at r${s.scene.revision()})" } else { "" }
+                lines.push("ERR: export '$p' failed$context: $detail")
+                fail ToolError { msg: std.text.join(lines, "\n") }
+            },
+        }
+    }
+    if single_export_note(s.scene, o) is .Some(note) { lines.push(note) }
+    if helper_export_note(s.scene, o) is .Some(note) { lines.push(note) }
+    ToolResult { is_error: false, text: std.text.join(lines, "\n"), images: images }
+}
+
+priv fn tool_call(mut s: Session, name: str, args: sculta.cli.Json) -> ToolResult needs { std.sys.Host } fails { ToolError } {
+    if !(args is .Obj) && !(args is .Null) { fail ToolError { msg: "ERR: tool arguments must be an object" } }
+    check_known_arguments(name, args)?
+    match name {
+        "eval" => eval(mut s, args)?,
+        "inspect" => inspect(mut s, args)?,
+        "tx" => done(tx(mut s, args)?),
+        "export" => {
+            let paths = export_path_list(args)?
+            check_out_paths(s, paths)?
+            let o = export_options(args, paths)?
+            export_paths(mut s, paths, o, [])?
+        },
+        _ => tool_error("ERR: unknown tool '$name' (valid: eval, inspect, tx, export)")?,
+    }
+}
+
+priv fn eval(mut s: Session, args: sculta.cli.Json) -> ToolResult needs { std.sys.Host } fails { ToolError } {
+    let .Some(code) = sculta.cli.str_at(args, "code") else { return tool_error("ERR: missing 'code' string")? }
+    let out = eval_out_paths(args)?
+    check_out_paths(s, out)?
+    let options = export_options(args, out)?
+    s.scene.strict_manifold = opt_bool(args, "strict")? ?? true
+    let obs = try { sculta.lang.eval_script_typed(mut s.scene, .Pipe, code)? } catch {
+        e => tool_error<sculta.scene.Observation>("ERR: ${e.text()}")?,
+    }
+    let lines: Vec<str> = [obs.text.clone()]
+    if s.scene.lint(sculta.invariants.LintOptions.default()).critique_text() is .Some(text) { lines.push(text) }
+    if out.is_empty() { return done(std.text.join(lines, "\n")) }
+    export_paths(mut s, out, options, move lines)?
+}
+
+priv fn inspect(mut s: Session, args: sculta.cli.Json) -> ToolResult fails { ToolError } {
+    let topic = opt_str(args, "topic")?
+    let lint = opt_bool(args, "lint")? ?? false
+    let part = opt_str(args, "part")?
+    if topic is .Some(t) {
+        let text = try { sculta.lang.spec_topic(t)? } catch { sculta.Error { msg } => tool_error("ERR: $msg")? }
+        return done(move text)
+    }
+    if lint { return done(s.scene.lint(sculta.invariants.LintOptions.default()).full_text()) }
+    if part is .Some(name) {
+        let text = s.scene.observe_part(name) catch { e => fail scene_error(e) }
+        if (try s.scene.features_owned(.Some(name))) is .Ok(found) {
+            let (part_name, features) = found
+            text.push("\n")
+            text.push(features.summary(part_name, s.scene.unit()))
+        }
+        return done(move text)
+    }
+    let text: str = s.scene.observe(0.0, .None).text.clone()
+    if !text.contains("\nsync: ") {
+        if s.scene.sync_status(false) is .Some(sync) {
+            text.push("\n")
+            text.push(sync)
+        }
+    }
+    done(move text)
+}
+
+priv fn tx(mut s: Session, args: sculta.cli.Json) -> str fails { ToolError } {
+    let action = opt_string(args, "action")? ?? ""
+    let tag = opt_str(args, "tag")?
+    match action {
+        "checkpoint" => {
+            let t = tag ?? "default"
+            s.scene.checkpoint(t)
+            "OK checkpoint '$t' saved (parts=${s.scene.part_names().len()}, rev=r${s.scene.revision()})"
+        },
+        "rollback" => {
+            let rolled = ""
+            if tag is .Some(t) {
+                s.scene.rollback(t) catch { e => fail scene_error(e) }
+                rolled = t.clone()
+            } else {
+                rolled = s.scene.rollback_latest() catch { e => fail scene_error(e) }
+            }
+            "OK rolled back to '$rolled'\n${s.scene.observe(0.0, .None).text}"
+        },
+        "undo" => {
+            s.scene.undo() catch { e => fail scene_error(e) }
+            "OK undo\n${s.scene.observe(0.0, .None).text}"
+        },
+        "reset" => {
+            // A fresh scene keeps the --root limit on load()/import().
+            let allow = s.scene.allow_fs_import
+            let fresh = s.scene.fresh_with_same_cache()
+            s.scene = move fresh
+            s.scene.set_fs_import_roots(s.roots)
+            s.scene.allow_fs_import = allow
+            s.scene.set_script_dir(s.base_dir)
+            "OK scene reset"
+        },
+        _ => tool_error("ERR: unknown tx action '$action' (valid: checkpoint, rollback, undo, reset)")?,
+    }
+}
