@@ -183,3 +183,39 @@ test "part lint texts" {
     let clean = LintReport { clean: true, findings: [], contacts: [] }
     assert clean.critique_text().is_none() && clean.full_text() == "OK lint: 0 findings"
 }
+
+test "random soups keep the counts consistent" {
+    let x: u64 = 0x2545F4914F6CDD1D
+    for case: u64 in 0..500 {
+        let m = sculta.mesh.PolyMesh.new()
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        let nv = 3 + (x >> 8) % 30
+        for i in 0..nv {
+            let h = (x >> (i % 32)) % 1000
+            let c = h.to_f64() / 100.0
+            let _ = m.add_vert(v(if h % 41 == 0 { std.f64.NAN } else { c }, (i % 5).to_f64(), (i % 3).to_f64()))
+        }
+        for _ in 0..1 + case % 40 {
+            x = x ^ (x << 17)
+            x = x ^ (x >> 11)
+            x = x ^ (x << 5)
+            let ids: Vec<u32> = []
+            for k: u64 in 0..3 + x % 3 { ids.push(((x >> (k * 9)) % nv).to_u32()) }
+            let _ = m.add_face(ids.view_of(), 1)
+        }
+        let inv = MeshInvariants.compute(m)
+        assert inv.verts == nv && inv.faces == 1 + case % 40
+        // Faces on NaN vertices make the measures NaN, as in the reference.
+        if inv.nan_verts == 0 {
+            assert inv.volume >= 0.0 && inv.surface_area >= 0.0
+            assert inv.volume.is_finite() && inv.surface_area.is_finite()
+        }
+        assert inv.components >= 1 && inv.components <= inv.faces
+        let (ok, boundary, nm) = MeshInvariants.check_manifold_closure(m)
+        assert boundary == inv.boundary_edges && nm == inv.non_manifold_edges
+        assert ok == (boundary == 0 && nm == 0)
+        let text = inv.summary_line("s")
+        assert text.contains("NaN=") == (inv.nan_verts > 0)
+    }
+}

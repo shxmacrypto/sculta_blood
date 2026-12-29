@@ -494,10 +494,13 @@ priv fn fit_cluster(
     diag: f64,
     mut claimed: Vec<bool>,
     mut in_cluster: Vec<u32>,
+    mut cluster: Vec<u64>,
+    mut margin: f64,
 ) -> Option<CylindricalFeature> {
     let min_cos = std.f64.cos(sculta.math.to_radians(50.0))
     let epoch = p0.to_u32() + 1
-    let cluster: Vec<u64> = []
+    cluster.clear()
+    margin = std.f64.INFINITY
     in_cluster[p0] = epoch
     cluster.push(p0)
     // Grow over patches whose normals stay perpendicular to the axis and turn smoothly.
@@ -508,7 +511,9 @@ priv fn fit_cluster(
         for nb32 in adj.of(cur) {
             let nb = nb32.to_u64()
             if claimed[nb] || in_cluster[nb] == epoch { continue }
-            if patches[nb].normal.dot(init_axis).abs() > 0.05 { continue }
+            let ad = patches[nb].normal.dot(init_axis).abs()
+            margin = margin.min((ad - 0.05).abs())
+            if ad > 0.05 { continue }
             if patches[cur].normal.dot(patches[nb].normal) >= min_cos {
                 in_cluster[nb] = epoch
                 cluster.push(nb)
@@ -642,6 +647,14 @@ priv fn detect_cylinders(
     let out: Vec<CylindricalFeature> = []
     analytic_cylinders(m, f, patch_of, diag, mut claimed, mut out)
     let in_cluster: Vec<u32> = Vec.filled(np, 0)
+    let cluster: Vec<u64> = []
+    // Per patch: the axis of a rejected cluster holding it, how far an axis may differ and still
+    // grow the same cluster, and how many cylinders had been claimed. Without this a sphere or
+    // torus is re-grown once for every patch of each ring.
+    let seen_axis: Vec<sculta.math.Vec3> = Vec.filled(np, sculta.math.ZERO)
+    let seen_margin: Vec<f64> = Vec.filled(np, 0.0)
+    let seen_gen: Vec<u64> = Vec.filled(np, 0)
+    let gen: u64 = 0
     for p0 in 0..np {
         if claimed[p0] { continue }
         // A smoothly curved neighbour gives a candidate axis.
@@ -652,8 +665,21 @@ priv fn detect_cylinders(
             if dot >= min_cos && dot <= max_cos {
                 let cross = patches[p0].normal.cross(patches[q].normal)
                 if cross.len_sq() > 1e-10 {
-                    if fit_cluster(m, patches, near, p0, canonical_axis(cross), diag, mut claimed, mut in_cluster) is .Some(c) {
+                    let axis = canonical_axis(cross)
+                    if seen_gen[p0] == gen && axis.sub(seen_axis[p0]).len_sq() < seen_margin[p0] * seen_margin[p0] { break }
+                    let margin: f64 = 0.0
+                    if fit_cluster(m, patches, near, p0, axis, diag, mut claimed, mut in_cluster, mut cluster, mut margin) is .Some(c) {
                         out.push(c)
+                        gen += 1
+                    } else {
+                        let safe = (margin * 0.25).min(1e-7)
+                        if safe > 0.0 {
+                            for pid in cluster {
+                                seen_axis[pid] = axis
+                                seen_margin[pid] = safe
+                                seen_gen[pid] = gen
+                            }
+                        }
                     }
                     break
                 }

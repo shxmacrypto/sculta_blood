@@ -30,3 +30,26 @@ pub fn bench_invariants_100k_faces(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+pub fn bench_features_torus_96x48(mut b: std.perf.Bencher) -> u64 {
+    let m = torus(96, 48)
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(sculta.features.extract_features(m).planes.len()) }
+    acc
+}
+
+pub fn bench_clearance_8k_faces(mut b: std.perf.Bencher) -> u64 {
+    let m = torus(128, 64)
+    let o = m.clone()
+    for i in 0..o.verts.len() { o.verts[i] = o.verts[i].add(sculta.math.v3(10.0, 0.0, 0.0)) }
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(sculta.spatial.clearance(m, o).min_distance.to_bits()) }
+    acc
+}
+
+pub fn bench_section_8k_faces(mut b: std.perf.Bencher) -> u64 {
+    let m = torus(128, 64)
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(sculta.spatial.section_z(m, 0.1).loops) }
+    acc
+}
