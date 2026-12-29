@@ -20,7 +20,7 @@ pub fn eval_script_with_unit_typed(mut sc: sculta.scene.Scene, dialect: Dialect,
     match try run_script(mut sc, dialect, body, unit) {
         .Ok(seen) => seen
         .Err(e) => {
-            if e is .Message(msg) && dialect is .Pipe { fail .Message(repaired(sc, body, msg, unit)) }
+            if e is .Message(msg) && dialect is .Pipe { fail .Message(repaired(mut sc, body, msg, unit)) }
             fail e
         }
     }
@@ -29,21 +29,25 @@ pub fn eval_script_with_unit_typed(mut sc: sculta.scene.Scene, dialect: Dialect,
 /// Time in nanoseconds after which no more fixes are tried.
 const REPAIR_BUDGET: u64 = 400000000
 
-/// The error text with the fixes that work. They are tried on copies of the scene that cannot read
-/// files the script never reached.
+/// The error text with the fixes that work. Each trial is undone, and none can read a file the
+/// script never reached.
 @cold
-fn repaired(sc: sculta.scene.Scene, src: str, msg: str, unit: Option<sculta.units.Unit>) -> str needs { std.sys.Fs, std.sys.Clock } {
-    let base = sc.clone()
-    base.allow_fs_import = false
+fn repaired(mut sc: sculta.scene.Scene, src: str, msg: str, unit: Option<sculta.units.Unit>) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let files = sc.allow_fs_import
+    sc.allow_fs_import = false
     let started = std.sys.Clock.now()
-    annotate(src, msg, { body =>
+    let out = annotate(src, msg, { body =>
         if std.sys.Clock.now() - started > REPAIR_BUDGET { return "repair budget spent" }
-        let scratch = base.clone()
-        match try run_script(mut scratch, .Pipe, body, unit) {
+        let tx = sc.begin_transaction()
+        let result = match try run_in(mut sc, .Pipe, body, unit) {
             .Ok(_) => ""
             .Err(e) => e.text()
         }
+        sc.abort_transaction(tx)
+        result
     })
+    sc.allow_fs_import = files
+    out
 }
 
 /// Runs a script as one transaction.
