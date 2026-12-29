@@ -61,6 +61,9 @@ pub fn make_revolve_with_max_segs(profile: [(f64, f64)], segs_in: u64, max_segs:
         clean.push((r, p.1))
     }
     if clean.len() < 2 { fail sculta.Error { msg: "revolve profile collapsed to fewer than 2 distinct points" } }
+    let off_axis = false
+    for p in clean { if p.0 > 0.0 { off_axis = true } }
+    if !off_axis { fail sculta.Error { msg: "revolve profile encloses no volume: every point is on the axis (r = 0)" } }
     let head = clean[0]
     let last = clean[clean.len() - 1]
     let closed = std.f64.hypot(head.0 - last.0, head.1 - last.1) < 1e-7

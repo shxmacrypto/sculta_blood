@@ -56,6 +56,7 @@ pub fn make_pipe(r_out: f64, r_in: f64, height: f64, segs: u64, op_id: u32) -> s
 }
 
 pub fn make_pipe_with_max_segs(r_out: f64, r_in: f64, height: f64, segs_in: u64, max_segs: u64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if !r_out.is_finite() || !r_in.is_finite() || !height.is_finite() { fail sculta.Error { msg: "pipe radii and height must be finite (r_in=$r_in, r_out=$r_out, height=$height)" } }
     if r_out <= 1e-6 || r_in <= 1e-6 || r_in >= r_out - 1e-6 { fail sculta.Error { msg: "pipe requires 0 < r_in ($r_in) < r_out ($r_out)" } }
     if height <= 1e-6 { fail sculta.Error { msg: "pipe height must be positive" } }
     let segs = clamp_count(segs_in, 3, clamp_count(max_segs, 3, MAX_CHORD_SEGS))
