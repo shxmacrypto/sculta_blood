@@ -213,7 +213,7 @@ test "scene parts: a rollback brings back the last part" {
 }
 
 test "scene parts: a shifted Boolean tool is refused in strict mode and marked otherwise" {
-    let events = [sculta.boolean.ToolNudge { op_id: 1, kind: .Global }]
+    let events = [sculta.boolean.ToolNudge { op_id: 1, attempt: 0, kind: .Global, displacement: .None, failure_centroid: .None, coplanar_plane: .None, suggested_delta: .None, op: .None }]
     let s = strict()
     assert (try s.accept_boolean_nudges("line 1: | cut()", "a", events)) is .Err(e) && e is .InvariantViolation { .. }
     assert !s.boolean_approximate()

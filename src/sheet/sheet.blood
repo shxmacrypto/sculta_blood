@@ -312,7 +312,7 @@ pub struct FoldedSheet {
 
 /// The folded solid as AP214 STEP, in millimetres.
 pub fn FoldedSheet.to_step_bytes(f: FoldedSheet) -> Vec<u8> fails { sculta.Error } {
-    sculta.export.write_step_bytes_with_unit(f.mesh, sculta.units.Unit.Millimeter) catch {
+    sculta.step_brep.write_step_bytes_with_unit(f.mesh, sculta.units.Unit.Millimeter) catch {
         sculta.Error { msg } => { fail sculta.Error { msg: "geometry error: $msg" } }
     }
 }
