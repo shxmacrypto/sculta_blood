@@ -1,0 +1,65 @@
+namespace sculta.dev
+
+priv fn rod(r: f64, h: f64, x: f64, y: f64) -> sculta.mesh.PolyMesh {
+    let m = sculta.primitives.make_cylinder(r, h, 32, 1)
+    m.translate(sculta.math.v3(x, y, 0.0))
+    m
+}
+
+/// `box(10, 10, 0.5)` with a 10 x 10 grid of holes, as `bench/csg/plate100_batch.sculta`.
+pub fn bench_bool_plate100_batch(mut b: std.perf.Bencher) -> u64 {
+    let plate = sculta.primitives.make_box(10.0, 10.0, 0.5, 1)
+    let tools: Vec<sculta.mesh.PolyMesh> = []
+    for i: u64 in 0..100 { tools.push(rod(0.15, 1.0, -4.5 + (i % 10).to_f64(), -4.5 + (i / 10).to_f64())) }
+    let n: u64 = 0
+    while b.step() {
+        let r = sculta.boolean.boolean_batch(plate, tools, .Difference, .None, 2) catch { _ => return 0 }
+        n = n.wrapping_add(r.verts.len())
+    }
+    n
+}
+
+/// Forty holes one after the other, as `bench/csg/chain40_holes.sculta`.
+pub fn bench_bool_chain40_holes(mut b: std.perf.Bencher) -> u64 {
+    let plate = sculta.primitives.make_box(12.0, 8.0, 1.0, 1)
+    let tools: Vec<sculta.mesh.PolyMesh> = []
+    for i: u64 in 0..40 { tools.push(rod(0.2, 2.0, -5.5 + 1.2 * (i % 10).to_f64(), -3.0 + 2.0 * (i / 10).to_f64())) }
+    let n: u64 = 0
+    while b.step() {
+        let part = plate.clone()
+        for i in 0..tools.len() { part = sculta.boolean.boolean_op(part, tools[i], .Difference, .None, i.to_u32() + 2) catch { _ => return 0 } }
+        n = n.wrapping_add(part.verts.len())
+    }
+    n
+}
+
+/// Twenty-four bosses added one after the other, as `bench/csg/seq24_bosses_union.sculta`.
+pub fn bench_bool_seq24_bosses(mut b: std.perf.Bencher) -> u64 {
+    let plate = sculta.primitives.make_box(10.0, 6.0, 0.5, 1)
+    let tools: Vec<sculta.mesh.PolyMesh> = []
+    for i: u64 in 0..24 {
+        let t = rod(0.3, 1.0, -4.2 + 1.2 * (i % 8).to_f64(), -2.0 + 2.0 * (i / 8).to_f64())
+        t.translate(sculta.math.v3(0.0, 0.0, 0.5))
+        tools.push(t)
+    }
+    let n: u64 = 0
+    while b.step() {
+        let part = plate.clone()
+        for i in 0..tools.len() { part = sculta.boolean.boolean_op(part, tools[i], .Union, .None, i.to_u32() + 2) catch { _ => return 0 } }
+        n = n.wrapping_add(part.verts.len())
+    }
+    n
+}
+
+/// Two crossing balls with 8k faces each.
+pub fn bench_bool_balls_8k(mut b: std.perf.Bencher) -> u64 {
+    let p = sculta.primitives.make_sphere(1.0, 128, 64, 1)
+    let q = p.clone()
+    q.translate(sculta.math.v3(0.7, 0.31, 0.23))
+    let n: u64 = 0
+    while b.step() {
+        let r = sculta.boolean.boolean_op(p, q, .Union, .None, 2) catch { _ => return 0 }
+        n = n.wrapping_add(r.verts.len())
+    }
+    n
+}
