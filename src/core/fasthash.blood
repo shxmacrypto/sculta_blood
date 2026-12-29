@@ -1,0 +1,17 @@
+/// The Rust kernel replaced the seeded standard hasher here. Blood's `std.Map` and `std.Set` are
+/// already unseeded and give the same order in every process, so only the word splitter remains.
+namespace sculta.fasthash
+
+/// `bytes` as little-endian words, the last one filled up with zeros.
+pub fn le_words(bytes: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled((bytes.len() + 7) / 8, 0)
+    for i in 0..bytes.len() { out[i / 8] |= bytes[i].to_u64() << (8 * (i % 8)) }
+    out
+}
+
+test "bytes split into little endian words" {
+    assert le_words([]).len() == 0
+    assert le_words([1, 2, 3])[0] == 0x03_0201
+    let w = le_words([1, 0, 0, 0, 0, 0, 0, 0x80, 9])
+    assert w.len() == 2 && w[0] == 0x8000_0000_0000_0001 && w[1] == 9
+}

@@ -1,0 +1,161 @@
+namespace sculta.mesh
+
+/// The original quadratic sweep, kept apart so lookup changes cannot change the oracle.
+priv fn old_remap(vs: [sculta.math.Vec3], tol: f64) -> WeldRemap {
+    let order: Vec<u64> = [i for i in 0..vs.len()]
+    order.sort_by { a, b => total3(vs[a], vs[b]).then(a.cmp(b)) }
+    let remap: Vec<u32> = Vec.filled(vs.len(), 0)
+    let out: Vec<sculta.math.Vec3> = []
+    for i in order {
+        let p = vs[i]
+        let found: u64 = std.u64.MAX
+        let k = out.len()
+        while k > 0 {
+            k -= 1
+            if p.x - out[k].x > tol { break }
+            if p.sub(out[k]).len_sq() <= tol * tol {
+                found = k
+                break
+            }
+        }
+        if found == std.u64.MAX {
+            found = out.len()
+            out.push(p)
+        }
+        remap[i] = found.to_u32()
+    }
+    WeldRemap { verts: out, remap }
+}
+
+priv fn key(x: f64) -> u64 {
+    let b = std.f64.to_bits(x)
+    if (b >> 63) == 1 { b ^ std.u64.MAX } else { b | (1 << 63) }
+}
+
+priv fn total3(a: sculta.math.Vec3, b: sculta.math.Vec3) -> std.Ordering {
+    key(a.x).cmp(key(b.x)).then(key(a.y).cmp(key(b.y))).then(key(a.z).cmp(key(b.z)))
+}
+
+priv fn check(vs: [sculta.math.Vec3], tol: f64) -> WeldRemap {
+    let want = old_remap(vs, tol)
+    let got = weld_remap(vs, tol)
+    assert got.remap.len() == want.remap.len() && got.verts.len() == want.verts.len()
+    for i in 0..want.remap.len() { assert got.remap[i] == want.remap[i] }
+    for i in 0..want.verts.len() {
+        assert std.f64.to_bits(got.verts[i].x) == std.f64.to_bits(want.verts[i].x)
+        assert std.f64.to_bits(got.verts[i].y) == std.f64.to_bits(want.verts[i].y)
+        assert std.f64.to_bits(got.verts[i].z) == std.f64.to_bits(want.verts[i].z)
+    }
+    got
+}
+
+priv fn padded(points: [sculta.math.Vec3], before: u64, total: u64) -> Vec<sculta.math.Vec3> {
+    let out: Vec<sculta.math.Vec3> = [sculta.math.v3(0.0, -8192.0 + 4.0 * i.to_f64(), 64.0) for i in 0..before]
+    for p in points { out.push(p) }
+    while out.len() < total { out.push(sculta.math.v3(1000000.0 + 4.0 * out.len().to_f64(), 1000000.0, 0.0)) }
+    out
+}
+
+test "weld order follows total order at sign and payload boundaries" {
+    let tiny = std.f64.from_bits(1)
+    let xs: [f64; 8] = [std.f64.NAN, -0.0, -std.f64.INFINITY, tiny, 0.0, -tiny, std.f64.INFINITY, std.f64.from_bits(0xfff8_0000_0000_0001)]
+    let points: Vec<sculta.math.Vec3> = [sculta.math.v3(xs[i], i.to_f64(), 0.0) for i in 0..8u64]
+    let _ = check(points, 1.0e-6)
+}
+
+test "latest representative wins and merged points do not chain" {
+    let latest: Vec<sculta.math.Vec3> = [sculta.math.v3(0.0, -0.6, 0.0), sculta.math.v3(0.0, 0.6, 0.0), sculta.math.v3(0.1, -0.3, 0.0)]
+    let chain: Vec<sculta.math.Vec3> = [sculta.math.v3(0.0, 0.0, 0.0), sculta.math.v3(0.75, 0.0, 0.0), sculta.math.v3(1.5, 0.0, 0.0)]
+    let befores: [u64; 4] = [0, 63, 64, 2048]
+    for b in befores {
+        let r = check(padded(latest, b, b + 3), 1.0)
+        assert r.remap[b].to_u64() == b && r.remap[b + 1].to_u64() == b + 1 && r.remap[b + 2].to_u64() == b + 1
+        let c = check(padded(chain, b, b + 3), 1.0)
+        assert c.remap[b].to_u64() == b && c.remap[b + 1].to_u64() == b && c.remap[b + 2].to_u64() == b + 1
+    }
+}
+
+test "matches across cells, x groups, underflow and rounding" {
+    let qs: [f64; 3] = [-0.125, 2.0, 4.125]
+    let ps: [f64; 3] = [0.125, 2.0, 3.875]
+    for dy in 0..3u64 {
+        for dz in 0..3u64 {
+            let r = check([sculta.math.v3(0.0, qs[dy], qs[dz]), sculta.math.v3(0.125, ps[dy], ps[dz])], 1.0)
+            assert r.remap[0] == r.remap[1]
+        }
+    }
+    let nexts: [(f64, f64); 3] = [(-0.0, 0.0), (8.0, 8.5), (8.0, 9.0)]
+    for pair in nexts {
+        let r = check([sculta.math.v3(-5.0, 0.0, 0.0), sculta.math.v3(pair.0, 0.0, 0.0), sculta.math.v3(pair.0, 100.0, 0.0), sculta.math.v3(pair.1, 0.0, 0.0)], 1.0)
+        assert r.remap[1] == r.remap[3]
+    }
+    let u = check([sculta.math.v3(0.0, 0.0, 0.0), sculta.math.v3(0.0, 2.0e-200, 0.0)], 1.0e-200)
+    assert u.remap[0] == u.remap[1]
+}
+
+test "exceptional tolerances and coordinates match the old sweep" {
+    let points: Vec<sculta.math.Vec3> = [sculta.math.v3(0.0, 0.0, 0.0), sculta.math.v3(0.0, 0.0, 0.0), sculta.math.v3(1.0e-170, 0.0, 0.0), sculta.math.v3(1.0, 0.0, 0.0), sculta.math.v3(-0.0, -0.0, -0.0)]
+    let tols: [f64; 9] = [0.0, -0.0, -1.0, 1.0e-200, 1.0e-160, 1.0e200, std.f64.NAN, std.f64.INFINITY, -std.f64.INFINITY]
+    for tol in tols {
+        let _ = check(points, tol)
+        let _ = check(padded(points, 64, 300), tol)
+    }
+    let values: [f64; 5] = [1.0e300, -1.0e300, std.f64.INFINITY, -std.f64.INFINITY, std.f64.NAN]
+    for value in values {
+        let a = v(value, 0.0, 0.0)
+        let b = sculta.math.v3(0.0, value, 0.0)
+        let c = sculta.math.v3(0.0, 0.0, value)
+        let _ = check(padded([a, a, b, b, c, c], 64, 300), 1.0)
+    }
+}
+
+test "fixed seed clusters and duplicates match the old sweep" {
+    let seed: u64 = 0x8e3c_9b71_642a_d50f
+    let sizes: [u64; 7] = [0, 1, 64, 65, 257, 600, 1500]
+    let scales: [f64; 3] = [1.0e-100, 1.0, 1.0e100]
+    for n in sizes {
+        for shape in 0..5u64 {
+            for scale in scales {
+                let points: Vec<sculta.math.Vec3> = []
+                for i in 0..n {
+                    let r: Vec<f64> = []
+                    for _ in 0..3u64 {
+                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+                        r.push((seed >> 11).to_f64() / 9007199254740992.0)
+                    }
+                    let p = if shape == 0 { sculta.math.v3(0.0, r[0] * 100.0, r[1] * 100.0) }
+                        else if shape == 1 { sculta.math.v3(r[0] * 0.1, r[1] * 100.0, r[2] * 100.0) }
+                        else if shape == 2 { sculta.math.v3(r[0] * 100.0, r[1] * 100.0, r[2] * 100.0) }
+                        else if shape == 3 { sculta.math.v3(r[0], r[1] + (i % 8).to_f64() * 4.0, r[2]) }
+                        else { sculta.math.v3((i % 7).to_f64(), (i % 5).to_f64(), 0.0) }
+                    points.push(p.mul(scale))
+                    if i % 11 == 0 { points.push(p.mul(scale)) }
+                }
+                let _ = check(points, scale)
+            }
+        }
+    }
+}
+
+test "cleanup keeps corner attributes aligned after several collapses" {
+    let m = PolyMesh.new()
+    for p in [sculta.math.v3(0.0, 0.0, 0.0), sculta.math.v3(1.0, 0.0, 0.0), sculta.math.v3(1.0, 1.0, 0.0), sculta.math.v3(0.0, 1.0, 0.0)] { let _ = m.add_vert(p) }
+    let _ = m.add_face([0, 0, 1], 16)
+    let _ = m.add_face([0, 0, 1, 1, 1, 2, 3, 3, 0], 17)
+    for i in 0..3u64 { m.uvs.push([99.0, 0.0]) }
+    for i in 0..9u64 { m.uvs.push([i.to_f32(), 0.0]) }
+    m.weld_and_clean(1.0e-6)
+    assert m.faces.len() == 1 && m.faces[0].op_id == 17
+    let l = m.loop_of(0)
+    assert l.len() == 4 && l[0] == 0 && l[1] == 2 && l[2] == 3 && l[3] == 1
+    let s = m.faces[0].start.to_u64()
+    assert m.uvs[s][0] == 0.0 && m.uvs[s + 1][0] == 2.0 && m.uvs[s + 2][0] == 5.0 && m.uvs[s + 3][0] == 6.0
+}
+
+test "cleanup of an empty mesh keeps its faces" {
+    let _ = check([], 1.0)
+    let m = PolyMesh.new()
+    let _ = m.add_face([0, 1, 2], 9)
+    m.weld_and_clean(1.0)
+    assert m.verts.len() == 0 && m.faces.len() == 1 && m.loop_of(0)[2] == 2
+}

@@ -1,0 +1,1 @@
+a = gear(teeth=18, module=1, h=2, pressure_angle=25, bore_r=2, helix_angle=15, steps=4)

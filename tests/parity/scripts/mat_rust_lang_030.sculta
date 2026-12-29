@@ -1,0 +1,5 @@
+units("mm")
+housing = box(40, 30, 20, z0=0)
+  | shell(3, open_top=false)
+  | cut(cyl(5, 12, z0=10))
+  | mat("aluminum", color=(0.55, 0.65, 0.78), metallic=0.8, roughness=0.3)

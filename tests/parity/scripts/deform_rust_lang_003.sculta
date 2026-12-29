@@ -1,0 +1,1 @@
+p = box(2, 1, 1) | deform("shear", "x", 0.5, "y", subdivs=4)

@@ -1,0 +1,7 @@
+outer_h = cyl("oh", 0.6, 4.0, 32, (0, 0, 0), rot=(0, math.pi/2, 0))
+outer_v = cyl("ov", 0.5, 2.0, 32, (0, 0, 1.0))
+body = bool_op(outer_h, outer_v, 'UNION')
+inner_h = cyl("ih", 0.4, 4.4, 32, (0, 0, 0), rot=(0, math.pi/2, 0))
+inner_v = cyl("iv", 0.32, 2.4, 32, (0, 0, 1.2))
+bool_op(body, inner_h, 'DIFFERENCE')
+bool_op(body, inner_v, 'DIFFERENCE')

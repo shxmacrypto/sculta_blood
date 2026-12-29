@@ -1,0 +1,69 @@
+namespace sculta.sketch2d
+
+priv fn near(a: f64, b: f64) -> bool { (a - b).abs() <= 1e-9 * b.abs().max(1.0) }
+
+priv fn total(loops: [Vec<(f64, f64)>]) -> f64 {
+    let a: f64 = 0.0
+    for l in loops { a += signed_area_2d(l) }
+    a
+}
+
+priv fn square(x: f64, y: f64, s: f64) -> Vec<Vec<(f64, f64)>> { [[(x, y), (x + s, y), (x + s, y + s), (x, y + s)]] }
+
+test "booleans of overlapping, touching and nested squares" {
+    let a = square(0.0, 0.0, 1.0)
+    let b = square(0.5, 0.5, 1.0)
+    assert near(total(boolean_2d(a, b, BoolOp2d.Union)?), 1.75)
+    assert near(total(boolean_2d(a, b, BoolOp2d.Difference)?), 0.75)
+    assert near(total(boolean_2d(a, b, BoolOp2d.Intersection)?), 0.25)
+    let side = square(1.0, 0.0, 1.0)
+    assert boolean_2d(a, side, BoolOp2d.Union)?.len() == 1
+    assert (try boolean_2d(a, side, BoolOp2d.Intersection)).is_err()
+    let holed = boolean_2d(square(0.0, 0.0, 3.0), square(1.0, 1.0, 1.0), BoolOp2d.Difference)?
+    assert holed.len() == 2 && near(total(holed), 8.0)
+    assert signed_area_2d(holed[0]) > 0.0 && signed_area_2d(holed[1]) < 0.0
+    let none: Vec<Vec<(f64, f64)>> = []
+    assert (try boolean_2d(none, none, BoolOp2d.Union)).is_err()
+}
+
+test "fillet, chamfer and offset of a square" {
+    let l = square(0.0, 0.0, 2.0)[0].clone()
+    let (s, _) = std.f64.sin_cos(std.f64.PI / 16.0)
+    assert near(signed_area_2d(fillet_2d(l, 0.5, 8)?), 4.0 - 4.0 * (0.25 - 0.5 * 0.25 * 8.0 * s))
+    assert near(signed_area_2d(chamfer_2d(l, 0.5)?), 3.5)
+    assert near(total(offset_2d(l, 0.5, JoinStyle2d.Miter, 8)?), 9.0)
+    assert near(total(offset_2d(l, -0.5, JoinStyle2d.Miter, 8)?), 1.0)
+    let round = total(offset_2d(l, 0.5, JoinStyle2d.Round, 8)?)
+    assert round > 8.7 && round < 9.0
+    assert (try offset_2d(l, -2.0, JoinStyle2d.Miter, 8)).is_err()
+    assert (try offset_2d(l, std.f64.NAN, JoinStyle2d.Miter, 8)).is_err()
+    assert (try fillet_2d(l, -1.0, 8)).is_err()
+    assert (try JoinStyle2d.parse(" Arc ")).is_ok() && (try JoinStyle2d.parse("x")).is_err()
+}
+
+test "sketch primitives and their errors" {
+    assert near(signed_area_2d(rect_2d(2.0, 3.0, (0.0, 0.0), 0.0, 8)?), 6.0)
+    assert circle_2d(1.0, (0.0, 0.0), 12)?.len() == 12
+    assert ellipse_2d(1.0, 2.0, (0.0, 0.0), 1)?.len() == 6
+    assert slot_2d(4.0, 1.0, (0.0, 0.0), 8)?.len() == 18
+    assert regpoly_2d(6, 1.0, (0.0, 0.0), 0.0)?.len() == 6
+    assert (try rect_2d(0.0, 1.0, (0.0, 0.0), 0.0, 8)).is_err()
+    assert (try slot_2d(1.0, 2.0, (0.0, 0.0), 8)).is_err()
+    assert (try regpoly_2d(2, 1.0, (0.0, 0.0), 0.0)).is_err()
+    let dirty: Vec<(f64, f64)> = [(0.0, 0.0), (0.0, 0.0), (std.f64.NAN, 1.0), (1.0, 0.0), (0.0, 1.0), (0.0, 0.0)]
+    assert clean_loop_2d(dirty).len() == 3
+}
+
+test "region extrusion and grid clipping" {
+    let holed = boolean_2d(square(0.0, 0.0, 3.0), square(1.0, 1.0, 1.0), BoolOp2d.Difference)?
+    let m = extrude_region_2d(holed, 0.0, 2.0, 1)?
+    assert near(m.signed_volume(), 16.0)
+    let two: Vec<Vec<(f64, f64)>> = [square(0.0, 0.0, 1.0)[0].clone(), square(5.0, 0.0, 1.0)[0].clone()]
+    let pair = extrude_region_2d(two, 1.0, 0.0, 1)?
+    assert pair.verts.len() == 16 && near(pair.signed_volume(), 2.0)
+    assert (try extrude_region_2d(holed, 1.0, 1.0, 1)).is_err()
+    let bars = clip_grid_on_region_2d(square(0.0, 0.0, 4.0), .Some(2.0), .None, 0.5)?
+    assert bars.len() == 3 && near(total(bars), 4.0)
+    assert (try clip_grid_on_region_2d(square(0.0, 0.0, 4.0), .None, .None, 0.5)).is_err()
+    assert (try clip_grid_on_region_2d(square(0.0, 0.0, 4.0), .Some(0.001), .None, 0.0005)).is_err()
+}

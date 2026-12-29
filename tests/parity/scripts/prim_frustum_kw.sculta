@@ -1,0 +1,1 @@
+a = frustum(r_bot=2, r_top=1, h=1, z0=0)

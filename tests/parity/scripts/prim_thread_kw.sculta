@@ -1,0 +1,1 @@
+a = thread(r_minor=2, r_major=2.5, pitch=1, length=3, segs=16, z0=0)

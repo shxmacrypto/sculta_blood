@@ -1,0 +1,7 @@
+units("in")
+def ring(n, r) = [(r * cos(2 * pi * i / n), r * sin(2 * pi * i / n), 0.375) for i in range(n)]
+flange = cyl(3.0, 0.75, segs=48, z0=0)
+  | bevel(top_rim, 0.06, segs=2)
+  | cut(cyl(1.15, 2.0, segs=36, at=(0, 0, 0.375)))
+  | cut(cyl(0.31, 2.0, segs=18), at=ring(8, 2.25))
+  | mat("steel", color=(0.58, 0.66, 0.74), metallic=0.9, roughness=0.25)

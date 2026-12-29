@@ -1,0 +1,1 @@
+steps = [box(1, 1, 0.2 + 0.2 * k, at=(0.8 * k, 0, 0)) for k in range(3)] | flat()

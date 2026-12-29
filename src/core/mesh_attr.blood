@@ -1,0 +1,266 @@
+namespace sculta.mesh
+
+pub fn PolyMesh.add_material(mut m: PolyMesh, move mat: Material) -> u16 {
+    for i in 0..m.materials.len() {
+        if m.materials[i] == mat { return i.to_u16() }
+    }
+    let id = m.materials.len().to_u16()
+    m.materials.push(mat)
+    id
+}
+
+/// Give the faces picked by `selector` the material.
+pub fn PolyMesh.assign_material_selector(mut m: PolyMesh, move mat: Material, selector: sculta.selector.FaceSelector) {
+    if !selector.is_all() && m.materials.len() == 0 { m.materials.push(Material.default()) }
+    let picked = selector.select(m)
+    let id = m.add_material(mat)
+    for fi in picked { m.faces[fi].mat_id = id }
+}
+
+/// Give all faces the material, or those matching `tag_filter`, read as a face selector first.
+pub fn PolyMesh.assign_material(mut m: PolyMesh, move mat: Material, tag_filter: Option<str>) {
+    if tag_filter is .Some(filter) {
+        if (try sculta.selector.FaceSelector.parse_simple(filter)).ok() is .Some(sel) {
+            m.assign_material_selector(mat, sel)
+            return
+        }
+        if m.materials.len() == 0 { m.materials.push(Material.default()) }
+    }
+    let id = m.add_material(mat)
+    for fi in 0..m.faces.len() {
+        let wanted = match tag_filter {
+            .Some(t) => m.has_tag(fi, t),
+            .None => true,
+        }
+        if wanted { m.faces[fi].mat_id = id }
+    }
+}
+
+pub fn PolyMesh.tag_all_faces(mut m: PolyMesh, tag: str) {
+    // One new set per distinct old set.
+    let to: Vec<u32> = Vec.filled(m.tagsets.len(), NO_SURF)
+    for fi in 0..m.faces.len() {
+        let old = m.faces[fi].tags.to_u64()
+        if old < to.len() && to[old] != NO_SURF {
+            m.faces[fi].tags = to[old]
+        } else {
+            m.add_tag(fi, tag)
+            if old < to.len() { to[old] = m.faces[fi].tags }
+        }
+    }
+}
+
+/// Faces per tag, sorted by tag.
+pub fn PolyMesh.tag_histogram(m: PolyMesh) -> Vec<(str, u64)> {
+    let per_set: Vec<u64> = Vec.filled(m.tagsets.len(), 0)
+    for f in m.faces { per_set[f.tags.to_u64()] += 1 }
+    let pairs: Vec<(str, u64)> = []
+    for i in 0..m.tagsets.len() {
+        if per_set[i] == 0 { continue }
+        for name in m.tagsets[i].names {
+            pairs.push((name.clone(), per_set[i]))
+        }
+    }
+    pairs.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<(str, u64)> = []
+    for p in pairs {
+        let n = out.len()
+        if n > 0 && out[n - 1].0 == p.0 {
+            out[n - 1].1 += p.1
+        } else {
+            out.push((p.0.clone(), p.1))
+        }
+    }
+    out
+}
+
+pub fn PolyMesh.add_surface(mut m: PolyMesh, s: sculta.analytic.Surface) -> u32 {
+    let id = m.surfaces.len().to_u32()
+    m.surfaces.push(s)
+    id
+}
+
+pub fn PolyMesh.clear_surfaces(mut m: PolyMesh) {
+    m.surfaces.clear()
+    for i in 0..m.faces.len() {
+        m.faces[i].surf = NO_SURF
+        m.faces[i].same_sense = true
+    }
+}
+
+@inline @overflow(wrap)
+priv fn mix(h: u64, x: u64, k: u64) -> u64 { ((h << 23 | h >> 41) ^ x) * k }
+
+@overflow(wrap)
+priv fn finalize(h: u64) -> u64 {
+    let k = h
+    k = (k ^ (k >> 33)) * 0xFF51_AFD7_ED55_8CCD
+    k = (k ^ (k >> 33)) * 0xC4CE_B9FE_1A85_EC53
+    k ^ (k >> 33)
+}
+
+/// 128-bit fingerprint of vertex positions (exact bits) and every face's vertex list in order.
+pub fn PolyMesh.geometry_fingerprint(m: PolyMesh) -> (u64, u64) {
+    let a: u64 = 0x243F_6A88_85A3_08D3
+    let b: u64 = 0x1319_8A2E_0370_7344
+    let c: u64 = 0xA409_3822_299F_31D0
+    a = mix(a, m.verts.len(), 0x9E37_79B9_7F4A_7C15)
+    for v in m.verts {
+        a = mix(a, std.f64.to_bits(v.x), 0x9E37_79B9_7F4A_7C15)
+        b = mix(b, std.f64.to_bits(v.y), 0xC2B2_AE3D_27D4_EB4F)
+        c = mix(c, std.f64.to_bits(v.z), 0x94D0_49BB_1331_11EB)
+    }
+    a = mix(a, m.faces.len(), 0x9E37_79B9_7F4A_7C15)
+    for f in m.faces {
+        b = mix(b, f.n.to_u64(), 0xC2B2_AE3D_27D4_EB4F)
+        let s = f.start.to_u64()
+        for k in s..s + f.n.to_u64() { a = mix(a, m.corners[k].to_u64(), 0xBF58_476D_1CE4_E5B9) }
+    }
+    (finalize(a ^ (c << 17 | c >> 47)), finalize(b ^ (c << 41 | c >> 23)))
+}
+
+pub fn PolyMesh.self_intersection_certified(m: PolyMesh) -> bool {
+    m.si_cert != (0, 0) && m.si_cert == m.geometry_fingerprint()
+}
+
+pub fn PolyMesh.manifold_certified(m: PolyMesh) -> bool {
+    m.manifold_cert != (0, 0) && m.manifold_cert == m.geometry_fingerprint()
+}
+
+/// `(self_intersection_certified, manifold_certified)` for one fingerprint pass.
+pub fn PolyMesh.certificates(m: PolyMesh) -> (bool, bool) {
+    if m.si_cert == (0, 0) && m.manifold_cert == (0, 0) { return (false, false) }
+    let fp = m.geometry_fingerprint()
+    (m.si_cert == fp, m.manifold_cert == fp)
+}
+
+/// Record certificates just proven for the current geometry. `false` leaves one unchanged.
+pub fn PolyMesh.add_certificates(mut m: PolyMesh, self_intersection_free: bool, manifold: bool) {
+    if !self_intersection_free && !manifold { return }
+    let fp = m.geometry_fingerprint()
+    if self_intersection_free { m.si_cert = fp }
+    if manifold { m.manifold_cert = fp }
+}
+
+pub fn PolyMesh.clear_certs(mut m: PolyMesh) {
+    m.si_cert = (0, 0)
+    m.manifold_cert = (0, 0)
+}
+
+/// True if no face from `from` on lists a vertex twice.
+pub fn PolyMesh.faces_have_distinct_verts(m: PolyMesh, from: u64) -> bool {
+    for fi in std.num.min(from, m.faces.len())..m.faces.len() {
+        let l = m.loop_of(fi)
+        if l.len() < 3 { return false }
+        for i in 1..l.len() {
+            for k in 0..i {
+                if l[i] == l[k] { return false }
+            }
+        }
+    }
+    true
+}
+
+pub fn PolyMesh.dihedral_angle(m: PolyMesh, f0: u64, f1: u64) -> f64 {
+    std.f64.acos(m.face_normal(f0).dot(m.face_normal(f1)).max(-1.0).min(1.0))
+}
+
+pub fn PolyMesh.has_any_smooth(m: PolyMesh) -> bool {
+    if m.smooth_spans.len() == 0 { return (m.smooth_angle_deg ?? 0.0) > 0.0 }
+    for s in m.smooth_spans {
+        if (s.smooth_angle_deg ?? 0.0) > 0.0 { return true }
+    }
+    false
+}
+
+/// `(smooth_angle_deg, weighted_normals)` for face `fi`.
+pub fn PolyMesh.face_smooth_policy(m: PolyMesh, fi: u64) -> (Option<f64>, bool) {
+    let lo: u64 = 0
+    let hi = m.smooth_spans.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if m.smooth_spans[mid].face_end <= fi { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < m.smooth_spans.len() {
+        (m.smooth_spans[lo].smooth_angle_deg, m.smooth_spans[lo].weighted_normals)
+    } else {
+        (m.smooth_angle_deg, m.weighted_normals)
+    }
+}
+
+pub fn PolyMesh.set_smooth_spans(mut m: PolyMesh, move spans: Vec<SmoothSpan>) { m.smooth_spans = spans }
+
+pub fn PolyMesh.set_tangent_mode(mut m: PolyMesh, mode: Option<TangentMode>) { m.tangent_mode = mode }
+
+/// A revolution `(origin, axis)` from the first curved surface in use, else the centre and +Z.
+pub fn PolyMesh.infer_radial_axis(m: PolyMesh) -> (sculta.math.Vec3, sculta.math.Vec3) {
+    for f in m.faces {
+        if f.surf == NO_SURF || f.surf.to_u64() >= m.surfaces.len() { continue }
+        let s = m.surfaces[f.surf.to_u64()]
+        match s.kind {
+            .Cylinder | .Cone | .Torus => {
+                if s.axis.len_sq() > 1e-12 { return (s.origin, s.axis.normalized()) }
+            },
+            .Plane | .Sphere => {},
+        }
+    }
+    let c = if m.verts.len() == 0 { sculta.math.ZERO } else { m.aabb().center() }
+    (c, sculta.math.Z)
+}
+
+/// Attach a decal anchor, replacing the one with the same name.
+pub fn PolyMesh.add_decal_anchor(mut m: PolyMesh, move anchor: DecalAnchor) {
+    for i in 0..m.decal_anchors.len() {
+        if m.decal_anchors[i].name == anchor.name {
+            m.decal_anchors[i] = anchor
+            return
+        }
+    }
+    m.decal_anchors.push(anchor)
+}
+
+pub fn Material.is_alpha_blended(m: Material) -> bool { m.color[3] < 1.0 - 1e-4 }
+pub fn Material.has_emissive(m: Material) -> bool {
+    m.emissive_strength > 1e-4 && (m.emissive[0] > 1e-6 || m.emissive[1] > 1e-6 || m.emissive[2] > 1e-6)
+}
+
+pub fn Pivot.parse(name: str) -> Pivot fails { sculta.Error } {
+    let t: str = std.text.ascii_lower_str(name.trim())
+    match t {
+        "origin" | "world" => Pivot.Origin,
+        "center" | "centre" => Pivot.Center,
+        "base" | "bottom" => Pivot.Base,
+        _ => fail sculta.Error { msg: "unknown pivot '$t' (expected origin, center, base, or a point (x,y,z))" },
+    }
+}
+
+/// The pivot as a point in model coordinates.
+pub fn Pivot.resolve(p: Pivot, mesh: PolyMesh) -> sculta.math.Vec3 {
+    match p {
+        .Origin => sculta.math.ZERO,
+        .Point { p } => p,
+        .Center => mesh.aabb().center(),
+        .Base => {
+            let b = mesh.aabb()
+            if !b.is_valid() { return sculta.math.ZERO }
+            let c = b.center()
+            sculta.math.v3(c.x, c.y, b.min.z)
+        },
+    }
+}
+
+pub fn Pivot.label(p: Pivot) -> str {
+    match p {
+        .Origin => "origin",
+        .Center => "center",
+        .Base => "base",
+        .Point { p } => "(${display(p.x)}, ${display(p.y)}, ${display(p.z)})",
+    }
+}
+
+/// A float the way the Rust `{}` prints it: shortest form that reads back, no trailing `.0`.
+pub fn display(x: f64) -> str {
+    let s = ""
+    std.text.push_f64_shortest_compact(mut s, x)
+    s
+}

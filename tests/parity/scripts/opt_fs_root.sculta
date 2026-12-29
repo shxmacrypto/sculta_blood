@@ -1,0 +1,2 @@
+#! --fs-root .
+a = load("fixtures/cube_40mm.stl")

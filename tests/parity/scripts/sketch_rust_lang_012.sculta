@@ -1,0 +1,2 @@
+steps = [(4 * cos(rad(60 * k)), 4 * sin(rad(60 * k)), 0.9 * k) for k in range(7)]
+plank = sweep([(-0.45, -0.06), (0.45, -0.06), (0.45, 0.06), (-0.45, 0.06)], steps)

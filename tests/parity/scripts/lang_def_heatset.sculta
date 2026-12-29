@@ -1,0 +1,2 @@
+def heatset_boss(r_od, r_insert, h, depth_insert) = cyl(r_od, h, z0=0) | cut(cyl(r_insert, depth_insert + 1, z0=h - depth_insert))
+a = heatset_boss(4,2,8,5.5)

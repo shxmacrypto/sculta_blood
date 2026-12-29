@@ -1,0 +1,5 @@
+base = box("block", 3.0, 2.0, 1.2, (0, 0, 0))
+slot = box("slot", 3.4, 1.0, 0.7, (0, 0, 0.45))
+bool_op(base, slot, 'DIFFERENCE')
+hole = cyl("hole", 0.25, 2.6, 24, (0, 0, -0.2), rot=(math.pi/2, 0, 0))
+bool_op(base, hole, 'DIFFERENCE')

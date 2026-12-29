@@ -1,0 +1,15 @@
+units("mm")
+plate = rect2d(60, 40)
+  | fillet2d(6)
+  | cut2d(slot2d(20, 8))
+  | cut2d(circle2d(3, at=(-22, -12)))
+  | cut2d(circle2d(3, at=(22, 12)))
+  | extrude2d(0, 5)
+  | mat("steel", color=(0.6, 0.7, 0.8), metallic=0.85, roughness=0.25)
+
+assert grounded(plate, z=0)
+assert connected(plate)
+assert section_loops(plate, 2.5) == 4
+assert size_x(plate) == 60
+assert size_y(plate) == 40
+assert size_z(plate) == 5

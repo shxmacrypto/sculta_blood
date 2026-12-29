@@ -1,0 +1,2 @@
+a = box(1,1,1) | group("desk/monitor", pivot="base")
+b = box(1,1,1, at=(3,0,0)) | group("desk/monitor")

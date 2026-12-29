@@ -1,0 +1,34 @@
+// A deliberately wrong "tested program", to prove the harness sees differences: it runs the
+// reference (path in SCULTA_REF) on the script with one extra statement appended.
+namespace sculta.parity.mutant
+
+pub const EXTRA: str = "\nzz_mutant = box(1,2,3, at=(100,0,0))\n"
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try {
+        let args = std.os.args()
+        let reference = std.sys.Env.var("SCULTA_REF") ?? ""
+        let scripts: Vec<str> = []
+        for i in 0..args.len() {
+            if !args[i].ends_with(".sculta") { continue }
+            // The harness runs children in the corpus folder, so the copy sits next to the script.
+            let copy = "${args[i]}.mutant"
+            let text = std.sys.Fs.read_text(args[i])?
+            std.sys.write_text(copy, "$text${sculta.parity.mutant.EXTRA}")?
+            args[i] = copy.clone()
+            scripts.push(copy)
+        }
+        let cmd = std.sys.command(reference)
+        cmd.args = args
+        let out = std.sys.run_bytes(cmd, 0)?
+        for s in scripts { std.sys.Fs.remove(s)? }
+        std.sys.Stdio.write_out(out.stdout.view_of())?
+        match out.status {
+            .Code { code } => code,
+            _ => 70,
+        }
+    } catch {
+        std.sys.IoError { .. } => 70,
+        std.Malformed { .. } => 70,
+    }
+}

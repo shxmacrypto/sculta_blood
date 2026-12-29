@@ -1,0 +1,297 @@
+// What one `eval --json` run answered, and how two runs differ. No I/O in this file.
+namespace sculta.parity
+
+/// Relative tolerance for volume, area and bounds.
+pub const TOL: f64 = 0.000001
+
+pub struct Part {
+    pub name: str
+    pub watertight: bool = false
+    pub winding: bool = false
+    pub non_manifold_edges: f64 = 0.0
+    pub non_manifold_verts: f64 = 0.0
+    pub boundary_edges: f64 = 0.0
+    pub nan_verts: f64 = 0.0
+    pub genus: f64 = 0.0
+    pub components: f64 = 0.0
+    pub volume: f64 = 0.0
+    pub area: f64 = 0.0
+    pub min: Vec<f64> = []
+    pub max: Vec<f64> = []
+    pub tags: Vec<str> = []
+    pub verts: f64 = 0.0
+    pub faces: f64 = 0.0
+}
+
+pub struct Obs {
+    /// "exit 0", "exit 3", "timeout", "signal 9"
+    pub status: str
+    pub error: str = ""
+    pub parts: Vec<Part> = []
+    pub warnings: Vec<str> = []
+    /// Everything else in the answer as sorted `path=value` lines (lint, contacts, sections, ...).
+    pub extras: Vec<str> = []
+    /// Lines of the report text that no other field carries (queries, instances, ...).
+    pub notes: Vec<str> = []
+}
+
+pub struct Report {
+    /// Failures.
+    pub diffs: Vec<str> = []
+    /// Worth knowing, not a failure.
+    pub info: Vec<str> = []
+}
+
+/// Reads one run. `stdout` that is not a JSON object (a usage error, a `spec` page) is kept as text.
+pub fn parse_obs(status: str, stdout: str, stderr: str) -> Obs {
+    let o = Obs { status: status.clone() }
+    if stdout.starts_with("{") {
+        try {
+            read_json(mut o, stdout)?
+        } catch {
+            std.json.Bad { .. } => o.error = "output is not valid JSON: ${clip(stdout)}"
+        }
+    } else {
+        o.error = stderr.trim()
+        for l in stdout.lines() { o.notes.push(l.clone()) }
+    }
+    o
+}
+
+fn read_json(mut o: Obs, text: str) fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    let top = std.json.Cursor.new(bytes)
+    while top.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        let v = f.value
+        if key == "error" {
+            o.error = v.as_str()?
+        } else if key == "parts" {
+            while v.next_field()? is .Some(p) {
+                let pv = p.value
+                o.parts.push(read_part(p.key_str()?, mut pv)?)
+            }
+        } else if key == "warnings" {
+            while v.next_elem()? is .Some(w) { flatten(w, "", mut o.warnings)? }
+        } else if key == "text" {
+            read_notes(mut o.notes, v.as_str()?)
+        } else if key != "ok" && key != "elapsed_ms" && key != "diff" {
+            flatten(v, key, mut o.extras)?
+        }
+    }
+    o.extras.sort()
+    o.parts.sort_by { a, b => std.text.cmp(a.name, b.name) }
+}
+
+/// Keeps the report lines that are not the status, part, tag or diff lines.
+fn read_notes(mut notes: Vec<str>, text: str) {
+    for l in text.lines() {
+        if l.starts_with("OK ") || l.starts_with("ERR ") || l.starts_with("- ") || l.starts_with("  tags:") || l.starts_with("diff:") || l.is_empty() { continue }
+        notes.push(l.clone())
+    }
+}
+
+fn flatten(value: std.json.Cursor, path: str, mut out: Vec<str>) fails { std.json.Bad } {
+    let c = value
+    match c.kind()? {
+        .Object => while c.next_field()? is .Some(f) {
+            let sub = "$path.${f.key_str()?}"
+            flatten(f.value, sub, mut out)?
+        },
+        .Array => {
+            let i: u64 = 0
+            while c.next_elem()? is .Some(e) {
+                let sub = "$path[$i]"
+                flatten(e, sub, mut out)?
+                i += 1
+            }
+        },
+        .Str => out.push("$path=${c.as_str()?}"),
+        _ => {
+            let slice = c.raw()?
+            let raw = std.text.from_utf8_slice(slice) catch { std.Malformed { .. } => "?" }
+            out.push("$path=$raw")
+        },
+    }
+}
+
+fn number(c: std.json.Cursor) -> f64 fails { std.json.Bad } {
+    if c.kind()? is .Null { std.f64.NAN } else { c.as_f64()? }
+}
+
+fn triple(value: std.json.Cursor) -> Vec<f64> fails { std.json.Bad } {
+    let c = value
+    let v: Vec<f64> = []
+    while c.next_elem()? is .Some(e) { v.push(number(e)?) }
+    v
+}
+
+fn read_part(move name: str, mut c: std.json.Cursor) -> Part fails { std.json.Bad } {
+    let p = Part { name }
+    while c.next_field()? is .Some(f) {
+        let k = f.key_str()?
+        let v = f.value
+        if k == "watertight" { p.watertight = v.as_bool()? }
+        else if k == "consistent_winding" { p.winding = v.as_bool()? }
+        else if k == "non_manifold_edges" { p.non_manifold_edges = number(v)? }
+        else if k == "non_manifold_verts" { p.non_manifold_verts = number(v)? }
+        else if k == "boundary_edges" { p.boundary_edges = number(v)? }
+        else if k == "nan_verts" { p.nan_verts = number(v)? }
+        else if k == "genus" { p.genus = number(v)? }
+        else if k == "components" { p.components = number(v)? }
+        else if k == "volume" { p.volume = number(v)? }
+        else if k == "surface_area" { p.area = number(v)? }
+        else if k == "bbox_min" { p.min = triple(v)? }
+        else if k == "bbox_max" { p.max = triple(v)? }
+        else if k == "verts" { p.verts = number(v)? }
+        else if k == "faces" { p.faces = number(v)? }
+        else if k == "tags" {
+            while v.next_field()? is .Some(t) { p.tags.push(t.key_str()?) }
+            p.tags.sort()
+        }
+    }
+    p
+}
+
+/// True when `a` and `b` agree to `TOL` relative to the larger of their sizes and `scale`.
+pub fn close(a: f64, b: f64, scale: f64) -> bool {
+    if a == b { return true }
+    if std.f64.is_nan(a) || std.f64.is_nan(b) { return std.f64.is_nan(a) && std.f64.is_nan(b) }
+    let size = std.f64.max(std.f64.max(a.abs(), b.abs()), scale)
+    (a - b).abs() <= TOL * size + 1.0e-30
+}
+
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// End of the number that starts at `i`, or `i` when none does.
+fn number_end(s: str, i: u64) -> u64 {
+    let n = s.len()
+    let j = i
+    if j < n && s.byte(j) == '-' { j += 1 }
+    if j >= n || !is_digit(s.byte(j)) { return i }
+    while j < n && is_digit(s.byte(j)) { j += 1 }
+    if j + 1 < n && s.byte(j) == '.' && is_digit(s.byte(j + 1)) {
+        j += 1
+        while j < n && is_digit(s.byte(j)) { j += 1 }
+    }
+    if j < n && (s.byte(j) == 'e' || s.byte(j) == 'E') {
+        let k = j + 1
+        if k < n && (s.byte(k) == '-' || s.byte(k) == '+') { k += 1 }
+        if k < n && is_digit(s.byte(k)) {
+            while k < n && is_digit(s.byte(k)) { k += 1 }
+            j = k
+        }
+    }
+    j
+}
+
+/// Equal text, except that numbers only need to agree within the tolerance.
+pub fn same_text(a: str, b: str) -> bool {
+    if a == b { return true }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let x = number_end(a, i)
+        let y = number_end(b, j)
+        if x > i && y > j {
+            let u = std.num.parse_f64(a[i..x]) catch { std.Malformed { .. } => return false }
+            let v = std.num.parse_f64(b[j..y]) catch { std.Malformed { .. } => return false }
+            if !close(u, v, 0.001) { return false }
+            i = x
+            j = y
+        } else {
+            if a.byte(i) != b.byte(j) { return false }
+            i += 1
+            j += 1
+        }
+    }
+    i == a.len() && j == b.len()
+}
+
+/// At most one line of at most 300 bytes, for a message.
+pub fn clip(s: str) -> str {
+    let one = s.replace("\r", "").replace("\n", "\\n")
+    if one.len() <= 300 { return one }
+    "${one[0..one.floor_char_boundary(300)]}..."
+}
+
+fn check_lines(mut r: Report, what: str, a: Vec<str>, b: Vec<str>) {
+    let n = std.num.max(a.len(), b.len())
+    let shown: u64 = 0
+    for i in 0..n {
+        let x = if i < a.len() { a[i].clone() } else { "(none)" }
+        let y = if i < b.len() { b[i].clone() } else { "(none)" }
+        if same_text(x, y) { continue }
+        r.diffs.push("$what: ref `${clip(x)}` new `${clip(y)}`")
+        shown += 1
+        if shown == 3 { return }
+    }
+}
+
+fn check_count(mut r: Report, part: str, what: str, a: f64, b: f64) {
+    if a != b { r.diffs.push("$part $what: ref $a new $b") }
+}
+
+fn check_near(mut r: Report, part: str, what: str, a: f64, b: f64, scale: f64) {
+    if !close(a, b, scale) { r.diffs.push("$part $what: ref $a new $b") }
+}
+
+fn extent(p: Part) -> f64 {
+    let e = 0.0
+    for i in 0..std.num.min(p.min.len(), p.max.len()) { e = std.f64.max(e, p.max[i] - p.min[i]) }
+    e
+}
+
+fn check_part(mut r: Report, a: Part, b: Part) {
+    let n = a.name.clone()
+    if a.watertight != b.watertight { r.diffs.push("$n watertight: ref ${a.watertight} new ${b.watertight}") }
+    if a.winding != b.winding { r.diffs.push("$n consistent_winding: ref ${a.winding} new ${b.winding}") }
+    check_count(mut r, n, "non_manifold_edges", a.non_manifold_edges, b.non_manifold_edges)
+    check_count(mut r, n, "non_manifold_verts", a.non_manifold_verts, b.non_manifold_verts)
+    check_count(mut r, n, "boundary_edges", a.boundary_edges, b.boundary_edges)
+    check_count(mut r, n, "nan_verts", a.nan_verts, b.nan_verts)
+    check_count(mut r, n, "genus", a.genus, b.genus)
+    check_count(mut r, n, "components", a.components, b.components)
+    check_near(mut r, n, "volume", a.volume, b.volume, 0.0)
+    check_near(mut r, n, "area", a.area, b.area, 0.0)
+    let scale = std.f64.max(extent(a), extent(b))
+    if a.min.len() != b.min.len() || a.max.len() != b.max.len() {
+        r.diffs.push("$n bounds: missing on one side")
+    } else {
+        for i in 0..a.min.len() { check_near(mut r, n, "bbox_min[$i]", a.min[i], b.min[i], scale) }
+        for i in 0..a.max.len() { check_near(mut r, n, "bbox_max[$i]", a.max[i], b.max[i], scale) }
+    }
+    let ta = std.text.join(a.tags, ",")
+    let tb = std.text.join(b.tags, ",")
+    if ta != tb { r.diffs.push("$n tags: ref [$ta] new [$tb]") }
+    if a.verts != b.verts || a.faces != b.faces {
+        r.info.push("$n V/F: ref ${a.verts}/${a.faces} new ${b.verts}/${b.faces}")
+    }
+}
+
+pub fn compare(a: Obs, b: Obs) -> Report {
+    let r = Report {}
+    if a.status != b.status { r.diffs.push("status: ref ${a.status} new ${b.status}") }
+    if a.error != b.error { r.diffs.push("error: ref `${clip(a.error)}` new `${clip(b.error)}`") }
+    for p in a.parts {
+        for q in b.parts {
+            if p.name == q.name {
+                check_part(mut r, p, q)
+                break
+            }
+        } else {
+            r.diffs.push("part ${p.name}: missing in new")
+        }
+    }
+    for q in b.parts {
+        for p in a.parts {
+            if p.name == q.name { break }
+        } else {
+            r.diffs.push("part ${q.name}: only in new")
+        }
+    }
+    check_lines(mut r, "warning", a.warnings, b.warnings)
+    check_lines(mut r, "field", a.extras, b.extras)
+    check_lines(mut r, "text", a.notes, b.notes)
+    r
+}

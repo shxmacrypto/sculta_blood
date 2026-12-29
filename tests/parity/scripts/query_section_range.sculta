@@ -1,0 +1,2 @@
+a = sphere(2,segs=16)
+section(a, range(-1,2,1))

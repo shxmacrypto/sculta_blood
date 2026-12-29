@@ -1,0 +1,6 @@
+units("um")
+chip = box(800, 500, 120, z0=0)
+  | bevel(vertical, 25, segs=2)
+  | cut(cyl(40, 200, segs=20), at=[(-260, -120, 60), (-260, 120, 60), (260, -120, 60), (260, 120, 60)])
+  | cut(box(440, 35, 80, at=(0, 0, 100)))
+  | mat("silicon", color=(0.28, 0.32, 0.42), metallic=0.8, roughness=0.25)

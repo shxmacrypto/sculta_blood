@@ -1,0 +1,1 @@
+p = box(1,1,1) | radial(100, 5.0, false)

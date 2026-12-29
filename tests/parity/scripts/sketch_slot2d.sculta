@@ -1,0 +1,1 @@
+a = slot2d(6, 2, segs=8) | extrude2d(0,1)

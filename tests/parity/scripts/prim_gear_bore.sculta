@@ -1,0 +1,1 @@
+a = gear(z=20, m=0.5, height=1, bore=1.5, pa=25)

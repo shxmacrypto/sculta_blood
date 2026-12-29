@@ -1,0 +1,1 @@
+a = heightfield(source="fixtures/heights.csv", cell=1, base=1)

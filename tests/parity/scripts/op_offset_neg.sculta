@@ -1,0 +1,1 @@
+a = sphere(1,segs=16) | offset(dist=-0.2)

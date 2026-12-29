@@ -1,0 +1,1 @@
+a = box(1,1,1) | array(n=3, step=(2,0,0), union=false)

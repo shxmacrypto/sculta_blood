@@ -1,0 +1,2 @@
+b = box(4,4,1)
+p = box(1,1,1) | place_on(base=b, gap=0.25)

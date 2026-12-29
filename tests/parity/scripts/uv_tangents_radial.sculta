@@ -1,0 +1,1 @@
+a = cyl(1,2) | tangents(mode="radial", origin=(0,0,0), axis=z)

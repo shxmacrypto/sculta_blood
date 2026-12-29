@@ -1,0 +1,2 @@
+a = box(clamp(x=5, lo=1, hi=2), lerp(a=1, b=3, t=0.5), smoothstep(edge0=0, edge1=1, x=0.5))
+b = box(smoothstep(e0=0, e1=1, x=0.25) + 1, pow(base=2, exp=2), sum(list=[1,2]), at=(20,0,0))

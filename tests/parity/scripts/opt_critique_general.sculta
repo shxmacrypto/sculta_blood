@@ -1,0 +1,3 @@
+#! --critique --profile general
+a = sphere(1)
+b = sphere(1, at=(1,0,0))

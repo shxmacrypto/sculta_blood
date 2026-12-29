@@ -1,0 +1,207 @@
+namespace sculta.primitives
+
+/// Solve a 3x3 system when well conditioned.
+priv fn solve3(a: [[f64; 3]; 3], b: sculta.math.Vec3) -> Option<sculta.math.Vec3> {
+    let r0 = sculta.math.v3(a[0][0], a[1][0], a[2][0])
+    let r1 = sculta.math.v3(a[0][1], a[1][1], a[2][1])
+    let r2 = sculta.math.v3(a[0][2], a[1][2], a[2][2])
+    let det = r0.dot(r1.cross(r2))
+    if !det.is_finite() || det.abs() < 1e-8 { return .None }
+    let sol = sculta.math.v3(b.dot(r1.cross(r2)) / det, r0.dot(b.cross(r2)) / det, r0.dot(r1.cross(b)) / det)
+    if sol.is_finite() { .Some(sol) } else { .None }
+}
+
+priv fn miter_fallback(normals: [sculta.math.Vec3], weighted: sculta.math.Vec3) -> sculta.math.Vec3 {
+    let n = weighted.normalized()
+    if n.len_sq() < 1e-12 { return sculta.math.Z }
+    let min_dot: f64 = 1.0
+    for f in normals {
+        let d = n.dot(f)
+        if d > 0.1 { min_dot = min_dot.min(d) }
+    }
+    n.mul((1.0 / min_dot.max(0.4)).clamp(1.0, 2.5))
+}
+
+/// Offset direction of unit thickness at a corner shared by several facets.
+priv fn facet_miter_dir(normals: [sculta.math.Vec3], weighted: sculta.math.Vec3) -> sculta.math.Vec3 {
+    let max_miter: f64 = 2.5
+    let k = normals.len()
+    if k == 0 { return sculta.math.Z }
+    if k == 1 { return normals[0] }
+    if k == 2 {
+        let denom = 1.0 + normals[0].dot(normals[1])
+        if denom <= 0.2 { return miter_fallback(normals, weighted) }
+        let d = normals[0].add(normals[1]).div(denom)
+        let len = d.len()
+        return if len <= max_miter { d } else { d.mul(max_miter / len) }
+    }
+    // Least squares plane intersection: minimise sum (d . n - 1)^2.
+    let ata: [[f64; 3]; 3] = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+    let atb = sculta.math.ZERO
+    for n in normals {
+        for r in 0..3u64 {
+            for c in 0..3u64 { ata[r][c] += n.at(r) * n.at(c) }
+        }
+        atb = atb.add(n)
+    }
+    if solve3(ata, atb) is .Some(d) && d.len() <= max_miter {
+        let ok = true
+        for n in normals { if d.dot(n) <= 0.25 { ok = false } }
+        if ok { return d }
+    }
+    miter_fallback(normals, weighted)
+}
+
+priv fn flip_if_inside_out(mut m: sculta.mesh.PolyMesh) {
+    if m.signed_volume() >= 0.0 { return }
+    for fi in 0..m.faces.len() {
+        let a = m.faces[fi].start.to_u64()
+        let n = m.faces[fi].n.to_u64()
+        for k in 0..n / 2 {
+            let t = m.corners[a + k]
+            m.corners[a + k] = m.corners[a + n - 1 - k]
+            m.corners[a + n - 1 - k] = t
+        }
+    }
+}
+
+/// Faceted shell from corner points and polygon faces. With `thickness` the shared corners are
+/// offset along mitred bisectors and open rims sealed; without it the faces must already close.
+/// `face_tags` (one per face, or empty) tag both sides.
+pub fn make_facets(points: [sculta.math.Vec3], faces: [Vec<u64>], thickness: Option<f64>, offset: f64, face_tags: Option<[str]>, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let nv = points.len()
+    let nf = faces.len()
+    if nv < 3 { fail sculta.Error { msg: "facets requires at least 3 corner points (got $nv)" } }
+    if nf == 0 { fail sculta.Error { msg: "facets requires at least 1 face" } }
+    if nf > 65_536 { fail sculta.Error { msg: "facets has too many faces ($nf > 65536)" } }
+    let tags: Vec<str> = []
+    if face_tags is .Some(list) {
+        let count = list.len()
+        if count != nf { fail sculta.Error { msg: "facets: tags length ($count) must match faces length ($nf)" } }
+        for t in list { tags.push(t.clone()) }
+    }
+    for i in 0..nv { if !points[i].is_finite() { fail sculta.Error { msg: "facets: point $i contains non-finite coordinates" } } }
+    if thickness is .Some(t) && (!t.is_finite() || t <= 1e-6) { fail sculta.Error { msg: "facets: thickness 't' must be finite and > 0 (got $t)" } }
+    if !offset.is_finite() { fail sculta.Error { msg: "facets: offset must be finite (got $offset)" } }
+
+    let normals: Vec<sculta.math.Vec3> = []
+    // Directed edge -> face that walks it; undirected edge -> the faces on it.
+    let directed: Map<u64, u64> = Map.new()
+    let edges: Vec<u64> = []
+    let users: Map<u64, Vec<u64>> = Map.new()
+    for fi in 0..nf {
+        let fv: [u64] = faces[fi]
+        let k = fv.len()
+        if k < 3 { fail sculta.Error { msg: "facets: face $fi has $k vertices (need at least 3)" } }
+        for c in 0..k {
+            let vi = fv[c]
+            if vi >= nv { fail sculta.Error { msg: "facets: face $fi references point index $vi, but only $nv points were provided" } }
+            for j in 0..c { if fv[j] == vi { fail sculta.Error { msg: "facets: face $fi repeats vertex index $vi" } } }
+        }
+        let n = sculta.math.ZERO
+        for i in 0..k {
+            let a = points[fv[i]]
+            let b = points[fv[(i + 1) % k]]
+            n.x += (a.y - b.y) * (a.z + b.z)
+            n.y += (a.z - b.z) * (a.x + b.x)
+            n.z += (a.x - b.x) * (a.y + b.y)
+        }
+        if n.len_sq() < 1e-20 { fail sculta.Error { msg: "facets: face $fi is degenerate (zero area or collinear vertices)" } }
+        normals.push(n.normalized())
+        for i in 0..k {
+            let u = fv[i]
+            let v = fv[(i + 1) % k]
+            let lo = if u < v { u } else { v }
+            let hi = if u < v { v } else { u }
+            let list: Vec<u64> = users.lookup(lo << 32 | hi) ?? []
+            list.push(fi)
+            if list.len() > 2 {
+                let who = "[${list[0]}, ${list[1]}, ${list[2]}]"
+                fail sculta.Error { msg: "facets: non-manifold edge ($lo, $hi) shared by faces $who" }
+            }
+            users.insert(lo << 32 | hi, move list)
+            if directed.lookup(u << 32 | v) is .Some(prev) {
+                fail sculta.Error { msg: "facets: face $fi has inconsistent winding relative to face $prev across shared edge ($u, $v); reverse face $fi's vertex order" }
+            }
+            directed.insert(u << 32 | v, fi)
+            edges.push(u << 32 | v)
+        }
+    }
+    let boundary: Vec<u64> = []
+    for e in edges { if !directed.contains(e << 32 | e >> 32) { boundary.push(e) } }
+    boundary.sort()
+
+    let m = sculta.mesh.PolyMesh.new()
+    let none = std.u32.MAX
+    let map: Vec<u32> = Vec.filled(nv, none)
+    let .Some(t) = thickness else {
+        let open = boundary.len()
+        if open > 0 { fail sculta.Error { msg: "facets: open surface with $open boundary edge(s) requires thickness 't' (e.g. t=0.2)" } }
+        for fi in 0..nf {
+            let loop_ids: Vec<u32> = []
+            for vi in faces[fi] {
+                if map[vi] == none { map[vi] = m.add_vert(points[vi]) }
+                loop_ids.push(map[vi])
+            }
+            let f = m.add_face(loop_ids, op_id)
+            if tags.len() > 0 { m.add_tag(f, tags[fi]) }
+        }
+        flip_if_inside_out(mut m)
+        return m
+    }
+
+    // Angle weighted normal and distinct incident normals per corner.
+    let weighted: Vec<sculta.math.Vec3> = Vec.filled(nv, sculta.math.ZERO)
+    let unique: Vec<Vec<sculta.math.Vec3>> = []
+    for _ in 0..nv { unique.push([]) }
+    for fi in 0..nf {
+        let fv: [u64] = faces[fi]
+        let n = normals[fi]
+        let k = fv.len()
+        for c in 0..k {
+            let vi = fv[c]
+            let p = points[vi]
+            let e1 = points[fv[(c + k - 1) % k]].sub(p).normalized()
+            let e2 = points[fv[(c + 1) % k]].sub(p).normalized()
+            let ang: f64 = std.f64.acos(e1.dot(e2).clamp(-1.0, 1.0))
+            weighted[vi] = weighted[vi].add(n.mul(ang.max(1e-4)))
+            let seen = false
+            for u in unique[vi] { if u.dot(n) > 1.0 - 1e-6 { seen = true } }
+            if !seen { unique[vi].push(n) }
+        }
+    }
+    let off = offset.clamp(-1.0, 1.0)
+    let outer_fac = (off + 1.0) * 0.5
+    let inner_fac = (off - 1.0) * 0.5
+    for fi in 0..nf {
+        for vi in faces[fi] {
+            if map[vi] == none {
+                let disp = facet_miter_dir(unique[vi], weighted[vi]).mul(t)
+                map[vi] = m.add_vert(points[vi].add(disp.mul(outer_fac)))
+                let _ = m.add_vert(points[vi].add(disp.mul(inner_fac)))
+            }
+        }
+    }
+    let t_outer = tag(mut m, "outer")
+    let t_inner = tag(mut m, "inner")
+    for fi in 0..nf {
+        let fv: [u64] = faces[fi]
+        let k = fv.len()
+        let outer: Vec<u32> = [map[vi] for vi in fv]
+        let inner: Vec<u32> = [map[fv[k - 1 - i]] + 1 for i in 0..k]
+        let a = face(mut m, outer, op_id, t_outer, sculta.mesh.NO_SURF)
+        let b = face(mut m, inner, op_id, t_inner, sculta.mesh.NO_SURF)
+        if tags.len() > 0 && !tags[fi].is_empty() {
+            m.add_tag(a, tags[fi])
+            m.add_tag(b, tags[fi])
+        }
+    }
+    let t_rim = tag(mut m, "rim")
+    for e in boundary {
+        let u = e >> 32
+        let v = e & 0xFFFF_FFFF
+        let _ = face(mut m, [map[v], map[u], map[u] + 1, map[v] + 1], op_id, t_rim, sculta.mesh.NO_SURF)
+    }
+    flip_if_inside_out(mut m)
+    m
+}

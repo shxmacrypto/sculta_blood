@@ -1,0 +1,2 @@
+def oring_groove(r_id, width, depth, z0=0) = pipe(r_id + width, r_id, depth, z0=z0)
+a = box(30,30,5,z0=0) | cut(oring_groove(8,2,2,z0=3.5))

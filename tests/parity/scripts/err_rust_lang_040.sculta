@@ -1,0 +1,2 @@
+flange = box(2, 2, 1)
+copy = flnge

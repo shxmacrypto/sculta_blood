@@ -1,0 +1,1 @@
+p = box(6,2,1) | imprint(text("O8B", size=1))

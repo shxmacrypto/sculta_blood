@@ -1,0 +1,1 @@
+a = gear(12, module=1, h=2)

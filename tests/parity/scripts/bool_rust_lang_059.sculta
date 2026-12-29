@@ -1,0 +1,3 @@
+units("mm")
+cup = cyl(9, 14, z0=0) | cut(cyl(5, 12, z0=4))
+plunger = cyl(4.75, 15, z0=2.5)

@@ -1,0 +1,263 @@
+// Runs the Rust reference and the Blood port on the same corpus and reports every difference.
+//
+//   parity [--files | --time] <reference exe> <tested exe> <corpus folder> [name filter]
+//
+// Exit 0: no difference. 1: differences. 2: the harness could not run.
+namespace sculta.parity
+
+/// Children alive at once, and the time each one gets.
+const WIDTH: u64 = 6
+const LIMIT_NS: u64 = 20000000000
+
+pub struct Case {
+    pub name: str
+    /// Arguments after the program name.
+    pub args: Vec<str> = []
+    /// An `eval` of the script (the other kind runs a command such as `spec`).
+    pub eval: bool = true
+}
+
+/// First line `#! <eval flags>` adds flags; `#cmd <args>` runs that command instead.
+pub fn case_of(name: str, file: str, script: str) -> Case {
+    let lines = script.lines()
+    let first = if lines.is_empty() { "" } else { lines[0].trim() }
+    let c = Case { name: name.clone() }
+    if first.starts_with("#cmd ") {
+        c.eval = false
+        c.args = words(first[5..first.len()])
+    } else {
+        c.args = ["eval", "--json"]
+        if first.starts_with("#! ") { for a in words(first[3..first.len()]) { c.args.push(a.clone()) } }
+        c.args.push(file.clone())
+    }
+    c
+}
+
+/// The area is the file name up to the first `_`.
+pub fn area_of(name: str) -> str {
+    let at = name.find("_") catch { NotFound { .. } => name.len() }
+    name[0..at].clone()
+}
+
+fn load_cases(corpus: str, filter: str) -> Vec<Case> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list(corpus)? {
+        if e.name.ends_with(".sculta") && e.name.contains(filter) { names.push(e.name.clone()) }
+    }
+    names.sort()
+    let cases: Vec<Case> = []
+    for file in names {
+        let script = std.sys.Fs.read_text(std.path.join(corpus, file))?
+        cases.push(case_of(file[0..file.len() - 7].clone(), file, script))
+    }
+    cases
+}
+
+fn command(exe: str, args: Vec<str>, cwd: str) -> std.sys.Command {
+    let cmd = std.sys.command(exe)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    cmd.timeout_ns = LIMIT_NS
+    cmd
+}
+
+fn status_of(exit: std.sys.Exit, timed_out: bool) -> str {
+    if timed_out { return "timeout" }
+    match exit {
+        .Code { code } => "exit $code",
+        .Signal { number } => "signal $number",
+        .Unknown => "unknown end",
+    }
+}
+
+fn obs_of(o: std.sys.Output) -> Obs {
+    parse_obs(status_of(o.status, o.timed_out), o.stdout, o.stderr)
+}
+
+/// Prints one line per difference grouped by area, writes `out/parity.txt`, returns the exit status.
+fn finish(mode: str, names: Vec<str>, reports: Vec<Report>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let info = std.bytes.Bytes.new()
+    let areas: Vec<str> = []
+    for n in names {
+        let a = area_of(n)
+        if !areas.contains(a) { areas.push(a) }
+    }
+    areas.sort()
+    let total_bad: u64 = 0
+    let total_lines: u64 = 0
+    let total_info: u64 = 0
+    let summary = std.bytes.Bytes.new()
+    for area in areas {
+        let count: u64 = 0
+        let bad: u64 = 0
+        for i in 0..names.len() {
+            if area_of(names[i]) != area { continue }
+            count += 1
+            if !reports[i].diffs.is_empty() { bad += 1 }
+            for d in reports[i].diffs {
+                out.push_str("$area ${names[i]}: $d\n")
+                total_lines += 1
+            }
+            if !reports[i].info.is_empty() { total_info += 1 }
+            for d in reports[i].info { info.push_str("info ${names[i]}: $d\n") }
+        }
+        total_bad += bad
+        summary.push_str("  $area: $count scripts, $bad differ\n")
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+    summary.push_str("$mode: ${names.len()} scripts, $total_bad differ, $total_lines differences, $total_info with informational notes\n")
+    std.sys.Stdio.write_out(summary.view_of())?
+    out.push_bytes(summary.view_of())
+    out.push_bytes(info.view_of())
+    std.sys.Fs.make_dir_all("out")?
+    std.sys.Fs.write("out/parity.txt", std.bytes.Bytes.into_vec(move out))?
+    if total_bad > 0 { 1 } else { 0 }
+}
+
+fn run_scripts(reference: str, tested: str, corpus: str, cases: Vec<Case>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmds: Vec<std.sys.Command> = []
+    for c in cases {
+        cmds.push(command(reference, c.args, corpus))
+        cmds.push(command(tested, c.args, corpus))
+    }
+    let done = std.sys.run_batch(cmds, WIDTH)?
+    let names: Vec<str> = []
+    let reports: Vec<Report> = []
+    for i in 0..cases.len() {
+        names.push(cases[i].name.clone())
+        reports.push(compare(obs_of(done[i * 2]), obs_of(done[i * 2 + 1])))
+    }
+    finish("eval", names, reports)?
+}
+
+const FORMATS: str = "glb stl obj 3mf step"
+
+fn export_paths(dir: str, name: str) -> str {
+    let paths: Vec<str> = []
+    for ext in words(FORMATS) { paths.push(std.path.join(dir, "$name.$ext")) }
+    std.text.join(paths, ",")
+}
+
+fn facts_at(path: str, ext: str) -> Option<Result<Facts, str>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return .None }
+    let data = std.sys.Fs.read(path)?
+    let r: Result<Facts, str> = try {
+        .Ok(facts_of(ext, data.view_of())?)
+    } catch {
+        sculta.Error { msg } => .Err(msg)
+    }
+    .Some(r)
+}
+
+fn compare_exports(ref_dir: str, new_dir: str, name: str, a: Obs, b: Obs) -> Report needs { std.sys.Fs } fails { std.sys.IoError } {
+    let r = Report {}
+    if a.status != b.status { r.diffs.push("status: ref ${a.status} new ${b.status}") }
+    // The two runs write to different folders; that is not a difference.
+    let ea = a.error.replace(ref_dir, "<out>")
+    let eb = b.error.replace(new_dir, "<out>")
+    if ea != eb { r.diffs.push("error: ref `${clip(ea)}` new `${clip(eb)}`") }
+    for ext in words(FORMATS) {
+        let fa = facts_at(std.path.join(ref_dir, "$name.$ext"), ext)?
+        let fb = facts_at(std.path.join(new_dir, "$name.$ext"), ext)?
+        match (fa, fb) {
+            (.None, .None) => {},
+            (.Some(_), .None) => r.diffs.push("$ext: not written by new"),
+            (.None, .Some(_)) => r.diffs.push("$ext: written by new only"),
+            (.Some(x), .Some(y)) => match (x, y) {
+                (.Ok(p), .Ok(q)) => {
+                    let c = compare_facts(ext, p, q)
+                    for d in c.diffs { r.diffs.push(d.clone()) }
+                    for d in c.info { r.info.push(d.clone()) }
+                },
+                (.Err(p), .Err(q)) => r.diffs.push("$ext: unreadable on both sides: $p / $q"),
+                (.Err(p), _) => r.diffs.push("$ext: reference file unreadable: $p"),
+                (_, .Err(q)) => r.diffs.push("$ext: new file unreadable: $q"),
+            },
+        }
+    }
+    r
+}
+
+/// An eval of the script that writes every format into `dir`, which it first clears of old files.
+fn export_command(exe: str, dir: str, corpus: str, c: Case) -> std.sys.Command needs { std.sys.Fs } fails { std.sys.IoError } {
+    for ext in words(FORMATS) {
+        let old = std.path.join(dir, "${c.name}.$ext")
+        if std.sys.Fs.exists(old)? { std.sys.Fs.remove(old)? }
+    }
+    let args = c.args.clone()
+    args.push("--scene")
+    args.push("--out")
+    args.push(export_paths(dir, c.name))
+    command(exe, args, corpus)
+}
+
+fn run_files(reference: str, tested: str, corpus: str, cases: Vec<Case>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("out/parity-files/ref")?
+    std.sys.Fs.make_dir_all("out/parity-files/new")?
+    let ref_dir = std.path.resolve("out/parity-files/ref")?
+    let new_dir = std.path.resolve("out/parity-files/new")?
+    let names: Vec<str> = []
+    let cmds: Vec<std.sys.Command> = []
+    for c in cases {
+        if !c.eval { continue }
+        names.push(c.name.clone())
+        cmds.push(export_command(reference, ref_dir, corpus, c)?)
+        cmds.push(export_command(tested, new_dir, corpus, c)?)
+    }
+    let done = std.sys.run_batch(cmds, WIDTH)?
+    let reports: Vec<Report> = []
+    for i in 0..names.len() {
+        reports.push(compare_exports(ref_dir, new_dir, names[i], obs_of(done[i * 2]), obs_of(done[i * 2 + 1]))?)
+    }
+    finish("files", names, reports)?
+}
+
+const USAGE: str = "usage: parity [--files | --time] <reference exe> <tested exe> <corpus folder> [name filter]\n"
+
+fn run(argv: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let mode = "eval"
+    let rest: Vec<str> = []
+    for a in argv {
+        if a == "--files" { mode = "files" }
+        else if a == "--time" { mode = "time" }
+        else { rest.push(a.clone()) }
+    }
+    if rest.len() < 3 || rest.len() > 4 {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let reference = std.path.resolve(rest[0])?
+    let tested = std.path.resolve(rest[1])?
+    let corpus = std.path.resolve(rest[2])?
+    for exe in [reference.clone(), tested.clone()] {
+        if !std.sys.Fs.exists(exe)? {
+            std.sys.Stdio.eprintln("parity: no such program: $exe")
+            return 2
+        }
+    }
+    if mode == "time" { return run_time(reference, tested, corpus)? }
+    let filter = if rest.len() == 4 { rest[3].clone() } else { "" }
+    let cases = load_cases(corpus, filter)?
+    if cases.is_empty() {
+        std.sys.Stdio.eprintln("parity: no script matches in $corpus")
+        return 2
+    }
+    if mode == "files" { run_files(reference, tested, corpus, cases)? }
+    else { run_scripts(reference, tested, corpus, cases)? }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try {
+        run(std.os.args())?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("parity: ${kind} $path")
+            2
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("parity: a script or argument is not UTF-8")
+            2
+        },
+    }
+}

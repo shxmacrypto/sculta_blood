@@ -1,0 +1,80 @@
+namespace sculta.ttf
+
+priv fn w16(mut b: Vec<u8>, v: u64) {
+    b.push(((v >> 8) & 255).to_u8())
+    b.push((v & 255).to_u8())
+}
+
+priv fn w32(mut b: Vec<u8>, v: u64) {
+    w16(mut b, v >> 16)
+    w16(mut b, v & 0xFFFF)
+}
+
+priv fn words(values: [u64]) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for v in values { w16(mut b, v) }
+    b
+}
+
+/// A square with a square hole (glyph 1, 'A'), and a compound of it (glyph 2, 'B').
+priv fn tiny_font() -> Vec<u8> {
+    let head: Vec<u8> = Vec.filled(54, 0)
+    head[18] = 3
+    head[19] = 232
+    let hhea: Vec<u8> = Vec.filled(36, 0)
+    hhea[35] = 3
+    let maxp = words([0, 0x5000, 3])
+    let hmtx = words([1000, 0, 1200, 0, 1200, 0])
+    // Format 4: segments A..B mapped by delta to glyphs 1..2, then the closing segment.
+    let cmap = words([0, 1, 3, 1, 0, 12, 4, 32, 0, 4, 4, 1, 0, 66, 0xFFFF, 0, 65, 0xFFFF, 0xFFC0, 1, 0, 0])
+    // Two contours of four on-curve points, all coordinates as 16-bit deltas.
+    let simple = words([2, 0, 0, 1000, 1000, 3, 7, 0])
+    for _ in 0..8 { simple.push(1) }
+    for d in [0u64, 0, 1000, 0, 0xFD12, 500, 0, 0xFE0C] { w16(mut simple, d) }
+    for d in [0u64, 1000, 0, 0xFC18, 250, 0, 500, 0] { w16(mut simple, d) }
+    let compound = words([0xFFFF, 0, 0, 1000, 1000, 0x0003, 1, 0, 0])
+    let loca = words([0, 0, simple.len() / 2, (simple.len() + compound.len()) / 2])
+    let glyf = simple.clone()
+    for x in compound { glyf.push(x) }
+    let tables: Vec<(u64, Vec<u8>)> = [(0x68656164, head), (0x6D617870, maxp), (0x68686561, hhea), (0x636D6170, cmap), (0x6C6F6361, loca), (0x676C7966, glyf), (0x686D7478, hmtx)]
+    let out: Vec<u8> = []
+    w32(mut out, 0x00010000)
+    w16(mut out, tables.len())
+    for _ in 0..3 { w16(mut out, 0) }
+    let off = 12 + tables.len() * 16
+    for t in tables {
+        w32(mut out, t.0)
+        w32(mut out, 0)
+        w32(mut out, off)
+        w32(mut out, t.1.len())
+        off += t.1.len()
+    }
+    for t in tables { for x in t.1 { out.push(x) } }
+    out
+}
+
+test "extrudes simple and compound glyphs with holes" {
+    let font = tiny_font()
+    let a = make_text_3d_ttf("A", font, 1.0, 0.2, 0)?
+    assert (a.signed_volume() - 0.15).abs() < 1e-12
+    let ab = make_text_3d_ttf("A B", font, 1.0, 0.2, 0)?
+    assert (ab.signed_volume() - 0.3).abs() < 1e-12
+    let box = ab.aabb()
+    assert (box.min.x + box.max.x).abs() < 1e-12 && (box.min.y + box.max.y).abs() < 1e-12
+}
+
+test "refuses bad fonts and sizes" {
+    let font = tiny_font()
+    assert (try make_text_3d_ttf("A", font, 0.0, 0.2, 0)).is_err()
+    assert (try make_text_3d_ttf("A", font, 1.0, std.f64.NAN, 0)).is_err()
+    assert (try make_text_3d_ttf("?", font, 1.0, 0.2, 0)).is_err()
+    let short: Vec<u8> = [0, 1, 0, 0]
+    assert (try make_text_3d_ttf("A", short, 1.0, 0.2, 0)).is_err()
+    let otto: Vec<u8> = [79, 84, 84, 79, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert (try make_text_3d_ttf("A", otto, 1.0, 0.2, 0)).is_err()
+    // Cut the file everywhere: a damaged font fails or yields a mesh, it never traps.
+    for n in 0..font.len() {
+        let cut: Vec<u8> = [font[i] for i in 0..n]
+        let _ = try make_text_3d_ttf("AB", cut, 1.0, 0.2, 0)
+    }
+}

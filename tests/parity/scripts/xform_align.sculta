@@ -1,0 +1,1 @@
+a = box(2,3,4) | align(x, min, 0) | align(y, max, 0) | align(z, center, 5)

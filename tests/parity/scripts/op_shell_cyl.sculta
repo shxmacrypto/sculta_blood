@@ -1,0 +1,1 @@
+a = cyl(1,2) | shell(t=0.1, open_top=true)

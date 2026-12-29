@@ -1,0 +1,1 @@
+sculpt = torus(1.2, 0.42) | subsurf(levels=1) | decimate(ratio=0.5) | unwrap(angle=45, margin=0.01) | smooth(angle=35)

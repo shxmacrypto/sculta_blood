@@ -1,0 +1,3 @@
+a = box(1,1,1)
+b = box(1,1,1, at=(2,0,0))
+group(name="g", children=["a","b"])

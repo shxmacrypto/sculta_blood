@@ -1,0 +1,1 @@
+a = text3d("0123456789", height=1, depth=0.2)

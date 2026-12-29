@@ -1,0 +1,2 @@
+z = box(1)
+p = cyl(0.5, 2, axis=z)

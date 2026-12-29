@@ -1,0 +1,2 @@
+def peg(r) = cyl(r, 1) | add(sphere(r, segs=12, at=(0,0,0.5)))
+a = peg(0.4)

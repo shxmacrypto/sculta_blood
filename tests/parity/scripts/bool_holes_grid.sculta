@@ -1,0 +1,1 @@
+p = box(20,20,1) | cut(cyl(0.4,3), at=[(x*2-8,y*2-8,0) for x in range(9) for y in range(9)])

@@ -1,0 +1,2 @@
+g = [0.2,0.3,0.5]
+a = box(sum(g)+len(g), len("ABCD"), 1)
