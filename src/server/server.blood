@@ -115,7 +115,7 @@ priv fn listen_reason(kind: std.sys.IoKind) -> str {
     sculta.cli.os_reason(kind)
 }
 
-priv fn work(queue: std.sync.Channel<std.os.Fd>, workers: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn work(queue: std.sync.Channel<std.os.Fd>, workers: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
     loop {
         let stream = try { queue.recv()? } catch { std.sync.ChannelClosed { .. } => return }
         handle_connection(move stream, workers)
@@ -151,7 +151,7 @@ struct Reader {
 }
 
 /// Read once more, waiting no longer than the deadline.
-priv fn fill(mut r: Reader, mut poller: std.sys.Poller, stream: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ReadFailure } {
+priv fn fill(mut r: Reader, mut poller: std.sys.Poller, stream: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { ReadFailure } {
     let now = std.sys.Clock.now()
     if now >= r.deadline { fail ReadFailure { status: 408, problem: "request read timeout" } }
     let events: Vec<std.sys.PollEvent> = []
@@ -167,7 +167,7 @@ priv fn fill(mut r: Reader, mut poller: std.sys.Poller, stream: std.os.Fd) needs
 }
 
 /// The next line with its newline, or what is left at the end of the input.
-priv fn read_line(mut r: Reader, mut poller: std.sys.Poller, stream: std.os.Fd) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ReadFailure } {
+priv fn read_line(mut r: Reader, mut poller: std.sys.Poller, stream: std.os.Fd) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { ReadFailure } {
     let scanned: u64 = 0
     loop {
         let data = r.data.view_of()
@@ -201,7 +201,7 @@ priv fn reason_of(status: u16) -> str {
 }
 
 /// Read one request, answer it and close.
-pub fn handle_connection(move stream: std.os.Fd, workers: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn handle_connection(move stream: std.os.Fd, workers: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
     defer std.sys.Net.close_quiet(move stream)
     let .Ok(opened) = try std.sys.Poll.open() else { return }
     let poller = opened
@@ -217,7 +217,7 @@ pub fn handle_connection(move stream: std.os.Fd, workers: u64) needs { std.sys.N
 }
 
 /// The response to the request on `stream`; none when the client sent nothing.
-priv fn answer(mut r: Reader, mut poller: std.sys.Poller, stream: std.os.Fd, workers: u64) -> Option<Response> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ReadFailure } {
+priv fn answer(mut r: Reader, mut poller: std.sys.Poller, stream: std.os.Fd, workers: u64) -> Option<Response> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { ReadFailure } {
     let request = try { read_line(mut r, mut poller, stream)? } catch {
         // A long request line is a plain bad request, not a header problem.
         ReadFailure { status, problem } => fail ReadFailure { status: if status == 431 { 400 } else { status }, problem: problem.clone() },
