@@ -82,7 +82,8 @@ priv fn start_inside_roots(mut s: Session, mut o: Setup) needs { std.sys.Host } 
     s.base_dir = .Some(s.roots[0].clone())
 }
 
-pub fn serve_stdio(args: Vec<str>) -> u8 needs { std.sys.Host } fails { sculta.cli.Exit } {
+/// The session the arguments and environment ask for, and the journal path. Bad ones exit 2.
+priv fn prepare(args: Vec<str>) -> (Session, Option<str>) needs { std.sys.Host } fails { sculta.cli.Exit } {
     let o = parse_setup(args)?
     // A blank, bare or missing --root stops the server: dropping it would start with no limit.
     let roots = try { sculta.fs_roots.parse_roots_from(args, std.sys.Env.var("SCULTA_MCP_ROOT"))? } catch {
@@ -96,7 +97,21 @@ pub fn serve_stdio(args: Vec<str>) -> u8 needs { std.sys.Host } fails { sculta.c
     s.scene.set_script_dir(s.base_dir)
     if o.no_fs { s.scene.allow_fs_import = false }
     if o.max_faces is .Some(n) { s.scene.max_faces_per_part = n } else { sculta.cli.apply_env_faces(mut s.scene) }
-    run(mut s, o.log)?
+    let log = o.log.clone()
+    (s, log)
+}
+
+/// `sculta mcp`. The requests run in an engine process (`serve_engine`); without one, here.
+pub fn serve_stdio(args: Vec<str>) -> u8 needs { std.sys.Host } fails { sculta.cli.Exit } {
+    let (s, log) = prepare(args.clone())?
+    if !supervise(args)? { run(mut s, log)? }
+    0
+}
+
+/// The engine process of `serve_stdio`.
+pub fn serve_engine(args: Vec<str>) -> u8 needs { std.sys.Host } fails { sculta.cli.Exit } {
+    let (s, log) = prepare(args)?
+    engine(mut s, log)?
     0
 }
 
@@ -107,44 +122,81 @@ priv struct Journal {
     previous_failed: bool = false
 }
 
-/// Read frames until the input ends or the reader goes away.
+/// The input cut into lines, none longer than a frame may be.
+priv struct Frames {
+    /// The line being collected.
+    pending: std.bytes.Bytes
+    /// The last read, and how much of it is used.
+    chunk: std.bytes.Bytes
+    at: u64 = 0
+    /// The current line is longer than a frame may be: its bytes are dropped as they arrive.
+    too_long: bool = false
+    eof: bool = false
+}
+
+priv enum Frame {
+    Line { text: str },
+    TooLong,
+    End,
+}
+
+priv fn frames() -> Frames { Frames { pending: std.bytes.Bytes.new(), chunk: std.bytes.Bytes.with_capacity(65536) } }
+
+/// The next line, trimmed and possibly empty. `End` also for input that is not UTF-8.
+priv fn next_frame(mut f: Frames) -> Frame needs { std.sys.Stdio } {
+    loop {
+        let data = f.chunk.view_of()
+        let start = f.at
+        if start >= data.len() {
+            if f.eof {
+                if !f.too_long && f.pending.is_empty() { return .End }
+                return take_frame(mut f)
+            }
+            f.chunk.clear()
+            let got = (try std.sys.Stdio.read_in(mut f.chunk)).ok() ?? 0
+            f.eof = got == 0
+            f.at = 0
+            continue
+        }
+        let end = start
+        while end < data.len() && data[end] != '\n' { end += 1 }
+        let found = end < data.len()
+        let take = if found { end + 1 - start } else { end - start }
+        if !f.too_long {
+            if f.pending.len() + take > MAX_FRAME_BYTES {
+                f.too_long = true
+                f.pending = std.bytes.Bytes.new()
+            } else {
+                f.pending.push_bytes(data[start..start + take])
+            }
+        }
+        f.at = start + take
+        if found { return take_frame(mut f) }
+    }
+}
+
+priv fn take_frame(mut f: Frames) -> Frame {
+    if f.too_long {
+        f.too_long = false
+        return .TooLong
+    }
+    let text = try { f.pending.to_str()? } catch { std.Malformed { .. } => return .End }
+    let line: str = text.trim().clone()
+    f.pending.clear()
+    .Line { text: line }
+}
+
+priv fn too_long_reply() -> str { error_reply("null", INVALID_REQUEST, "request exceeds $MAX_FRAME_BYTES-byte frame limit") }
+
+/// Serve requests in this process until the input ends or the reader goes away.
 priv fn run(mut s: Session, log: Option<str>) needs { std.sys.Host } fails { sculta.cli.Exit } {
     let journal = Journal { path: log.clone() }
-    let pending = std.bytes.Bytes.new()
-    let chunk = std.bytes.Bytes.with_capacity(65536)
-    // The current line is longer than a frame may be: its bytes are dropped as they arrive.
-    let too_long = false
-    let eof = false
-    while !eof {
-        chunk.clear()
-        let got = (try std.sys.Stdio.read_in(mut chunk)).ok() ?? 0
-        eof = got == 0
-        let data = chunk.view_of()
-        let start: u64 = 0
-        loop {
-            let end = start
-            while end < data.len() && data[end] != '\n' { end += 1 }
-            let found = end < data.len()
-            let take = if found { end + 1 - start } else { end - start }
-            if !too_long {
-                if pending.len() + take > MAX_FRAME_BYTES {
-                    too_long = true
-                    pending = std.bytes.Bytes.new()
-                } else {
-                    pending.push_bytes(data[start..start + take])
-                }
-            }
-            start += take
-            if !found && !eof { break }
-            if too_long {
-                if !sculta.cli.out_line(error_reply("null", INVALID_REQUEST, "request exceeds $MAX_FRAME_BYTES-byte frame limit"))? { return }
-                too_long = false
-            } else if !pending.is_empty() {
-                let .Ok(line) = try pending.to_str() else { return }
-                if !handle_line(mut s, mut journal, line.trim())? { return }
-            }
-            pending.clear()
-            if !found { break }
+    let input = frames()
+    loop {
+        match next_frame(mut input) {
+            .Line { text } => { if !handle_line(mut s, mut journal, text)? { return } },
+            .TooLong => { if !sculta.cli.out_line(too_long_reply())? { return } },
+            .End => return,
         }
     }
 }

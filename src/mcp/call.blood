@@ -19,6 +19,8 @@ pub struct Session {
     pub roots: Vec<str>
     /// Folder relative paths start in, when the launch folder is outside every root.
     pub base_dir: Option<str> = .None
+    /// Set while a new engine redoes the calls of the one before it: no file is written again.
+    pub replaying: bool = false
 }
 
 priv struct ExportOptions {
@@ -313,7 +315,7 @@ priv fn eval(mut s: Session, args: sculta.cli.Json) -> ToolResult needs { std.sy
     }
     let lines: Vec<str> = [obs.text.clone()]
     if s.scene.lint(sculta.invariants.LintOptions.default()).critique_text() is .Some(text) { lines.push(text) }
-    if out.is_empty() { return done(std.text.join(lines, "\n")) }
+    if out.is_empty() || s.replaying { return done(std.text.join(lines, "\n")) }
     export_paths(mut s, out, options, move lines)?
 }
 
