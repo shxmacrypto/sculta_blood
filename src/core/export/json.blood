@@ -1,0 +1,57 @@
+namespace sculta.export
+
+/// A JSON number as serde writes it; `null` when not finite.
+pub fn push_json_f64(mut o: std.bytes.Bytes, v: f64) {
+    if !v.is_finite() {
+        o.push_str("null")
+        return
+    }
+    let s: str = ""
+    std.text.push_f64_shortest(mut s, v)
+    o.push_str(s)
+}
+
+/// An `f32` at full `f64` precision, as a `serde_json` value prints it.
+@inline pub fn push_json_f32(mut o: std.bytes.Bytes, v: f32) { push_json_f64(mut o, v.to_f64()) }
+
+/// The shortest text that reads back as the same `f32`.
+pub fn push_json_f32_short(mut o: std.bytes.Bytes, v: f32) {
+    if !v.is_finite() {
+        o.push_str("null")
+        return
+    }
+    let s: str = ""
+    std.text.push_f32_shortest(mut s, v)
+    // Whole numbers carry no fraction, as Rust's `Display` prints them. A negative zero keeps
+    // it, so it survives a reparse.
+    if s.ends_with(".0") && s != "-0.0" {
+        o.push_str(s[0..s.len() - 2])
+    } else {
+        o.push_str(s)
+    }
+}
+
+pub fn push_json_f32s(mut o: std.bytes.Bytes, v: [f32]) {
+    o.push_byte('[')
+    for i in 0..v.len() {
+        if i > 0 { o.push_byte(',') }
+        push_json_f32(mut o, v[i])
+    }
+    o.push_byte(']')
+}
+
+pub fn push_json_f64s(mut o: std.bytes.Bytes, v: [f64]) {
+    o.push_byte('[')
+    for i in 0..v.len() {
+        if i > 0 { o.push_byte(',') }
+        push_json_f64(mut o, v[i])
+    }
+    o.push_byte(']')
+}
+
+pub fn push_json_vec3(mut o: std.bytes.Bytes, v: sculta.math.Vec3) {
+    let a: [f64; 3] = [v.x, v.y, v.z]
+    push_json_f64s(mut o, a)
+}
+
+@inline pub fn push_json_str(mut o: std.bytes.Bytes, s: str) { std.json.push_str(mut o, s) }

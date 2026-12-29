@@ -1,0 +1,130 @@
+namespace sculta.export
+
+/// Embedded images of one GLB file, stored once each in the order they are first needed.
+pub struct TextureTable {
+    pub images: Vec<sculta.mesh.Texture>
+    pub samplers: Vec<[u16; 4]>
+    /// (image, sampler + 1; 0 for none).
+    pub textures: Vec<(u64, u64)>
+}
+
+pub fn TextureTable.new() -> TextureTable { TextureTable { images: [], samplers: [], textures: [] } }
+
+/// glTF texture index of `t`. The name does not distinguish two equal images.
+priv fn texture_index(mut tt: TextureTable, t: sculta.mesh.Texture) -> u64 {
+    let image = tt.images.len()
+    for i in 0..tt.images.len() {
+        if tt.images[i].mime == t.mime && tt.images[i].data == t.data {
+            image = i
+            break
+        }
+    }
+    if image == tt.images.len() { tt.images.push(t.clone()) }
+    let sampler: u64 = 0
+    if t.sampler != [0u16, 0, 0, 0] {
+        for i in 0..tt.samplers.len() {
+            if tt.samplers[i] == t.sampler { sampler = i + 1 }
+        }
+        if sampler == 0 {
+            tt.samplers.push(t.sampler)
+            sampler = tt.samplers.len()
+        }
+    }
+    for i in 0..tt.textures.len() {
+        if tt.textures[i].0 == image && tt.textures[i].1 == sampler { return i }
+    }
+    tt.textures.push((image, sampler))
+    tt.textures.len() - 1
+}
+
+/// Extension bits, in the order their names sort.
+pub const EXT_INSTANCING: u32 = 1
+pub const EXT_EMISSIVE: u32 = 2
+pub const EXT_IOR: u32 = 4
+pub const EXT_TRANSMISSION: u32 = 8
+pub const EXT_NAMES: [str; 4] = ["EXT_mesh_gpu_instancing", "KHR_materials_emissive_strength", "KHR_materials_ior", "KHR_materials_transmission"]
+
+@inline priv fn unit(v: f32) -> f32 { v.max(0.0).min(1.0) }
+
+/// Neutral blended material for see-through vertex colours without a material.
+pub const VCOLOR_BLEND: str = r#"{"alphaMode":"BLEND","name":"vcolor_blend","pbrMetallicRoughness":{"baseColorFactor":[1.0,1.0,1.0,1.0],"metallicFactor":0.0,"roughnessFactor":0.55}}"#
+
+/// The glTF object of `m` for primitives with or without texture coordinates; see-through vertex
+/// colours switch blending on. Extension bits used are added to `used`.
+pub fn material_json(m: sculta.mesh.Material, translucent: bool, has_uvs: bool, mut used: u32, mut tt: TextureTable) -> str {
+    let o = std.bytes.Bytes.with_capacity(320)
+    o.push_byte('{')
+    if m.color[3] < 1.0 - 1e-4 || translucent { o.push_str(r#""alphaMode":"BLEND","#) }
+    if m.double_sided { o.push_str(r#""doubleSided":true,"#) }
+    // Images are numbered base colour first.
+    let base_tex: i64 = -1
+    let glow_tex: i64 = -1
+    if has_uvs {
+        if m.base_color_tex is .Some(t) { base_tex = texture_index(mut tt, t).to_i64() }
+        if m.emissive_tex is .Some(t) { glow_tex = texture_index(mut tt, t).to_i64() }
+    }
+    let glows = m.emissive_strength > 1e-4 && (m.emissive[0] > 1e-6 || m.emissive[1] > 1e-6 || m.emissive[2] > 1e-6)
+    if glows {
+        o.push_str(r#""emissiveFactor":"#)
+        let lin: [f32; 3] = [srgb_to_linear(m.emissive[0]), srgb_to_linear(m.emissive[1]), srgb_to_linear(m.emissive[2])]
+        push_json_f32s(mut o, lin)
+        o.push_byte(',')
+    }
+    if glow_tex >= 0 {
+        o.push_str(r#""emissiveTexture":{"index":"#)
+        o.push_i64(glow_tex)
+        o.push_str("},")
+    }
+    let strength = glows && (m.emissive_strength - 1.0).abs() > 1e-4
+    let transmission = unit(m.transmission)
+    let ior = m.ior.max(1.0).min(3.0)
+    let has_ior = (ior - 1.5).abs() > 1e-4
+    if strength || has_ior || transmission > 1e-4 {
+        o.push_str(r#""extensions":{"#)
+        let first = true
+        if strength {
+            used |= EXT_EMISSIVE
+            o.push_str(r#""KHR_materials_emissive_strength":{"emissiveStrength":"#)
+            push_json_f32(mut o, m.emissive_strength.max(0.0))
+            o.push_byte('}')
+            first = false
+        }
+        if has_ior {
+            used |= EXT_IOR
+            if !first { o.push_byte(',') }
+            o.push_str(r#""KHR_materials_ior":{"ior":"#)
+            push_json_f32(mut o, ior)
+            o.push_byte('}')
+            first = false
+        }
+        if transmission > 1e-4 {
+            used |= EXT_TRANSMISSION
+            if !first { o.push_byte(',') }
+            o.push_str(r#""KHR_materials_transmission":{"transmissionFactor":"#)
+            push_json_f32(mut o, transmission)
+            o.push_byte('}')
+        }
+        o.push_str("},")
+    }
+    o.push_str(r#""name":"#)
+    push_json_str(mut o, m.name)
+    o.push_str(r#","pbrMetallicRoughness":{"baseColorFactor":"#)
+    let base = srgb_rgba_to_linear(m.color)
+    push_json_f32s(mut o, base)
+    if base_tex >= 0 {
+        o.push_str(r#","baseColorTexture":{"index":"#)
+        o.push_i64(base_tex)
+        o.push_byte('}')
+    }
+    o.push_str(r#","metallicFactor":"#)
+    push_json_f32(mut o, unit(m.metallic))
+    o.push_str(r#","roughnessFactor":"#)
+    push_json_f32(mut o, unit(m.roughness))
+    o.push_str("}}")
+    std.text.from_utf8_lossy(o)
+}
+
+/// Everything that tells two materials apart, besides the JSON they produce.
+pub fn material_key(m: sculta.mesh.Material) -> str {
+    "${m.name}:${m.color[0]},${m.color[1]},${m.color[2]},${m.color[3]}:${m.metallic}:${m.roughness}:${m.emissive[0]},${m.emissive[1]},${m.emissive[2]}:${m.emissive_strength}:${m.transmission}:${m.ior}:${m.double_sided}"
+}
