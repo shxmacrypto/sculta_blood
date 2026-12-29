@@ -4,6 +4,8 @@ namespace sculta.server
 const MAX_BODY_BYTES: u64 = 16777216
 const MAX_HEADER_LINE_BYTES: u64 = 16384
 const DEADLINE_NS: u64 = 15000000000
+/// The accept thread waits this long, at most, to refuse a client it has no room for.
+const REFUSAL_DEADLINE_NS: u64 = 1000000000
 
 struct Config {
     bind: str
@@ -70,10 +72,11 @@ priv fn serve(args: [str]) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails {
     std.sys.Stdio.eprintln("sculta-server ${sculta.VERSION} listening on http://${config.bind} (workers=${config.workers})")
     let queue: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(config.workers * 8)
     let workers = config.workers
+    let program = sculta.cli.own_program()
     scope {
         let pool = Vec.new_linear()
         for _ in 0..workers {
-            pool.push_linear(fork { work(queue, workers) })
+            pool.push_linear(fork { work(queue, workers, program.clone()) })
         }
         let running = true
         while running {
@@ -115,26 +118,53 @@ priv fn listen_reason(kind: std.sys.IoKind) -> str {
     sculta.cli.os_reason(kind)
 }
 
-priv fn work(queue: std.sync.Channel<std.os.Fd>, workers: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+priv fn work(queue: std.sync.Channel<std.os.Fd>, workers: u64, program: Option<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let engine = new_engine(program)
+    defer stop_engine(move engine)
     loop {
         let stream = try { queue.recv()? } catch { std.sync.ChannelClosed { .. } => return }
-        handle_connection(move stream, workers)
+        serve_connection(move stream, workers, mut engine)
     }
 }
 
-priv fn send_503(move stream: std.os.Fd, reason: str) needs { std.sys.Net } {
+priv fn send_503(move stream: std.os.Fd, reason: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     defer std.sys.Net.close_quiet(move stream)
     let resp = refusal(503, "Service Unavailable", reason)
     resp.headers = "Retry-After: 1\r\n"
-    write_response(stream, resp)
+    write_response(stream, resp, REFUSAL_DEADLINE_NS)
 }
 
-priv fn write_response(stream: std.os.Fd, resp: Response) needs { std.sys.Net } {
+/// Send the response, giving up on a client that has not taken it all after `limit_ns`.
+priv fn write_response(stream: std.os.Fd, resp: Response, limit_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let out = std.bytes.Bytes.with_capacity(resp.body.len() + 256)
     out.push_str("HTTP/1.1 ${resp.status} ${resp.reason}\r\nContent-Type: ${resp.content_type}\r\nContent-Length: ${resp.body.len()}\r\nConnection: close\r\n${resp.headers}\r\n")
     out.push_bytes(resp.body.view_of())
-    // The client may be gone already: nothing is left to tell it.
-    let _ = try std.sys.Net.send(stream, out.view_of())
+    send_within(stream, out, std.sys.Clock.now() + limit_ns)
+}
+
+/// Write `out` until it is sent, the client is gone or the deadline passes. The client may be
+/// gone already: nothing is left to tell it.
+priv fn send_within(stream: std.os.Fd, out: std.bytes.Bytes, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if (try std.sys.Net.set_nonblocking(stream, true)).is_err() { return }
+    let .Ok(opened) = try std.sys.Poll.open() else { return }
+    let poller = opened
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let watched = try std.sys.Poll.register_fd(mut poller, stream.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))
+    if watched.is_err() { return }
+    let at: u64 = 0
+    while at < out.len() {
+        let now = std.sys.Clock.now()
+        if now >= deadline { return }
+        match try std.sys.Net.send_from(stream, out, at) {
+            .Ok(sent) => {
+                at += sent
+                if sent > 0 { continue }
+            },
+            .Err(e) => { if !(e.kind is .WouldBlock) { return } },
+        }
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now))
+    }
 }
 
 struct ReadFailure {
@@ -200,8 +230,14 @@ priv fn reason_of(status: u16) -> str {
     }
 }
 
-/// Read one request, answer it and close.
-pub fn handle_connection(move stream: std.os.Fd, workers: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+/// Read one request, answer it in this process and close.
+pub fn handle_connection(move stream: std.os.Fd, workers: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let here = new_engine(.None)
+    serve_connection(move stream, workers, mut here)
+    stop_engine(move here)
+}
+
+priv fn serve_connection(move stream: std.os.Fd, workers: u64, mut engine: Engine) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     defer std.sys.Net.close_quiet(move stream)
     let .Ok(opened) = try std.sys.Poll.open() else { return }
     let poller = opened
@@ -209,15 +245,15 @@ pub fn handle_connection(move stream: std.os.Fd, workers: u64) needs { std.sys.N
     let watched = try std.sys.Poll.register_fd(mut poller, stream.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))
     if watched.is_err() { return }
     let reader = Reader { data: std.bytes.Bytes.with_capacity(8192), deadline: std.sys.Clock.now() + DEADLINE_NS }
-    let answered = try answer(mut reader, mut poller, stream, workers)
+    let answered = try answer(mut reader, mut poller, stream, workers, mut engine)
     match move answered {
-        .Ok(resp) => if resp is .Some(r) { write_response(stream, r) },
-        .Err(e) => write_response(stream, http_error(e.status, reason_of(e.status), e.problem)),
+        .Ok(resp) => if resp is .Some(r) { write_response(stream, r, DEADLINE_NS) },
+        .Err(e) => write_response(stream, http_error(e.status, reason_of(e.status), e.problem), DEADLINE_NS),
     }
 }
 
 /// The response to the request on `stream`; none when the client sent nothing.
-priv fn answer(mut r: Reader, mut poller: std.sys.Poller, stream: std.os.Fd, workers: u64) -> Option<Response> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { ReadFailure } {
+priv fn answer(mut r: Reader, mut poller: std.sys.Poller, stream: std.os.Fd, workers: u64, mut engine: Engine) -> Option<Response> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ReadFailure } {
     let request = try { read_line(mut r, mut poller, stream)? } catch {
         // A long request line is a plain bad request, not a header problem.
         ReadFailure { status, problem } => fail ReadFailure { status: if status == 431 { 400 } else { status }, problem: problem.clone() },
@@ -282,7 +318,7 @@ priv fn answer(mut r: Reader, mut poller: std.sys.Poller, stream: std.os.Fd, wor
             },
         }
     }
-    .Some(route(words[0], words[1], r.data.view_of()[r.at..r.at + length], workers))
+    .Some(dispatch(mut engine, words[0], words[1], r.data.view_of()[r.at..r.at + length], workers))
 }
 
 priv fn header(names: [str], values: [str], name: str) -> Option<str> {

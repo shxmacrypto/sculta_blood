@@ -1,0 +1,255 @@
+// A scripted MCP session, the HTTP routes and a closed output pipe, against the reference.
+namespace sculta.parity
+
+fn tool_line(id: u64, tool: str, arguments: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$arguments}}\n"
+}
+
+fn session_input() -> str {
+    let s: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n"
+    s.push("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+    s.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n")
+    s.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"prompts/list\"}\n")
+    s.push("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/list\"}\n")
+    s.push("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"ping\"}\n")
+    s.push("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"nope\"}\n")
+    s.push("this is not json\n")
+    s.push(tool_line(7, "eval", "{\"code\":\"units(\\\"mm\\\")\\nr = 5\\nbase = box(20, 10, 4)\\npin = cyl(r, 10, z0=2)\"}"))
+    s.push(tool_line(8, "tx", "{\"action\":\"checkpoint\",\"tag\":\"a\"}"))
+    s.push(tool_line(9, "eval", "{\"code\":\"pin = pin | move(0, 0, 1)\",\"out\":[\"m.glb\",\"m.png\"],\"scene\":true}"))
+    s.push(tool_line(10, "eval", "{\"code\":\"bad(\"}"))
+    s.push(tool_line(11, "inspect", "{}"))
+    s.push(tool_line(12, "inspect", "{\"part\":\"pin\"}"))
+    s.push(tool_line(13, "inspect", "{\"lint\":true}"))
+    s.push(tool_line(14, "inspect", "{\"topic\":\"curves\"}"))
+    s.push(tool_line(15, "export", "{\"path\":\"m.stl\",\"part\":\"base\"}"))
+    s.push(tool_line(16, "tx", "{\"action\":\"rollback\",\"tag\":\"a\"}"))
+    s.push(tool_line(17, "tx", "{\"action\":\"undo\"}"))
+    s.push(tool_line(18, "eval", "{\"code\":\"x = 1\",\"typo\":1}"))
+    s.push(tool_line(19, "unknown", "{}"))
+    s
+}
+
+/// Feed one server its whole input and read everything it answers.
+fn talk(cmd: std.sys.Command, input: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_stdin(cmd)?
+    // A server that ended early is reported by what it answered, so a failed write is not an error.
+    let _ = try child.write_all(std.bytes.of_str(input).view_of())
+    let out = std.sys.PipeChild.close(move child)?
+    out
+}
+
+/// The reference's server programs sit next to its command line.
+fn sibling(exe: str, name: str) -> str {
+    let suffix = if exe.ends_with(".exe") { ".exe" } else { "" }
+    let dir = sculta.cli.parent_dir(exe)
+    if dir.is_empty() { "$name$suffix" } else { "$dir/$name$suffix" }
+}
+
+fn run_session(p: Pair) -> Report needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    for dir in folders_of(p) {
+        let old = std.path.join(dir, "session.jsonl")
+        if std.sys.Fs.exists(old)? { std.sys.Fs.remove(old)? }
+    }
+    let input = session_input()
+    let a = talk(command(sibling(p.reference, "sculta-mcp"), ["--log", "session.jsonl"], p.ref_dir), input)?
+    let b = talk(command(p.tested, ["mcp", "--log", "session.jsonl"], p.new_dir), input)?
+    let r = Report {}
+    let x = normalise(a.stdout, folders_of(p)).lines()
+    let y = normalise(b.stdout, folders_of(p)).lines()
+    if x.len() != y.len() { r.diffs.push("replies: ref ${x.len()} new ${y.len()}") }
+    for i in 0..std.num.min(x.len(), y.len()) {
+        if text_difference("reply ${i + 1}", without_pictures(x[i]), without_pictures(y[i])) is .Some(d) { r.diffs.push(d) }
+    }
+    for f in ["m.glb", "m.png", "m.stl"] {
+        let fa = std.path.join(p.ref_dir, f)
+        let fb = std.path.join(p.new_dir, f)
+        if std.sys.Fs.exists(fa)? && std.sys.Fs.exists(fb)? {
+            compare_bytes(mut r, f, std.sys.Fs.read(fa)?.view_of(), std.sys.Fs.read(fb)?.view_of(), folders_of(p))
+        } else {
+            r.diffs.push("$f: missing")
+        }
+    }
+    // Both ledgers read the reference's journal; the journal of the tested server is checked here.
+    let journal = std.path.join(p.ref_dir, "session.jsonl")
+    let other = std.path.join(p.new_dir, "session.jsonl")
+    if std.sys.Fs.exists(journal)? && std.sys.Fs.exists(other)? {
+        let records = (try std.sys.Fs.read_text(journal)).ok() ?? ""
+        let mine = (try std.sys.Fs.read_text(other)).ok() ?? ""
+        if records.lines().len() != mine.lines().len() { r.diffs.push("journal: ref ${records.lines().len()} records, new ${mine.lines().len()}") }
+        std.sys.Fs.write(other, std.sys.Fs.read(journal)?)?
+    } else {
+        r.diffs.push("journal: missing")
+    }
+    r
+}
+
+/// The preview bytes inside a reply differ with every pixel; the files are compared instead.
+fn without_pictures(line: str) -> str {
+    let parts = line.split("\"data\":\"")
+    let out: str = parts[0].clone()
+    for i in 1..parts.len() {
+        let p: str = parts[i].clone()
+        let end = p.find("\"") catch { NotFound { .. } => 0 }
+        out.push("\"data\":\"<picture>")
+        out.push(p[end..p.len()])
+    }
+    out
+}
+
+/// A child whose standard output is closed before it writes. Its status and standard error.
+fn closed_pipe(exe: str, args: str, cwd: str) -> (str, str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<std.bytes.Bytes> = []
+    for a in [exe.clone()] { argv.push(bytes_of(a)) }
+    for a in words(args) { argv.push(bytes_of(a)) }
+    let cmd = std.sys.RawCommand.new(move argv)
+    cmd.in_dir(cwd)
+    let log = std.path.join(cwd, "pipe.err")
+    let child = std.sys.spawn_stdout_raw(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .File { path: log.clone() }, own_group: false, reset_sigpipe: true, detached: false })?
+    let exit = std.sys.ReadPipeChild.close(move child)?
+    (status_of(exit, false), (try std.sys.Fs.read_text(log)).ok() ?? "")
+}
+
+fn bytes_of(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b
+}
+
+fn run_closed_pipe(p: Pair) -> Report needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    // Far more output than a pipe holds, so the program is still writing when the pipe is closed.
+    let script = std.bytes.Bytes.new()
+    for i in 0..400u64 { script.push_str("p$i = box(1, 1, 1, at=(${i * 3}, 0, 0))\n") }
+    for dir in folders_of(p) { std.sys.Fs.write(std.path.join(dir, "many.sculta"), script.view_of().to_vec())? }
+    let r = Report {}
+    for args in ["spec --gbnf", "spec", "eval --strict --json many.sculta", "lint --json many.sculta"] {
+        let a = closed_pipe(p.reference, args, p.ref_dir)?
+        let b = closed_pipe(p.tested, args, p.new_dir)?
+        if a.0 != b.0 { r.diffs.push("$args: ref ${a.0} new ${b.0}") }
+        if b.1.contains("Broken pipe") || b.1.contains("trap") || b.1.contains("panicked") { r.diffs.push("$args: stderr `${clip(b.1)}`") }
+    }
+    r
+}
+
+struct Request {
+    name: str
+    method: str
+    target: str
+    body: str = ""
+}
+
+fn requests() -> Vec<Request> {
+    let cube = "v 0 0 0\\nv 1 0 0\\nv 1 1 0\\nv 0 1 0\\nf 1 2 3 4\\n"
+    let asset = sculta.codecs.base64_encode(std.bytes.of_str(cube.replace("\\n", "\n")).view_of())
+    let code = "units(\\\"mm\\\")\\nb = box(10, 20, 3) | cut(cyl(2, 10))"
+    [
+        Request { name: "http_health", method: "GET", target: "/health" },
+        Request { name: "http_spec", method: "GET", target: "/spec" },
+        Request { name: "http_topic", method: "GET", target: "/spec?topic=curves" },
+        Request { name: "http_gbnf", method: "GET", target: "/spec?gbnf=1" },
+        Request { name: "http_compact", method: "GET", target: "/spec?dialect=compact" },
+        Request { name: "http_unknown", method: "GET", target: "/nope" },
+        Request { name: "http_text", method: "POST", target: "/v1/eval", body: "{\"code\":\"$code\",\"format\":\"text\"}" },
+        Request { name: "http_json", method: "POST", target: "/v1/eval", body: "{\"code\":\"$code\"}" },
+        Request { name: "http_glb", method: "POST", target: "/v1/eval", body: "{\"code\":\"$code\",\"format\":\"glb\"}" },
+        Request { name: "http_png", method: "POST", target: "/v1/eval", body: "{\"code\":\"$code\",\"format\":\"png\",\"size\":256}" },
+        Request { name: "http_svg", method: "POST", target: "/v1/eval", body: "{\"code\":\"$code\",\"format\":\"svg\"}" },
+        Request { name: "http_badjson", method: "POST", target: "/v1/eval", body: "{" },
+        Request { name: "http_nocode", method: "POST", target: "/v1/eval", body: "{}" },
+        Request { name: "http_scripterror", method: "POST", target: "/v1/eval", body: "{\"code\":\"nope(1)\"}" },
+        Request { name: "http_nofiles", method: "POST", target: "/v1/eval", body: "{\"code\":\"a = load(\\\"in.obj\\\")\"}" },
+        Request { name: "http_process", method: "POST", target: "/v1/process", body: "{\"asset_base64\":\"$asset\",\"input_format\":\"obj\",\"output_format\":\"stl\"}" },
+    ]
+}
+
+fn answers(address: std.sys.SocketAddr) -> bool needs { std.sys.Net } {
+    match try std.sys.Net.connect(address, .None) {
+        .Ok(client) => {
+            std.sys.Net.close_quiet(move client)
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+/// The whole answer to one request, waiting for the server to start when it has only just done so.
+fn ask(port: u64, q: Request) -> Vec<u8> needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let address = std.sys.SocketAddr.parse("127.0.0.1:$port")?
+    for _ in 0..100u64 {
+        if answers(address) { break }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    let client = std.sys.Net.connect(address, .None)?
+    defer std.sys.Net.close_quiet(move client)
+    let head = "${q.method} ${q.target} HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${q.body.len()}\r\n\r\n${q.body}"
+    std.sys.Net.send(client, std.bytes.of_str(head).view_of())?
+    let reply = std.bytes.Bytes.with_capacity(65536)
+    while std.sys.Net.recv(client, mut reply)? > 0 {}
+    std.bytes.Bytes.into_vec(move reply)
+}
+
+/// The status line and headers as sorted lines, and where the body starts. `Content-Length` is
+/// left out: it changes with the digits of a timing.
+fn head_of(reply: [u8]) -> (Vec<str>, u64) {
+    let end: u64 = 0
+    while end + 4 <= reply.len() && !(reply[end] == '\r' && reply[end + 1] == '\n' && reply[end + 2] == '\r' && reply[end + 3] == '\n') { end += 1 }
+    if end + 4 > reply.len() { return ([], 0) }
+    let text = (try std.text.from_utf8_slice(reply[0..end])).ok() ?? ""
+    let lines: Vec<str> = []
+    for l in text.split("\r\n") {
+        let low = sculta.formats.lower_str(l)
+        if low.starts_with("content-length:") || low.starts_with("date:") { continue }
+        lines.push(if low.starts_with("x-sculta-exec-ms:") { "x-sculta-exec-ms: T" } else { low })
+    }
+    lines.sort()
+    (lines, end + 4)
+}
+
+fn compare_replies(q: Request, a: [u8], b: [u8]) -> Report {
+    let r = Report {}
+    let x = head_of(a)
+    let y = head_of(b)
+    if text_difference("headers", std.text.join(x.0, "\n"), std.text.join(y.0, "\n")) is .Some(d) { r.diffs.push(d) }
+    let ext = if q.name == "http_glb" { "glb" } else if q.name == "http_png" { "png" } else if q.name == "http_process" { "stl" } else { "txt" }
+    compare_bytes(mut r, "body.$ext", a[x.1..a.len()], b[y.1..b.len()], [])
+    r
+}
+
+fn server(exe: str, args: Vec<str>, port: u64, cwd: str) -> std.sys.PipeChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let all = args.clone()
+    all.push("--bind")
+    all.push("127.0.0.1:$port")
+    all.push("--workers")
+    all.push("2")
+    let cmd = std.sys.command(exe)
+    cmd.args = all
+    cmd.cwd = cwd.clone()
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    std.sys.spawn_stdin(cmd)?
+}
+
+/// Both servers on 127.0.0.1, stopped before this returns.
+fn run_http(p: Pair, mut names: Vec<str>, mut reports: Vec<Report>) needs { std.sys.Clock, std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
+    let old = server(sibling(p.reference, "sculta-server"), [], 18841, p.ref_dir)?
+    let new = try server(p.tested, ["serve"], 18842, p.new_dir)
+    let .Ok(mine) = move new else {
+        std.sys.PipeChild.abort(move old)
+        names.push("http_start")
+        reports.push(Report { diffs: ["the tested server did not start"] })
+        return
+    }
+    for q in requests() {
+        let a: Option<Vec<u8>> = try ask(18841, q)
+        let b: Option<Vec<u8>> = try ask(18842, q)
+        let r = Report {}
+        match (move a, move b) {
+            (.Some(x), .Some(y)) => r = compare_replies(q, x.view_of(), y.view_of()),
+            _ => r.diffs.push("no answer from one of the servers"),
+        }
+        names.push(q.name.clone())
+        reports.push(r)
+    }
+    std.sys.PipeChild.abort(move old)
+    std.sys.PipeChild.abort(move mine)
+}
