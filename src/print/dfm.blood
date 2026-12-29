@@ -36,14 +36,13 @@ pub fn audit_mesh(m: sculta.mesh.PolyMesh, printer: PrinterProfile, material: Ma
     if m.verts.len() == 0 || m.faces.len() == 0 || !all_finite(m) || has_bad_index(m) {
         return broken(printer, material, o, m.faces.len(), "mesh is empty, contains non-finite vertex coordinates, or has out-of-bounds vertex indices")
     }
-    audit_prepared(m, Topo.new(m), printer, material, o)
+    audit_prepared(m, Topo.new(m), Pose.new(m), printer, material, o)
 }
 
 /// The audit of a mesh with sound coordinates. `topo` may come from the same mesh turned otherwise.
-pub fn audit_prepared(m: sculta.mesh.PolyMesh, topo: Topo, printer: PrinterProfile, material: MaterialProfile, o: DfmOptions) -> DfmReport {
+pub fn audit_prepared(m: sculta.mesh.PolyMesh, topo: Topo, pose: Pose, printer: PrinterProfile, material: MaterialProfile, o: DfmOptions) -> DfmReport {
     let layer_h = layer_height(printer, o)
     let nozzle = (o.nozzle_mm ?? printer.default_nozzle_mm).max(0.01)
-    let pose = Pose.new(m)
     let r = DfmReport {
         printable: true, printer_id: printer.id.clone(), material_id: material.id.clone(), checked_pose: compute_checked_pose(pose.bbox, printer, o),
         checks: Vec.filled(9, .Pass), stats: PrintStats {}, face_severities: Vec.filled(m.faces.len(), SEV_OK),

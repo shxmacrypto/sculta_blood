@@ -1,0 +1,256 @@
+namespace sculta.print
+
+priv const HELP: str = """
+    sculta-print 0.4.2 — pure-Rust 3D printing DFM audit, orientation & .3mf/.step export
+
+    USAGE:
+    sculta-print check <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--placement auto|fixed] [--spec <path.json>] [--calibration <path.json>] [--heatmap <path.png>] [--skip-wall-thickness] [--layer-height <f64>] [--nozzle <f64>] [--json] [--detail summary|compact|full] [--include-faces]
+    sculta-print orient <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--layer-height <f64>] [--nozzle <f64>] [--out <path>] [--json] [--detail summary|compact|full] [--include-faces]
+    sculta-print export <input|-> --out <path.(3mf|step|stl|obj|glb)> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--placement fixed|auto] [--layer-height <f64>] [--nozzle <f64>] [--orient] [--no-thumbnail] [--modifier <part>] [--json]
+    sculta-print fit --shaft <mm> --clearance <mm> --orientation vertical|horizontal|angled [--printer <id>] [--material <id>] [--nozzle <mm>] [--calibration <path.json>] [--json]
+    sculta-print profiles [--tech fdm|sla|msla|sls] [--json]
+    sculta-print --mcp [--root DIR]... [--log FILE]  limit MCP file access / write JSONL session journal
+    sculta-print --version
+    sculta-print --help
+    """
+
+/// What one command line asks for. Unused fields keep their defaults.
+priv struct Args {
+    input: Option<str> = .None
+    printer: str = "bambu_p1s"
+    material: Option<str> = .None
+    unit: UnitMode = .Auto
+    scale: Option<f64> = .None
+    json: bool = false
+    layer_height: Option<f64> = .None
+    nozzle: Option<f64> = .None
+    out: Option<str> = .None
+    heatmap: Option<str> = .None
+    spec: Option<str> = .None
+    calibration: Option<str> = .None
+    placement: PlacementMode = .Auto
+    skip_walls: bool = false
+    detail: Detail = .Compact
+    orient: bool = false
+    thumbnail: bool = true
+    modifiers: Vec<str> = []
+    shaft: Option<f64> = .None
+    clearance: Option<f64> = .None
+    bore: BoreOrientation = .Vertical
+    tech: Option<Tech> = .None
+}
+
+priv const CHECK: u64 = 1
+priv const ORIENT: u64 = 2
+priv const EXPORT: u64 = 4
+priv const FIT: u64 = 8
+priv const PROFILES: u64 = 16
+
+/// Flag, the commands that take it, and whether a value follows.
+priv const FLAGS: [(str, u64, bool); 23] = [
+    ("--printer", 15, true), ("--material", 15, true), ("--unit", 7, true), ("--scale", 7, true), ("--layer-height", 7, true),
+    ("--nozzle", 15, true), ("--json", 31, false), ("--heatmap", 1, true), ("--placement", 5, true), ("--spec", 1, true),
+    ("--calibration", 9, true), ("--skip-wall-thickness", 1, false), ("--detail", 3, true), ("--include-faces", 3, false),
+    ("--out", 6, true), ("-o", 6, true), ("--orient", 4, false), ("--no-thumbnail", 4, false), ("--modifier", 4, true),
+    ("--shaft", 8, true), ("--clearance", 8, true), ("--orientation", 8, true), ("--tech", 16, true),
+]
+
+priv fn number(raw: str, flag: str) -> f64 fails { PrintError } {
+    let v = std.num.parse_f64(raw) catch { std.Malformed => fail usage("$flag requires a valid number, got '$raw'") }
+    if !v.is_finite() || v <= 0.0 { fail usage("$flag must be finite and > 0, got $raw") }
+    v
+}
+
+priv fn number_in(raw: str, flag: str, lo: f64, hi: f64) -> f64 fails { PrintError } {
+    let v = number(raw, flag)?
+    if v < lo || v > hi { fail usage("$flag must be in [${show_num(lo)}, ${show_num(hi)}] mm, got $raw") }
+    v
+}
+
+pub fn parse_detail(raw: str, what: str) -> Detail fails { PrintError } {
+    let t: str = raw.trim().lower()
+    match t {
+        "summary" => .Summary,
+        "compact" => .Compact,
+        "full" => .Full,
+        _ => fail usage("$what must be summary, compact, or full (got '$t')"),
+    }
+}
+
+priv fn Args.set(mut a: Args, flag: str, v: str) fails { PrintError } {
+    match flag {
+        "--printer" => { a.printer = v.clone() }
+        "--material" => { a.material = .Some(v.clone()) }
+        "--unit" => { a.unit = UnitMode.parse(v)? }
+        "--scale" => { a.scale = .Some(number(v, flag)?) }
+        "--layer-height" => { a.layer_height = .Some(number_in(v, flag, 0.005, 1.2)?) }
+        "--nozzle" => { a.nozzle = .Some(number_in(v, flag, 0.05, 5.0)?) }
+        "--json" => { a.json = true }
+        "--heatmap" => { a.heatmap = .Some(v.clone()) }
+        "--placement" => { a.placement = PlacementMode.parse(v) catch { sculta.Error { msg } => fail usage(msg) } }
+        "--spec" => { a.spec = .Some(v.clone()) }
+        "--calibration" => { a.calibration = .Some(v.clone()) }
+        "--skip-wall-thickness" => { a.skip_walls = true }
+        "--detail" => { a.detail = parse_detail(v, flag)? }
+        "--include-faces" => { a.detail = .Full }
+        "--out" | "-o" => { a.out = .Some(v.clone()) }
+        "--orient" => { a.orient = true }
+        "--no-thumbnail" => { a.thumbnail = false }
+        "--modifier" => { a.modifiers.push(v.clone()) }
+        "--shaft" => { a.shaft = .Some(number(v, flag)?) }
+        "--clearance" => {
+            let d = std.num.parse_f64(v) catch { std.Malformed => fail usage("$flag requires a finite number") }
+            if !d.is_finite() { fail usage("$flag must be finite") }
+            a.clearance = .Some(d)
+        }
+        "--orientation" => { a.bore = BoreOrientation.parse(v) catch { sculta.Error { msg } => fail usage(msg) } }
+        _ => { a.tech = .Some(parse_tech(v)?) }
+    }
+}
+
+priv fn parse_args(args: [str], command: u64, name: str) -> Args fails { PrintError } {
+    let a = Args {}
+    if command == EXPORT { a.placement = .Fixed }
+    let i: u64 = 0
+    while i < args.len() {
+        let raw = args[i]
+        i += 1
+        let eq = raw.find("=") catch { std.NotFound => raw.len() }
+        let flag = raw[0..eq]
+        let known = if flag == "--nominal-shaft" { "--shaft" } else if flag == "--radial-clearance" { "--clearance" } else { flag }
+        let takes: Option<bool> = .None
+        for f in FLAGS { if f.0 == known && f.1 & command != 0 { takes = .Some(f.2) } }
+        if takes is .Some(value) {
+            if !value {
+                if eq < raw.len() { fail usage("$flag does not take a value") }
+                a.set(known, "")?
+            } else if eq < raw.len() {
+                a.set(known, raw[eq + 1..raw.len()].clone())?
+            } else {
+                if i >= args.len() { fail usage("$flag requires a value") }
+                i += 1
+                a.set(known, args[i - 1])?
+            }
+        } else if command >= FIT {
+            fail usage("unknown argument '$raw' for $name")
+        } else if raw != "-" && raw.starts_with("-") {
+            fail usage("unknown flag '$raw' for $name")
+        } else {
+            if a.input.is_some() { fail usage("unexpected positional argument '$raw'") }
+            a.input = .Some(raw.clone())
+        }
+    }
+    a
+}
+
+priv fn Args.source(a: Args) -> str fails { PrintError } { if a.input is .Some(p) { p.clone() } else { fail usage("missing <input> path (or '-' for stdin)") } }
+
+priv fn Args.options(a: Args) -> DfmOptions {
+    DfmOptions { layer_height_mm: a.layer_height, nozzle_mm: a.nozzle, skip_wall_thickness: a.skip_walls, placement: a.placement }
+}
+
+/// The input in millimetres and how it got there.
+priv fn Args.load(a: Args) -> (LoadedInput, UnitScale) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { PrintError } {
+    let l = load_input_path(a.source()?, [])?
+    let u = l.resolve_units(a.unit, a.scale)?
+    let mm = l.scaled_to_mm(u.scale_to_mm)?
+    (move mm, move u)
+}
+
+priv fn Args.fit_profile(a: Args) -> FitCalibrationProfile needs { std.sys.Fs } fails { PrintError } {
+    let .Some(p) = a.calibration else { return FitCalibrationProfile {} }
+    FitCalibrationProfile.from_path(p) catch { sculta.Error { msg } => fail usage(msg) }
+}
+
+/// Unit, swaps and purge follow the report in `check --json` and in the tool result.
+pub fn report_tail(mut j: J, r: DfmReport, u: UnitScale) {
+    j.key("unit")
+    u.json(mut j)
+    j.kint("ams_swaps", r.stats.ams_swap_count)
+    j.knum("purge_grams", r.stats.purge_mass_g)
+}
+
+priv fn run_check(a: Args, mut out: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { PrintError } {
+    let _ = a.source()?
+    let (printer, material) = resolve_profiles(a.printer, a.material)?
+    let fits = a.fit_profile()?
+    let (mm, unit) = a.load()?
+    let r = mm.audit(printer, material, a.options())
+    if a.json {
+        let j = J.new()
+        j.obj()
+        r.json_fields(mut j, a.detail)
+        report_tail(mut j, r, unit)
+        j.end()
+        out.push(j.pretty())
+        out.push("\n")
+    } else {
+        let s: view PrintStats = r.stats
+        out.push("${if r.printable { "PASS" } else { "FAIL" }} printer=${r.printer_id} material=${r.material_id} placement=${r.checked_pose.mode.as_str()} size=${size_text(s.size_mm)}mm vol=${fx(s.volume_cm3, 2)}cm3 mass=${fx(s.total_mass_g, 1)}g time=${fx(s.total_time_min, 1)}min swaps=${s.ams_swap_count} purge=${fx(s.purge_mass_g, 2)}g\n")
+        for i in 0..9 { out.push("  check ${CHECK_KEYS[i]}: ${r.checks[i].key()}\n") }
+        for i in r.issues { out.push("  [${SEVERITY_NAMES[i.severity.to_u64()]}] ${i.check.key()}: ${i.message}\n") }
+        if a.heatmap is .Some(p) { out.push("  heatmap: $p\n") }
+    }
+    if r.printable { 0 } else { 3 }
+}
+
+priv fn size_text(s: [f64; 3]) -> str { "${fx(s[0], 1)}x${fx(s[1], 1)}x${fx(s[2], 1)}" }
+
+priv fn run_fit(a: Args, mut out: str) needs { std.sys.Fs } fails { PrintError } {
+    let .Some(shaft) = a.shaft else { fail usage("fit requires --shaft <mm>") }
+    let .Some(clearance) = a.clearance else { fail usage("fit requires --clearance <mm>") }
+    let (printer, material) = resolve_profiles(a.printer, a.material)?
+    let fits = a.fit_profile()?
+    let r = resolve_bore_fit(fits, printer.id, a.nozzle ?? printer.default_nozzle_mm, material.id, a.bore, shaft, clearance) catch { sculta.Error { msg } => fail usage(msg) }
+    if a.json {
+        let j = J.new()
+        r.json(mut j)
+        out.push(j.pretty())
+        out.push("\n")
+        return
+    }
+    let correction = "missing"
+    if r.diametral_correction_mm is .Some(c) { correction = "${if c.to_bits() >> 63 == 0 { "+" } else { "" }}${fx(c, 3)}mm" }
+    out.push("FIT printer=${r.printer_id} nozzle=${fx(r.nozzle_mm, 2)}mm material=${r.material_id} orientation=${r.orientation.as_str()} shaft=${fx(r.nominal_shaft_diameter_mm, 3)}mm radial_clearance=${fx(r.radial_clearance_mm, 3)}mm target_bore=${fx(r.target_finished_bore_diameter_mm, 3)}mm diametral_correction=$correction cutter=${fx(r.compensated_cutter_diameter_mm, 3)}mm status=${r.calibration_status}\n")
+}
+
+priv fn run_profiles(a: Args, mut out: str) {
+    if a.json {
+        let j = J.new()
+        profiles_json(mut j, a.tech)
+        out.push(j.pretty())
+        out.push("\n")
+    } else {
+        out.push(profiles_text(a.tech))
+    }
+}
+
+priv fn run(args: [str], mut out: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { PrintError } {
+    if args.len() == 0 {
+        out.push(HELP)
+        return 0
+    }
+    let rest = args[1..args.len()]
+    match args[0] {
+        "-h" | "--help" | "help" => { out.push(HELP) }
+        "-V" | "--version" | "version" => { out.push("sculta-print $VERSION\n") }
+        "check" => { return run_check(parse_args(rest, CHECK, "check")?, mut out)? }
+        "fit" => { run_fit(parse_args(rest, FIT, "fit")?, mut out)? }
+        "profiles" => { run_profiles(parse_args(rest, PROFILES, "profiles")?, mut out) }
+        other => { fail usage("unknown subcommand '$other'. Run `sculta-print --help`.") }
+    }
+    0
+}
+
+/// Exit status: 0 done, 1 failed, 2 wrong request, 3 not printable.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let out = ""
+        let status = run(std.os.args(), mut out) catch { PrintError { usage: wrong, msg } => {
+            std.sys.Stdio.eprintln("ERR: $msg")
+            if wrong { 2 } else { 1 }
+        } }
+        std.sys.Stdio.write_out(std.bytes.of_str(out)) catch { std.sys.IoError => { status = 1 } }
+        status
+    }
+}

@@ -13,13 +13,16 @@ pub struct V2 { pub x: f64, pub y: f64 }
 /// Twice the signed area of `o a b`: positive when `b` lies left of `o -> a`.
 @inline pub fn cross2(o: V2, a: V2, b: V2) -> f64 { (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x) }
 
-@inline priv fn turn_pop(mut h: Vec<V2>, from: u64, p: V2) {
-    while h.len() >= from + 2 && cross2(h[h.len() - 2], h[h.len() - 1], p) <= 0.0 { h.truncate(h.len() - 1) }
+@inline priv fn turn_pop(mut h: Vec<V2>, from: u64, p: V2, eps: f64) {
+    while h.len() >= from + 2 && cross2(h[h.len() - 2], h[h.len() - 1], p) <= eps { h.truncate(h.len() - 1) }
     h.push(p)
 }
 
 /// Counter-clockwise hull without collinear points. Skips points that are not finite.
-pub fn convex_hull_2d(pts: [V2]) -> Vec<V2> {
+pub fn convex_hull_2d(pts: [V2]) -> Vec<V2> { convex_hull_tol(pts, 1e-9, 0.0) }
+
+/// Points closer than `tol` count once, and turns of area `eps` or less are straight.
+pub fn convex_hull_tol(pts: [V2], tol: f64, eps: f64) -> Vec<V2> {
     let all: Vec<V2> = Vec.with_capacity(pts.len())
     for p in pts { if p.x.is_finite() && p.y.is_finite() { all.push(p) } }
     all.sort_by({ a, b => if a.x != b.x { sculta.invariants.total_cmp(a.x, b.x) } else { sculta.invariants.total_cmp(a.y, b.y) } })
@@ -27,16 +30,16 @@ pub fn convex_hull_2d(pts: [V2]) -> Vec<V2> {
     for p in all {
         if s.len() > 0 {
             let q = s[s.len() - 1]
-            if (p.x - q.x).abs() < 1e-9 && (p.y - q.y).abs() < 1e-9 { continue }
+            if (p.x - q.x).abs() < tol && (p.y - q.y).abs() < tol { continue }
         }
         s.push(p)
     }
     if s.len() <= 2 { return s }
     let hull: Vec<V2> = Vec.with_capacity(s.len() + 1)
-    for p in s { turn_pop(mut hull, 0, p) }
+    for p in s { turn_pop(mut hull, 0, p, eps) }
     hull.truncate(hull.len() - 1)
     let upper = hull.len()
-    for i in 0..s.len() { turn_pop(mut hull, upper, s[s.len() - 1 - i]) }
+    for i in 0..s.len() { turn_pop(mut hull, upper, s[s.len() - 1 - i], eps) }
     hull.truncate(hull.len() - 1)
     hull
 }

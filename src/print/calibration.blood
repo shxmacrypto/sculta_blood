@@ -157,8 +157,9 @@ pub fn FitCalibrationProfile.lookup(p: FitCalibrationProfile, printer_id: str, n
     .None
 }
 
-/// Cutter diameter for a shaft and a clearance per side, corrected for the process when measured.
-pub fn resolve_bore_fit(profile: Option<view FitCalibrationProfile>, printer_id: str, nozzle_mm: f64, material_id: str, orientation: BoreOrientation, shaft: f64, clearance: f64) -> FitResolution fails { sculta.Error } {
+/// Cutter diameter for a shaft and a clearance per side, corrected for the process when `fits`
+/// holds a measurement.
+pub fn resolve_bore_fit(fits: FitCalibrationProfile, printer_id: str, nozzle_mm: f64, material_id: str, orientation: BoreOrientation, shaft: f64, clearance: f64) -> FitResolution fails { sculta.Error } {
     if !shaft.is_finite() || shaft <= 0.0 { fail err("nominal_shaft_diameter_mm must be finite and > 0") }
     if !clearance.is_finite() { fail err("radial_clearance_mm must be finite") }
     if !nozzle_mm.is_finite() || nozzle_mm <= 0.0 { fail err("nozzle_mm must be finite and > 0") }
@@ -169,9 +170,9 @@ pub fn resolve_bore_fit(profile: Option<view FitCalibrationProfile>, printer_id:
     let mk = material_key(material_id)
     let correction: Option<f64> = .None
     let note: Option<str> = .None
-    if profile is .Some(p) && p.lookup(pk, nozzle_mm, mk, orientation) is .Some(i) {
-        correction = .Some(p.entries[i].bore_undersize_diameter_mm)
-        note = p.entries[i].notes.clone()
+    if fits.lookup(pk, nozzle_mm, mk, orientation) is .Some(i) {
+        correction = .Some(fits.entries[i].bore_undersize_diameter_mm)
+        note = fits.entries[i].notes.clone()
     } else {
         note = .Some("missing calibration for printer=$pk nozzle=${fx(nozzle_mm, 2)}mm material=$mk orientation=${orientation.as_str()} (other orientations are not inherited)")
     }
