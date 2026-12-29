@@ -1,0 +1,293 @@
+namespace sculta.cad
+
+/// How a face is written into the mesh.
+@derive(Copy)
+struct Paint {
+    tags: u32
+    surf: u32 = sculta.mesh.NO_SURF
+    same_sense: bool = true
+    mat: u16 = 0
+    op: u32
+    /// Reverse the corners given.
+    flip: bool = false
+}
+
+fn Paint.face(p: Paint, mut m: sculta.mesh.PolyMesh, verts: [u32]) {
+    let fi = m.add_face(verts, p.op)
+    if p.flip {
+        let s = m.faces[fi].start.to_u64()
+        let n = verts.len()
+        for i in 0..n { m.corners[s + i] = verts[n - 1 - i] }
+    }
+    m.faces[fi].tags = p.tags
+    m.faces[fi].surf = p.surf
+    m.faces[fi].same_sense = p.same_sense
+    m.faces[fi].mat_id = p.mat
+}
+
+/// The surface behind a parameter plane.
+enum Chart {
+    /// Cylinder or cone: arc length at radius `scale`, then height along `z`.
+    Revolved { o: sculta.math.Vec3, x: sculta.math.Vec3, y: sculta.math.Vec3, z: sculta.math.Vec3, base: f64, tan: f64, scale: f64 }
+    /// Sphere projected from the point opposite `z`.
+    Stereo { o: sculta.math.Vec3, x: sculta.math.Vec3, y: sculta.math.Vec3, z: sculta.math.Vec3, r: f64 }
+    Patch
+}
+
+fn revolved_point(o: sculta.math.Vec3, x: sculta.math.Vec3, y: sculta.math.Vec3, z: sculta.math.Vec3, r: f64, angle: f64, h: f64) -> sculta.math.Vec3 {
+    let (s, c) = std.f64.sin_cos(angle)
+    o.add_scaled(z, h).add_scaled(x, r * c).add_scaled(y, r * s)
+}
+
+/// A face in its parameter plane. Every boundary ring takes consecutive points, so the edges that
+/// must survive are those between ring neighbours.
+struct Trim {
+    uv: Vec<(f64, f64)>
+    vert: Vec<u32>
+    /// The next point of the ring, or NONE for an interior point.
+    next: Vec<u32>
+    outer: Vec<(f64, f64)>
+    outer_ids: Vec<u32>
+    holes: Vec<Hole>
+    inside: Vec<(f64, f64)>
+}
+
+fn Trim.new() -> Trim { Trim { uv: [], vert: [], next: [], outer: [], outer_ids: [], holes: [], inside: [] } }
+
+fn Trim.point(mut t: Trim, uv: (f64, f64), vert: u32) -> u32 {
+    let id = t.uv.len().to_u32()
+    t.uv.push(uv)
+    t.vert.push(vert)
+    t.next.push(NONE)
+    id
+}
+
+/// Links the points from `from` on into a ring.
+fn Trim.close_ring(mut t: Trim, from: u64) -> Vec<u32> {
+    let n = t.uv.len()
+    let ids: Vec<u32> = Vec.with_capacity(n - from)
+    for i in from..n {
+        ids.push(i.to_u32())
+        t.next[i] = (if i + 1 == n { from } else { i + 1 }).to_u32()
+    }
+    ids
+}
+
+/// Adds a boundary with its exact points, turned counter-clockwise when `ccw` and clockwise when
+/// not. Returns whether it was reversed.
+fn Trim.ring(mut t: Trim, mut m: sculta.mesh.PolyMesh, uv: [(f64, f64)], pts: [sculta.math.Vec3], ccw: bool) -> bool {
+    let area = signed_area(uv)
+    let back = if ccw { area < 0.0 } else { area > 0.0 }
+    let from = t.uv.len()
+    let n = uv.len()
+    for i in 0..n {
+        let k = if back { n - 1 - i } else { i }
+        let _ = t.point(uv[k], m.add_vert(pts[k]))
+    }
+    let ids = t.close_ring(from)
+    let turned: Vec<(f64, f64)> = Vec.with_capacity(n)
+    push_all(mut turned, t.uv.view_of()[from..from + n])
+    if ccw {
+        t.outer = turned
+        t.outer_ids = ids
+    } else {
+        t.holes.push(Hole { uv: turned, ids })
+    }
+    back
+}
+
+/// Smallest and largest coordinates of the outer boundary.
+fn Trim.bounds(t: Trim) -> (f64, f64, f64, f64) {
+    let x0 = std.f64.INFINITY
+    let x1 = std.f64.NEG_INFINITY
+    let y0 = std.f64.INFINITY
+    let y1 = std.f64.NEG_INFINITY
+    for p in t.outer {
+        x0 = x0.min(p.0)
+        x1 = x1.max(p.0)
+        y0 = y0.min(p.1)
+        y1 = y1.max(p.1)
+    }
+    (x0, x1, y0, y1)
+}
+
+/// Adds the inner nodes of an `nx` by `ny` grid over the outer boundary as places to refine.
+fn Trim.grid(mut t: Trim, nx: u64, ny: u64) {
+    let (x0, x1, y0, y1) = t.bounds()
+    for i in 1..nx {
+        let x = x0 + (x1 - x0) * (i.to_f64() / nx.to_f64())
+        for j in 1..ny { t.inside.push((x, y0 + (y1 - y0) * (j.to_f64() / ny.to_f64()))) }
+    }
+}
+
+@inline priv fn Trim.locked(t: Trim, a: u32, b: u32) -> bool { t.next[a.to_u64()] == b || t.next[b.to_u64()] == a }
+
+/// Triangulates, refines and writes the face. Boundary edges are never split or flipped, so
+/// neighbouring faces meet without gaps. Returns whether anything was written.
+fn Trim.write(mut t: Trim, mut m: sculta.mesh.PolyMesh, chart: Chart, patch: Option<view NurbsSurface>, split_edges: bool, paint: Paint) -> bool {
+    stitch_holes(mut t.outer, mut t.outer_ids, t.holes)
+    let tris: Vec<[u32; 3]> = Vec.with_capacity(t.outer.len() + t.inside.len() * 2)
+    ear_clip(t.outer, t.outer_ids, mut tris)
+    if tris.len() == 0 { return false }
+    let eval = Eval.new()
+    for k in 0..t.inside.len() { t.refine(mut m, mut tris, t.inside[k], chart, patch, split_edges, mut eval) }
+    t.flip_edges(mut tris)
+    let any = false
+    for i in 0..tris.len() {
+        let a = t.vert[tris[i][0].to_u64()]
+        let b = t.vert[tris[i][1].to_u64()]
+        let c = t.vert[tris[i][2].to_u64()]
+        if a == b || b == c || c == a { continue }
+        paint.face(mut m, [a, b, c])
+        any = true
+    }
+    any
+}
+
+priv fn Trim.refine(
+    mut t: Trim,
+    mut m: sculta.mesh.PolyMesh,
+    mut tris: Vec<[u32; 3]>,
+    p: (f64, f64),
+    chart: Chart,
+    patch: Option<view NurbsSurface>,
+    split_edges: bool,
+    mut eval: Eval,
+) {
+    let inside = NONE
+    let edge: Option<(u64, u32, u32)> = .None
+    for i in 0..tris.len() {
+        let a = tris[i][0]
+        let b = tris[i][1]
+        let c = tris[i][2]
+        let pa = t.uv[a.to_u64()]
+        let pb = t.uv[b.to_u64()]
+        let pc = t.uv[c.to_u64()]
+        let area = cross2(pa, pb, pc)
+        if !(area > 1e-12) { continue }
+        let l0 = cross2(pb, pc, p) / area
+        let l1 = cross2(pc, pa, p) / area
+        let l2 = cross2(pa, pb, p) / area
+        if l0 > 1e-3 && l1 > 1e-3 && l2 > 1e-3 {
+            inside = i.to_u32()
+            break
+        }
+        if !split_edges || l0 < -1e-6 || l1 < -1e-6 || l2 < -1e-6 { continue }
+        let (u, v) = if l0 <= 1e-3 && l1 > 1e-3 && l2 > 1e-3 {
+            (b, c)
+        } else if l1 <= 1e-3 && l0 > 1e-3 && l2 > 1e-3 {
+            (c, a)
+        } else if l2 <= 1e-3 && l0 > 1e-3 && l1 > 1e-3 {
+            (a, b)
+        } else {
+            continue
+        }
+        if !t.locked(u, v) { edge = .Some((i, u, v)) }
+    }
+    if inside == NONE && edge.is_none() { return }
+    let q = match chart {
+        .Revolved { o, x, y, z, base, tan, scale } => revolved_point(o, x, y, z, (base + p.1 * tan).max(0.0), p.0 / scale, p.1),
+        .Stereo { o, x, y, z, r } => {
+            let r2 = p.0 * p.0 + p.1 * p.1
+            let inv = 1.0 / (1.0 + r2)
+            o.add(x.mul(2.0 * p.0 * inv).add(y.mul(2.0 * p.1 * inv)).add(z.mul((1.0 - r2) * inv)).mul(r))
+        }
+        .Patch => {
+            let .Some(s) = patch else { return }
+            eval.partials(s, p.0, p.1).0
+        }
+    }
+    if !q.is_finite() { return }
+    if inside != NONE {
+        let id = t.point(p, m.add_vert(q))
+        let a = tris[inside.to_u64()][0]
+        let b = tris[inside.to_u64()][1]
+        let c = tris[inside.to_u64()][2]
+        tris[inside.to_u64()] = [a, b, id]
+        tris.push([b, c, id])
+        tris.push([c, a, id])
+        return
+    }
+    let .Some(e) = edge else { return }
+    let (t0, u, v) = e
+    for i in 0..tris.len() {
+        if i == t0 { continue }
+        for k in 0..3 {
+            if tris[i][k] != v || tris[i][(k + 1) % 3] != u { continue }
+            let d1 = tris[i][(k + 2) % 3]
+            let d0 = NONE
+            for w in tris[t0] { if w != u && w != v && d0 == NONE { d0 = w } }
+            if d0 == NONE { return }
+            let id = t.point(p, m.add_vert(q))
+            tris[t0] = [u, id, d0]
+            tris.push([id, v, d0])
+            tris[i] = [v, id, d1]
+            tris.push([id, u, d1])
+            return
+        }
+    }
+}
+
+/// Lawson passes over the inner edges in ascending order.
+priv fn Trim.flip_edges(t: Trim, mut tris: Vec<[u32; 3]>) {
+    // An edge is packed as 20 bits for each end and 24 for its triangle and corner.
+    if t.uv.len() >= 0xF_FFFF || tris.len() * 3 >= 0xFF_FFFF { return }
+    let edges: Vec<u64> = Vec.with_capacity(tris.len() * 3)
+    let touched: Vec<bool> = Vec.filled(tris.len(), false)
+    for _ in 0..24 {
+        edges.clear()
+        for i in 0..tris.len() {
+            touched[i] = false
+            for k in 0..3 {
+                let a = tris[i][k]
+                let b = tris[i][(k + 1) % 3]
+                if t.locked(a, b) { continue }
+                edges.push((std.num.min(a, b).to_u64() << 44) | (std.num.max(a, b).to_u64() << 24) | (i * 3 + k))
+            }
+        }
+        edges.sort()
+        let flipped = false
+        let at: u64 = 0
+        while at < edges.len() {
+            let key = edges[at] >> 24
+            let end = at + 1
+            while end < edges.len() && edges[end] >> 24 == key { end += 1 }
+            let first = at
+            at = end
+            if end - first != 2 { continue }
+            let e0 = edges[first] & 0xFF_FFFF
+            let e1 = edges[first + 1] & 0xFF_FFFF
+            let t0 = e0 / 3
+            let t1 = e1 / 3
+            if touched[t0] || touched[t1] { continue }
+            let a = tris[t0][e0 % 3]
+            let b = tris[t0][(e0 % 3 + 1) % 3]
+            let c = tris[t0][(e0 % 3 + 2) % 3]
+            let d = tris[t1][(e1 % 3 + 2) % 3]
+            let pa = t.uv[a.to_u64()]
+            let pb = t.uv[b.to_u64()]
+            let pc = t.uv[c.to_u64()]
+            let pd = t.uv[d.to_u64()]
+            if cross2(pc, pa, pd) <= 1e-12 || cross2(pd, pb, pc) <= 1e-12 { continue }
+            if in_circle(pa, pb, pc, pd) > 1e-12 {
+                tris[t0] = [a, d, c]
+                tris[t1] = [d, b, c]
+                touched[t0] = true
+                touched[t1] = true
+                flipped = true
+            }
+        }
+        if !flipped { return }
+    }
+}
+
+/// Positive when `d` lies inside the circle through the counter-clockwise `a`, `b`, `c`.
+@inline priv fn in_circle(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> f64 {
+    let ax = a.0 - d.0
+    let ay = a.1 - d.1
+    let bx = b.0 - d.0
+    let by = b.1 - d.1
+    let cx = c.0 - d.0
+    let cy = c.1 - d.1
+    (ax * ax + ay * ay) * (bx * cy - cx * by) - (bx * bx + by * by) * (ax * cy - cx * ay) + (cx * cx + cy * cy) * (ax * by - bx * ay)
+}

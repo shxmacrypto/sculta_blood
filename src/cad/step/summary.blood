@@ -1,0 +1,325 @@
+namespace sculta.cad
+
+/// Colour of a STEP `COLOUR_RGB`, display values from 0 to 1.
+@derive(Eq, Show)
+pub struct StepColor { pub name: str, pub rgb: [f64; 3] }
+
+/// One `NEXT_ASSEMBLY_USAGE_OCCURRENCE`.
+@derive(Eq, Show)
+pub struct StepAssemblyNode { pub parent: str, pub child: str, pub instance_name: str }
+
+/// Counted lists are sorted by name.
+@derive(Eq, Show)
+pub struct StepSolidSummary {
+    pub name: str
+    pub face_count: u64
+    pub surfaces: Vec<(str, u64)>
+    pub curves: Vec<(str, u64)>
+    pub color: Option<StepColor>
+}
+
+@derive(Eq, Show)
+pub struct StepDocumentSummary {
+    pub schema: str
+    pub unit: str
+    pub entity_count: u64
+    pub products: Vec<str>
+    pub assembly: Vec<StepAssemblyNode>
+    pub colors: Vec<StepColor>
+    pub solids: Vec<StepSolidSummary>
+    pub total_surfaces: Vec<(str, u64)>
+    pub total_curves: Vec<(str, u64)>
+}
+
+/// Colours and the items they style, sorted by item.
+struct Colors { all: Vec<StepColor>, items: Vec<(u64, u32)> }
+
+fn count_name(mut xs: Vec<(str, u64)>, name: str) {
+    let at: u64 = 0
+    while at < xs.len() && std.text.cmp(xs[at].0, name) == .Less { at += 1 }
+    if at < xs.len() && xs[at].0 == name { xs[at].1 += 1 } else { xs.insert(at, (name.clone(), 1)) ?? () }
+}
+
+fn Colors.of(c: Colors, item: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = c.items.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c.items[mid].0 < item { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < c.items.len() && c.items[lo].0 == item { .Some(c.items[lo].1.to_u64()) } else { .None }
+}
+
+/// Search for the colour behind a style. `dead` holds the least depth at which each entity was
+/// found to lead nowhere.
+struct ColorSearch { by_entity: Vec<u32>, dead: Vec<u8>, visits: u64 = 0 }
+
+priv fn ColorSearch.find(mut c: ColorSearch, d: Step, id: u64, depth: u8) -> u32 {
+    if depth > 8 || c.visits >= 1024 { return 0 }
+    let .Some(i) = d.find(id) else { return 0 }
+    if c.by_entity[i] > 0 { return c.by_entity[i] }
+    if c.dead[i] <= depth { return 0 }
+    c.dead[i] = depth
+    c.visits += 1
+    let found: u32 = 0
+    d.each_ref(d.ents[i]) { child =>
+        found = c.find(d, child, depth + 1)
+        found == 0
+    }
+    found
+}
+
+fn Step.colors(d: Step) -> Colors {
+    let out = Colors { all: [], items: [] }
+    let search = ColorSearch { by_entity: [], dead: [] }
+    let styled = false
+    for i in 0..d.ents.len() {
+        styled = styled || d.ents[i].kind == .StyledItem
+        if d.ents[i].kind != .Colour { continue }
+        let a = d.args(d.ents[i])
+        let .Some(r) = d.f64_arg(a, 1) else { continue }
+        let .Some(g) = d.f64_arg(a, 2) else { continue }
+        let .Some(b) = d.f64_arg(a, 3) else { continue }
+        if search.by_entity.len() == 0 {
+            search.by_entity = Vec.filled<u32>(d.ents.len(), 0)
+            search.dead = Vec.filled<u8>(d.ents.len(), 255)
+        }
+        out.all.push(StepColor { name: d.str_arg(a, 0), rgb: [clamp_f(r, 0.0, 1.0), clamp_f(g, 0.0, 1.0), clamp_f(b, 0.0, 1.0)] })
+        search.by_entity[i] = out.all.len().to_u32()
+    }
+    if !styled || out.all.len() == 0 { return out }
+    for e in d.ents {
+        if e.kind != .StyledItem { continue }
+        let a = d.args(e)
+        if a.n < 3 { continue }
+        let .Some(target) = d.ref_arg(a, 2) else { continue }
+        for s in d.refs(a.at[1]) {
+            search.visits = 0
+            let c = search.find(d, s, 0)
+            if c > 0 {
+                // The style now leads somewhere, whatever its depth.
+                if d.find(s) is .Some(i) { search.by_entity[i] = c }
+                out.items.push((target, c - 1))
+                break
+            }
+        }
+    }
+    // Of several styles on one item the last one counts.
+    let order: Vec<(u64, u32, u32)> = []
+    for i in 0..out.items.len() { order.push((out.items[i].0, i.to_u32(), out.items[i].1)) }
+    order.sort()
+    out.items.clear()
+    for i in 0..order.len() {
+        if i + 1 < order.len() && order[i + 1].0 == order[i].0 { continue }
+        out.items.push((order[i].0, order[i].2))
+    }
+    out
+}
+
+/// The closed shell behind a reference and whether its faces keep their sense.
+fn Step.shell(d: Step, id: u64) -> Option<(u64, bool)> {
+    let at = id
+    let keep = true
+    for _ in 0..8 {
+        let .Some(e) = d.get(at) else { return .None }
+        if e.kind != .OrientedShell { break }
+        // ORIENTED_CLOSED_SHELL(name, *, #closed_shell, .T.)
+        let a = d.args(e)
+        let next = d.ref_arg(a, 2)
+        if next.is_none() { next = d.ref_arg(a, 1) }
+        let .Some(n) = next else { return .None }
+        let flag = d.bool_arg(a, 3)
+        if flag.is_none() { flag = d.bool_arg(a, 2) }
+        keep = keep == (flag ?? true)
+        at = n
+    }
+    .Some((at, keep))
+}
+
+/// Outer shell, then the void shells, each once.
+fn Step.solid_shells(d: Step, e: Entity) -> Vec<(u64, bool)> {
+    let a = d.args(e)
+    let out: Vec<(u64, bool)> = []
+    if d.ref_arg(a, 1) is .Some(id) { if d.shell(id) is .Some(s) { out.push(s) } }
+    if e.kind == .SolidWithVoids && a.n > 2 {
+        for id in d.unique_refs(a.at[2]) {
+            if d.shell(id) is .Some(s) { out.push(s) }
+        }
+    }
+    if out.len() < 2 { return out }
+    let order: Vec<(u64, bool, u32)> = []
+    for i in 0..out.len() { order.push((out[i].0, out[i].1, i.to_u32())) }
+    order.sort()
+    let once: Vec<u32> = []
+    for i in 0..order.len() {
+        if i == 0 || order[i].0 != order[i - 1].0 || order[i].1 != order[i - 1].1 { once.push(order[i].2) }
+    }
+    once.sort()
+    [out[i.to_u64()] for i in once]
+}
+
+fn Step.shell_faces(d: Step, shell: u64) -> Vec<u64> {
+    let .Some(s) = d.shell(shell) else { return [] }
+    let .Some(e) = d.get(s.0) else { return [] }
+    let a = d.args(e)
+    if a.n > 1 { d.unique_refs(a.at[1]) } else { [] }
+}
+
+fn Step.surface_name(d: Step, id: u64) -> str {
+    let .Some(e) = d.get(id) else { return "Unknown" }
+    match e.kind {
+        .Plane => "Plane",
+        .Cylinder => "Cylinder",
+        .Cone => "Cone",
+        .Sphere => "Sphere",
+        .Torus => "Torus",
+        .SurfaceSpline => "BSplineSurface",
+        .Complex if d.mentions(e, "B_SPLINE_SURFACE") => "BSplineSurface",
+        _ => d.type_name(e),
+    }
+}
+
+fn Step.curve_name(d: Step, id: u64) -> str {
+    let .Some(e) = d.curve(id) else { return "Unknown" }
+    match e.kind {
+        .Line => "Line",
+        .Circle => "Circle",
+        .Ellipse => "Ellipse",
+        .CurveSpline => "BSpline",
+        .Complex if d.mentions(e, "B_SPLINE_CURVE") => "BSpline",
+        _ => d.type_name(e),
+    }
+}
+
+fn Step.solid_name(d: Step, e: Entity) -> str {
+    let name = d.str_arg(d.args(e), 0)
+    if name.len() > 0 { name } else { "solid_${e.id}" }
+}
+
+@inline fn is_solid(e: Entity) -> bool { e.kind == .Solid || e.kind == .SolidWithVoids }
+
+/// Uses of faces and edges looked at by one import. Files that need more repeat the same shells endlessly.
+const MAX_FACE_VISITS: u64 = 5000000
+
+@cold
+fn too_much_work() -> Error { step_err("STEP input repeats its shells too often") }
+
+fn Step.summarize(d: Step, colors: Colors) -> StepDocumentSummary fails { Error } {
+    let n = d.ents.len()
+    let products: Vec<str> = []
+    // Product number + 1 of each product and of what refers to it.
+    let of: Vec<u32> = Vec.filled<u32>(n, 0)
+    for want in [Kind.Product, Kind.Formation, Kind.ProductDefinition] {
+        for i in 0..n {
+            let e = d.ents[i]
+            if e.kind != want { continue }
+            let a = d.args(e)
+            if want == .Product {
+                let name = d.str_arg(a, 0)
+                products.push(if name.len() > 0 { name } else { "product_${e.id}" })
+                of[i] = products.len().to_u32()
+            } else if d.ref_arg(a, 2) is .Some(id) {
+                if d.find(id) is .Some(k) {
+                    let from: Kind = if want == .Formation { .Product } else { .Formation }
+                    if d.ents[k].kind == from { of[i] = of[k] }
+                }
+            }
+        }
+    }
+    let assembly: Vec<StepAssemblyNode> = []
+    for e in d.ents {
+        if e.kind != .Usage { continue }
+        let a = d.args(e)
+        let names: [str; 2] = ["", ""]
+        for k in 0..2 {
+            if d.ref_arg(a, 3 + k) is .Some(id) {
+                if d.find(id) is .Some(i) {
+                    if d.ents[i].kind == .ProductDefinition && of[i] > 0 { names[k] = products[of[i].to_u64() - 1].clone() }
+                }
+            }
+        }
+        assembly.push(StepAssemblyNode { parent: names[0].clone(), child: names[1].clone(), instance_name: d.str_arg(a, if a.n > 1 { 1 } else { 0 }) })
+    }
+
+    let unique: Vec<StepColor> = []
+    let shown: Vec<bool> = Vec.filled(colors.all.len(), false)
+    for it in colors.items {
+        // Items sharing one COLOUR_RGB need one look only.
+        if shown[it.1.to_u64()] { continue }
+        shown[it.1.to_u64()] = true
+        let c = colors.all[it.1.to_u64()]
+        let seen = false
+        for u in unique {
+            if u.name == c.name && (u.rgb[0] - c.rgb[0]).abs() < 1e-4 && (u.rgb[1] - c.rgb[1]).abs() < 1e-4 && (u.rgb[2] - c.rgb[2]).abs() < 1e-4 {
+                seen = true
+                break
+            }
+        }
+        if !seen { unique.push(c.clone()) }
+    }
+
+    let solids: Vec<StepSolidSummary> = []
+    let total_surfaces: Vec<(str, u64)> = []
+    let total_curves: Vec<(str, u64)> = []
+    // The solid that last counted each entity.
+    let counted: Vec<u32> = Vec.filled<u32>(n, 0)
+    let visits: u64 = 0
+    for e in d.ents {
+        if !is_solid(e) { continue }
+        let shells = d.solid_shells(e)
+        if shells.len() == 0 { continue }
+        let mark = solids.len().to_u32() + 1
+        let s = StepSolidSummary { name: d.solid_name(e), face_count: 0, surfaces: [], curves: [], color: .None }
+        let first: Option<u64> = .None
+        let missing: Vec<u64> = []
+        for sh in shells {
+            for fid in d.shell_faces(sh.0) {
+                visits += 1
+                if visits > MAX_FACE_VISITS { fail too_much_work() }
+                let at = d.find(fid)
+                match at {
+                    .Some(i) => {
+                        if counted[i] == mark { continue }
+                        counted[i] = mark
+                    }
+                    .None => { missing.push(fid) }
+                }
+                if first.is_none() { first = .Some(fid) }
+                s.face_count += 1
+                let .Some(f) = d.face_ref(fid) else { continue }
+                let kind = d.surface_name(f.surface)
+                count_name(mut s.surfaces, kind)
+                count_name(mut total_surfaces, kind)
+                for b in f.bounds {
+                    let edges = d.bound_edges(b.0)
+                    visits += edges.len()
+                    for u in edges {
+                        let .Some(i) = d.find(u.id) else { continue }
+                        if counted[i] == mark { continue }
+                        counted[i] = mark
+                        let .Some(ec) = d.edge_curve(u.id) else { continue }
+                        let curve = d.curve_name(ec.2)
+                        count_name(mut s.curves, curve)
+                        count_name(mut total_curves, curve)
+                    }
+                }
+            }
+        }
+        // A missing face named by several shells still counts once.
+        missing.sort()
+        for k in 1..missing.len() { if missing[k] == missing[k - 1] { s.face_count -= 1 } }
+        let color = colors.of(e.id)
+        if color.is_none() { if first is .Some(fid) { color = colors.of(fid) } }
+        if color is .Some(c) { s.color = .Some(colors.all[c].clone()) }
+        solids.push(s)
+    }
+    StepDocumentSummary {
+        schema: d.schema.clone(), unit: d.unit.symbol(), entity_count: n, products, assembly, colors: unique, solids, total_surfaces, total_curves,
+    }
+}
+
+/// Structure of a STEP file, without tessellating it.
+pub fn inspect_step_bytes(bytes: [u8]) -> StepDocumentSummary fails { Error } {
+    let d = Step.from_bytes(bytes)?
+    d.summarize(d.colors())?
+}

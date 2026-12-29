@@ -1,0 +1,19 @@
+namespace sculta.cad
+
+@cold
+fn io_err(e: std.sys.IoError) -> Error {
+    Error.new(.Io, match e.kind {
+        .NotFound => "The system cannot find the file specified. (os error 2)",
+        .Denied => "Access is denied. (os error 5)",
+        k => "$k",
+    })
+}
+
+/// A whole file of at most `max` bytes. `too_large` is the message for a larger one.
+priv fn read_file(path: str, max: u64, too_large: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let st = std.sys.Fs.stat(path) catch { e => fail io_err(e) }
+    if st.len > max { fail step_err(too_large) }
+    let bytes = std.sys.Fs.read(path) catch { e => fail io_err(e) }
+    if bytes.len() > max { fail step_err(too_large) }
+    bytes
+}
