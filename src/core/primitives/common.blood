@@ -53,3 +53,21 @@ priv fn plane_z(mut m: sculta.mesh.PolyMesh, z: f64, up: bool) -> u32 {
     let n = if up { sculta.math.Z } else { sculta.math.Z.neg() }
     m.add_surface(sculta.analytic.Surface.plane(sculta.math.v3(0.0, 0.0, z), n))
 }
+
+/// Append another solid, keeping tags, surfaces and op ids; lineage is renumbered.
+pub fn append_solid(mut m: sculta.mesh.PolyMesh, o: sculta.mesh.PolyMesh) {
+    let base = m.verts.len().to_u32()
+    let surf = m.surfaces.len().to_u32()
+    for v in o.verts { m.verts.push(v) }
+    for s in o.surfaces { m.surfaces.push(s) }
+    for fi in 0..o.faces.len() {
+        let f = o.faces[fi]
+        let t = m.intern_tags(o.tagsets[f.tags.to_u64()].names)
+        let at = m.add_face([base + v for v in o.loop_of(fi)], f.op_id)
+        m.faces[at].tags = t
+        if f.surf != sculta.mesh.NO_SURF {
+            m.faces[at].surf = surf + f.surf
+            m.faces[at].same_sense = f.same_sense
+        }
+    }
+}

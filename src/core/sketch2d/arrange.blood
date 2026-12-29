@@ -71,8 +71,8 @@ priv fn inside(rule: Rule, p: (f64, f64)) -> bool {
         }
         .Outward(orig, raw) => point_in_loop_2d(p, orig) || winding(p, raw) > 0,
         .Inward(orig, raw, d) => point_in_loop_2d(p, orig) && winding(p, raw) > 0 && dist_to_boundary(p, orig) >= d * 0.98,
-        .Bars(faces_in, us, vs, hw) => {
-            if !point_in_region_2d(p, faces_in) { return false }
+        .Bars(area_loops, us, vs, hw) => {
+            if !point_in_region_2d(p, area_loops) { return false }
             for u in us { if (p.0 - u).abs() <= hw { return true } }
             for v in vs { if (p.1 - v).abs() <= hw { return true } }
             false
@@ -290,9 +290,9 @@ priv fn keeps_distance(l: [(f64, f64)], orig: [(f64, f64)], d: f64) -> bool {
     true
 }
 
-priv fn cleaned_loops(faces_in: [Vec<(f64, f64)>], min_area: f64) -> Vec<Vec<(f64, f64)>> {
+priv fn cleaned_loops(area_loops: [Vec<(f64, f64)>], min_area: f64) -> Vec<Vec<(f64, f64)>> {
     let out: Vec<Vec<(f64, f64)>> = []
-    for l in faces_in {
+    for l in area_loops {
         let c = clean_loop_2d(l)
         if c.len() >= 3 && signed_area_2d(c).abs() > min_area { out.push(move c) }
     }
@@ -330,12 +330,12 @@ priv fn bar_centers(step: Option<f64>, lo: f64, hi: f64, hw: f64, label: str) ->
 }
 
 /// Grid of bars of width `width`, spaced `du` and/or `dv`, clipped to `region`.
-pub fn clip_grid_on_region_2d(faces_in: [Vec<(f64, f64)>], du: Option<f64>, dv: Option<f64>, width: f64) -> Vec<Vec<(f64, f64)>> fails { sculta.Error } {
+pub fn clip_grid_on_region_2d(area_loops: [Vec<(f64, f64)>], du: Option<f64>, dv: Option<f64>, width: f64) -> Vec<Vec<(f64, f64)>> fails { sculta.Error } {
     if !width.is_finite() || width <= 1e-6 { fail sculta.Error { msg: "grid_on: bar width 'w' must be finite and > 0 (got $width)" } }
     if du.is_none() && dv.is_none() { fail sculta.Error { msg: "grid_on: specify at least one spacing ('du' and/or 'dv')" } }
     if du is .Some(s) && (!s.is_finite() || s <= 1e-6) { fail sculta.Error { msg: "grid_on: spacing 'du' must be finite and > 0 (got $s)" } }
     if dv is .Some(s) && (!s.is_finite() || s <= 1e-6) { fail sculta.Error { msg: "grid_on: spacing 'dv' must be finite and > 0 (got $s)" } }
-    let clean = cleaned_loops(faces_in, 1e-12)
+    let clean = cleaned_loops(area_loops, 1e-12)
     if clean.len() == 0 { fail sculta.Error { msg: "grid_on: face region is empty or degenerate" } }
     let u_min: f64 = std.f64.INFINITY
     let u_max: f64 = std.f64.NEG_INFINITY
@@ -367,24 +367,7 @@ pub fn clip_grid_on_region_2d(faces_in: [Vec<(f64, f64)>], du: Option<f64>, dv: 
     arrange(segs, Rule.Bars(move clean, move us, move vs, hw))
 }
 
-priv fn append(mut m: sculta.mesh.PolyMesh, o: sculta.mesh.PolyMesh) {
-    let base = m.verts.len().to_u32()
-    let surf = m.surfaces.len().to_u32()
-    for v in o.verts { m.verts.push(v) }
-    for s in o.surfaces { m.surfaces.push(s) }
-    for fi in 0..o.faces.len() {
-        let f = o.faces[fi]
-        let t = m.intern_tags(o.tagsets[f.tags.to_u64()].names)
-        let at = m.add_face([base + v for v in o.loop_of(fi)], f.op_id)
-        m.faces[at].tags = t
-        if f.surf != sculta.mesh.NO_SURF {
-            m.faces[at].surf = surf + f.surf
-            m.faces[at].same_sense = f.same_sense
-        }
-    }
-}
-
-/// Extrude a faces_in from `z0` to `z1`, nesting loops into outers and holes by containment.
+/// Extrude a region from `z0` to `z1`, nesting loops into outers and holes by containment.
 pub fn extrude_region_2d(loops: [Vec<(f64, f64)>], z0: f64, z1: f64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
     if !z0.is_finite() || !z1.is_finite() || (z1 - z0).abs() <= 1e-9 { fail sculta.Error { msg: "extrude2d: z0 and z1 must be finite and distinct (got z0=$z0, z1=$z1)" } }
     let za = z0.min(z1)
@@ -425,7 +408,7 @@ pub fn extrude_region_2d(loops: [Vec<(f64, f64)>], z0: f64, z1: f64, op_id: u32)
         } else {
             sculta.curves.make_extrude_2d_with_holes(outer, holes, za, zb, id)?
         }
-        if made { append(mut merged, solid) } else { merged = move solid }
+        if made { sculta.primitives.append_solid(mut merged, solid) } else { merged = move solid }
         made = true
     }
     if !made { fail sculta.Error { msg: "extrude2d: no valid outer 2D contours found" } }
