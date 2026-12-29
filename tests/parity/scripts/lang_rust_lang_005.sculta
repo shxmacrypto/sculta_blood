@@ -1,0 +1,2 @@
+for = box(1, 1, 1)
+res = for | move(1, 0, 0)

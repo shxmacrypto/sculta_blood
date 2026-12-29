@@ -1,0 +1,1 @@
+p = box(1,1,1) | array(6,(2,0,0),union=false)

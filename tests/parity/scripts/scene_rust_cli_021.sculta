@@ -1,0 +1,2 @@
+pivot("origin")
+crate = box(2, 2, 1) | move(0, 0, 3)

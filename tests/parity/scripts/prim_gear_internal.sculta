@@ -1,0 +1,1 @@
+a = gear(24, module=1, h=2, internal=true, rim=2)

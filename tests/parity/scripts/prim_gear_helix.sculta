@@ -1,0 +1,1 @@
+a = gear(16, module=1, h=3, helix=20, helix_steps=6)

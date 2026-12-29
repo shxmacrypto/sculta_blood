@@ -1,0 +1,3 @@
+lamp = box(1, 1, 1)
+_q = sphere(0.3)
+inst(_q, at=[(3, 0, 0)], name="lamp")

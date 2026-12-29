@@ -1,0 +1,1 @@
+ball = sphere(1, segs=6, rings=2)

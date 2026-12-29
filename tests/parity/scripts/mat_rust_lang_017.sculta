@@ -1,0 +1,5 @@
+# a whole-line comment
+base = box(4, 2, 0.4)  # after a statement
+lid = box(1, 1, 1)
+  # between pipe steps
+  | mat("lid #2")

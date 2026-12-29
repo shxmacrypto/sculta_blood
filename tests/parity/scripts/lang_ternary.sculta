@@ -1,0 +1,2 @@
+big = 1
+a = box(3 if big else 1, 2 if not big else 4, 1 if big > 0 and big < 2 or false else 9)

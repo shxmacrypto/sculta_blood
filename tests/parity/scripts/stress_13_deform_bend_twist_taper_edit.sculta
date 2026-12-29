@@ -1,0 +1,4 @@
+bent = box(0.6, 0.3, 3.0, z0=0) | deform("bend", axis=z, angle=55, subdivs=10) | move(-2.0, 0, 0)
+twisted = box(0.7, 0.7, 3.0, z0=0) | deform("twist", axis=z, angle=90, subdivs=12)
+tapered = cyl(0.55, 3.0, segs=24, z0=0) | deform("taper", axis=z, factor=0.45, subdivs=8) | move(2.0, 0, 0)
+twisted = twisted | mat("indigo", color=(0.30, 0.35, 0.80), metallic=0.5, roughness=0.3)

@@ -1,0 +1,1 @@
+a = load_solid("fixtures/two_parts.glb")

@@ -1,0 +1,2 @@
+#! --dialect compact
+new a blob 1 2 3

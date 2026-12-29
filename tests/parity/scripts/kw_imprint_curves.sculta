@@ -1,0 +1,1 @@
+a = box(4,4,1) | imprint(curves=[[(-1,-1),(1,1)]], faces=top, closed=false)

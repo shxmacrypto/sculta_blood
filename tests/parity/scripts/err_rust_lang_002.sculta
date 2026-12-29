@@ -1,0 +1,5 @@
+a = box(5, 5, 5)
+checkpoint("leaked")
+section(a, 0.0)
+rollback("v1")
+b = box(-1, 1, 1)

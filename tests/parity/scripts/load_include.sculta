@@ -1,0 +1,2 @@
+include("fixtures/inc.sculta")
+a = box(w, w, w)

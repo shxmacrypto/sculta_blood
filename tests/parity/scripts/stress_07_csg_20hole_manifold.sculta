@@ -1,0 +1,7 @@
+def ring(n, r, z=0) = [(r * cos(2 * pi * i / n), r * sin(2 * pi * i / n), z) for i in range(n)]
+manifold = box(6, 6, 1.4, z0=0)
+  | bevel(vertical, 0.3, segs=2)
+  | cut(cyl(0.24, 2.2, segs=16), at=ring(16, 2.2, 0.7))
+  | cut(cyl(0.8, 2.2, segs=28, at=(0, 0, 0.7)))
+  | cut(cyl(0.32, 7.0, segs=20, axis=x, at=(0, 0, 0.7)))
+  | cut(cyl(0.32, 7.0, segs=20, axis=y, at=(0, 0, 0.7)))

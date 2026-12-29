@@ -1,0 +1,1 @@
+a = cyl(0.3,1) | pattern_linear(count=6, step=(1,1,0.5))

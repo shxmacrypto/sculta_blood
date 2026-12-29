@@ -1,0 +1,1 @@
+u = [m | move(0, 0, 2) for m in [box(1, 1, 1), cyl(0.5, 1, at=(3, 0, 0))]] | union()

@@ -1,0 +1,4 @@
+# leading comment
+a = box(2,2,2)   # trailing
+  | cut(cyl(0.5, 3))   # continued
+  | move(0,0,1)

@@ -1,0 +1,1 @@
+a = loft([(0,circle2d(2,segs=16)),(3,circle2d(1,segs=16))], t=0.2)

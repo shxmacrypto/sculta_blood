@@ -1,0 +1,13 @@
+units("mm")
+m = 2.0
+z1 = 12
+z2 = 24
+z3 = 18
+h = 8.0
+cd12 = m * (z1 + z2) / 2
+cd23 = m * (z2 + z3) / 2
+g1 = gear(z1, module=m, h=h, bore=3, z0=0) | mat("steel", color=(0.62, 0.68, 0.76), metallic=0.9, roughness=0.25)
+g2 = gear(z2, module=m, h=h, bore=4, z0=0) | rot(0, 0, 180 / z2) | move(cd12, 0, 0) | mat("brass", color=(0.82, 0.66, 0.28), metallic=0.88, roughness=0.28)
+g3 = gear(z3, module=m, h=h, bore=4, z0=0) | move(cd12 + cd23, 0, 0) | mat("copper", color=(0.82, 0.48, 0.34), metallic=0.88, roughness=0.30)
+clearance(g1, g2)
+clearance(g2, g3)
