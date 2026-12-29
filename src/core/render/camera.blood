@@ -123,6 +123,7 @@ fn Frame.clip(f: Frame, m: sculta.mesh.PolyMesh) -> Option<sculta.mesh.PolyMesh>
     let colored = m.colors.len() == m.corners.len()
     let cuts: Map<u64, u32> = Map.new()
     let span: u64 = 0
+    let split: Vec<[u32; 3]> = []
     for fi in 0..m.faces.len() {
         while span < m.smooth_spans.len() && fi >= m.smooth_spans[span].face_end {
             out.smooth_spans.push(sculta.mesh.SmoothSpan { face_end: out.faces.len(), ..m.smooth_spans[span] })
@@ -141,11 +142,13 @@ fn Frame.clip(f: Frame, m: sculta.mesh.PolyMesh) -> Option<sculta.mesh.PolyMesh>
             out.faces.push(sculta.mesh.Face { start, ..face })
             continue
         }
-        for t in m.triangulate_face_corners(fi) {
+        split.clear()
+        m.triangulate_face_corners_into(fi, mut split)
+        for t in split {
             let start = out.corners.len()
             for i in 0..3 {
-                let cu = face.start.to_u64() + t[i]
-                let cv = face.start.to_u64() + t[(i + 1) % 3]
+                let cu = face.start.to_u64() + t[i].to_u64()
+                let cv = face.start.to_u64() + t[(i + 1) % 3].to_u64()
                 let u = m.corners[cu]
                 let v = m.corners[cv]
                 let du = dist[u.to_u64()]

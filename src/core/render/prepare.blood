@@ -52,11 +52,25 @@ struct Draws {
     glass: Vec<u32>
 }
 
+/// Shading normals by index into `m.corners`.
+fn corner_normals(m: sculta.mesh.PolyMesh) -> Vec<sculta.math.Vec3> {
+    let (packed, off) = m.compute_corner_normals_flat()
+    let same = packed.len() == m.corners.len()
+    for fi in 0..m.faces.len() { if m.faces[fi].start.to_u64() != off[fi] { same = false } }
+    if same { return packed }
+    let out: Vec<sculta.math.Vec3> = Vec.filled(m.corners.len(), sculta.math.ZERO)
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        for k in 0..f.n.to_u64() { out[f.start.to_u64() + k] = packed[off[fi] + k] }
+    }
+    out
+}
+
 priv fn prepare(m: sculta.mesh.PolyMesh, mode: RenderMode, crease: Option<f64>) -> Draws {
     let nf = m.faces.len()
     let wire = mode == .Wire
     let d = Draws { tris: Vec.with_capacity(nf * 2), face_n: Vec.with_capacity(nf), corner_n: [], skins: [], edges: [], glass: [] }
-    if m.has_any_smooth() { d.corner_n = m.compute_corner_normals_flat().0 }
+    if m.has_any_smooth() { d.corner_n = corner_normals(m) }
     if !wire { for mat in m.materials { d.skins.push(Skin.of(mat)) } }
     let bare = d.skins.len()
     let none = f3(0.0, 0.0, 0.0)
@@ -66,6 +80,7 @@ priv fn prepare(m: sculta.mesh.PolyMesh, mode: RenderMode, crease: Option<f64>) 
     let runs: Vec<(u64, u32)> = Vec.with_capacity(m.corners.len())
     let faces: [sculta.mesh.Face] = m.faces
     let corners: [u32] = m.corners
+    let split: Vec<[u32; 3]> = []
     for fi in 0..nf {
         let f = faces[fi]
         let n = m.face_normal(fi)
@@ -100,16 +115,18 @@ priv fn prepare(m: sculta.mesh.PolyMesh, mode: RenderMode, crease: Option<f64>) 
         if count == 3 {
             d.push_tri(m, one, [0, 1, 2], start, painted, n)
         } else {
-            for t in m.triangulate_face_corners(fi) { d.push_tri(m, one, t, start, painted, n) }
+            split.clear()
+            m.triangulate_face_corners_into(fi, mut split)
+            for t in split { d.push_tri(m, one, t, start, painted, n) }
         }
     }
     d.edges = feature_edges(m, runs, d.face_n, wire, crease)
     d
 }
 
-@inline fn Draws.push_tri(mut d: Draws, m: sculta.mesh.PolyMesh, proto: Tri, k: [u64; 3], start: u64, painted: bool, n: sculta.math.Vec3) {
+@inline fn Draws.push_tri(mut d: Draws, m: sculta.mesh.PolyMesh, proto: Tri, k: [u32; 3], start: u64, painted: bool, n: sculta.math.Vec3) {
     let t = proto
-    let c: [u64; 3] = [start + k[0], start + k[1], start + k[2]]
+    let c: [u64; 3] = [start + k[0].to_u64(), start + k[1].to_u64(), start + k[2].to_u64()]
     t.c = [c[0].to_u32(), c[1].to_u32(), c[2].to_u32()]
     t.v = [m.corners[c[0]], m.corners[c[1]], m.corners[c[2]]]
     if d.corner_n.len() > 0 {
