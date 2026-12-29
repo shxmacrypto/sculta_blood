@@ -186,8 +186,10 @@ priv fn on_disk(s: Session, p: str) -> str {
 
 priv fn check_out_paths(s: Session, paths: [str]) needs { std.sys.Fs } fails { ToolError } {
     for p in paths {
-        try { sculta.fs_roots.check_inside_roots(s.roots, on_disk(s, p), "output path")? } catch {
-            sculta.Error { msg } => tool_error<()>("ERR: $msg")?,
+        let full = on_disk(s, p)
+        try { sculta.fs_roots.check_inside_roots(s.roots, full, "output path")? } catch {
+            // The message names the path as the client wrote it.
+            sculta.Error { msg } => tool_error<()>("ERR: ${msg.replace("'$full'", "'$p'")}")?,
         }
     }
 }
