@@ -1,0 +1,198 @@
+/// Measured fit allowances per printer, nozzle, material and bore direction. The mechanical fit
+/// (shaft and clearance) stays apart from the correction for the process.
+namespace sculta.print
+
+/// Direction of a bore's axis relative to the build plate.
+@derive(Copy, Eq, Show)
+pub enum BoreOrientation { Vertical, Horizontal, Angled }
+
+pub fn BoreOrientation.parse(raw: str) -> BoreOrientation fails { sculta.Error } {
+    let t: str = raw.trim().lower()
+    match t {
+        "vertical" | "v" | "z" => .Vertical,
+        "horizontal" | "h" | "xy" | "x" | "y" => .Horizontal,
+        "angled" | "oblique" => .Angled,
+        _ => fail sculta.Error { msg: "invalid bore orientation '$t' (expected vertical, horizontal, or angled)" },
+    }
+}
+
+pub fn BoreOrientation.from_axis(axis: sculta.math.Vec3) -> BoreOrientation {
+    let len = axis.len()
+    if !len.is_finite() || len <= 1e-12 { return .Angled }
+    let az = (axis.z / len).abs()
+    if az >= 0.996 { .Vertical } else if az <= 0.087 { .Horizontal } else { .Angled }
+}
+
+pub fn BoreOrientation.as_str(o: BoreOrientation) -> str {
+    match o { .Vertical => "vertical", .Horizontal => "horizontal", .Angled => "angled" }
+}
+
+pub struct FitCalibrationEntry {
+    pub printer: str
+    pub nozzle_mm: f64
+    pub material: str
+    pub orientation: BoreOrientation
+    /// How much smaller than modelled a bore prints, in diameter.
+    pub bore_undersize_diameter_mm: f64
+    pub notes: Option<str> = .None
+}
+
+pub struct FitCalibrationProfile {
+    pub units: str = "mm"
+    pub entries: Vec<FitCalibrationEntry> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum CalibrationStatus { Calibrated, Missing }
+
+pub fn CalibrationStatus.key(s: CalibrationStatus) -> str { if s == .Calibrated { "calibrated" } else { "missing" } }
+
+/// The numbers of one fit, in millimetres. The cutter is the target bore plus the correction.
+pub struct FitResolution {
+    pub printer_id: str
+    pub nozzle_mm: f64
+    pub material_id: str
+    pub orientation: BoreOrientation
+    pub nominal_shaft_diameter_mm: f64
+    pub radial_clearance_mm: f64
+    pub target_finished_bore_diameter_mm: f64
+    pub diametral_correction_mm: Option<f64>
+    pub compensated_cutter_diameter_mm: f64
+    pub calibration_status: CalibrationStatus
+    pub note: Option<str>
+}
+
+pub fn FitResolution.json(r: FitResolution, mut j: J) {
+    j.obj()
+    j.kstr("units", "mm")
+    j.kstr("printer_id", r.printer_id)
+    j.knum("nozzle_mm", r.nozzle_mm)
+    j.kstr("material_id", r.material_id)
+    j.kstr("orientation", r.orientation.as_str())
+    j.knum("nominal_shaft_diameter_mm", r.nominal_shaft_diameter_mm)
+    j.knum("radial_clearance_mm", r.radial_clearance_mm)
+    j.knum("target_finished_bore_diameter_mm", r.target_finished_bore_diameter_mm)
+    j.kopt("diametral_correction_mm", r.diametral_correction_mm)
+    j.knum("compensated_cutter_diameter_mm", r.compensated_cutter_diameter_mm)
+    j.kstr("calibration_status", r.calibration_status.key())
+    j.kstr_some("note", r.note)
+    j.end()
+}
+
+priv fn printer_key(raw: str) -> str { if get_printer(raw) is .Some(p) { p.id.clone() } else { raw.trim().lower() } }
+priv fn material_key(raw: str) -> str { if get_material(raw) is .Some(m) { m.id.clone() } else { raw.trim().upper() } }
+
+
+priv fn read_entry(src: str, n: sculta.sheet.json.Node) -> FitCalibrationEntry fails { sculta.Error } {
+    let e = FitCalibrationEntry { printer: "", nozzle_mm: 0.0, material: "", orientation: .Vertical, bore_undersize_diameter_mm: 0.0 }
+    let seen: Vec<str> = []
+    for f in fields_of(src, n, "FitCalibrationEntry")? {
+        let v: view sculta.sheet.json.Node = f.node
+        let key: str = if f.key == "diametral_correction_mm" { "bore_undersize_diameter_mm" } else { f.key.clone() }
+        match key {
+            "printer" | "nozzle_mm" | "material" | "orientation" | "bore_undersize_diameter_mm" | "notes" => once(src, mut seen, key, f)?,
+            _ => {}
+        }
+        match key {
+            "printer" => { e.printer = read_str(src, v)? }
+            "nozzle_mm" => { e.nozzle_mm = read_num(src, v)? }
+            "material" => { e.material = read_str(src, v)? }
+            "orientation" => {
+                let i = read_word(src, v, ["vertical", "horizontal", "angled"], "one of `vertical`, `horizontal`, `angled`")?
+                e.orientation = if i == 0 { .Vertical } else if i == 1 { .Horizontal } else { .Angled }
+            }
+            "bore_undersize_diameter_mm" => { e.bore_undersize_diameter_mm = read_num(src, v)? }
+            "notes" => { if v.v is .Null { e.notes = .None } else { e.notes = .Some(read_str(src, v)?) } }
+            _ => {}
+        }
+    }
+    need(src, n, seen, ["printer", "nozzle_mm", "material", "orientation", "bore_undersize_diameter_mm"])?
+    e
+}
+
+priv fn read_profile(src: str, n: sculta.sheet.json.Node) -> FitCalibrationProfile fails { sculta.Error } {
+    let p = FitCalibrationProfile {}
+    let seen: Vec<str> = []
+    for f in fields_of(src, n, "FitCalibrationProfile")? {
+        if f.key == "units" {
+            once(src, mut seen, f.key, f)?
+            p.units = read_str(src, f.node)?
+        } else if f.key == "entries" {
+            once(src, mut seen, f.key, f)?
+            for e in items_of(src, f.node)? { p.entries.push(read_entry(src, e)?) }
+        }
+    }
+    p
+}
+
+pub fn FitCalibrationProfile.from_json_str(raw: str) -> FitCalibrationProfile fails { sculta.Error } {
+    let n = sculta.sheet.json.parse(raw) catch { sculta.Error { msg } => fail err("invalid calibration JSON: $msg") }
+    let p = read_profile(raw, n) catch { sculta.Error { msg } => fail err("invalid calibration JSON: $msg") }
+    p.validate()?
+    p
+}
+
+pub fn FitCalibrationProfile.from_node(n: sculta.sheet.json.Node) -> FitCalibrationProfile fails { sculta.Error } {
+    let p = read_profile("", n) catch { sculta.Error { msg } => fail err("invalid calibration object: $msg") }
+    p.validate()?
+    p
+}
+
+pub fn FitCalibrationProfile.from_path(path: str) -> FitCalibrationProfile needs { std.sys.Fs } fails { sculta.Error } {
+    FitCalibrationProfile.from_json_str(read_text_file(path, "calibration")?)?
+}
+
+pub fn FitCalibrationProfile.validate(p: FitCalibrationProfile) fails { sculta.Error } {
+    if p.units.trim().lower() != "mm" { fail err("calibration profile units must be 'mm' (got '${p.units}')") }
+    for i in 0..p.entries.len() {
+        let e: view FitCalibrationEntry = p.entries[i]
+        if e.printer.trim().is_empty() || e.material.trim().is_empty() {
+            fail err("calibration entry $i must specify non-empty printer and material")
+        }
+        if !e.nozzle_mm.is_finite() || e.nozzle_mm <= 0.0 { fail err("calibration entry $i nozzle_mm must be finite and > 0") }
+        if !e.bore_undersize_diameter_mm.is_finite() { fail err("calibration entry $i bore_undersize_diameter_mm must be finite") }
+    }
+}
+
+/// Index of the entry for exactly this printer, nozzle, material and direction. Directions never
+/// stand in for each other.
+pub fn FitCalibrationProfile.lookup(p: FitCalibrationProfile, printer_id: str, nozzle_mm: f64, material_id: str, orientation: BoreOrientation) -> Option<u64> {
+    let pk = printer_key(printer_id)
+    let mk = material_key(material_id)
+    for i in 0..p.entries.len() {
+        let e: view FitCalibrationEntry = p.entries[i]
+        if e.orientation == orientation && (e.nozzle_mm - nozzle_mm).abs() <= 1e-3
+            && printer_key(e.printer) == pk && material_key(e.material) == mk {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Cutter diameter for a shaft and a clearance per side, corrected for the process when `fits`
+/// holds a measurement.
+pub fn resolve_bore_fit(fits: FitCalibrationProfile, printer_id: str, nozzle_mm: f64, material_id: str, orientation: BoreOrientation, shaft: f64, clearance: f64) -> FitResolution fails { sculta.Error } {
+    if !shaft.is_finite() || shaft <= 0.0 { fail err("nominal_shaft_diameter_mm must be finite and > 0") }
+    if !clearance.is_finite() { fail err("radial_clearance_mm must be finite") }
+    if !nozzle_mm.is_finite() || nozzle_mm <= 0.0 { fail err("nozzle_mm must be finite and > 0") }
+    let target = shaft + 2.0 * clearance
+    if target <= 0.0 { fail err("target finished bore diameter must be positive") }
+
+    let pk = printer_key(printer_id)
+    let mk = material_key(material_id)
+    let correction: Option<f64> = .None
+    let note: Option<str> = .None
+    if fits.lookup(pk, nozzle_mm, mk, orientation) is .Some(i) {
+        correction = .Some(fits.entries[i].bore_undersize_diameter_mm)
+        note = fits.entries[i].notes.clone()
+    } else {
+        note = .Some("missing calibration for printer=$pk nozzle=${fx(nozzle_mm, 2)}mm material=$mk orientation=${orientation.as_str()} (other orientations are not inherited)")
+    }
+    let cutter = target + (correction ?? 0.0)
+    if cutter <= 0.0 { fail err("compensated cutter diameter must be positive") }
+    FitResolution {
+        printer_id: pk, nozzle_mm, material_id: mk, orientation, nominal_shaft_diameter_mm: shaft, radial_clearance_mm: clearance,
+        target_finished_bore_diameter_mm: target, diametral_correction_mm: correction, compensated_cutter_diameter_mm: cutter,
+        calibration_status: if correction.is_some() { .Calibrated } else { .Missing }, note,
+    }
+}

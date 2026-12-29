@@ -1,0 +1,91 @@
+namespace sculta.print
+
+priv const MOUNT: str = """
+    {"units":"mm","bores":[{"id":"mount_a","axis":"z","center_mm":[-9.0,3.5],"pos_tol_mm":0.05,"diameter_mm":7.0,"diameter_tol_mm":0.05,"kind":"through","required":true}]}
+    """
+priv const FITS: str = """
+    {"units":"mm","entries":[
+    {"printer":"bambu_p1s","nozzle_mm":0.4,"material":"PLA","orientation":"vertical","bore_undersize_diameter_mm":0.20,"notes":"coupon #12 vertical bore undersize"},
+    {"printer":"bambu_x1c","nozzle_mm":0.4,"material":"PLA","orientation":"vertical","bore_undersize_diameter_mm":0.0}]}
+    """
+
+priv fn part_of(src: str) -> sculta.mesh.PolyMesh needs { std.sys.Fs, std.sys.Clock } fails { PrintError } { load_script("units(\"mm\")\npart = $src", "part", [])?.merged() }
+
+test "placement: a fixed part is checked where it is, and 3MF keeps the move" {
+    provide { std.sys.Host } {
+        let (one, pla) = resolve_profiles("bambu_x2d", .None)?
+        let (dual, _) = resolve_profiles("bambu_x2d_dual", .None)?
+        let fixed = DfmOptions { placement: .Fixed }
+        let auto = DfmOptions {}
+        let edge = part_of("box(20, 20, 5, at=(10, 100, 2.5))")?
+        let a = audit_mesh(edge, one, pla, fixed)
+        assert a.printable && a.checked_pose.mode == .Fixed && a.checked_pose.translation_mm == [0.0, 0.0, 0.0] && a.checked_pose.transform_3mf.is_none()
+        let b = audit_mesh(edge, dual, pla, auto)
+        assert b.printable && b.checked_pose.mode == .Auto && b.checked_pose.translation_mm[0] > 20.5 && b.checked_pose.transform_3mf.is_some()
+        let c = audit_mesh(edge, dual, pla, fixed)
+        assert !c.printable && c.status(.BuildVolume) == .Fail
+        assert !audit_mesh(part_of("box(20, 20, 5, at=(30.4, 100, 2.5))")?, dual, pla, fixed).printable
+        assert audit_mesh(part_of("box(20, 20, 5, at=(30.5, 100, 2.5))")?, dual, pla, fixed).printable
+        let d = audit_mesh(part_of("box(20, 20, 5, at=(-5, 100, 2.5))")?, one, pla, fixed)
+        assert !d.printable && d.status(.BuildVolume) == .Fail
+        let pose = compute_checked_pose(edge.aabb(), dual, auto)
+        assert pose.transform_3mf.is_some()
+        let file = export_3mf_parts([Part3mf { name: "part", mesh: edge.clone() }], dual, pla, Export3mfOptions { build_transform_mm: .Some(pose.translation_mm), include_thumbnail: false })?
+        let lo = sculta.import.import_mesh_bytes(file, "3mf")?.aabb().min.to_array()
+        for k in 0..3 { assert close_to(lo[k], pose.checked_bbox_min_mm[k], 1e-3) }
+    }
+}
+
+test "spec: place, size, depth and one hole per requirement" {
+    provide { std.sys.Host } {
+        let spec = SpecContract.from_json_str(MOUNT)?
+        let good = via_stl(part_of("box(44, 26, 8) | cut(cyl(3.5, 10), at=(-9, 3.5, 0))")?)?
+        let g = verify_spec(good, spec, FitContext {})
+        assert g.passed && g.count(.Pass) == 1 && g.count(.Fail) == 0 && g.count(.Unchecked) == 0
+        let s = verify_spec(via_stl(part_of("box(44, 26, 8) | cut(cyl(3.5, 10), at=(-9, 5, 0))")?)?, spec, FitContext {})
+        assert !s.passed && s.features[0].id == "mount_a" && s.features[0].status == .Fail
+        assert s.features[0].errors is .Some(e) && close_to(e.delta_mm[1], 1.5, 0.05) && close_to(e.position_mm, 1.5, 0.05)
+        let blind = via_stl(part_of("box(44, 26, 8) | cut(cyl(3.5, 10), at=(-9, 3.5, 4))")?)?
+        let b = verify_spec(blind, spec, FitContext {})
+        assert !b.passed && b.features[0].status == .Fail
+        assert b.features[0].measured is .Some(m) && !m.through
+        assert b.features[0].reason is .Some(why) && why.contains("blind")
+        let pocket = SpecContract.from_json_str("""
+            {"units":"mm","bores":[{"id":"pocket_a","axis":"z","center_mm":[-9.0,3.5],"pos_tol_mm":0.05,"diameter_mm":7.0,"diameter_tol_mm":0.05,"kind":"blind","depth_mm":5.0,"depth_tol_mm":0.1}]}
+            """)?
+        assert verify_spec(blind, pocket, FitContext {}).passed
+        let twice = SpecContract.from_json_str("""
+            {"units":"mm","bores":[{"id":"h1","axis":"z","center_mm":[-9.0,3.5],"diameter_mm":7.0},{"id":"h2","axis":"z","center_mm":[-9.0,3.5],"diameter_mm":7.0}]}
+            """)?
+        let t = verify_spec(good, twice, FitContext {})
+        assert !t.passed && t.count(.Pass) == 1 && t.count(.Fail) == 1
+        let none = verify_spec(sculta.mesh.PolyMesh.new(), spec, FitContext {})
+        assert !none.passed && none.count(.Unchecked) == 1 && none.features[0].status == .Unchecked
+        assert none.features[0].reason is .Some(r) && !r.is_empty()
+    }
+}
+
+test "spec: broken contracts are refused" {
+    for bad in ["", "[]", "{\"bores\":3}", "{\"units\":\"inch\",\"bores\":[]}", "{\"units\":\"mm\",\"bores\":[{\"id\":\"a\",\"axis\":\"w\",\"center_mm\":[0,0],\"diameter_mm\":7}]}", "{\"units\":\"mm\",\"bores\":[{\"id\":\"a\",\"axis\":\"z\",\"center_mm\":[0,0],\"diameter_mm\":-7}]}"] {
+        assert (try SpecContract.from_json_str(bad)).is_err()
+    }
+}
+
+test "fit: measured corrections, and none taken from another direction" {
+    provide { std.sys.Host } {
+        let fits = FitCalibrationProfile.from_json_str(FITS)?
+        let v = resolve_bore_fit(fits, "bambu_p1s", 0.4, "PLA", .Vertical, 10.0, 0.15)?
+        assert v.calibration_status == .Calibrated && v.nominal_shaft_diameter_mm == 10.0 && v.radial_clearance_mm == 0.15
+        assert close_to(v.target_finished_bore_diameter_mm, 10.30, 1e-12) && v.diametral_correction_mm == .Some(0.20) && close_to(v.compensated_cutter_diameter_mm, 10.50, 1e-12)
+        let z = resolve_bore_fit(fits, "bambu_x1c", 0.4, "PLA", .Vertical, 10.0, 0.15)?
+        assert z.calibration_status == .Calibrated && z.diametral_correction_mm == .Some(0.0) && close_to(z.compensated_cutter_diameter_mm, 10.30, 1e-12)
+        let h = resolve_bore_fit(fits, "bambu_p1s", 0.4, "PLA", .Horizontal, 10.0, 0.15)?
+        assert h.calibration_status == .Missing && h.diametral_correction_mm.is_none() && close_to(h.compensated_cutter_diameter_mm, 10.30, 1e-12)
+        assert close_to(h.target_finished_bore_diameter_mm, 10.30, 1e-12) && h.note is .Some(n) && n.contains("missing calibration")
+        let spec = SpecContract.from_json_str("""
+            {"units":"mm","bores":[{"id":"bearing_bore","axis":"z","center_mm":[0.0,0.0],"nominal_shaft_diameter_mm":10.0,"radial_clearance_mm":0.15,"diameter_tol_mm":0.05}]}
+            """)?
+        let r = verify_spec(part_of("box(30,30,8,z0=0) | cut(cyl(5.25,12,at=(0,0,4)))")?, spec, FitContext { printer_id: "bambu_p1s", nozzle_mm: 0.4, material_id: "PLA", fits })
+        assert r.passed && r.features[0].fit is .Some(f) && close_to(f.compensated_cutter_diameter_mm, 10.50, 1e-12)
+    }
+}

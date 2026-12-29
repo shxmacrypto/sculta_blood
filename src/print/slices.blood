@@ -1,0 +1,342 @@
+/// Horizontal cross-sections as closed outlines, and whether one layer rests on another.
+namespace sculta.print
+
+@derive(Copy)
+priv struct Seg { p0: V2, p1: V2, face: u32 }
+
+@derive(Copy)
+priv struct Outline {
+    /// `pts[p0..p1]` and `faces[f0..f1]` of the slice.
+    p0: u64
+    p1: u64
+    f0: u64
+    f1: u64
+    min: V2
+    max: V2
+    hole: bool
+}
+
+pub struct Slice { pts: Vec<V2> = [], faces: Vec<u32> = [], loops: Vec<Outline> = [] }
+
+@inline priv fn Slice.points(s: Slice, l: Outline) -> [V2] { s.pts[l.p0..l.p1] }
+
+/// Buffers kept between slices.
+priv struct Slicer { segs: Vec<Seg> = [], head: Vec<u32> = [], next: Vec<u32> = [], used: Vec<bool> = [], mask: u64 = 0 }
+
+priv const CELLS: f64 = 10000.0
+
+@inline @overflow(wrap) priv fn cell_hash(x: i64, y: i64) -> u64 {
+    let h = (x.cast_unsigned() * 0x9E37_79B9_7F4A_7C15) ^ (y.cast_unsigned() * 0xC2B2_AE3D_27D4_EB4F)
+    h ^ (h >> 29)
+}
+
+/// Where triangle `t` crosses the plane, wound so the solid lies left.
+@inline priv fn Slicer.cut(mut w: Slicer, vs: [sculta.math.Vec3], t: [u32; 3], face: u32, z: f64) {
+    let v = [vs[t[0].to_u64()], vs[t[1].to_u64()], vs[t[2].to_u64()]]
+    let d = [v[0].z - z, v[1].z - z, v[2].z - z]
+    let up0 = d[0] >= 0.0
+    let up1 = d[1] >= 0.0
+    let up2 = d[2] >= 0.0
+    if up0 == up1 && up1 == up2 { return }
+    // The corner alone on its side starts one crossing and ends the other.
+    let lone: u64 = if up1 == up2 { 0 } else if up0 == up2 { 1 } else { 2 }
+    let b = if lone == 2 { 0 } else { lone + 1 }
+    let c = if b == 2 { 0 } else { b + 1 }
+    let p = xy(v[lone].lerp(v[b], d[lone] / (d[lone] - d[b])))
+    let q = xy(v[c].lerp(v[lone], d[c] / (d[c] - d[lone])))
+    if p.dist(q) <= 1e-8 || !p.dist(q).is_finite() { return }
+    let n = v[1].sub(v[0]).cross(v[2].sub(v[0]))
+    if (q.y - p.y) * n.x - (q.x - p.x) * n.y >= 0.0 { w.segs.push(Seg { p0: p, p1: q, face }) } else { w.segs.push(Seg { p0: q, p1: p, face }) }
+}
+
+priv fn Slicer.index_starts(mut w: Slicer) {
+    let n = w.segs.len()
+    let size: u64 = 16
+    while size < n * 2 { size *= 2 }
+    w.mask = size - 1
+    w.head = Vec.filled(size, NONE)
+    w.next = Vec.filled(n, NONE)
+    w.used = Vec.filled(n, false)
+    for k in 0..n {
+        // Backwards, so each chain runs forwards.
+        let i = n - 1 - k
+        let p = w.segs[i].p0
+        let h = cell_hash((p.x * CELLS).round().to_i64(), (p.y * CELLS).round().to_i64()) & w.mask
+        w.next[i] = w.head[h]
+        w.head[h] = i.to_u32()
+    }
+}
+
+/// The unused segment starting nearest to `p`, within a hundredth of a millimetre.
+priv fn Slicer.follow(w: Slicer, p: V2) -> u32 {
+    let gx = p.x * CELLS
+    let gy = p.y * CELLS
+    let cx = gx.round()
+    let cy = gy.round()
+    let best: f64 = 1e-6
+    let found = NONE
+    // The cell of `p` first: the eight around it matter only when nearer than what it held.
+    for k in 0..9 {
+        let ox = [0.0f64, -1.0, 0.0, 1.0, -1.0, 1.0, -1.0, 0.0, 1.0][k]
+        let oy = [0.0f64, -1.0, -1.0, -1.0, 0.0, 0.0, 1.0, 1.0, 1.0][k]
+        if k > 0 {
+            let ex = if ox == 0.0 { 0.0 } else { (0.5 - (gx - cx) * ox) / CELLS }
+            let ey = if oy == 0.0 { 0.0 } else { (0.5 - (gy - cy) * oy) / CELLS }
+            if ex * ex + ey * ey > best { continue }
+        }
+        let i = w.head[cell_hash((cx + ox).to_i64(), (cy + oy).to_i64()) & w.mask]
+        while i != NONE {
+            let at = i.to_u64()
+            if !w.used[at] {
+                let d2 = p.dist_sq(w.segs[at].p0)
+                if d2 < best {
+                    best = d2
+                    found = i
+                }
+            }
+            i = w.next[at]
+        }
+    }
+    if found != NONE { return found }
+    best = 1e-4
+    for i in 0..w.segs.len() {
+        if !w.used[i] {
+            let d2 = p.dist_sq(w.segs[i].p0)
+            if d2 < best {
+                best = d2
+                found = i.to_u32()
+            }
+        }
+    }
+    found
+}
+
+/// Join the segments cut so far into outlines and forget them.
+priv fn Slicer.chain(mut w: Slicer) -> Slice {
+    let out = Slice {}
+    let n = w.segs.len()
+    if n == 0 { return out }
+    w.index_starts()
+    for first in 0..n {
+        if w.used[first] { continue }
+        w.used[first] = true
+        let origin = w.segs[first].p0
+        let cur = w.segs[first].p1
+        let p0 = out.pts.len()
+        let f0 = out.faces.len()
+        out.pts.push(origin)
+        out.pts.push(cur)
+        out.faces.push(w.segs[first].face)
+        for _ in 0..n {
+            if cur.dist_sq(origin) < 1e-8 { break }
+            let i = w.follow(cur)
+            if i == NONE { break }
+            w.used[i.to_u64()] = true
+            cur = w.segs[i.to_u64()].p1
+            out.pts.push(cur)
+            out.faces.push(w.segs[i.to_u64()].face)
+        }
+        if out.pts.len() - p0 >= 3 && cur.dist_sq(origin) < 1e-6 { out.pts.truncate(out.pts.len() - 1) }
+        let l = Outline { p0, p1: out.pts.len(), f0, f1: out.faces.len(), min: origin, max: origin, hole: false }
+        let area2: f64 = 0.0
+        if l.p1 - p0 >= 3 {
+            let a = out.pts[l.p1 - 1]
+            for k in p0..l.p1 {
+                let b = out.pts[k]
+                area2 += a.x * b.y - b.x * a.y
+                l.min = v2(l.min.x.min(b.x), l.min.y.min(b.y))
+                l.max = v2(l.max.x.max(b.x), l.max.y.max(b.y))
+                a = b
+            }
+        }
+        if 0.5 * area2.abs() <= 1e-5 {
+            out.pts.truncate(p0)
+            out.faces.truncate(f0)
+            continue
+        }
+        l.hole = area2 < 0.0
+        out.loops.push(l)
+    }
+    w.segs.clear()
+    out
+}
+
+/// Outlines at each height of `levels` (ascending). One pass files every triangle under the
+/// levels it crosses, so a slice only visits its own triangles.
+pub struct Sections { start: Vec<u32>, tris: Vec<u32>, tri_face: Vec<u32>, work: Slicer }
+
+pub fn Sections.new(m: sculta.mesh.PolyMesh, topo: Topo, levels: [f64]) -> Sections {
+    let nt = topo.tris.len()
+    let nl = levels.len()
+    let s = Sections { start: Vec.filled(nl + 1, 0), tris: [], tri_face: Vec.with_capacity(nt), work: Slicer {} }
+    for fi in 0..m.faces.len() { for _ in topo.tri_start[fi]..topo.tri_start[fi + 1] { s.tri_face.push(fi.to_u32()) } }
+    // Levels in `(lowest, highest]` cross a triangle.
+    let spans: Vec<(u32, u32)> = Vec.with_capacity(nt)
+    for t in topo.tris {
+        let a = m.verts[t[0].to_u64()].z
+        let b = m.verts[t[1].to_u64()].z
+        let c = m.verts[t[2].to_u64()].z
+        let from = first_above(levels, a.min(b).min(c))
+        let to = first_above(levels, a.max(b).max(c))
+        spans.push((from.to_u32(), to.to_u32()))
+        for l in from..to { s.start[l + 1] += 1 }
+    }
+    prefix(mut s.start)
+    let at = s.start.clone()
+    s.tris = Vec.filled(s.start[nl].to_u64(), 0)
+    for ti in 0..nt {
+        for l in spans[ti].0.to_u64()..spans[ti].1.to_u64() {
+            s.tris[at[l].to_u64()] = ti.to_u32()
+            at[l] += 1
+        }
+    }
+    s
+}
+
+/// Number of levels at or below `z`.
+priv fn first_above(levels: [f64], z: f64) -> u64 {
+    let lo: u64 = 0
+    let hi = levels.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if levels[mid] <= z { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+pub fn Sections.at_level(mut s: Sections, m: sculta.mesh.PolyMesh, topo: Topo, level: u64, z: f64) -> Slice {
+    for k in s.start[level].to_u64()..s.start[level + 1].to_u64() {
+        let ti = s.tris[k].to_u64()
+        s.work.cut(m.verts, topo.tris[ti], s.tri_face[ti], z)
+    }
+    s.work.chain()
+}
+
+pub fn Sections.at_height(mut s: Sections, m: sculta.mesh.PolyMesh, topo: Topo, z: f64) -> Slice {
+    for ti in 0..topo.tris.len() { s.work.cut(m.verts, topo.tris[ti], s.tri_face[ti], z) }
+    s.work.chain()
+}
+
+priv fn Slice.winding(s: Slice, l: Outline, q: V2) -> i64 {
+    if q.x < l.min.x - 1e-6 || q.x > l.max.x + 1e-6 || q.y < l.min.y - 1e-6 || q.y > l.max.y + 1e-6 { return 0 }
+    let w: i64 = 0
+    let a = s.pts[l.p1 - 1]
+    for b in s.points(l) {
+        if a.y <= q.y {
+            if b.y > q.y && cross2(a, b, q) > 0.0 { w += 1 }
+        } else if b.y <= q.y && cross2(a, b, q) < 0.0 {
+            w -= 1
+        }
+        a = b
+    }
+    w
+}
+
+priv fn Slice.solid_at(s: Slice, q: V2) -> bool {
+    let w: i64 = 0
+    for l in s.loops { w += s.winding(l, q) }
+    w > 0
+}
+
+/// A point on the middle height of the outline, between its first two crossings.
+priv fn Slice.inner_point(s: Slice, l: Outline) -> V2 {
+    let y = 0.5 * (l.min.y + l.max.y)
+    // The two smallest crossings.
+    let x0 = std.f64.INFINITY
+    let x1 = std.f64.INFINITY
+    let sum = v2(0.0, 0.0)
+    let a = s.pts[l.p1 - 1]
+    for b in s.points(l) {
+        sum = v2(sum.x + b.x, sum.y + b.y)
+        if (a.y <= y) != (b.y <= y) {
+            let x = a.x + (y - a.y) / (b.y - a.y) * (b.x - a.x)
+            if x < x0 {
+                x1 = x0
+                x0 = x
+            } else {
+                x1 = x1.min(x)
+            }
+        }
+        a = b
+    }
+    if x1.is_finite() { return v2(0.5 * (x0 + x1), y) }
+    let n = (l.p1 - l.p0).to_f64()
+    v2(sum.x / n, sum.y / n)
+}
+
+@inline priv fn boxes_touch(a: Outline, b: Outline, tol: f64) -> bool {
+    a.max.x >= b.min.x - tol && a.min.x <= b.max.x + tol && a.max.y >= b.min.y - tol && a.min.y <= b.max.y + tol
+}
+
+/// Whether the outline point `q` sits on solid of the layer below or within `tol` of its rim.
+priv fn Slice.holds(below: Slice, q: V2, near: [u32], tol: f64) -> bool {
+    if below.solid_at(q) { return true }
+    let tol2 = tol * tol
+    for li in near {
+        let l = below.loops[li.to_u64()]
+        let out = q.x < l.min.x - tol || q.x > l.max.x + tol || q.y < l.min.y - tol || q.y > l.max.y + tol
+        if out { continue }
+        let a = below.pts[l.p1 - 1]
+        for b in below.points(l) {
+            if dist_sq_pt_seg_2d(q, a, b) <= tol2 { return true }
+            a = b
+        }
+    }
+    false
+}
+
+@inline priv fn crosses(a: V2, b: V2, c: V2, d: V2) -> bool {
+    if a.x.max(b.x) < c.x.min(d.x) - 1e-6 || c.x.max(d.x) < a.x.min(b.x) - 1e-6 { return false }
+    if a.y.max(b.y) < c.y.min(d.y) - 1e-6 || c.y.max(d.y) < a.y.min(b.y) - 1e-6 { return false }
+    let d1 = cross2(c, d, a)
+    let d2 = cross2(c, d, b)
+    let d3 = cross2(a, b, c)
+    let d4 = cross2(a, b, d)
+    ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0)) && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
+}
+
+/// Whether outline `li` of this layer rests on the layer below.
+pub fn Slice.rests_on(s: Slice, li: u64, below: Slice, tol: f64) -> bool {
+    let l = s.loops[li]
+    let near: Vec<u32> = []
+    for i in 0..below.loops.len() { if !below.loops[i].hole && boxes_touch(l, below.loops[i], tol) { near.push(i.to_u32()) } }
+    if near.len() == 0 { return false }
+
+    // Its own rim, at up to 63 points.
+    let step = std.num.max((l.p1 - l.p0) / 32, 1)
+    let k = l.p0
+    while k < l.p1 {
+        if below.holds(s.pts[k], near, tol) { return true }
+        k += step
+    }
+    if below.holds(s.inner_point(l), near, tol) { return true }
+
+    // A wide flange over a narrow post: the post's points lie inside the flange.
+    for bi in near {
+        let b = below.loops[bi.to_u64()]
+        let bstep = std.num.max((b.p1 - b.p0) / 32, 1)
+        k = b.p0
+        while k < b.p1 {
+            let q = below.pts[k]
+            if s.winding(l, q) > 0 && s.solid_at(q) { return true }
+            k += bstep
+        }
+        let q = below.inner_point(b)
+        if below.solid_at(q) && s.winding(l, q) > 0 && s.solid_at(q) { return true }
+    }
+
+    // Thin ribs that only cross.
+    for bi in near {
+        let b = below.loops[bi.to_u64()]
+        let p = s.pts[l.p1 - 1]
+        for q in s.points(l) {
+            let c = below.pts[b.p1 - 1]
+            for d in below.points(b) {
+                if crosses(p, q, c, d) { return true }
+                c = d
+            }
+            p = q
+        }
+    }
+    false
+}

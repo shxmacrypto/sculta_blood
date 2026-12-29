@@ -1,0 +1,57 @@
+namespace sculta.print
+
+priv fn span(x: f64, y: f64, z: f64) -> sculta.math.Aabb { sculta.math.Aabb { min: sculta.math.ZERO, max: sculta.math.v3(x, y, z) } }
+
+test "units: names" {
+    assert UnitMode.parse("auto")? == .Auto && UnitMode.parse("M")? == .Meters && UnitMode.parse("meters")? == .Meters
+    assert UnitMode.parse("mm")? == .Millimeters && UnitMode.parse("millimeter")? == .Millimeters
+    assert (try UnitMode.parse("inch")).is_err()
+    assert UnitMode.Auto.symbol() == "auto" && UnitMode.Meters.symbol() == "m" && UnitMode.Millimeters.symbol() == "mm"
+}
+
+test "units: guesses and given scales" {
+    let m = resolve_unit_scale(.Auto, .None, true, span(0.04, 0.04, 0.04))?
+    assert m.scale_to_mm == 1000.0 && m.source_unit == "m" && m.inferred && m.warnings.len() == 0
+    let big = resolve_unit_scale(.Auto, .None, true, span(20.0, 20.0, 20.0))?
+    assert big.scale_to_mm == 1000.0 && big.warnings.len() > 0
+    let mm = resolve_unit_scale(.Auto, .None, false, span(40.0, 30.0, 10.0))?
+    assert mm.scale_to_mm == 1.0 && mm.source_unit == "mm" && mm.warnings.len() == 0
+    let small = resolve_unit_scale(.Auto, .None, false, span(0.1, 0.05, 0.02))?
+    assert small.scale_to_mm == 1000.0 && small.source_unit == "m" && small.warnings.len() > 0
+    let own = resolve_unit_scale(.Meters, .Some(25.4), false, span(40.0, 30.0, 10.0))?
+    assert own.scale_to_mm == 25.4 && own.source_unit == "custom" && !own.inferred && own.warnings.len() == 1
+    for k in [0.0f64, -1.0, std.f64.NAN] { assert (try resolve_unit_scale(.Auto, .Some(k), false, span(40.0, 30.0, 10.0))).is_err() }
+    let none = resolve_unit_scale(.Auto, .None, false, sculta.math.Aabb.empty())?
+    assert none.scale_to_mm == 1.0 && none.warnings.len() > 0
+}
+
+test "units: a scaled scene keeps its parts, their order and the open ones" {
+    let s = sculta.scene.Scene.new()
+    s.strict_manifold = false
+    let open = sculta.primitives.make_box(0.02, 0.02, 0.02, 2)
+    let _ = open.faces.pop()?
+    let flat = sculta.mesh.PolyMesh.new()
+    add_points(mut flat, [(0.0, 0.0, 0.0), (0.01, 0.0, 0.0), (0.0, 0.01, 0.0)])
+    let _ = flat.add_face([0, 1, 2], 3)
+    let _ = s.set_part("zeta", move open)?
+    let _ = s.set_part("mid", move flat)?
+    let _ = s.set_part("alpha", sculta.primitives.make_box(0.04, 0.04, 0.02, 1))?
+    s.strict_manifold = true
+    assert (s.last_part_name() ?? "") == "alpha"
+    let t = scale_scene_to_mm(s, 1000.0)
+    assert (t.last_part_name() ?? "") == "alpha" && t.strict_manifold && std.text.join(t.part_names(), ",") == "alpha,mid,zeta"
+    assert close_to(t.get_part("alpha")?.aabb().size().x, 40.0, 1e-9) && close_to(t.get_part("zeta")?.aabb().size().z, 20.0, 1e-9)
+    assert close_to(scene_aabb(t).size().x, 40.0, 1e-9)
+}
+
+test "units: bounds that are no numbers or overflow" {
+    let inf = std.f64.INFINITY
+    let nan = std.f64.NAN
+    for lo in [(0.0f64, nan), (nan, 10.0), (inf, 10.0)] {
+        let b = sculta.math.Aabb { min: sculta.math.v3(lo.0, 0.0, 0.0), max: sculta.math.v3(lo.1, 10.0, 10.0) }
+        assert (try resolve_unit_scale(.Auto, .None, false, b)) is .Err(e) && e.msg.starts_with("invalid or empty mesh")
+    }
+    let huge = span(1e308, 1e308, 0.0)
+    assert (try resolve_unit_scale(.Meters, .None, false, huge)) is .Err(e) && e.msg.starts_with("invalid or empty mesh")
+    assert (try resolve_unit_scale(.Auto, .Some(1000.0), false, huge)) is .Err(e) && e.msg.starts_with("invalid or empty mesh")
+}

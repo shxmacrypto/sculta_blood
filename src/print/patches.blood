@@ -1,0 +1,176 @@
+/// Flat regions of the surface with their rims, all in shared flat arrays.
+namespace sculta.print
+
+@derive(Copy)
+pub struct Rim {
+    u: u32
+    v: u32
+    a: V2
+    b: V2
+    /// Across the edge, `NONE` where the surface is open or folded.
+    face: u32
+    patch: u32
+}
+
+@derive(Copy)
+pub struct Patch {
+    normal: sculta.math.Vec3
+    u_axis: sculta.math.Vec3
+    v_axis: sculta.math.Vec3
+    origin: sculta.math.Vec3
+    area: f64
+    min: V2
+    max: V2
+    /// `faces[f0..f1]`, ascending, and `rims[r0..r1]`.
+    f0: u64
+    f1: u64
+    r0: u64
+    r1: u64
+}
+
+pub struct Patches { list: Vec<Patch>, faces: Vec<u32>, rims: Vec<Rim>, of_face: Vec<u32> }
+
+@inline pub fn Patch.flat(p: Patch, q: sculta.math.Vec3) -> V2 {
+    let d = q.sub(p.origin)
+    v2(d.dot(p.u_axis), d.dot(p.v_axis))
+}
+
+@inline pub fn Patches.at(p: Patches, id: u32) -> Patch { p.list[id.to_u64()] }
+@inline pub fn Patches.rims_of(p: Patches, id: u32) -> [Rim] {
+    let r = p.list[id.to_u64()]
+    p.rims[r.r0..r.r1]
+}
+
+@inline priv fn is_unit(n: sculta.math.Vec3) -> bool { n.is_finite() && n.len_sq() >= 0.5 }
+
+pub fn Patches.new(m: sculta.mesh.PolyMesh, topo: Topo, pose: Pose) -> Patches {
+    let nf = m.faces.len()
+    let vs: [sculta.math.Vec3] = m.verts
+    let out = Patches { list: [], faces: Vec.with_capacity(nf), rims: [], of_face: Vec.filled(nf, NONE) }
+    let stack: Vec<u32> = []
+    for seed in 0..nf {
+        let n0 = pose.normals[seed]
+        if out.of_face[seed] != NONE || pose.areas[seed] < 1e-6 || !is_unit(n0) || m.faces[seed].n < 3 { continue }
+        let id = out.list.len().to_u32()
+        let p0 = vs[m.corners[m.faces[seed].start.to_u64()].to_u64()]
+        let f0 = out.faces.len()
+        out.of_face[seed] = id
+        stack.push(seed.to_u32())
+        while stack.len() > 0 {
+            let f = stack[stack.len() - 1]
+            stack.truncate(stack.len() - 1)
+            out.faces.push(f)
+            let s = m.faces[f.to_u64()].start.to_u64()
+            for k in s..s + m.faces[f.to_u64()].n.to_u64() {
+                let g = topo.across(topo.corner_edge[k], f)
+                if g == NONE || out.of_face[g.to_u64()] != NONE { continue }
+                let gi = g.to_u64()
+                if pose.areas[gi] < 1e-6 || !is_unit(pose.normals[gi]) || n0.dot(pose.normals[gi]) < 0.999 || m.faces[gi].n < 3 { continue }
+                let flat = true
+                for v in m.loop_of(gi) { if vs[v.to_u64()].sub(p0).dot(n0).abs() > 1e-3 { flat = false } }
+                if !flat { continue }
+                out.of_face[gi] = id
+                stack.push(g)
+            }
+        }
+        let f1 = out.faces.len()
+        std.slice.sort_u32(mut out.faces.items.slice_mut(f0, f1))
+        let (ua, va) = ortho_basis(n0)
+        let inf = std.f64.INFINITY
+        let p = Patch { normal: n0, u_axis: ua, v_axis: va, origin: p0, area: 0.0, min: v2(inf, inf), max: v2(-inf, -inf), f0, f1, r0: out.rims.len(), r1: 0 }
+        for i in f0..f1 {
+            let f = out.faces[i]
+            p.area += pose.areas[f.to_u64()]
+            let s = m.faces[f.to_u64()].start.to_u64()
+            let n = m.faces[f.to_u64()].n.to_u64()
+            for k in 0..n {
+                let u = m.corners[s + k]
+                let v = m.corners[s + (if k + 1 == n { 0 } else { k + 1 })]
+                let a = p.flat(vs[u.to_u64()])
+                p.min = v2(p.min.x.min(a.x), p.min.y.min(a.y))
+                p.max = v2(p.max.x.max(a.x), p.max.y.max(a.y))
+                let g = topo.across(topo.corner_edge[s + k], f)
+                if g != NONE && out.of_face[g.to_u64()] == id { continue }
+                out.rims.push(Rim { u, v, a, b: p.flat(vs[v.to_u64()]), face: g, patch: NONE })
+            }
+        }
+        p.r1 = out.rims.len()
+        out.list.push(p)
+    }
+    for i in 0..out.rims.len() { if out.rims[i].face != NONE { out.rims[i].patch = out.of_face[out.rims[i].face.to_u64()] } }
+    out
+}
+
+@inline priv fn same_edge(a: Rim, b: Rim) -> bool { (a.u == b.u && a.v == b.v) || (a.u == b.v && a.v == b.u) }
+
+/// Distance from `p` across the patch, square to the edge `e`; 0 when nothing stands opposite.
+priv fn span_across(rims: [Rim], p: V2, e: Rim) -> f64 {
+    let len = e.a.dist(e.b)
+    if len < 1e-9 { return 0.0 }
+    let dir = v2(-(e.b.y - e.a.y) / len, (e.b.x - e.a.x) / len)
+    let best = std.f64.INFINITY
+    for r in rims { if !same_edge(r, e) { best = best.min(ray_seg_2d(p, dir, r.a, r.b)) } }
+    if best.is_finite() { best } else { 0.0 }
+}
+
+/// Width of the patch at `q`: across from its nearest edge, or along that edge when shorter.
+priv fn width_at(rims: [Rim], q: V2, near: Rim, d: f64) -> f64 {
+    let len = near.a.dist(near.b)
+    if len < 1e-9 { return 0.0 }
+    let t = v2((near.b.x - near.a.x) / len, (near.b.y - near.a.y) / len)
+    let across = std.f64.INFINITY
+    let ahead = std.f64.INFINITY
+    let back = std.f64.INFINITY
+    for r in rims {
+        across = across.min(ray_seg_2d(q, v2(-t.y, t.x), r.a, r.b))
+        ahead = ahead.min(ray_seg_2d(q, t, r.a, r.b))
+        back = back.min(ray_seg_2d(q, v2(-t.x, -t.y), r.a, r.b))
+    }
+    (d + across).min(ahead + back)
+}
+
+@derive(Copy)
+priv struct PatchTri { face: u32, va: sculta.math.Vec3, vb: sculta.math.Vec3, vc: sculta.math.Vec3, a: V2, b: V2, c: V2, area2: f64 }
+
+pub fn Patches.triangles(ps: Patches, m: sculta.mesh.PolyMesh, topo: Topo, id: u32, mut out: Vec<PatchTri>) {
+    out.clear()
+    let p = ps.at(id)
+    for i in p.f0..p.f1 {
+        let face = ps.faces[i]
+        for t in topo.tris_of(face.to_u64()) {
+            let va = m.verts[t[0].to_u64()]
+            let vb = m.verts[t[1].to_u64()]
+            let vc = m.verts[t[2].to_u64()]
+            let a = p.flat(va)
+            let b = p.flat(vb)
+            let c = p.flat(vc)
+            let area2 = cross2(a, b, c).abs()
+            if area2 >= 1e-12 { out.push(PatchTri { face, va, vb, vc, a, b, c, area2 }) }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Sample { at: sculta.math.Vec3, face: u32 }
+
+/// The point of the patch above `q`, and its face.
+priv fn point_over(q: V2, tris: [PatchTri]) -> Option<Sample> {
+    for t in tris {
+        let den = (t.b.y - t.c.y) * (t.a.x - t.c.x) + (t.c.x - t.b.x) * (t.a.y - t.c.y)
+        if den.abs() < 1e-12 { continue }
+        let l0 = ((t.b.y - t.c.y) * (q.x - t.c.x) + (t.c.x - t.b.x) * (q.y - t.c.y)) / den
+        let l1 = ((t.c.y - t.a.y) * (q.x - t.c.x) + (t.a.x - t.c.x) * (q.y - t.c.y)) / den
+        let l2 = 1.0 - l0 - l1
+        if l0 >= -1e-9 && l1 >= -1e-9 && l2 >= -1e-9 {
+            return .Some(Sample { at: t.va.mul(l0).add(t.vb.mul(l1)).add(t.vc.mul(l2)), face: t.face })
+        }
+    }
+    .None
+}
+
+/// Add a sample unless one is already there.
+priv fn add_sample(mut out: Vec<Sample>, s: Sample) -> bool {
+    for o in out { if o.at.sub(s.at).len_sq() <= 1e-12 { return false } }
+    out.push(s)
+    true
+}

@@ -1,0 +1,154 @@
+namespace sculta.print
+
+priv fn wall_is(m: sculta.mesh.PolyMesh, s: CheckStatus) -> bool fails { PrintError } { look(m, "bambu_x1c", "PLA")?.status(.WallThickness) == s }
+/// Passes with no thin face at all.
+priv fn wall_ok(m: sculta.mesh.PolyMesh) -> bool fails { PrintError } {
+    let r = look(m, "bambu_x1c", "PLA")?
+    r.status(.WallThickness) == .Pass && r.stats.thin_wall_face_count == 0
+}
+priv fn wall_thin(m: sculta.mesh.PolyMesh, below: f64) -> bool fails { PrintError } {
+    let r = look(m, "bambu_x1c", "PLA")?
+    r.status(.WallThickness) == .Fail && thinnest(r) < below
+}
+priv fn cone(a: f64, b: f64, h: f64, segs: u64) -> sculta.mesh.PolyMesh { sculta.primitives.make_cone(a, b, h, segs, 1) }
+/// A block with a pocket off its middle that leaves a floor of 0.4 mm.
+priv fn pocketed() -> sculta.mesh.PolyMesh fails { sculta.Error } { carve(block(100.0, 100.0, 10.0, 0.0, 0.0, 5.0), block(20.0, 20.0, 9.6, 25.0, 25.0, 5.2))? }
+
+test "walls: a razor, a thin floor away from the middle, and solids" {
+    let razor = look(block(0.005, 200.0, 200.0, 0.0, 0.0, 100.0), "bambu_p1s", "PLA")?
+    assert razor.status(.WallThickness) == .Fail && thinnest(razor) < 0.01
+    let m = pocketed()?
+    let r = look(m, "bambu_p1s", "PLA")?
+    assert r.status(.WallThickness) == .Fail && thinnest(r) < 0.5
+    let floor = m.faces.len()
+    for fi in 0..m.faces.len() { if m.face_normal(fi).z < -0.95 && m.face_centroid(fi).z < 0.01 && r.face_severities[fi] == SEV_CRITICAL { floor = fi } }
+    assert floor < m.faces.len()
+    assert wall_ok(block(100.0, 100.0, 20.0, 0.0, 0.0, 10.0))?
+    assert wall_ok(flare(35.0))?
+}
+
+test "walls: solid cones pass after a trip through STL" {
+    let r = turn(cone(10.0, 40.0, 20.0, 32), "bambu_x1c")?
+    assert r.rotated
+    let again = look(via_stl(r.mesh)?, "bambu_x1c", "PLA")?
+    assert again.status(.WallThickness) == .Pass && again.stats.thin_wall_face_count == 0 && thinnest(again) > 1.0
+    assert wall_ok(via_stl(flare(35.0))?)?
+    assert wall_ok(via_stl(cone(16.0, 4.0, 8.0, 32))?)?
+    assert wall_ok(via_stl(cone(20.0, 5.0, 15.0, 32))?)?
+}
+
+priv const BRACKET: str = """
+    bracket = box(0.060, 0.040, 0.006, z0=0)
+      | add(box(0.060, 0.006, 0.030, at=(0, -0.017, 0), z0=0.004))
+      | add(box(0.006, 0.024, 0.020, at=(0, -0.005, 0), z0=0.004))
+      | cut(cyl(0.0022, 0.020, at=[(-0.022, 0.010, 0), (0.022, 0.010, 0), (-0.022, -0.004, 0), (0.022, -0.004, 0)]))
+      | cut(cyl(0.005, 0.020, axis=y, at=(0, -0.017, 0.020)))
+      | mat("petg_black", color=(0.15, 0.15, 0.17))
+    """
+
+test "walls: the sliver in a bracket is found, before and after STL" {
+    provide { std.sys.Host } {
+        let m = load_script(BRACKET, "bracket", [])?.scaled_to_mm(1000.0)?.merged()
+        assert wall_thin(m, 0.05)?
+        assert wall_thin(via_stl(m)?, 0.05)?
+    }
+}
+
+test "walls: blades, tabs, shells, pockets and razors fail after STL" {
+    let half = 20.0 * sculta.math.to_radians(7.5).tan()
+    assert wall_thin(via_stl(sculta.primitives.make_extrude_2d([(-half, 0.0), (half, 0.0), (0.0, 20.0)], 0.0, 20.0, 1)?)?, 0.42)?
+    assert wall_thin(via_stl(join(block(40.0, 40.0, 20.0, 0.0, 0.0, 10.0), block(0.4, 20.0, 10.0, 0.0, 0.0, 25.0))?)?, 0.45)?
+    assert wall_thin(via_stl(sculta.ops.shell_solid(block(20.0, 20.0, 20.0, 0.0, 0.0, 10.0), 0.35, true, 2)?)?, 0.42)?
+    assert wall_thin(via_stl(pocketed()?)?, 0.45)?
+    assert wall_thin(via_stl(block(0.005, 40.0, 40.0, 0.0, 0.0, 20.0))?, 0.01)?
+}
+
+test "walls: a groove passes, and turned inside out fails" {
+    let m = sculta.primitives.make_extrude_2d([(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (10.4, 20.0), (10.0, 18.8), (9.6, 20.0), (0.0, 20.0)], 0.0, 20.0, 1)?
+    let r = look(m, "bambu_x1c", "PLA")?
+    assert r.status(.Watertight) == .Pass && r.status(.WallThickness) == .Pass
+    m.flip_winding()
+    let f = look(m, "bambu_x1c", "PLA")?
+    assert f.status(.Watertight) == .Fail && f.status(.WallThickness) == .Fail
+}
+
+test "walls: blunt wedges under 20 degrees" {
+    for deg in [15.0f64, 19.0] {
+        for tip in [0.1f64, 0.2, 0.5] {
+            let base = 0.5 * tip + 19.25 * sculta.math.to_radians(deg * 0.5).tan()
+            let m = sculta.primitives.make_extrude_2d([(-base, 0.0), (base, 0.0), (0.5 * tip, 19.25), (-0.5 * tip, 19.25)], 0.0, 20.0, 1)?
+            stand(mut m)
+            let r = look(via_stl(m)?, "bambu_x1c", "PLA")?
+            let want: CheckStatus = if tip < 0.42 { .Fail } else { .Warn }
+            assert r.status(.WallThickness) == want
+            assert thinnest(r) < tip + 0.1 && r.stats.thin_wall_face_count > 0
+        }
+    }
+}
+
+test "walls: sharp points fail and broad ones pass" {
+    assert wall_thin(via_stl(cone(2.0, 0.0, 20.0, 32))?, 0.2)?
+    assert wall_thin(via_stl(cone(2.828, 0.0, 15.0, 4))?, 0.2)?
+    assert wall_ok(via_stl(cone(10.0, 0.0, 15.0, 32))?)?
+    for segs in [32u64, 128, 256] { assert wall_ok(cone(8.0, 2.0, 8.0, segs))? }
+}
+
+test "walls: small chamfers on a solid block pass" {
+    provide { std.sys.Host } {
+        for mm in ["0.2", "0.5"] {
+            let l = load_script("b = box(40, 40, 20) | align(z, min, 0) | bevel(top_rim, $mm)", "b", [])?
+            assert wall_ok(via_stl(l.merged())?)?
+        }
+    }
+}
+
+/// A ridge of `tip` along X over a rectangle, or a point for 0. `round` bends the ridge.
+priv fn spear(hx: f64, hy: f64, tip: f64, round: bool) -> sculta.mesh.PolyMesh {
+    let m = sculta.mesh.PolyMesh.new()
+    add_points(mut m, [(-hx, -hy, 0.0), (hx, -hy, 0.0), (hx, hy, 0.0), (-hx, hy, 0.0)])
+    let t = 0.5 * tip
+    let _ = m.add_face([0, 3, 2, 1], 1)
+    if tip == 0.0 {
+        let _ = m.add_vert(sculta.math.v3(0.0, 0.0, 20.0))
+        add_faces(mut m, [[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]])
+    } else if !round {
+        let _ = m.add_vert(sculta.math.v3(-t, 0.0, 20.0))
+        let _ = m.add_vert(sculta.math.v3(t, 0.0, 20.0))
+        let _ = m.add_face([1, 2, 5], 1)
+        let _ = m.add_face([3, 0, 4], 1)
+        let _ = m.add_face([0, 1, 5, 4], 1)
+        let _ = m.add_face([2, 3, 4, 5], 1)
+    } else {
+        add_points(mut m, [(t, 0.0, 20.0), (t / 3.0, 0.0, 20.045), (-t / 3.0, 0.0, 20.045), (-t, 0.0, 20.0)])
+        add_faces(mut m, [[1, 2, 4], [3, 0, 7], [0, 1, 4], [0, 4, 5], [0, 5, 6], [0, 6, 7], [2, 3, 7], [2, 7, 6], [2, 6, 5], [2, 5, 4]])
+    }
+    let _ = m.ensure_outward_winding()
+    m
+}
+priv fn spear_fails(m: sculta.mesh.PolyMesh, below: f64) -> bool fails { PrintError, sculta.Error } {
+    let a = look(m, "bambu_x1c", "PLA")?
+    let b = look(via_stl(m)?, "bambu_x1c", "PLA")?
+    a.status(.WallThickness) == .Fail && b.status(.WallThickness) == .Fail && thinnest(a) < below && thinnest(b) < below && a.stats.thin_wall_face_count >= 2 && b.stats.thin_wall_face_count >= 2
+}
+
+test "walls: wide spearheads fail, a broad pyramid and a flat cone pass" {
+    for hy in [11.8f64, 15.0, 30.0] { assert spear_fails(spear(2.6, hy, 0.0, false), 0.25)? }
+    assert wall_ok(via_stl(spear(10.0, 15.0, 0.0, false))?)?
+    assert wall_ok(cone(20.0, 19.0, 1.33, 32))?
+}
+
+test "walls: spearheads with a chisel or a rounded edge fail" {
+    for c in [(15.0f64, 0.001f64), (15.0, 0.2), (15.0, 0.35), (30.0, 0.2)] { assert spear_fails(spear(2.6, c.0, c.1, false), 0.42)? }
+    assert spear_fails(spear(2.6, 15.0, 0.2, true), 0.42)?
+    let sls = look(via_stl(spear(2.6, 15.0, 0.1, false))?, "formlabs_fuse_1p", "SLS_PA12")?
+    assert sls.status(.WallThickness) == .Fail && thinnest(sls) < 0.335
+    assert wall_ok(via_stl(spear(10.0, 15.0, 0.2, false))?)?
+}
+
+test "walls: needles with three sides fail, broad ones pass" {
+    let needle = cone(5.0, 0.1, 40.0, 3)
+    assert wall_thin(needle, 0.42)? && wall_thin(via_stl(needle)?, 0.42)?
+    assert wall_is(cone(5.0, 0.0, 40.0, 3), .Fail)?
+    assert wall_ok(cone(20.0, 5.0, 20.0, 3))?
+    assert wall_ok(cone(20.0, 0.0, 15.0, 3))?
+}
