@@ -331,6 +331,17 @@ pub fn check_self_intersections_with_witness(m: sculta.mesh.PolyMesh, budget: u6
     // A short probe always runs dry on a big mesh, so spend everything on the first pass there.
     let first = crossing_pass(m, .None, if big { budget } else { probe })
     if first.0 != .Unverified || budget <= PROBE_BUDGET { return first }
+    let groups = separate_groups(m)
+    if groups.len() > 0 {
+        let worst: OverlapCheck = .Clear
+        for g in groups {
+            let r = check_self_intersections_with_witness(g, budget)
+            if r.0 == .Overlap { return r }
+            if r.0 == .Unverified { worst = r.0 }
+        }
+        return (worst, .None)
+    }
+    if is_hopeless(m, budget) { return first }
     for k in 0u64..if big { 1 } else { 5 } {
         let r = crossing_pass(m, .Some(turned_frame(m, k)), probe)
         if r.0 != .Unverified { return r }
@@ -538,6 +549,27 @@ priv fn windings(t: Tris, tree: sculta.bvh4.Bvh4, shells: u64, p: sculta.math.Ve
     sum
 }
 
+/// Shells whose box meets no other shell's box. Copies far apart relative to their size would
+/// otherwise compare all their triangles with one another.
+priv fn lone_shells(t: Tris, count: u64) -> Vec<bool> {
+    let boxes = Vec.filled<sculta.math.Aabb>(count, sculta.math.Aabb.empty())
+    for i in 0..t.tris.len() {
+        let s = t.owner[i].to_u64()
+        boxes[s].include(t.tris[i].box.min)
+        boxes[s].include(t.tris[i].box.max)
+    }
+    let tree = sculta.bvh4.Bvh4.from_boxes(boxes)
+    let near: Vec<u32> = []
+    let alone = Vec.with_capacity<bool>(count)
+    for s in 0..count {
+        tree.query_aabb(boxes[s], BOX_EPS, mut near)
+        let met = false
+        for o in near { if o.to_u64() != s && boxes[o.to_u64()].overlaps(boxes[s], BOX_EPS) { met = true } }
+        alone.push(!met)
+    }
+    alone
+}
+
 /// Shells crossing, sharing area or holding one another, with boxes along the axes of `turn`.
 /// `None` when the budget ran out.
 priv fn overlap_pass(m: sculta.mesh.PolyMesh, part: [u32], solid: [f64], turn: Option<[sculta.math.Vec3; 3]>, budget: u64) -> Option<OverlapCheck> {
@@ -551,9 +583,11 @@ priv fn overlap_pass(m: sculta.mesh.PolyMesh, part: [u32], solid: [f64], turn: O
     let tree = t.tree()
     let work: u64 = 0
     let pad = sculta.math.Vec3.splat(BOX_EPS)
+    let alone = lone_shells(t, solid.len())
     for i in 0..tris.len() {
         let a = tris[i]
         let mine = owner[i]
+        if alone[mine.to_u64()] { continue }
         let hit = false
         let _ = tree.visit_box(a.box.min.sub(pad), a.box.max.add(pad), { leaf =>
             work += leaf.len()
@@ -586,6 +620,69 @@ priv fn overlap_pass(m: sculta.mesh.PolyMesh, part: [u32], solid: [f64], turn: O
     .Some(.Clear)
 }
 
+/// No frame can settle this mesh within `budget`: triangles that start within the tolerance of each
+/// other meet in every one.
+priv fn is_hopeless(m: sculta.mesh.PolyMesh, budget: u64) -> bool {
+    let box = m.aabb()
+    let size = box.size()
+    let cell = 0.5 * BOX_EPS * size.x.max(size.y).max(size.z)
+    let cells = KeyMap.new(m.faces.len())
+    let count: Vec<u64> = []
+    let pairs: u64 = 0
+    for fi in 0..m.faces.len() {
+        let l = m.loop_of(fi)
+        let p = m.verts[l[0].to_u64()].sub(box.min).div(cell)
+        if l.len() < 3 || !p.is_finite() { return false }
+        let c = cells.add((p.x.to_u64() << 42) | (p.y.to_u64() << 21) | p.z.to_u64()).to_u64()
+        if c == count.len() { count.push(0) }
+        // At least one triangle of a face has its first corner.
+        pairs += 2 * count[c] + 1
+        count[c] += 1
+    }
+    pairs > budget
+}
+
+/// The shells of `m` in groups whose boxes are apart, each as its own mesh. Empty for one group.
+/// Copies far from each other are dust in a common frame; in their own they are as clear as one alone.
+priv fn separate_groups(m: sculta.mesh.PolyMesh) -> Vec<sculta.mesh.PolyMesh> {
+    let (part, shells) = face_parts(m)
+    if shells < 2 { return [] }
+    let boxes = Vec.filled<sculta.math.Aabb>(shells, sculta.math.Aabb.empty())
+    for fi in 0..part.len() { for v in m.loop_of(fi) { boxes[part[fi].to_u64()].include(m.verts[v.to_u64()]) } }
+    for i in 0..shells {
+        let size = boxes[i].size()
+        let pad = sculta.math.Vec3.splat(2.0 * BOX_EPS * size.x.max(size.y).max(size.z))
+        boxes[i] = sculta.math.Aabb { min: boxes[i].min.sub(pad), max: boxes[i].max.add(pad) }
+    }
+    let tree = sculta.bvh4.Bvh4.from_boxes(boxes)
+    let parent: Vec<u32> = []
+    for i in 0..shells { parent.push(i.to_u32()) }
+    let near: Vec<u32> = []
+    for i in 0..shells {
+        tree.query_aabb(boxes[i], 0.0, mut near)
+        for o in near { if boxes[o.to_u64()].overlaps(boxes[i], 0.0) { join_sets(mut parent, i.to_u32(), o) } }
+    }
+    let group = Vec.filled<u32>(shells, NONE)
+    let out: Vec<sculta.mesh.PolyMesh> = []
+    let slot = Vec.filled<u32>(m.verts.len(), NONE)
+    for fi in 0..part.len() {
+        let r = find_root(mut parent, part[fi]).to_u64()
+        if group[r] == NONE {
+            group[r] = out.len().to_u32()
+            out.push(sculta.mesh.PolyMesh.new())
+        }
+        let g = group[r].to_u64()
+        let loop_ids: Vec<u32> = []
+        for v in m.loop_of(fi) {
+            // Only shells of one group share points.
+            if slot[v.to_u64()] == NONE { slot[v.to_u64()] = out[g].add_vert(m.verts[v.to_u64()]) }
+            loop_ids.push(slot[v.to_u64()])
+        }
+        let _ = out[g].add_face(loop_ids, 0)
+    }
+    if out.len() < 2 { [] } else { out }
+}
+
 /// Decide whether two shells of `m` cross, share area, or hold one another as solids.
 pub fn check_overlapping_components(m: sculta.mesh.PolyMesh) -> OverlapCheck {
     if m.faces.len() < 2 { return .Clear }
@@ -593,6 +690,17 @@ pub fn check_overlapping_components(m: sculta.mesh.PolyMesh) -> OverlapCheck {
     if count < 2 { return .Clear }
     let solid = compactness(m, part, count)
     if overlap_pass(m, part, solid, .None, PROBE_BUDGET) is .Some(r) { return r }
+    let groups = separate_groups(m)
+    if groups.len() > 0 {
+        let worst: OverlapCheck = .Clear
+        for g in groups {
+            let r = check_overlapping_components(g)
+            if r == .Overlap { return r }
+            if r == .Unverified { worst = r }
+        }
+        return worst
+    }
+    if is_hopeless(m, LAST_BUDGET) { return .Unverified }
     for k in 0..5 { if overlap_pass(m, part, solid, .Some(turned_frame(m, k)), PROBE_BUDGET) is .Some(r) { return r } }
     overlap_pass(m, part, solid, .Some(edge_frame(m)), LAST_BUDGET) ?? .Unverified
 }
