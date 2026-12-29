@@ -1,0 +1,210 @@
+namespace sculta.uv
+
+// Baked per-corner vertex colours: solid paint, gradients, height ramps, directional or toon
+// shading and darkening of undersides.
+
+/// Colours are display sRGB with alpha.
+pub struct VColorParams {
+    /// Faces to paint; every face when empty.
+    pub selector: Option<sculta.selector.FaceSelector> = .None
+    pub color: Option<[f32; 4]> = .None
+    pub low: Option<[f32; 4]> = .None
+    pub high: Option<[f32; 4]> = .None
+    /// `(position in model units, colour)` stops, positions not decreasing. Excludes `low`/`high`.
+    pub ramp: Option<Vec<(f64, [f32; 4])>> = .None
+    /// Gradient axis: 0 = X, 1 = Y, 2 = Z.
+    pub axis: u64 = 2
+    pub sun: Option<sculta.math.Vec3> = .None
+    pub shadow: Option<[f32; 4]> = .None
+    pub ambient: f32 = 0.35
+    /// 0 for smooth half-Lambert shading, 2 or more for that many toon bands.
+    pub steps: u32 = 0
+    /// Darkening of undersides and the base, in `[0, 1]`.
+    pub ao: f32 = 0.0
+    /// Multiply into the existing colours instead of replacing them.
+    pub multiply: bool = false
+}
+
+priv fn refuse(move msg: str) -> sculta.Error { sculta.Error { msg } }
+
+priv fn finite4(c: [f32; 4]) -> bool { c[0].is_finite() && c[1].is_finite() && c[2].is_finite() && c[3].is_finite() }
+
+priv fn check(params: VColorParams) fails { sculta.Error } {
+    if params.axis > 2 { fail refuse("vcolor: axis must be 0 (x), 1 (y), or 2 (z) (got ${params.axis})") }
+    if !(params.ambient >= 0.0 && params.ambient <= 1.0) { fail refuse("vcolor: ambient must be in [0, 1] (got ${sculta.deform.num(params.ambient.to_f64())})") }
+    if !(params.ao >= 0.0 && params.ao <= 1.0) { fail refuse("vcolor: ao must be in [0, 1] (got ${sculta.deform.num(params.ao.to_f64())})") }
+    if params.steps == 1 { fail refuse("vcolor: steps must be 0 (smooth) or >= 2 (toon bands)") }
+    if params.ramp.is_none() { return }
+    if params.low.is_some() || params.high.is_some() { fail refuse("vcolor: use ramp= or low=/high=, not both") }
+    let stops = params.ramp.clone() ?? []
+    if stops.len() < 2 { fail refuse("vcolor: ramp needs at least 2 stops (got ${stops.len()})") }
+    for i in 0..stops.len() {
+        let (pos, col) = stops[i]
+        if !pos.is_finite() { fail refuse("vcolor: ramp stop ${i + 1} position is not finite") }
+        if !finite4(col) { fail refuse("vcolor: ramp stop ${i + 1} color is not finite") }
+        if i > 0 && pos < stops[i - 1].0 {
+            fail refuse("vcolor: ramp positions must not decrease (stop ${i + 1} at ${sculta.deform.num(pos)} is below stop $i at ${sculta.deform.num(stops[i - 1].0)})")
+        }
+    }
+}
+
+priv fn mix(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, a[3] + (b[3] - a[3]) * t]
+}
+
+priv fn ramp_at(stops: [(f64, [f32; 4])], coord: f64) -> [f32; 4] {
+    let first = stops[0].0
+    if coord <= first {
+        let c = stops[0].1
+        // A sharp stop at the start: exactly on it, the last stop sharing the position wins.
+        if coord == first {
+            for i in 1..stops.len() {
+                if stops[i].0 != first { break }
+                c = stops[i].1
+            }
+        }
+        return c
+    }
+    let end = stops[stops.len() - 1]
+    if coord >= end.0 { return end.1 }
+    let chosen = end.1
+    for i in 0..stops.len() - 1 {
+        let (p0, c0) = stops[i]
+        let (p1, c1) = stops[i + 1]
+        if coord >= p0 && coord <= p1 {
+            chosen = if (p1 - p0).abs() <= 1e-15 { c1 } else { mix(c0, c1, unit32((coord - p0) / (p1 - p0))) }
+            if coord < p1 { break }
+        }
+    }
+    chosen
+}
+
+priv fn unit32(x: f64) -> f32 { std.f64.min(std.f64.max(x, 0.0), 1.0).to_f32() }
+
+priv fn sat(x: f32) -> f32 { std.num.clamp(x, 0.0, 1.0) }
+
+priv fn shade_rgb(c: [f32; 4], k: f32) -> [f32; 4] { [c[0] * k, c[1] * k, c[2] * k, c[3]] }
+
+/// What one call needs for every corner.
+@derive(Copy)
+priv struct Bake {
+    min: f64
+    span: f64
+    z_min: f64
+    z_span: f64
+    shade: bool
+    sun: sculta.math.Vec3
+}
+
+priv fn bake_of(mesh: sculta.mesh.PolyMesh, params: VColorParams) -> Bake fails { sculta.Error } {
+    let shade = params.sun.is_some() || params.steps >= 2 || params.shadow.is_some()
+    let sun = sculta.math.Z
+    if shade {
+        let raw = params.sun ?? sculta.math.v3(0.4, -0.4, 0.8)
+        if raw.len_sq() <= 1e-12 || !raw.is_finite() { fail refuse("vcolor: sun direction must be a finite non-zero vector") }
+        sun = raw.normalized()
+    }
+    let bb = mesh.aabb()
+    let out = Bake { min: 0.0, span: 1.0, z_min: 0.0, z_span: 1.0, shade, sun }
+    if bb.is_valid() {
+        out.min = bb.min.at(params.axis)
+        out.span = std.f64.max(bb.max.at(params.axis) - out.min, 1e-9)
+        out.z_min = bb.min.z
+        out.z_span = std.f64.max(bb.max.z - bb.min.z, 1e-9)
+    }
+    out
+}
+
+priv fn corner_color(params: VColorParams, bake: Bake, p: sculta.math.Vec3, n: sculta.math.Vec3, prev: Option<[f32; 4]>) -> [f32; 4] {
+    // Base: ramp, else gradient, else the given colour, else what the corner had, else white.
+    let rgba: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+    if params.ramp is .Some(stops) {
+        rgba = ramp_at(stops.view_of(), p.at(params.axis))
+    } else if params.low.is_some() && params.high.is_some() {
+        let lo = params.low ?? rgba
+        let hi = params.high ?? rgba
+        rgba = mix(lo, hi, unit32((p.at(params.axis) - bake.min) / bake.span))
+    } else if params.color is .Some(c) {
+        rgba = c
+    } else if !params.multiply {
+        rgba = prev ?? rgba
+    }
+
+    if bake.shade {
+        let ndl = std.f64.min(std.f64.max(n.dot(bake.sun), -1.0), 1.0).to_f32()
+        let half = sat(0.5 * ndl + 0.5)
+        let factor = if params.steps >= 2 {
+            let s = params.steps.to_f32()
+            std.num.min((half * s).floor(), s - 1.0) / (s - 1.0)
+        } else {
+            half
+        }
+        if params.shadow is .Some(sh) {
+            rgba = [sh[0] + (rgba[0] - sh[0]) * factor, sh[1] + (rgba[1] - sh[1]) * factor, sh[2] + (rgba[2] - sh[2]) * factor, rgba[3]]
+        } else {
+            rgba = shade_rgb(rgba, params.ambient + (1.0 - params.ambient) * factor)
+        }
+    }
+
+    if params.ao > 1e-6 {
+        let underside = sat(0.5 * (1.0 - n.z.to_f32()))
+        let height = unit32((p.z - bake.z_min) / bake.z_span)
+        let base = 1.0 - std.f64.pow(height.to_f64(), 0.6000000238418579).to_f32()
+        let occlusion = sat(0.55 * underside + 0.45 * base)
+        rgba = shade_rgb(rgba, sat(1.0 - params.ao * occlusion))
+    }
+
+    if params.multiply {
+        if prev is .Some(c) { rgba = [rgba[0] * c[0], rgba[1] * c[1], rgba[2] * c[2], rgba[3] * c[3]] }
+    }
+    [sat(rgba[0]), sat(rgba[1]), sat(rgba[2]), sat(rgba[3])]
+}
+
+priv fn any(flags: [bool]) -> bool {
+    for f in flags {
+        if f { return true }
+    }
+    false
+}
+
+/// Paint the selected faces of a copy of `mesh`.
+pub fn op_vcolor(mesh: sculta.mesh.PolyMesh, params: VColorParams) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    check(params)?
+    let bake = bake_of(mesh, params)?
+    let out = mesh.clone()
+    let nf = out.faces.len()
+    let selected: Vec<bool> = Vec.filled(nf, params.selector.is_none())
+    if params.selector is .Some(sel) {
+        for fi in sel.clone().select(out) {
+            if fi < nf { selected[fi] = true }
+        }
+    }
+    let smooth = out.has_any_smooth()
+    let normals: Vec<sculta.math.Vec3> = []
+    let offsets: Vec<u64> = []
+    if smooth {
+        let found = out.compute_corner_normals_flat()
+        normals = found.0.clone()
+        offsets = found.1.clone()
+    }
+    let had = !out.colors.is_empty()
+    if !had {
+        let nan = std.f64.NAN.to_f32()
+        out.colors = Vec.filled(out.corners.len(), [nan, nan, nan, nan])
+    }
+    for fi in 0..nf {
+        if !selected[fi] { continue }
+        let face_n = out.face_normal(fi)
+        let start = out.faces[fi].start.to_u64()
+        for ci in 0..out.faces[fi].n.to_u64() {
+            let k = start + ci
+            let p = out.verts[out.corners[k].to_u64()]
+            let n = if smooth && offsets[fi] + ci < normals.len() { normals[offsets[fi] + ci] } else { face_n }
+            let prev: Option<[f32; 4]> = if had && !out.colors[k][0].is_nan() { .Some(out.colors[k]) } else { .None }
+            out.colors[k] = corner_color(params, bake, p, n, prev)
+        }
+    }
+    // Nothing selected on a mesh without colours: keep it without the layer.
+    if !had && !any(selected.view_of()) { out.colors.clear() }
+    out
+}
