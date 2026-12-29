@@ -116,8 +116,12 @@ priv fn failure_hint(box_a: sculta.math.Aabb, box_b: sculta.math.Aabb, spot: scu
     Hint { spot: if c.is_finite() { .Some([c.x, c.y, c.z]) } else { .None }, plane, delta: .Some((0.02 * scale).max(1e-3).min(1.0)) }
 }
 
-/// Result of a boolean, and whether every edge of it is closed.
-pub struct Outcome { mesh: sculta.mesh.PolyMesh, clean: bool }
+/// Result of a boolean, whether every edge of it is closed, and how many of its first faces are
+/// copies of faces of `a`. `foreign`: untouched faces of `b` follow somewhere.
+pub struct Outcome { mesh: sculta.mesh.PolyMesh, clean: bool, copied: u64 = 0, foreign: bool = false }
+
+/// `a` or `b` as it is.
+priv fn unchanged(m: sculta.mesh.PolyMesh, is_a: bool) -> Outcome { Outcome { mesh: m.clone(), clean: true, copied: if is_a { m.faces.len() } else { 0 }, foreign: !is_a } }
 
 /// `a op b` without looking for a lost result. Always gives a mesh.
 priv fn combine(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op: BoolOp, b_name: Option<str>, wanted_id: u32) -> Outcome {
@@ -126,37 +130,32 @@ priv fn combine(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op: BoolOp, b_
     let box_a = a.aabb()
     let box_b = b.aabb()
     if !box_a.is_valid() || !box_b.is_valid() {
-        let mesh = match op {
-            .Union => if box_a.is_valid() { a.clone() } else { b.clone() }
-            .Difference => a.clone()
-            .Intersect => sculta.mesh.PolyMesh.new()
-        }
-        return Outcome { mesh, clean: true }
+        if op == .Intersect { return Outcome { mesh: sculta.mesh.PolyMesh.new(), clean: true } }
+        let use_a = op == .Difference || box_a.is_valid()
+        return if use_a { unchanged(a, true) } else { unchanged(b, false) }
     }
     let ext = box_a.max.max(box_b.max).sub(box_a.min.min(box_b.min))
     let scale = ext.x.max(ext.y).max(ext.z).max(1e-9)
     if !box_a.overlaps(box_b, 1e-5 * scale) || (op != .Union && !share_volume(box_a, box_b)) {
-        let mesh = match op {
-            .Union => {
-                let out = a.clone()
-                out.append_mesh(b)
-                for fi in a.faces.len()..out.faces.len() { out.faces[fi].op_id = op_id }
-                out
-            }
-            .Difference => a.clone()
-            .Intersect => sculta.mesh.PolyMesh.new()
+        if op == .Intersect { return Outcome { mesh: sculta.mesh.PolyMesh.new(), clean: true } }
+        let r = unchanged(a, true)
+        if op == .Union {
+            r.mesh.append_mesh(b)
+            r.mesh.nudges.append_copy(b.nudges)
+            r.foreign = true
+            for fi in r.copied..r.mesh.faces.len() { r.mesh.faces[fi].op_id = op_id }
         }
-        return Outcome { mesh, clean: true }
+        return r
     }
     let solid_a = Solid.new(a)
     let solid_b = Solid.new(b)
     let reach = box_a.min.min(box_b.min).neg().max(box_a.max.max(box_b.max))
     let ulps = 1.5e-14 * reach.x.max(reach.y).max(reach.z)
-    let best = Pass { mesh: sculta.mesh.PolyMesh.new(), bad: NEVER + 1, spot: sculta.math.Aabb.empty() }
+    let best = Pass { mesh: sculta.mesh.PolyMesh.new(), bad: NEVER + 1, spot: sculta.math.Aabb.empty(), copied: 0, foreign: false }
     let steps: [f64; 5] = [1e-11, 1e-10, 1e-9, 1e-8, 1e-7]
     for s in steps {
         let r = run_pass(a, b, mut solid_a, mut solid_b, box_a, box_b, op, b_name, op_id, (s * scale).max(ulps))
-        if r.bad == 0 { return Outcome { mesh: std.mem.replace(mut r.mesh, sculta.mesh.PolyMesh.new()), clean: true } }
+        if r.bad == 0 { return Outcome { mesh: std.mem.replace(mut r.mesh, sculta.mesh.PolyMesh.new()), clean: true, copied: r.copied, foreign: r.foreign } }
         if r.bad < best.bad { best = r }
     }
     retry_shifted(a, b, mut solid_a, box_a, box_b, op, b_name, op_id, scale, ulps, move best)
@@ -195,7 +194,7 @@ priv fn combine(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op: BoolOp, b_
                 r.mesh = sculta.mesh.PolyMesh.new()
             }
             r.mesh.nudges.push(event)
-            return Outcome { mesh: std.mem.replace(mut r.mesh, sculta.mesh.PolyMesh.new()), clean: true }
+            return Outcome { mesh: std.mem.replace(mut r.mesh, sculta.mesh.PolyMesh.new()), clean: true, copied: r.copied, foreign: r.foreign }
         }
         if r.bad < best.bad {
             best = r
@@ -206,7 +205,7 @@ priv fn combine(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op: BoolOp, b_
     if std.mem.replace(mut detached, .None) is .Some(m) {
         let out = m
         out.nudges.push(detached_event)
-        return Outcome { mesh: out, clean: true }
+        return Outcome { mesh: out, clean: true, foreign: true }
     }
     if best.bad >= NEVER { return Outcome { mesh: if op == .Intersect { sculta.mesh.PolyMesh.new() } else { a.clone() }, clean: false } }
     if best_event is .Some(e) { best.mesh.nudges.push(e) }
@@ -216,9 +215,3 @@ priv fn combine(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op: BoolOp, b_
 /// Remove and return the tool shifts recorded on `m` since the last call.
 pub fn take_tool_nudges(mut m: sculta.mesh.PolyMesh) -> Vec<ToolNudge> { std.mem.replace(mut m.nudges, []) }
 
-/// Union, difference or intersection of closed meshes. Faces cut from `b` get the operation number
-/// and the extra tag `bool:NAME`.
-pub fn boolean_op(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op: BoolOp, b_name: Option<str>, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
-    let r = combine(a, b, op, b_name, op_id)
-    std.mem.replace(mut r.mesh, sculta.mesh.PolyMesh.new())
-}
