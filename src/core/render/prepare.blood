@@ -1,0 +1,289 @@
+namespace sculta.render
+
+const SMOOTH: u32 = 1
+const DOUBLE_SIDED: u32 = 2
+const TRANSLUCENT: u32 = 4
+/// All corners have the same base colour.
+const ONE_BASE: u32 = 8
+const SECTION_CAP: u32 = 16
+
+@derive(Copy)
+struct Tri {
+    v: [u32; 3]
+    /// Index of each corner in the mesh's `corners`.
+    c: [u32; 3]
+    face: u32
+    mat: u32
+    flags: u32
+    /// Place of the face in `Draws.glass`.
+    slot: u32
+    alpha: f32
+}
+
+@derive(Copy)
+struct Skin { base: F3, emissive: F3, metallic: f32, roughness: f32, alpha: f32, double_sided: bool, pbr: Pbr }
+
+fn Skin.new(base: F3, emissive: F3, metallic: f32, roughness: f32) -> Skin {
+    Skin { base, emissive, metallic, roughness, alpha: 1.0, double_sided: false, pbr: Pbr.new(base, emissive, metallic, roughness) }
+}
+
+fn Skin.of(m: sculta.mesh.Material) -> Skin {
+    let k = m.emissive_strength.max(0.0)
+    let s = Skin.new(f3(m.color[0], m.color[1], m.color[2]), f3(m.emissive[0] * k, m.emissive[1] * k, m.emissive[2] * k),
+        unit_clamp(m.metallic), m.roughness.max(0.08).min(1.0))
+    let a = unit_clamp(m.color[3])
+    let t = unit_clamp(m.transmission)
+    // Glass and water also look see-through here.
+    s.alpha = if t > 1e-4 && a >= 0.995 { (1.0 - 0.72 * t).max(0.12).min(0.95) } else { a }
+    s.double_sided = m.double_sided
+    s
+}
+
+/// What every view of one mesh shares.
+struct Draws {
+    tris: Vec<Tri>
+    face_n: Vec<sculta.math.Vec3>
+    /// One normal per corner, or empty for a flat-shaded mesh.
+    corner_n: Vec<sculta.math.Vec3>
+    /// The materials, then the skin of faces without one.
+    skins: Vec<Skin>
+    edges: Vec<(u32, u32)>
+    /// Translucent faces.
+    glass: Vec<u32>
+}
+
+/// Shading normals by index into `m.corners`.
+fn corner_normals(m: sculta.mesh.PolyMesh) -> Vec<sculta.math.Vec3> {
+    let (packed, off) = m.compute_corner_normals_flat()
+    let same = packed.len() == m.corners.len()
+    for fi in 0..m.faces.len() { if m.faces[fi].start.to_u64() != off[fi] { same = false } }
+    if same { return packed }
+    let out: Vec<sculta.math.Vec3> = Vec.filled(m.corners.len(), sculta.math.ZERO)
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        for k in 0..f.n.to_u64() { out[f.start.to_u64() + k] = packed[off[fi] + k] }
+    }
+    out
+}
+
+priv fn prepare(m: sculta.mesh.PolyMesh, mode: RenderMode, crease: Option<f64>) -> Draws {
+    let nf = m.faces.len()
+    let wire = mode == .Wire
+    let d = Draws { tris: Vec.with_capacity(nf * 2), face_n: Vec.with_capacity(nf), corner_n: [], skins: [], edges: [], glass: [] }
+    if m.has_any_smooth() { d.corner_n = corner_normals(m) }
+    if !wire { for mat in m.materials { d.skins.push(Skin.of(mat)) } }
+    let bare = d.skins.len()
+    let none = f3(0.0, 0.0, 0.0)
+    d.skins.push(if wire { Skin.new(f3(0.84, 0.85, 0.87), none, 0.0, 0.90) } else { Skin.new(f3(0.66, 0.75, 0.86), none, 0.15, 0.42) })
+    let caps: Vec<bool> = [mode == .Section && t.names.contains("bisect_cap") for t in m.tagsets]
+    let colored = !wire && m.colors.len() == m.corners.len()
+    let runs: Vec<(u64, u32)> = Vec.with_capacity(m.corners.len())
+    let faces: [sculta.mesh.Face] = m.faces
+    let corners: [u32] = m.corners
+    let split: Vec<[u32; 3]> = []
+    for fi in 0..nf {
+        let f = faces[fi]
+        let n = m.face_normal(fi)
+        d.face_n.push(n)
+        let start = f.start.to_u64()
+        let count = f.n.to_u64()
+        let mat = std.num.min(f.mat_id.to_u64(), bare)
+        let skin = d.skins[mat]
+        let alpha = skin.alpha
+        let painted = colored && count > 0
+        if painted { for k in 0..count { if m.colors[start + k][0].is_nan() { painted = false } } }
+        if painted {
+            let sum: f32 = 0.0
+            for k in 0..count { sum += unit_clamp(m.colors[start + k][3]) }
+            alpha = (if mat < bare { alpha } else { 1.0 }) * sum / count.to_f32()
+        }
+        let glass = alpha < 0.995
+        if !glass {
+            for k in 0..count {
+                let u = corners[start + k]
+                let v = corners[start + (if k + 1 < count { k + 1 } else { 0 })]
+                if u != v { runs.push((edge_key(u, v), fi.to_u32())) }
+            }
+        }
+        // Degenerate.
+        if n.len_sq() < 0.5 || count < 3 { continue }
+        let slot = d.glass.len().to_u32()
+        if glass { d.glass.push(fi.to_u32()) }
+        let flags = (if glass { TRANSLUCENT } else { 0 }) | (if skin.double_sided { DOUBLE_SIDED } else { 0 })
+            | (if caps[f.tags.to_u64()] { SECTION_CAP } else { 0 })
+        let one = Tri { v: [0, 0, 0], c: [0, 0, 0], face: fi.to_u32(), mat: mat.to_u32(), flags, slot, alpha }
+        if count == 3 {
+            d.push_tri(m, one, [0, 1, 2], start, painted, n)
+        } else {
+            split.clear()
+            m.triangulate_face_corners_into(fi, mut split)
+            for t in split { d.push_tri(m, one, t, start, painted, n) }
+        }
+    }
+    d.edges = feature_edges(m, runs, d.face_n, wire, crease)
+    d
+}
+
+@inline fn Draws.push_tri(mut d: Draws, m: sculta.mesh.PolyMesh, proto: Tri, k: [u32; 3], start: u64, painted: bool, n: sculta.math.Vec3) {
+    let t = proto
+    let c: [u64; 3] = [start + k[0].to_u64(), start + k[1].to_u64(), start + k[2].to_u64()]
+    t.c = [c[0].to_u32(), c[1].to_u32(), c[2].to_u32()]
+    t.v = [m.corners[c[0]], m.corners[c[1]], m.corners[c[2]]]
+    if d.corner_n.len() > 0 {
+        let a = d.corner_n[c[0]]
+        if a.sub(d.corner_n[c[1]]).len_sq() > 1e-6 || a.sub(d.corner_n[c[2]]).len_sq() > 1e-6 || a.sub(n).len_sq() > 1e-6 {
+            t.flags |= SMOOTH
+        }
+    }
+    if !painted || (m.colors[c[0]] == m.colors[c[1]] && m.colors[c[1]] == m.colors[c[2]]) { t.flags |= ONE_BASE }
+    d.tris.push(t)
+}
+
+/// Base colour of a corner. Vertex colours tint the material, or replace the colour of a bare part.
+fn Draws.base_of(d: Draws, m: sculta.mesh.PolyMesh, t: Tri, i: u64) -> F3 {
+    let b = d.skins[t.mat.to_u64()].base
+    let bare = t.mat.to_u64() + 1 == d.skins.len()
+    let at = t.c[i].to_u64()
+    if at >= m.colors.len() || m.colors[at][0].is_nan() { return b }
+    let c = m.colors[at]
+    let v = f3(unit_clamp(c[0]), unit_clamp(c[1]), unit_clamp(c[2]))
+    if bare { v } else { f3(b.x * v.x, b.y * v.y, b.z * v.z) }
+}
+
+/// Edges to ink: open or non-manifold ones, creases, and in wire mode all of them.
+priv fn feature_edges(m: sculta.mesh.PolyMesh, runs: [(u64, u32)], face_n: [sculta.math.Vec3], wire: bool, crease: Option<f64>) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let nv = m.verts.len()
+    // Bucket by the lower vertex, then sort the few edges of each vertex.
+    let ends: Vec<u32> = Vec.filled(nv + 1, 0)
+    for (key, _) in runs { ends[(key >> 32) + 1] += 1 }
+    for v in 0..nv { ends[v + 1] += ends[v] }
+    let cursor = ends.clone()
+    let slots: Vec<u64> = Vec.filled(runs.len(), 0)
+    for (key, fi) in runs {
+        let v = key >> 32
+        slots[cursor[v].to_u64()] = (key << 32) | fi.to_u64()
+        cursor[v] += 1
+    }
+    let spans = m.smooth_spans.len() > 0
+    let flat_cos = crease_cos(m.smooth_angle_deg, false, crease)
+    let curved_cos = crease_cos(m.smooth_angle_deg, true, crease)
+    for v in 0..nv {
+        let lo = ends[v].to_u64()
+        let hi = ends[v + 1].to_u64()
+        let run = slots.items.slice_mut(lo, hi)
+        if hi - lo > 1 { run.sort() }
+        let i = lo
+        while i < hi {
+            let w = slots[i] >> 32
+            let j = i + 1
+            while j < hi && slots[j] >> 32 == w { j += 1 }
+            let sharp = wire || j - i != 2
+            if !sharp {
+                let f0 = slots[i] & 0xFFFF_FFFF
+                let f1 = slots[i + 1] & 0xFFFF_FFFF
+                let a = face_n[f0]
+                let b = face_n[f1]
+                if a.len_sq() > 1e-18 && b.len_sq() > 1e-18 {
+                    let s = m.faces[f0].surf
+                    let curved = s == m.faces[f1].surf && s.to_u64() < m.surfaces.len() && m.surfaces[s.to_u64()].kind != .Plane
+                    let limit = if spans {
+                        crease_cos(m.face_smooth_policy(f0).0, curved, crease).max(crease_cos(m.face_smooth_policy(f1).0, curved, crease))
+                    } else if curved { curved_cos } else { flat_cos }
+                    sharp = a.dot(b) < limit
+                }
+            }
+            if sharp { out.push((v.to_u32(), w.to_u32())) }
+            i = j
+        }
+    }
+    out
+}
+
+/// Without an explicit angle, 25 degrees keeps chamfer corners crisp, and the default smoothing
+/// angle keeps coarse cylinders and spheres clean.
+priv fn crease_cos(smooth_deg: Option<f64>, curved: bool, crease: Option<f64>) -> f64 {
+    let deg = if curved { sculta.mesh.DEFAULT_SMOOTH_ANGLE_DEG } else { 25.0 }
+    if smooth_deg is .Some(a) && (a - sculta.mesh.DEFAULT_SMOOTH_ANGLE_DEG).abs() > 1e-6 { deg = a }
+    if crease is .Some(a) { deg = a }
+    std.f64.cos(sculta.math.to_radians(deg.max(0.0).min(180.0)))
+}
+
+/// Translucent faces are drawn far to near. Coplanar triangles joined by edges form one patch
+/// with one depth, as an import can split a polygon.
+@derive(Copy)
+struct Pane { face: u32, group: u32, weight: f64 }
+
+priv fn find(mut parent: [u32], start: u32) -> u32 {
+    let i = start
+    while parent[i.to_u64()] != i {
+        let up = parent[parent[i.to_u64()].to_u64()]
+        parent[i.to_u64()] = up
+        i = up
+    }
+    i
+}
+
+priv fn panes(m: sculta.mesh.PolyMesh, normals: [sculta.math.Vec3], glass: [u32]) -> Vec<Pane> {
+    // Key, slot, and whether the face runs along the edge upwards.
+    let edges: Vec<(u64, u32, bool)> = []
+    for slot in 0..glass.len() {
+        let l = m.loop_of(glass[slot].to_u64())
+        if l.len() == 3 {
+            for k in 0..3 {
+                let u = l[k]
+                let v = l[(k + 1) % 3]
+                edges.push((edge_key(u, v), slot.to_u32(), u < v))
+            }
+        }
+    }
+    edges.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    let parent: Vec<u32> = [i.to_u32() for i in 0..glass.len()]
+    let i: u64 = 0
+    while i < edges.len() {
+        let j = i + 1
+        while j < edges.len() && edges[j].0 == edges[i].0 { j += 1 }
+        if j - i == 2 && edges[i].2 != edges[i + 1].2 {
+            let a = edges[i].1
+            let b = edges[i + 1].1
+            let fa = glass[a.to_u64()].to_u64()
+            let fb = glass[b.to_u64()].to_u64()
+            if m.faces[fa].mat_id == m.faces[fb].mat_id && normals[fa].sub(normals[fb]).len_sq() <= 1e-10 {
+                let ra = find(mut parent, a)
+                let rb = find(mut parent, b)
+                parent[std.num.max(ra, rb).to_u64()] = std.num.min(ra, rb)
+            }
+        }
+        i = j
+    }
+    let total: Vec<f64> = Vec.filled(glass.len(), 0.0)
+    let out: Vec<Pane> = Vec.with_capacity(glass.len())
+    for slot in 0..glass.len() {
+        let group = find(mut parent, slot.to_u32())
+        let face = glass[slot]
+        // By area, so that splitting a triangle does not move its patch.
+        let weight = if m.faces[face.to_u64()].n == 3 { m.face_area(face.to_u64()) } else { 1.0 }
+        total[group.to_u64()] += weight
+        out.push(Pane { face, group, weight })
+    }
+    for slot in 0..out.len() {
+        let t = total[out[slot].group.to_u64()]
+        if t > 0.0 { out[slot].weight /= t } else {
+            out[slot].weight = 1.0
+            out[slot].group = slot.to_u32()
+        }
+    }
+    out
+}
+
+/// Depth of each patch, by group.
+priv fn pane_depths(m: sculta.mesh.PolyMesh, all: [Pane], screen: [sculta.math.Vec3]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(all.len(), 0.0)
+    for p in all {
+        let l = m.loop_of(p.face.to_u64())
+        let sum = 0.0
+        for v in l { sum += screen[v.to_u64()].z }
+        out[p.group.to_u64()] += p.weight * sum / l.len().to_f64()
+    }
+    out
+}

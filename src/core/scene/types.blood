@@ -1,0 +1,230 @@
+/// Transactional multi-part scene: named parts, checkpoints, undo, strict checks and the short text
+/// an agent reads after every edit.
+namespace sculta.scene
+
+/// What to do about overlapping shells. Only `mirror`, `array` and `radial` take `union=`.
+pub const OVERLAP_HINT: str = "Split the shells into separate parts or use union=true with mirror, array or radial."
+
+/// `text()` gives the sentence for the person or agent.
+@derive(Eq, Show)
+pub enum SceneError {
+    UnknownPart { name: str, existing: str }
+    UnknownCheckpoint { name: str, existing: str }
+    NoCheckpoints
+    NothingToUndo
+    EmptyScene
+    OpFailed { msg: str }
+    InvariantViolation { part: str, reason: str }
+}
+
+pub fn SceneError.text(e: SceneError) -> str {
+    match e {
+        .UnknownPart { name, existing } => "unknown part '$name' (existing parts: $existing)",
+        .UnknownCheckpoint { name, existing } => "unknown checkpoint '$name'$existing",
+        .NoCheckpoints => "no checkpoints saved (save one with tx checkpoint, or use undo)",
+        .NothingToUndo => "nothing to undo",
+        .EmptyScene => "scene has no parts to export",
+        .OpFailed { msg } => "operation failed: $msg",
+        .InvariantViolation { part, reason } => "invariant violation on '$part': $reason (auto-rolled back)",
+    }
+}
+
+/// Overlap and self-intersection verdicts, where known.
+@derive(Copy, Eq)
+pub struct Checks {
+    pub overlap: Option<sculta.boolean.OverlapCheck> = .None
+    pub self_ix: Option<sculta.boolean.OverlapCheck> = .None
+}
+
+/// One stored mesh and what is known about it. Parts, instances and history refer to it by id, so
+/// a checkpoint never copies a mesh.
+pub struct Entry {
+    pub mesh: sculta.mesh.PolyMesh
+    pub inv: sculta.invariants.MeshInvariants
+    /// Self-intersection free, closed manifold.
+    pub certs: (bool, bool)
+    /// Worked out at most once, on demand.
+    pub checks: std.cell.Cell<Checks>
+    pub sealed: std.cell.Cell<Option<u64>>
+    /// Identity of the content and of how it was validated. Only set in scenes with a cache.
+    pub content: Option<(u64, u64)> = .None
+    pub live: bool = true
+}
+
+/// A placed, shared mesh.
+pub struct SceneInstance {
+    pub name: str
+    /// Id of the prototype's entry.
+    pub mesh: u32
+    pub trs: sculta.instancing.Trs
+    pub group: Option<str> = .None
+}
+
+/// The numbers of a part an observation compares with.
+@derive(Copy, Eq)
+pub struct PartObserveSnap {
+    pub volume: f64
+    pub faces: u64
+    pub verts: u64
+    pub components: u64
+    pub bbox_min: [f64; 3]
+    pub bbox_max: [f64; 3]
+}
+
+pub fn PartObserveSnap.from_inv(inv: sculta.invariants.MeshInvariants) -> PartObserveSnap {
+    PartObserveSnap {
+        volume: inv.volume, faces: inv.faces, verts: inv.verts, components: inv.components,
+        bbox_min: inv.bbox_min, bbox_max: inv.bbox_max,
+    }
+}
+
+/// Exported as a glTF 2.0 perspective camera node.
+@derive(Eq)
+pub struct SceneCamera {
+    pub name: str
+    pub eye: sculta.math.Vec3
+    pub target: sculta.math.Vec3
+    pub up: sculta.math.Vec3
+    pub fov_deg: f64
+    pub znear: f64
+    pub zfar: Option<f64> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum SceneLightKind { Directional, Point, Spot }
+
+pub fn SceneLightKind.as_str(k: SceneLightKind) -> str {
+    match k { .Directional => "directional", .Point => "point", .Spot => "spot" }
+}
+
+/// Exported through glTF `KHR_lights_punctual`.
+@derive(Eq)
+pub struct SceneLight {
+    pub name: str
+    pub kind: SceneLightKind
+    pub color: [f64; 3]
+    pub intensity: f64
+    pub pos: sculta.math.Vec3
+    pub target: sculta.math.Vec3
+    pub inner_cone_deg: f64
+    pub outer_cone_deg: f64
+}
+
+/// Everything undo, rollback and an aborted evaluation put back.
+pub struct State {
+    pub boolean_approximate: bool = false
+    /// Sorted by name, like every keyed list here.
+    pub parts: Vec<(str, u32)>
+    pub part_groups: Vec<(str, str)>
+    pub group_pivots: Vec<(str, sculta.mesh.Pivot)>
+    pub group_frames: Vec<(str, sculta.instancing.Trs)>
+    pub instances: Vec<(str, Vec<SceneInstance>)>
+    pub scalars: Vec<(str, f64)>
+    pub consumed_operands: Vec<(str, ())>
+    /// Live part names in assignment order, newest last.
+    pub part_order: Vec<str>
+    pub op_counter: u32 = 0
+    pub unit: sculta.units.Unit = .Meter
+    pub export_settings: sculta.export_opts.ExportSettings
+    pub cameras: Vec<SceneCamera>
+    pub lights: Vec<SceneLight>
+}
+
+pub fn State.new() -> State {
+    State {
+        parts: [], part_groups: [], group_pivots: [], group_frames: [], instances: [], scalars: [],
+        consumed_operands: [], part_order: [], export_settings: sculta.export_opts.ExportSettings.default(),
+        cameras: [], lights: [],
+    }
+}
+
+/// A named savepoint. `frame` indexes `Scene.frames`.
+pub struct Checkpoint { pub frame: u32, pub seq: u64 }
+
+/// An evaluation in progress, kept in the scene so that its meshes stay alive.
+pub struct OpenTx {
+    pub pre: u32
+    pub revision: u64
+    pub notes: Vec<str>
+    pub warnings: Vec<str>
+    pub sections: Vec<SectionObservation>
+    pub undo: Vec<u32>
+    pub checkpoints: Vec<(str, Checkpoint)>
+}
+
+/// Token of `begin_transaction`: the depth of the transaction.
+@derive(Copy, Eq)
+pub struct SceneTransaction { pub depth: u64 }
+
+pub struct SectionObservation { pub part: str, pub report: sculta.spatial.SectionReport }
+
+/// Achieved radial chord deviation of one circular feature when `chord_tol` is set.
+@derive(Eq)
+pub struct ChordFeatureReport {
+    pub part: str
+    pub kind: str
+    pub radius: f64
+    pub target_tol: f64
+    pub achieved_dev: f64
+    pub met: bool
+}
+
+pub struct Observation {
+    pub ok: bool
+    /// The scene's history contains a Boolean computed with a shifted tool.
+    pub boolean_approximate: bool
+    pub elapsed_ms: f64
+    pub parts: Vec<(str, sculta.invariants.MeshInvariants)>
+    pub diff: str
+    pub warnings: Vec<str>
+    pub sections: Vec<SectionObservation>
+    pub chord_features: Vec<ChordFeatureReport>
+    pub text: str
+}
+
+/// A mesh borrowed from the scene, or one built for the caller.
+pub struct MeshView { priv lent: Vec<view sculta.mesh.PolyMesh>, priv own: Vec<sculta.mesh.PolyMesh> }
+
+pub fn MeshView.mesh(v: MeshView) -> view sculta.mesh.PolyMesh {
+    if v.own.len() > 0 { v.own[0] } else { v.lent[0] }
+}
+
+pub fn MeshView.into_owned(move v: MeshView) -> sculta.mesh.PolyMesh {
+    v.own.pop() catch { NotFound { .. } => v.lent[0].to_owned() }
+}
+
+/// How many notes and warnings the scene held before an operation ran.
+@derive(Copy, Eq)
+pub struct OpMark { pub notes: u64, pub warnings: u64 }
+
+pub struct Scene {
+    pub entries: Vec<Entry>
+    priv free: Vec<u32>
+    /// Bytes of replaced meshes since the last sweep.
+    priv garbage: u64 = 0
+    pub now: State
+    priv frames: Vec<State>
+    priv free_frames: Vec<u32>
+    priv undo_stack: Vec<u32>
+    priv checkpoints: Vec<(str, Checkpoint)>
+    priv open: Vec<OpenTx>
+    priv rev: u64 = 0
+    priv last_rendered_rev: u64 = std.u64.MAX
+    priv last_exported_rev: u64 = std.u64.MAX
+    pub strict_manifold: bool = false
+    pub allow_fs_import: bool = true
+    pub fs_import_root: Option<str> = .None
+    priv import_roots: Vec<str>
+    priv base_dir: Option<str> = .None
+    pub max_faces_per_part: u64
+    pub max_statements: u64 = 4096
+    pub assets: Vec<(str, Vec<u8>)>
+    pub query_notes: Vec<str>
+    pub eval_warnings: Vec<str>
+    /// Seam-wrinkle hints recorded by uncreased `subsurf()` for `lint()`.
+    pub subsurf_seam_warnings: Vec<str>
+    priv section_reports: Vec<SectionObservation>
+    priv chord: Option<f64> = .None
+    priv chord_cap_exceeded: bool = false
+    priv cache: sculta.op_cache.OpCache
+}

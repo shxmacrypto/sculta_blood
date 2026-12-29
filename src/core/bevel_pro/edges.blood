@@ -1,0 +1,338 @@
+namespace sculta.bevel_pro
+
+/// Round bevel on vertex pairs. Where bevels would touch, all of them shrink to a little under the
+/// contact size.
+pub fn bevel_edge_pairs_clamped(m: sculta.mesh.PolyMesh, edges: [(u64, u64)], amount: f64, measure: BevelMeasure, segments: u64, clamp_margin: f64, op_id: u32) -> (sculta.mesh.PolyMesh, BevelAmounts) fails { sculta.Error } {
+    if !valid_margin(.Some(clamp_margin)) { fail bad("bevel_edge_pairs_clamped: clamp_margin must be in [0, 1)") }
+    bevel_edge_pairs_profiled(m, edges, amount, measure, segments, 0.5, .Some(clamp_margin), op_id)?
+}
+
+const EDGES: str = "bevel_edge_pairs_profiled"
+
+/// New vertices of the edge bevel, with their movement per unit of the amount.
+priv struct Corners {
+    orig: Vec<sculta.math.Vec3>
+    rate: Vec<sculta.math.Vec3>
+    nrm: Vec<sculta.math.Vec3>
+    /// Pairs of them that a flat end joins with a straight line.
+    straight: Set<u64>
+}
+
+priv fn corner_vert(mut c: Corners, orig: sculta.math.Vec3, rate: sculta.math.Vec3, nrm: sculta.math.Vec3) -> u32 {
+    c.orig.push(orig)
+    c.rate.push(rate)
+    c.nrm.push(nrm)
+    (c.orig.len() - 1).to_u32()
+}
+
+/// The faces at `v` between bevelled edges, for a corner patch.
+priv struct Junction { v: u64, faces: Vec<u64>, corners: Vec<u32> }
+
+/// How far one unit of `measure` slides along the faces that meet with normals `n0` and `n1`.
+priv fn offset_per_unit(measure: BevelMeasure, n0: sculta.math.Vec3, n1: sculta.math.Vec3) -> f64 fails { sculta.Error } {
+    let half = 0.5 * n0.dot(n1).clamp(-1.0, 1.0).acos()
+    match measure {
+        .Offset => 1.0,
+        .Percent => 0.01,
+        .Width => {
+            if half.cos() <= 1e-6 { fail bad("$EDGES: degenerate dihedral for Width") }
+            1.0 / (2.0 * half.cos())
+        },
+        .Depth => {
+            if half.sin() <= 1e-6 { fail bad("$EDGES: flat edge invalid for Depth") }
+            1.0 / half.sin()
+        },
+    }
+}
+
+/// Bevel vertex pairs with the profile `shape`: 0.5 is a circular arc, 0.25 a flat chamfer. All use
+/// one amount. With a `clamp_margin` it shrinks to that fraction under the contact size; without one
+/// an amount that reaches the contact size is refused. Strips take the material of the nearer face.
+pub fn bevel_edge_pairs_profiled(m: sculta.mesh.PolyMesh, edges: [(u64, u64)], amount: f64, measure: BevelMeasure, segments: u64, shape: f64, clamp_margin: Option<f64>, op_id: u32) -> (sculta.mesh.PolyMesh, BevelAmounts) fails { sculta.Error } {
+    if !amount.is_finite() || amount <= 0.0 { fail bad("$EDGES: amount must be positive and finite") }
+    if segments == 0 { fail bad("$EDGES: segments must be >= 1") }
+    if !(shape >= 0.0 && shape <= 1.0) { fail bad("$EDGES: shape must be in [0, 1]") }
+    if !valid_margin(clamp_margin) { fail bad("$EDGES: clamp_margin must be in [0, 1)") }
+    if edges.len() == 0 { fail bad("$EDGES: empty edge list") }
+    if !sculta.invariants.MeshInvariants.compute(m).is_valid_solid() { fail bad("$EDGES: input mesh must be a closed valid solid") }
+
+    let nv = m.verts.len()
+    let table = sculta.selector.EdgeTable.of(m, .None)
+    let normals: Vec<sculta.math.Vec3> = Vec.from_fn(m.faces.len()) { f => m.face_normal(f) }
+    // Position in the selection, and movement per unit, of every selected edge.
+    let rank: Map<u64, u64> = Map.new()
+    let rates: Vec<f64> = []
+    let touched: Vec<bool> = Vec.filled(nv, false)
+    for e in edges {
+        let (u, v) = e
+        if u == v || u >= nv || v >= nv { fail bad("$EDGES: invalid edge ($u, $v)") }
+        let key = sculta.ops.edge_key(u.to_u32(), v.to_u32())
+        if rank.contains(key) { fail bad("$EDGES: duplicate edge ($u, $v)") }
+        let uses = sculta.ops.uses_of(table, u.to_u32(), v.to_u32())
+        if uses.len() == 0 { fail bad("$EDGES: missing edge ($u, $v)") }
+        if uses.len() != 2 { fail bad("$EDGES: non-manifold edge ($u, $v)") }
+        rank.insert(key, rates.len())
+        rates.push(offset_per_unit(measure, normals[uses[0].face.to_u64()], normals[uses[1].face.to_u64()])?)
+        touched[u] = true
+        touched[v] = true
+    }
+
+    let around = sculta.ops.Spokes.of(m)
+    let c = Corners { orig: [], rate: [], nrm: [], straight: Set.new() }
+    // One or two new vertices per face corner.
+    let maps: Vec<(u32, u32)> = Vec.filled(m.corners.len(), (sculta.ops.NONE, sculta.ops.NONE))
+    let junctions: Vec<Junction> = []
+    let caps: Vec<([u32; 3], u16)> = []
+    for vi in 0..nv {
+        let p = m.verts[vi]
+        if !touched[vi] {
+            let v = corner_vert(mut c, p, sculta.math.ZERO, sculta.math.ZERO)
+            for s in around.at(vi) { maps[s.corner.to_u64()] = (v, sculta.ops.NONE) }
+            continue
+        }
+        let fan = fan_at(around, vi)?
+        let d = fan.len()
+        let chosen: Vec<u64> = []
+        for k in 0..d {
+            if rank.contains(sculta.ops.edge_key(vi.to_u32(), fan[k].next)) { chosen.push(k) }
+        }
+        if chosen.len() == 1 {
+            let s = chosen[0]
+            let (left, right) = (fan[s], fan[(s + 1) % d])
+            let rate = rates[rank.lookup(sculta.ops.edge_key(vi.to_u32(), left.next)) ?? 0]
+            let along = m.verts[left.next.to_u64()].sub(p)
+            let to_left = m.verts[left.prev.to_u64()].sub(p)
+            let to_right = m.verts[right.next.to_u64()].sub(p)
+            let (ll, lr) = (to_left.len(), to_right.len())
+            if along.len() <= 1e-12 || ll <= 1e-12 || lr <= 1e-12 { fail bad("bevel: degenerate edge at vertex $vi") }
+            let dir = along.div(along.len())
+            let (ul, ur) = (to_left.div(ll), to_right.div(lr))
+            let (sl, sr) = (ul.cross(dir).len(), ur.cross(dir).len())
+            if sl <= 1e-4 || sr <= 1e-4 { fail bad("bevel: collinear rail at vertex $vi") }
+            let percent = measure == .Percent
+            let vl = corner_vert(mut c, p, ul.mul(if percent { rate * ll } else { rate / sl }), normals[left.face.to_u64()])
+            let vr = corner_vert(mut c, p, ur.mul(if percent { rate * lr } else { rate / sr }), normals[right.face.to_u64()])
+            maps[left.corner.to_u64()] = (vl, sculta.ops.NONE)
+            maps[right.corner.to_u64()] = (vr, sculta.ops.NONE)
+            if d == 3 {
+                let _ = c.straight.insert(sculta.ops.edge_key(vr, vl))
+                maps[fan[(s + 2) % 3].corner.to_u64()] = (vr, vl)
+                continue
+            }
+            let vm = corner_vert(mut c, p, sculta.math.ZERO, sculta.math.ZERO)
+            let _ = c.straight.insert(sculta.ops.edge_key(vr, vm))
+            let _ = c.straight.insert(sculta.ops.edge_key(vm, vl))
+            for k in 2..d { maps[fan[(s + k) % d].corner.to_u64()] = if k == 2 { (vr, vm) } else if k == d - 1 { (vm, vl) } else { (vm, sculta.ops.NONE) } }
+            caps.push(([vl, vm, vr], m.faces[left.face.to_u64()].mat_id))
+            continue
+        }
+
+        // Start with the group beside the first selected edge.
+        let n = chosen.len()
+        let begin: u64 = 0
+        let best = std.u64.MAX
+        for s in 0..n {
+            let r = rank.lookup(sculta.ops.edge_key(vi.to_u32(), fan[(chosen[s] + 1) % d].prev)) ?? std.u64.MAX
+            if r < best {
+                best = r
+                begin = s
+            }
+        }
+        let j = Junction { v: vi, faces: [], corners: [] }
+        for off in 0..n {
+            let s = (begin + off) % n
+            let from = (chosen[s] + 1) % d
+            let count = (chosen[(s + 1) % n] + d - from) % d + 1
+            let (first, last) = (fan[from], fan[(from + count - 1) % d])
+            let (rin, rout) = (rates[rank.lookup(sculta.ops.edge_key(vi.to_u32(), first.prev)) ?? 0], rates[rank.lookup(sculta.ops.edge_key(vi.to_u32(), last.next)) ?? 0])
+            let vin = m.verts[first.prev.to_u64()].sub(p)
+            let vout = m.verts[last.next.to_u64()].sub(p)
+            let (lin, lout) = (vin.len().max(1e-12), vout.len().max(1e-12))
+            let (uin, uout) = (vin.div(lin), vout.div(lout))
+            let (n0, n1) = (normals[first.face.to_u64()], normals[last.face.to_u64()])
+            let sum = sculta.math.ZERO
+            let flat = true
+            for k in 0..count {
+                let nk = normals[fan[(from + k) % d].face.to_u64()]
+                sum = sum.add(nk)
+                flat = flat && nk.dot(n0) > 0.995
+            }
+            let middle = if sum.len_sq() > 1e-12 { sum.normalized() } else { n0 }
+            let rate = sculta.math.ZERO
+            if flat {
+                let a = uin.cross(middle).normalized()
+                let b = middle.cross(uout).normalized()
+                let da = if measure == .Percent { rin * lout } else { rin }
+                let db = if measure == .Percent { rout * lin } else { rout }
+                // The movement whose distances from the two edges are `da` and `db`.
+                let k = a.dot(b)
+                let det = 1.0 - k * k
+                rate = if det.abs() > 1e-6 { a.mul((da - k * db) / det).add(b.mul((db - k * da) / det)) } else { a.mul(0.5 * (da + db)) }
+            } else {
+                // Slide along the line where the outer two planes meet.
+                let both = uin.cross(n0).normalized().add(n1.cross(uout).normalized())
+                let crease = n0.cross(n1)
+                if crease.len_sq() > 1e-10 {
+                    crease = crease.normalized()
+                    if crease.dot(both) < 0.0 { crease = crease.neg() }
+                    rate = crease.mul(0.5 * (rin / crease.cross(uin).len().max(0.25) + rout / crease.cross(uout).len().max(0.25)))
+                } else {
+                    rate = both.normalized().mul(0.5 * (rin + rout))
+                }
+            }
+            let v = corner_vert(mut c, p, rate, middle)
+            j.faces.push(first.face.to_u64())
+            j.corners.push(v)
+            for k in 0..count { maps[fan[(from + k) % d].corner.to_u64()] = (v, sculta.ops.NONE) }
+        }
+        if n >= 3 { junctions.push(j) }
+    }
+
+    // The smallest amount at which the two ends of a face edge meet.
+    let contact: Option<f64> = .None
+    for f in m.faces {
+        let start = f.start.to_u64()
+        let n = f.n.to_u64()
+        for i in 0..n {
+            let (a, b) = (start + i, start + (i + 1) % n)
+            let to = m.verts[m.corners[b].to_u64()].sub(m.verts[m.corners[a].to_u64()])
+            let len = to.len()
+            if len <= 1e-12 { continue }
+            let approach = c.rate[last_of(maps[a]).to_u64()].sub(c.rate[maps[b].0.to_u64()]).dot(to.div(len))
+            let t = len / approach
+            if approach > 1e-12 && t.is_finite() && t > 1e-12 { contact = sculta.ops.least(contact, t) }
+        }
+    }
+    let applied = settle(EDGES, amount, contact, clamp_margin)?
+
+    let out = fresh(m)
+    for i in 0..c.orig.len() { let _ = out.add_vert(c.orig[i].add_scaled(c.rate[i], applied)) }
+    check_faces(m, normals, maps, out, applied)?
+
+    let profile = sample_superellipse_2d(segments, shape)
+    let rails: Map<u64, u32> = Map.new()
+    let l: Vec<u32> = []
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        l.clear()
+        for k in f.start.to_u64()..f.start.to_u64() + f.n.to_u64() {
+            let (a, b) = maps[k]
+            if b == sculta.ops.NONE { sculta.ops.push_new(mut l, a) } else {
+                for v in rail_between(mut out, mut rails, c, a, b, profile) { sculta.ops.push_new(mut l, v) }
+            }
+        }
+        sculta.ops.close_loop(mut l)
+        if l.len() < 3 { fail bad("$EDGES: face $fi collapsed") }
+        keep_face(mut out, l, f)
+    }
+
+    let strip = out.intern_tags(["bevel"])
+    for e in edges {
+        let lo = std.num.min(e.0, e.1).to_u32()
+        let hi = std.num.max(e.0, e.1).to_u32()
+        let uses = sculta.ops.uses_of(table, lo, hi)
+        let (f0, f1) = (uses[0].face.to_u64(), uses[1].face.to_u64())
+        let (a, b) = if m.corners[uses[0].corner.to_u64()] == lo { (lo, hi) } else { (hi, lo) }
+        let from = rail_between(mut out, mut rails, c, last_of(sculta.ops.corner_at(m, maps, f0, a)), sculta.ops.corner_at(m, maps, f1, a).0, profile)
+        let to = rail_between(mut out, mut rails, c, sculta.ops.corner_at(m, maps, f0, b).0, last_of(sculta.ops.corner_at(m, maps, f1, b)), profile)
+        for s in 0..segments {
+            let f = sculta.ops.new_face(mut out, [from[s], from[s + 1], to[s + 1], to[s]], op_id, strip)
+            out.faces[f].mat_id = m.faces[source_of(s, segments, f0, f1)].mat_id
+        }
+    }
+    if caps.len() > 0 {
+        let tags = out.intern_tags(["bevel_corner"])
+        for k in caps {
+            let f = sculta.ops.new_face(mut out, k.0, op_id, tags)
+            out.faces[f].mat_id = k.1
+        }
+    }
+
+    let charts: Option<VertexCapCharts> = if junctions.len() > 0 { (try VertexCapCharts.new(m)).ok() } else { .None }
+    for j in junctions {
+        let outward = sculta.math.ZERO
+        for f in j.faces { outward = outward.add(normals[f]) }
+        if outward.len_sq() > 1e-12 { outward = outward.normalized() }
+        let n = j.corners.len()
+        let loops: Vec<Vec<u32>> = []
+        for k in 0..n { loops.push(rail_between(mut out, mut rails, c, j.corners[k], j.corners[(k + 1) % n], profile)) }
+        let middle = if charts is .Some(ch) { middle_face(ch, j.v, j.faces) } else { lowest(j.faces) }
+        let _ = fill_corner(mut out, m, loops, j.faces, middle, outward, profile, shape, true, op_id)?
+    }
+
+    let _ = out.weld_and_clean((m.aabb().size().len() * 1e-9).clamp(1e-12, 1e-8))
+    finish(mut out, m, EDGES)?
+    (out, BevelAmounts { requested: amount, contact, applied })
+}
+
+@inline priv fn last_of(pair: (u32, u32)) -> u32 { if pair.1 == sculta.ops.NONE { pair.0 } else { pair.1 } }
+
+/// Refuse when a triangle of an old face turned over or lost its area.
+priv fn check_faces(m: sculta.mesh.PolyMesh, normals: [sculta.math.Vec3], maps: [(u32, u32)], out: sculta.mesh.PolyMesh, applied: f64) fails { sculta.Error } {
+    let tris: Vec<[u32; 3]> = []
+    for fi in 0..m.faces.len() {
+        let nrm = normals[fi]
+        if nrm.len_sq() < 0.5 { continue }
+        tris.clear()
+        m.triangulate_face_corners_into(fi, mut tris)
+        let start = m.faces[fi].start.to_u64()
+        for t in tris {
+            let (ka, kb, kc) = (start + t[0].to_u64(), start + t[1].to_u64(), start + t[2].to_u64())
+            let o = m.verts[m.corners[ka].to_u64()]
+            if m.verts[m.corners[kb].to_u64()].sub(o).cross(m.verts[m.corners[kc].to_u64()].sub(o)).dot(nrm) <= 1e-12 { continue }
+            for i in 0..8 {
+                // Every choice among the vertices of split corners.
+                let x = if i >= 4 { last_of(maps[ka]) } else { maps[ka].0 }
+                let y = if i % 4 >= 2 { last_of(maps[kb]) } else { maps[kb].0 }
+                let z = if i % 2 == 1 { last_of(maps[kc]) } else { maps[kc].0 }
+                let a = out.verts[x.to_u64()]
+                if out.verts[y.to_u64()].sub(a).cross(out.verts[z.to_u64()].sub(a)).dot(nrm) <= 1e-12 {
+                    fail bad("$EDGES: face $fi inverted or collapsed at offset ${sculta.ops.fmt_num(applied)}")
+                }
+            }
+        }
+    }
+}
+
+/// The vertices across a bevel from `a` to `b`, along the profile. Made on first use; `rails` keeps
+/// the first one between them, counted from the lower index.
+priv fn rail_between(mut out: sculta.mesh.PolyMesh, mut rails: Map<u64, u32>, c: Corners, a: u32, b: u32, profile: [(f64, f64)]) -> Vec<u32> {
+    let n = profile.len() - 1
+    if a == b || n == 1 { return [a, b] }
+    let key = sculta.ops.edge_key(a, b)
+    let known = rails.lookup(key)
+    let first = known ?? out.verts.len().to_u32()
+    if known.is_none() {
+        let (lo, hi) = (sculta.ops.key_hi(key).to_u64(), sculta.ops.key_lo(key).to_u64())
+        let (p, q) = (out.verts[lo], out.verts[hi])
+        let straight = c.straight.contains(key)
+        // The arc spans the parallelogram between its ends, the tangent corner and the point across.
+        let tangent = if straight { sculta.math.ZERO } else { tangent_corner(p, c.nrm[lo], q, c.nrm[hi], c.orig[lo].add(c.orig[hi]).mul(0.5)) }
+        let across = p.add(q).sub(tangent)
+        for s in 1..n {
+            let (u, v) = profile[s]
+            let at = if straight { p.lerp(q, s.to_f64() / n.to_f64()) } else { across.add(p.sub(across).mul(u)).add(q.sub(across).mul(v)) }
+            let _ = out.add_vert(at)
+        }
+        rails.insert(key, first)
+    }
+    let l: Vec<u32> = [a]
+    for s in 1..n { l.push(first + (if a < b { s - 1 } else { n - 1 - s }).to_u32()) }
+    l.push(b)
+    l
+}
+
+/// Where the two face planes at the ends of a rail meet, nearest to its middle.
+priv fn tangent_corner(p0: sculta.math.Vec3, n0: sculta.math.Vec3, p1: sculta.math.Vec3, n1: sculta.math.Vec3, fallback: sculta.math.Vec3) -> sculta.math.Vec3 {
+    if n0.len_sq() < 0.5 || n1.len_sq() < 0.5 { return fallback }
+    let mid = p0.add(p1).mul(0.5)
+    let dir = n0.cross(n1)
+    let k = n0.dot(n1)
+    let det = 1.0 - k * k
+    if dir.len_sq() <= 1e-10 || det.abs() <= 1e-10 { return mid }
+    let (d0, d1) = (n0.dot(p0), n1.dot(p1))
+    let on_line = n0.mul((d0 - k * d1) / det).add(n1.mul((d1 - k * d0) / det))
+    let u = dir.div(dir.len())
+    let corner = on_line.add(u.mul(mid.sub(on_line).dot(u)))
+    if corner.sub(mid).len() > p1.sub(p0).len() * 4.0 { fallback } else { corner }
+}

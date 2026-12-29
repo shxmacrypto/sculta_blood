@@ -1,0 +1,327 @@
+namespace sculta.formats
+
+/// Fallback MagicaVoxel palette: an RGB cube and a gray ramp.
+priv fn default_palette() -> Vec<[u8; 4]> {
+    let pal: Vec<[u8; 4]> = Vec.filled(256, [200, 200, 200, 255])
+    pal[0] = [0, 0, 0, 0]
+    for i in 0..216 {
+        let c = 215 - i
+        pal[i + 1] = [(c / 36 * 51).to_u8(), (c / 6 % 6 * 51).to_u8(), (c % 6 * 51).to_u8(), 255]
+    }
+    for i in 217..256 {
+        let g = ((i - 217) * 255 / 38).to_u8()
+        pal[i] = [g, g, g, 255]
+    }
+    pal
+}
+
+priv struct VoxFile {
+    /// Four bytes per voxel: x, y, z, colour; one range per model.
+    models: Vec<(u64, u64)> = []
+    palette: Vec<[u8; 4]>
+}
+
+priv fn parse_chunks(src: [u8], start: u64, end: u64, mut file: VoxFile, depth: u64) fails { sculta.Error } {
+    if depth > 16 { fail sculta.Error { msg: "VOX chunk nesting too deep" } }
+    let cur = start
+    while cur + 12 <= end {
+        let content = u32_at(src, cur + 4)
+        let children = u32_at(src, cur + 8)
+        let at = cur + 12
+        if content > end - at { fail sculta.Error { msg: "truncated VOX chunk content" } }
+        let stop = at + content
+        if children > end - stop { fail sculta.Error { msg: "truncated VOX children chunk" } }
+        let id = src[cur..cur + 4]
+        if eq_lit(id, "XYZI") {
+            if content < 4 { fail sculta.Error { msg: "truncated VOX XYZI chunk" } }
+            let n = u32_at(src, at)
+            if n > MAX_IMPORT_FACES / 2 || n * 4 + 4 > content { fail sculta.Error { msg: "VOX XYZI voxel count out of bounds" } }
+            file.models.push((at + 4, n))
+        } else if eq_lit(id, "RGBA") && content >= 1024 {
+            for i in 0..255 {
+                let o = at + i * 4
+                file.palette[i + 1] = [src[o], src[o + 1], src[o + 2], src[o + 3]]
+            }
+        }
+        if children > 0 { parse_chunks(src, stop, stop + children, mut file, depth + 1)? }
+        cur = stop + children
+    }
+}
+
+// The corners of the faces of a unit cube, counter clockwise seen from outside: +x -x +y -y +z -z,
+// each corner packed as `x | y << 1 | z << 2`.
+priv const CUBE: [[u64; 4]; 6] = [[1, 3, 7, 5], [2, 0, 4, 6], [3, 2, 6, 7], [0, 1, 5, 4], [4, 5, 7, 6], [2, 3, 1, 0]]
+
+@inline priv fn cell_key(x: u64, y: u64, z: u64) -> u64 { x << 20 | y << 10 | z }
+
+/// The exposed surface of each voxel model of a MagicaVoxel file.
+pub fn read_vox_parts(bytes: [u8]) -> Vec<(str, sculta.mesh.PolyMesh)> fails { sculta.Error } {
+    if bytes.len() > MAX_IMPORT_BYTES { fail sculta.Error { msg: "VOX exceeds max size ($MAX_IMPORT_BYTES bytes)" } }
+    if bytes.len() < 20 || !eq_lit(bytes[0..4], "VOX ") { fail sculta.Error { msg: "invalid VOX header (expected 'VOX ')" } }
+    let file = VoxFile { palette: default_palette() }
+    parse_chunks(bytes, 8, bytes.len(), mut file, 0)?
+
+    let parts: Vec<(str, sculta.mesh.PolyMesh)> = []
+    let total: u64 = 0
+    for mi in 0..file.models.len() {
+        let (at, n) = file.models[mi]
+        if n == 0 { continue }
+        // Coordinates are shifted by 1 so a neighbour of 0 stays positive.
+        let cells: Vec<u64> = Vec.with_capacity(n)
+        for i in 0..n {
+            let o = at + i * 4
+            cells.push(cell_key(bytes[o].to_u64() + 1, bytes[o + 1].to_u64() + 1, bytes[o + 2].to_u64() + 1))
+        }
+        cells.sort()
+        let m = sculta.mesh.PolyMesh.new()
+        let tags = imported_tags(mut m)
+        let weld = Weld.new(n)
+        for i in 0..n {
+            let o = at + i * 4
+            let p = sculta.math.v3(bytes[o].to_f64(), bytes[o + 1].to_f64(), bytes[o + 2].to_f64())
+            let rgba = file.palette[bytes[o + 3].to_u64()]
+            let col: [f32; 4] = [rgba[0].to_f32() / 255.0, rgba[1].to_f32() / 255.0, rgba[2].to_f32() / 255.0, rgba[3].to_f32() / 255.0]
+            let key = cell_key(bytes[o].to_u64() + 1, bytes[o + 1].to_u64() + 1, bytes[o + 2].to_u64() + 1)
+            for face in 0..6 {
+                let step: u64 = if face < 2 { 1 << 20 } else if face < 4 { 1 << 10 } else { 1 }
+                let neighbour = if face % 2 == 0 { key + step } else { key - step }
+                if contains_sorted(cells, neighbour) { continue }
+                if total >= MAX_IMPORT_FACES { fail sculta.Error { msg: "VOX exceeds max face budget ($MAX_IMPORT_FACES)" } }
+                let ring: [u32; 4] = [0, 0, 0, 0]
+                for k in 0..4 {
+                    let c = CUBE[face][k]
+                    let corner = p.add(sculta.math.v3((c & 1).to_f64(), (c >> 1 & 1).to_f64(), (c >> 2).to_f64()))
+                    ring[k] = weld.vertex(mut m, corner)
+                }
+                let fi = m.faces.len()
+                let _ = push_face(mut m, ring, tags)
+                push_colors(mut m, fi, [col, col, col, col])
+                total += 1
+            }
+        }
+        if m.faces.len() > 0 {
+            ensure_outward(mut m)
+            parts.push(("vox_${mi + 1}", m))
+        }
+    }
+    if parts.len() == 0 { fail sculta.Error { msg: "VOX file contained no voxels" } }
+    parts
+}
+
+priv fn contains_sorted(v: [u64], key: u64) -> bool {
+    let lo: u64 = 0
+    let hi = v.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if v[mid] < key {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo < v.len() && v[lo] == key
+}
+
+pub fn read_vox_bytes(bytes: [u8]) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let parts = read_vox_parts(bytes)?
+    merge_parts(move parts, "VOX file contained no voxels")?
+}
+
+priv fn ray_z_hit(px: f64, py: f64, a: sculta.math.Vec3, b: sculta.math.Vec3, c: sculta.math.Vec3) -> Option<f64> {
+    let ax = a.x - px
+    let ay = a.y - py
+    let bx = b.x - px
+    let by = b.y - py
+    let cx = c.x - px
+    let cy = c.y - py
+    let u = bx * cy - by * cx
+    let v = cx * ay - cy * ax
+    let w = ax * by - ay * bx
+    let denom = u + v + w
+    if denom.abs() < 1e-12 { return .None }
+    let inv = 1.0 / denom
+    if u * inv >= -1e-9 && v * inv >= -1e-9 && w * inv >= -1e-9 {
+        .Some(u * inv * a.z + v * inv * b.z + w * inv * c.z)
+    } else {
+        .None
+    }
+}
+
+pub fn color_bytes(c: [f32; 4]) -> [u8; 4] {
+    let out: [u8; 4] = [0, 0, 0, 0]
+    for k in 0..4 {
+        let x = c[k].to_f64().max(0.0).min(1.0)
+        out[k] = std.f64.round(x * 255.0).to_u64().to_u8()
+    }
+    out
+}
+
+/// The average corner colour of a face, else its material colour.
+priv fn face_color(m: sculta.mesh.PolyMesh, fi: u64, fallback: [u8; 4]) -> [u8; 4] {
+    let f = m.faces[fi]
+    let sum: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let n: u64 = 0
+    for i in f.start.to_u64()..f.start.to_u64() + f.n.to_u64() {
+        if corner_color(m, i) is .Some(c) {
+            for k in 0..4 { sum[k] = sum[k] + c[k] }
+            n += 1
+        }
+    }
+    if n > 0 {
+        let inv = 1.0 / n.to_f32()
+        for k in 0..4 { sum[k] = sum[k] * inv }
+        return color_bytes(sum)
+    }
+    let id = f.mat_id.to_u64()
+    if id < m.materials.len() { color_bytes(m.materials[id].color) } else { fallback }
+}
+
+priv fn palette_index(rgba: [u8; 4], mut pal: Vec<[u8; 4]>, mut used: u64, mut map: Map<u64, u8>) -> u8 {
+    let key = rgba[0].to_u64() << 24 | rgba[1].to_u64() << 16 | rgba[2].to_u64() << 8 | rgba[3].to_u64()
+    if map.lookup(key) is .Some(i) { return i }
+    if used < 255 {
+        used += 1
+        pal[used] = rgba
+        map.insert(key, used.to_u8())
+        return used.to_u8()
+    }
+    // More than 255 colours: take the nearest slot.
+    let best: u64 = 1
+    let best_d = std.u64.MAX
+    for i in 1..pal.len() {
+        let d: u64 = 0
+        for k in 0..3 {
+            let a = pal[i][k].to_u64()
+            let b = rgba[k].to_u64()
+            let e = if a > b { a - b } else { b - a }
+            d += e * e
+        }
+        if d < best_d {
+            best_d = d
+            best = i
+        }
+    }
+    best.to_u8()
+}
+
+priv fn push_chunk(mut out: std.bytes.Bytes, id: str, len: u64) {
+    out.push_str(id)
+    out.push_u32_le(len.to_u32())
+    out.push_u32_le(0)
+}
+
+@inline priv fn cell_of(v: f64, n: u64) -> u64 {
+    let c = std.f64.floor(v)
+    if !(c > 0.0) { 0 } else { std.num.min(c.to_u64(), n - 1) }
+}
+
+/// Voxelize `m` into a MagicaVoxel file whose longest side has `max_axis` cells (4 to 128).
+pub fn write_vox_bytes(m: sculta.mesh.PolyMesh, max_axis: u64) -> Vec<u8> fails { sculta.Error } {
+    if m.verts.len() == 0 || m.faces.len() == 0 { fail sculta.Error { msg: "cannot export empty mesh to VOX" } }
+    let bb = m.aabb()
+    if !bb.is_valid() { fail sculta.Error { msg: "cannot voxelize mesh with invalid bounds" } }
+    let size = bb.size()
+    let longest = size.x.max(size.y).max(size.z)
+    if !(longest > 1e-12) || !longest.is_finite() { fail sculta.Error { msg: "cannot voxelize degenerate zero-size mesh" } }
+    let res = std.num.min(std.num.max(max_axis, 4), 128)
+    let step = longest / res.to_f64()
+    let nx = std.num.min(std.num.max(std.f64.ceil(size.x / step).to_u64(), 1), res)
+    let ny = std.num.min(std.num.max(std.f64.ceil(size.y / step).to_u64(), 1), res)
+    let nz = std.num.min(std.num.max(std.f64.ceil(size.z / step).to_u64(), 1), res)
+
+    let fallback = color_bytes(representative_color(m))
+    let pal = default_palette()
+    let used: u64 = 0
+    let map: Map<u64, u8> = Map.new()
+    let tris: Vec<[u32; 3]> = []
+    let tri_color: Vec<u8> = []
+    for fi in 0..m.faces.len() {
+        let ci = palette_index(face_color(m, fi, fallback), mut pal, mut used, mut map)
+        for t in m.triangulate_face(fi) {
+            tris.push(t)
+            tri_color.push(ci)
+        }
+    }
+
+    let verts: [sculta.math.Vec3] = m.verts
+    let cells = std.bytes.Bytes.new()
+    let column: Vec<u32> = []
+    let hits: Vec<(f64, u8)> = []
+    for ix in 0..nx {
+        let px = bb.min.x + (ix.to_f64() + 0.5) * step + 1.37e-7 * step
+        column.clear()
+        for t in 0..tris.len() {
+            let a = verts[tris[t][0].to_u64()].x
+            let b = verts[tris[t][1].to_u64()].x
+            let c = verts[tris[t][2].to_u64()].x
+            if px >= a.min(b).min(c) && px <= a.max(b).max(c) { column.push(t.to_u32()) }
+        }
+        for iy in 0..ny {
+            let py = bb.min.y + (iy.to_f64() + 0.5) * step + 2.11e-7 * step
+            hits.clear()
+            for t in column {
+                let a = verts[tris[t.to_u64()][0].to_u64()]
+                let b = verts[tris[t.to_u64()][1].to_u64()]
+                let c = verts[tris[t.to_u64()][2].to_u64()]
+                if py < a.y.min(b.y).min(c.y) || py > a.y.max(b.y).max(c.y) { continue }
+                if ray_z_hit(px, py, a, b, c) is .Some(z) { hits.push((z, tri_color[t.to_u64()])) }
+            }
+            hits.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+            let below: u64 = 0
+            for iz in 0..nz {
+                let pz = bb.min.z + (iz.to_f64() + 0.5) * step
+                while below < hits.len() && hits[below].0 < pz { below += 1 }
+                if below % 2 == 0 { continue }
+                // The colour of the nearest surface around the cell.
+                let pick = if below < hits.len() && (hits[below].0 - pz).abs() < (pz - hits[below - 1].0).abs() { below } else { below - 1 }
+                cells.push_byte(ix.to_u8())
+                cells.push_byte(iy.to_u8())
+                cells.push_byte(iz.to_u8())
+                cells.push_byte(hits[pick].1)
+            }
+        }
+    }
+
+    // An open mesh has no inside: mark the cells of its surface instead.
+    if cells.len() == 0 {
+        let seen: Set<u64> = Set.new()
+        for t in 0..tris.len() {
+            let a = verts[tris[t][0].to_u64()]
+            let b = verts[tris[t][1].to_u64()]
+            let c = verts[tris[t][2].to_u64()]
+            let probes: [sculta.math.Vec3; 4] = [a, b, c, a.add(b).add(c).mul(1.0 / 3.0)]
+            for p in probes {
+                let ix = cell_of((p.x - bb.min.x) / step, nx)
+                let iy = cell_of((p.y - bb.min.y) / step, ny)
+                let iz = cell_of((p.z - bb.min.z) / step, nz)
+                if seen.insert(cell_key(ix, iy, iz)) {
+                    cells.push_byte(ix.to_u8())
+                    cells.push_byte(iy.to_u8())
+                    cells.push_byte(iz.to_u8())
+                    cells.push_byte(tri_color[t])
+                }
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(1100 + cells.len())
+    out.push_str("VOX ")
+    out.push_u32_le(150)
+    push_chunk(mut out, "MAIN", 0)
+    let children_at = out.len() - 4
+    push_chunk(mut out, "SIZE", 12)
+    out.push_u32_le(nx.to_u32())
+    out.push_u32_le(ny.to_u32())
+    out.push_u32_le(nz.to_u32())
+    push_chunk(mut out, "XYZI", 4 + cells.len())
+    out.push_u32_le((cells.len() / 4).to_u32())
+    out.push_bytes(cells.view_of())
+    push_chunk(mut out, "RGBA", 1024)
+    for i in 1..256 {
+        for k in 0..4 { out.push_byte(pal[i][k]) }
+    }
+    out.push_u32_le(0)
+    let children = (out.len() - children_at - 4).to_u32()
+    sculta.codecs.patch_u32(mut out, children_at, children)
+    std.bytes.Bytes.into_vec(move out)
+}

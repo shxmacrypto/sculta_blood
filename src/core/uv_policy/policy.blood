@@ -1,0 +1,241 @@
+namespace sculta.uv_policy
+
+// A small quantized contextual bandit that picks the UV unwrapping strategy for a mesh, and a
+// second one that ranks candidate chart cuts.
+
+pub const UV_FEATURE_DIM: u64 = 16
+pub const UV_NUM_ARMS: u64 = 12
+pub const UV_SPLIT_FEATURE_DIM: u64 = 16
+
+/// Candidate cut fractions, including thin rim cuts.
+pub const SPLIT_FRACS: [f64; 7] = [0.12, 0.22, 0.35, 0.50, 0.65, 0.78, 0.88]
+
+/// The unwrapping and packing strategy of one mesh.
+@derive(Copy, Show)
+pub struct UvPolicy {
+    /// Largest drift from the seed normal, as a cosine.
+    pub seed_dot_min: f64
+    /// Concave charts filling less of their box than this are bisected.
+    pub split_fill_thresh: f64
+    pub split_min_faces: u64
+    /// Required ratio of the children's box area to the parent's.
+    pub split_gain_ratio: f64
+    pub split_max_depth: u64
+    /// Least wasted box area as a fraction of the mesh area.
+    pub waste_frac: f64
+    /// Long-strip threshold in multiples of `sqrt(mesh area)`.
+    pub target_max_side_mult: f64
+    pub strip_gain_ratio: f64
+    pub strip_max_depth: u64
+    pub perm_trials: u64
+    /// First sort order: 0 max, 1 area, 2 perimeter, 3 difference, 4 min, 5 ratio.
+    pub primary_sort: u8
+    /// First MaxRects heuristic: 0 short side, 1 long side, 2 area, 3 bottom left, 4 contact.
+    pub primary_heur: u8
+    /// Absorb small islands into neighbours.
+    pub absorb_small: bool
+}
+
+pub fn UvPolicy.baseline() -> UvPolicy { UV_POLICY_ARMS[0] }
+
+/// Sixteen scale- and translation-invariant features from per-face normals, centroids and areas.
+pub fn extract_uv_features_cached(mesh: sculta.mesh.PolyMesh, angle_deg: f64, face_n: [sculta.math.Vec3], face_c: [sculta.math.Vec3], face_a: [f64], total_area: f64) -> [f32; 16] {
+    let out: [f32; 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let nf = mesh.faces.len()
+    let nv = mesh.verts.len()
+    if nf == 0 || nv == 0 { return out }
+    let cos_thresh = std.f64.cos(sculta.math.to_radians(std.f64.max(5.0, std.f64.min(angle_deg, 179.0))))
+    let bb = mesh.aabb()
+    let size = bb.max.sub(bb.min)
+    let ext: [f64; 3] = [size.x.abs(), size.y.abs(), size.z.abs()]
+    let ext_hi = std.f64.max(ext[0], std.f64.max(ext[1], ext[2]))
+    let ext_lo = std.f64.min(ext[0], std.f64.min(ext[1], ext[2]))
+    let ext_mid = ext[0] + ext[1] + ext[2] - ext_hi - ext_lo
+    let ext_max = std.f64.max(ext_hi, 1e-9)
+
+    let corners: u64 = 0
+    let centre = sculta.math.ZERO
+    let top: [f64; 3] = [0.0, 0.0, 0.0]
+    let dom_n = sculta.math.Z
+    let dom_a = -1.0
+    for fi in 0..nf {
+        let a = face_a[fi]
+        corners += mesh.faces[fi].n.to_u64()
+        centre = centre.add_scaled(face_c[fi], a)
+        if a > dom_a && face_n[fi].len_sq() > 1e-18 {
+            dom_a = a
+            dom_n = face_n[fi]
+        }
+        if a > top[0] {
+            top = [a, top[0], top[1]]
+        } else if a > top[1] {
+            top = [top[0], a, top[1]]
+        } else if a > top[2] {
+            top[2] = a
+        }
+    }
+    let area = std.f64.max(total_area, 1e-12)
+    centre = centre.div(area)
+    let r2 = 0.0
+    let aligned = 0.0
+    for fi in 0..nf {
+        r2 += face_a[fi] * face_c[fi].sub(centre).len_sq()
+        if face_n[fi].len_sq() > 1e-18 {
+            let dp = face_n[fi].dot(dom_n).abs()
+            if dp >= 0.98 || dp <= 0.05 { aligned += face_a[fi] }
+        }
+    }
+    let rms = std.f64.max(r2 / area, 1e-12)
+
+    // Dihedral angles over the edges in (low, high) vertex order.
+    let halves: Vec<(u64, u64)> = []
+    for fi in 0..nf {
+        let l = mesh.loop_of(fi)
+        for i in 0..l.len() {
+            halves.push((sculta.deform.edge_key(l[i], l[(i + 1) % l.len()]), fi))
+        }
+    }
+    halves.sort_by { a, b =>
+        match a.0.cmp(b.0) {
+            .Equal => a.1.cmp(b.1),
+            o => o,
+        }
+    }
+    let edges: u64 = 0
+    let interior: u64 = 0
+    let flat: u64 = 0
+    let smooth: u64 = 0
+    let sharp: u64 = 0
+    let concave: u64 = 0
+    let turns = 0.0
+    let smooth_turns = 0.0
+    let i: u64 = 0
+    while i < halves.len() {
+        let key = halves[i].0
+        let start = i
+        while i < halves.len() && halves[i].0 == key { i += 1 }
+        edges += 1
+        if i - start != 2 { continue }
+        let fa = halves[start].1
+        let fb = halves[start + 1].1
+        let na = face_n[fa]
+        let nb = face_n[fb]
+        if na.len_sq() <= 1e-18 || nb.len_sq() <= 1e-18 { continue }
+        interior += 1
+        let dot = std.f64.max(-1.0, std.f64.min(na.dot(nb), 1.0))
+        let turn = (1.0 - dot) * 0.5
+        turns += turn
+        if dot >= 0.999 {
+            flat += 1
+        } else if dot >= cos_thresh {
+            smooth += 1
+            smooth_turns += turn
+        } else {
+            sharp += 1
+        }
+        let len = std.f64.max(mesh.verts[key.to_u32().to_u64()].sub(mesh.verts[key >> 32]).len(), 1e-9)
+        if face_c[fb].sub(face_c[fa]).dot(na) > 1e-4 * len { concave += 1 }
+    }
+    let ni = std.num.max(interior, 1).to_f64()
+    let chi = nv.to_i64() - edges.to_i64() + nf.to_i64()
+    let genus = std.num.max(2 - chi, 0).to_f64() * 0.5
+    let values: [f64; 16] = [
+        std.f64.ln(nf.to_f64() + 1.0) / 8.0,
+        std.f64.ln(nv.to_f64() + 1.0) / 8.0,
+        (corners.to_f64() / nf.to_f64() - 3.0) / 5.0,
+        ext_mid / ext_max,
+        ext_lo / ext_max,
+        area / (4.0 * std.f64.PI * rms) * 0.25,
+        flat.to_f64() / ni,
+        smooth.to_f64() / ni,
+        sharp.to_f64() / ni,
+        concave.to_f64() / ni,
+        turns / ni,
+        if smooth > 0 { smooth_turns / smooth.to_f64() * 4.0 } else { 0.0 },
+        top[0] / area,
+        (top[0] + top[1] + top[2]) / area,
+        genus / 10.0,
+        aligned / area,
+    ]
+    for k in 0..16 { out[k] = std.f64.max(0.0, std.f64.min(values[k], 1.0)).to_f32() }
+    out
+}
+
+pub fn extract_uv_features(mesh: sculta.mesh.PolyMesh, angle_deg: f64) -> [f32; 16] {
+    let normals: Vec<sculta.math.Vec3> = []
+    let centres: Vec<sculta.math.Vec3> = []
+    let areas: Vec<f64> = []
+    let total = 0.0
+    for fi in 0..mesh.faces.len() {
+        let w = mesh.newell(fi)
+        let a = w.len() * 0.5
+        total += a
+        normals.push(w.normalized())
+        let c = sculta.math.ZERO
+        for v in mesh.loop_of(fi) { c = c.add(mesh.verts[v.to_u64()]) }
+        centres.push(c.div(std.num.max(mesh.faces[fi].n, 1).to_f64()))
+        areas.push(a)
+    }
+    extract_uv_features_cached(mesh, angle_deg, normals, centres, areas, total)
+}
+
+/// Dot product of activations with a row of packed signed 4-bit weights.
+priv fn dot_row(packed: [u8], row: u64, x: [i64]) -> i64 {
+    let sum: i64 = 0
+    for k in 0..x.len() / 2 {
+        let byte = packed[row + k]
+        sum += ((byte & 15).to_i64() - 8) * x[2 * k] + ((byte >> 4).to_i64() - 8) * x[2 * k + 1]
+    }
+    sum
+}
+
+priv fn quantize(features: [f32], mean: [f32], inv_std: [f32]) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity(features.len())
+    for i in 0..features.len() {
+        let f = features[i]
+        let z = ((if f - f == 0.0 { f } else { 0.0 }) - mean[i]) * inv_std[i]
+        out.push(std.num.max(-127, std.num.min((z * 32.0).to_f64().round().to_i64(), 127)))
+    }
+    out
+}
+
+/// A ReLU layer with fixed-point requantization to 0..127.
+priv fn layer(x: [i64], weights: [u8], bias: [i64], mult: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity(bias.len())
+    for o in 0..bias.len() {
+        let acc = bias[o] + dot_row(weights, o * (x.len() / 2), x)
+        out.push(if acc <= 0 { 0 } else { std.num.min((acc * mult) >> 16, 127) })
+    }
+    out
+}
+
+/// Scores of the twelve strategy arms.
+pub fn score_policy_arms(features: [f32; 16]) -> Vec<i64> {
+    let q0 = quantize(features, FEAT_MEAN, FEAT_INV_STD)
+    let q1 = layer(q0, W1_PACKED, B1, 9458)
+    let q2 = layer(q1, W2_PACKED, B2, 12073)
+    let out: Vec<i64> = Vec.with_capacity(12)
+    for o in 0..12 { out.push(B3[o] + dot_row(W3_PACKED, o * 8, q2)) }
+    out
+}
+
+pub fn predict_arm_from_features(features: [f32; 16]) -> u64 {
+    let scores = score_policy_arms(features)
+    let best: u64 = 0
+    for i in 1..scores.len() {
+        if scores[i] > scores[best] { best = i }
+    }
+    best
+}
+
+pub fn predict_policy_arm(mesh: sculta.mesh.PolyMesh, angle_deg: f64) -> u64 {
+    predict_arm_from_features(extract_uv_features(mesh, angle_deg))
+}
+
+/// Score of one candidate chart cut.
+pub fn score_split_cut(features: [f32; 16]) -> i64 {
+    let q0 = quantize(features, SFEAT_MEAN, SFEAT_INV_STD)
+    let q1 = layer(q0, SW1_PACKED, SB1, 8580)
+    let q2 = layer(q1, SW2_PACKED, SB2, 5035)
+    -7 + dot_row(SW3_PACKED, 0, q2)
+}

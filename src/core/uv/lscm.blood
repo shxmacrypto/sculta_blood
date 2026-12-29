@@ -1,0 +1,419 @@
+namespace sculta.uv
+
+// Flatten one chart: planar projection for flat ones, least-squares conformal maps otherwise.
+
+/// A chart counts as flat when all its face normals are this close to the mean one.
+const FLAT_COS: f64 = 0.99999
+const MAX_CG_ITERS: u64 = 2000
+/// Stop the solver once the preconditioned residual has dropped by this factor.
+const CG_REL_TOL: f64 = 1e-20
+/// Added to every diagonal entry, so a vertex no triangle constrains still gives a definite system.
+const DIAGONAL_LIFT: f64 = 1e-9
+
+/// Symmetric least-squares matrix in compressed rows, with its inverse diagonal.
+pub struct NormalMatrix {
+    pub row_ptr: Vec<u64>
+    pub col_idx: Vec<u32>
+    pub row_val: Vec<f64>
+    pub inv_diag: Vec<f64>
+}
+
+/// Sum `(row, column, value)` contributions into an `n` by `n` matrix, columns ascending. Every
+/// entry is summed in input order, so results repeat bit for bit. `counts` holds the number of
+/// contributions of each row.
+pub fn NormalMatrix.assemble(n: u64, counts: [u32], entries: [(u32, u32, f64)]) -> NormalMatrix {
+    let start: Vec<u64> = Vec.with_capacity(n + 1)
+    let total: u64 = 0
+    start.push(0)
+    for c in counts {
+        total += c.to_u64()
+        start.push(total)
+    }
+    let grouped: Vec<(u32, f64)> = Vec.filled(total, (0, 0.0))
+    let cursor = start.clone()
+    for e in entries {
+        let row = e.0.to_u64()
+        let slot = cursor[row]
+        grouped[slot] = (e.1, e.2)
+        cursor[row] = slot + 1
+    }
+    let out = NormalMatrix { row_ptr: Vec.with_capacity(n + 1), col_idx: [], row_val: [], inv_diag: Vec.with_capacity(n) }
+    out.row_ptr.push(0)
+    let sums: Vec<f64> = Vec.filled(n, 0.0)
+    let touched: Vec<u64> = Vec.filled(n, NONE)
+    let columns: Vec<u32> = []
+    for row in 0..n {
+        // The diagonal is always present.
+        columns.clear()
+        columns.push(row.to_u32())
+        touched[row] = row
+        sums[row] = 0.0
+        for k in start[row]..start[row + 1] {
+            let (col, value) = grouped[k]
+            let c = col.to_u64()
+            if touched[c] != row {
+                touched[c] = row
+                sums[c] = 0.0
+                columns.push(col)
+            }
+            sums[c] += value
+        }
+        sums[row] += DIAGONAL_LIFT
+        columns.sort()
+        for c in columns {
+            out.col_idx.push(c)
+            out.row_val.push(sums[c.to_u64()])
+        }
+        out.inv_diag.push(1.0 / sums[row])
+        out.row_ptr.push(out.col_idx.len())
+    }
+    out
+}
+
+priv fn mul_into(a: NormalMatrix, x: [f64], mut out: Vec<f64>) {
+    let cols = a.col_idx.view_of()
+    let vals = a.row_val.view_of()
+    for row in 0..out.len() {
+        let sum = 0.0
+        for k in a.row_ptr[row]..a.row_ptr[row + 1] { sum += vals[k] * x[cols[k].to_u64()] }
+        out[row] = sum
+    }
+}
+
+/// Jacobi-preconditioned conjugate gradient from the start value in `x`.
+priv fn solve_cg(a: NormalMatrix, b: [f64], mut x: Vec<f64>) {
+    let n = x.len()
+    let r: Vec<f64> = Vec.filled(n, 0.0)
+    let p: Vec<f64> = Vec.filled(n, 0.0)
+    let ap: Vec<f64> = Vec.filled(n, 0.0)
+    mul_into(a, x.view_of(), mut ap)
+    let rz = 0.0
+    for i in 0..n {
+        let ri = b[i] - ap[i]
+        let z = ri * a.inv_diag[i]
+        r[i] = ri
+        p[i] = z
+        rz += ri * z
+    }
+    let max_iters = if 2 * n < 32 { 32 } else if 2 * n > MAX_CG_ITERS { MAX_CG_ITERS } else { 2 * n }
+    let stop = rz * CG_REL_TOL
+    for _ in 0..max_iters {
+        if !rz.is_finite() || rz <= stop || rz <= std.f64.MIN_POSITIVE { break }
+        mul_into(a, p.view_of(), mut ap)
+        let pap = 0.0
+        for i in 0..n { pap += p[i] * ap[i] }
+        if !pap.is_finite() || pap <= 0.0 { break }
+        let alpha = rz / pap
+        let next = 0.0
+        for i in 0..n {
+            x[i] += alpha * p[i]
+            let ri = r[i] - alpha * ap[i]
+            r[i] = ri
+            next += ri * (ri * a.inv_diag[i])
+        }
+        let beta = next / std.f64.max(rz, 1e-24)
+        for i in 0..n { p[i] = r[i] * a.inv_diag[i] + beta * p[i] }
+        rz = next
+    }
+}
+
+/// The corners of a chart renumbered to its own vertices, with the chart's area and mean normal.
+priv struct Local { global: Vec<u32>, lv: Vec<Vec<u32>>, area: f64, normal: sculta.math.Vec3 }
+
+priv fn localize(m: sculta.mesh.PolyMesh, prep: Prep, faces: [u64]) -> Local {
+    let out = Local { global: Vec.with_capacity(faces.len() * 2), lv: Vec.with_capacity(faces.len()), area: 0.0, normal: sculta.math.ZERO }
+    let dense = m.verts.len() <= faces.len() * 8 + 256
+    let table: Vec<u32> = if dense { Vec.filled(m.verts.len(), std.u32.MAX) } else { [] }
+    let sparse: Map<u32, u32> = Map.new()
+    for fi in faces {
+        out.area += prep.face_a[fi]
+        out.normal = out.normal.add_scaled(prep.face_n[fi], prep.face_a[fi])
+        let l = m.loop_of(fi)
+        let local: Vec<u32> = Vec.with_capacity(l.len())
+        for v in l {
+            let known = if dense { table[v.to_u64()] } else { sparse.lookup(v) ?? std.u32.MAX }
+            if known != std.u32.MAX {
+                local.push(known)
+                continue
+            }
+            let id = out.global.len().to_u32()
+            out.global.push(v)
+            if dense { table[v.to_u64()] = id } else { sparse.insert(v, id) }
+            local.push(id)
+        }
+        out.lv.push(local)
+    }
+    out
+}
+
+/// Vertices on the outline, or every vertex when the chart has none.
+priv fn outline(tris: [[u32; 3]], n: u64) -> Vec<u64> {
+    let keys: Vec<u64> = Vec.with_capacity(tris.len() * 3)
+    for t in tris {
+        for k in 0..3 { keys.push(sculta.deform.edge_key(t[k], t[(k + 1) % 3])) }
+    }
+    std.slice.sort_u64(mut keys.items.slice_mut(0, keys.len()))
+    let on: Vec<bool> = Vec.filled(n, false)
+    let i: u64 = 0
+    while i < keys.len() {
+        let j = i + 1
+        while j < keys.len() && keys[j] == keys[i] { j += 1 }
+        if j - i == 1 {
+            on[keys[i] >> 32] = true
+            on[keys[i] & 0xFFFF_FFFF] = true
+        }
+        i = j
+    }
+    let out: Vec<u64> = []
+    for v in 0..n {
+        if on[v] { out.push(v) }
+    }
+    if out.len() < 2 {
+        out.clear()
+        for v in 0..n { out.push(v) }
+    }
+    out
+}
+
+/// The two Cauchy-Riemann rows of every triangle as a least-squares system over the free vertices,
+/// solved from the planar start. `.None` when the solution is not finite.
+priv fn conformal(m: sculta.mesh.PolyMesh, global: [u32], lv: [Vec<u32>], tris: [[u32; 3]], planar: [[f64; 2]], pin0: u64, pin1: u64, p1_uv: [f64; 2]) -> Option<Vec<[f64; 2]>> {
+    let n = global.len()
+    let free: Vec<u64> = Vec.filled(n, NONE)
+    let verts: Vec<u64> = Vec.with_capacity(n)
+    for v in 0..n {
+        if v != pin0 && v != pin1 {
+            free[v] = verts.len()
+            verts.push(v)
+        }
+    }
+    let dof = verts.len() * 2
+    if dof == 0 { return .None }
+    let pinned: Vec<[f64; 2]> = Vec.filled(n, [0.0, 0.0])
+    pinned[pin0] = planar[pin0]
+    pinned[pin1] = p1_uv
+
+    let entries: Vec<(u32, u32, f64)> = []
+    let constrained: Vec<bool> = Vec.filled(n, false)
+    let counts: Vec<u32> = Vec.filled(dof, 0)
+    let atb: Vec<f64> = Vec.filled(dof, 0.0)
+    for t in tris {
+        let p0 = m.verts[global[t[0].to_u64()].to_u64()]
+        let e1 = m.verts[global[t[1].to_u64()].to_u64()].sub(p0)
+        let e2 = m.verts[global[t[2].to_u64()].to_u64()].sub(p0)
+        let l1_sq = e1.len_sq()
+        if l1_sq < 1e-24 { continue }
+        let area_sq = e1.cross(e2).len_sq()
+        if area_sq < 1e-24 { continue }
+        for k in 0..3 { constrained[t[k].to_u64()] = true }
+        let l1 = l1_sq.sqrt()
+        let inv_l1 = 1.0 / l1
+        let area2 = area_sq.sqrt()
+        let inv_sqrt_a = 1.0 / (area2 * 0.5).sqrt()
+        let inv_l1_s = inv_l1 * inv_sqrt_a
+        let inv_a2_s = inv_sqrt_a / area2
+        let x2 = e2.dot(e1) * inv_l1
+        let gx: [f64; 3] = [-inv_l1_s, inv_l1_s, 0.0]
+        let gy: [f64; 3] = [(x2 - l1) * inv_a2_s, -x2 * inv_a2_s, l1 * inv_a2_s]
+        for row_kind in 0..2 {
+            let ids: Vec<u64> = Vec.with_capacity(6)
+            let vals: Vec<f64> = Vec.with_capacity(6)
+            let rhs = 0.0
+            for k in 0..3 {
+                let cu = if row_kind == 0 { gx[k] } else { gy[k] }
+                let cv = if row_kind == 0 { -gy[k] } else { gx[k] }
+                let vi = t[k].to_u64()
+                let fi = free[vi]
+                if fi == NONE {
+                    rhs -= cu * pinned[vi][0] + cv * pinned[vi][1]
+                } else {
+                    if cu.abs() > 1e-14 {
+                        ids.push(2 * fi)
+                        vals.push(cu)
+                    }
+                    if cv.abs() > 1e-14 {
+                        ids.push(2 * fi + 1)
+                        vals.push(cv)
+                    }
+                }
+            }
+            let terms = ids.len().to_u32()
+            for a in 0..ids.len() {
+                let ra = ids[a]
+                atb[ra] += vals[a] * rhs
+                counts[ra] += terms
+                for b in 0..ids.len() { entries.push((ra.to_u32(), ids[b].to_u32(), vals[a] * vals[b])) }
+            }
+        }
+    }
+
+    let matrix = NormalMatrix.assemble(dof, counts.view_of(), entries.view_of())
+    let x: Vec<f64> = Vec.with_capacity(dof)
+    for vi in verts {
+        x.push(planar[vi][0])
+        x.push(planar[vi][1])
+    }
+    solve_cg(matrix, atb.view_of(), mut x)
+
+    let solved = pinned.clone()
+    for i in 0..verts.len() {
+        let u = x[2 * i]
+        let v = x[2 * i + 1]
+        if !u.is_finite() || !v.is_finite() { return .None }
+        solved[verts[i]] = [u, v]
+    }
+    let image = 0.0
+    for t in tris { image += signed_uv_area(solved.view_of(), t) }
+    if image < 0.0 {
+        for i in 0..n { solved[i] = [-solved[i][0], solved[i][1]] }
+    }
+    // A vertex that only degenerate triangles use has no equation. Drop it on a neighbour.
+    for l in lv {
+        let anchor = pin0
+        for v in l {
+            if constrained[v.to_u64()] {
+                anchor = v.to_u64()
+                break
+            }
+        }
+        for v in l {
+            if !constrained[v.to_u64()] { solved[v.to_u64()] = solved[anchor] }
+        }
+    }
+    .Some(solved)
+}
+
+/// Unwrap one face list: the planar projection, replaced by the conformal solution when that folds
+/// less or stretches less, then relaxed towards even texel density.
+pub fn solve_chart(m: sculta.mesh.PolyMesh, prep: Prep, faces: [u64]) -> Chart {
+    let local = localize(m, prep, faces)
+    let n = local.global.len()
+    let area = local.area
+    // The mean normal of a wrapped chart can cancel out; any face normal will do then.
+    let n_dir = if local.normal.len() > 1e-6 * area { local.normal.normalized() } else { first_normal(prep, faces) }
+    let up = if n_dir.z.abs() < 0.9 { sculta.math.Z } else { sculta.math.X }
+    let t1 = up.cross(n_dir).normalized()
+    let t2 = n_dir.cross(t1).normalized()
+    // The normal of a sliver is rounding noise and says nothing about flatness.
+    let planar_chart = true
+    for fi in faces {
+        let fnm = prep.face_n[fi]
+        if !(fnm.len_sq() <= 1e-18 || prep.face_a[fi] <= 1e-9 * area || fnm.dot(n_dir) >= FLAT_COS) {
+            planar_chart = false
+            break
+        }
+    }
+    let planar: Vec<[f64; 2]> = Vec.with_capacity(n)
+    for v in local.global.view_of() {
+        let p = m.verts[v.to_u64()]
+        planar.push([p.dot(t1), p.dot(t2)])
+    }
+
+    let tris = chart_tris(m, faces, local.lv.view_of())
+    let uvs = planar.clone()
+    let best_bad = count_bad(tris, planar.view_of(), area)
+
+    if !planar_chart && n >= 4 {
+        // Pin the two outline vertices that are farthest apart.
+        let border = outline(tris.t.view_of(), n)
+        let pin0 = border[0]
+        let pin1 = border[1]
+        let best_d2 = -1.0
+        let step = if border.len() / 48 > 1 { border.len() / 48 } else { 1 }
+        let i: u64 = 0
+        while i < border.len() {
+            let pa = m.verts[local.global[border[i]].to_u64()]
+            let j = i + 1
+            while j < border.len() {
+                let d2 = pa.sub(m.verts[local.global[border[j]].to_u64()]).len_sq()
+                if d2 > best_d2 {
+                    best_d2 = d2
+                    pin0 = border[i]
+                    pin1 = border[j]
+                }
+                j += step
+            }
+            i = i + step
+        }
+        // Keep the flat positions of the pins when those are well apart, else lay them out at
+        // their distance in space.
+        let gap = std.f64.max(best_d2, 0.0).sqrt()
+        let p0 = planar[pin0]
+        let flat = planar[pin1]
+        let p1 = if std.f64.hypot(flat[0] - p0[0], flat[1] - p0[1]) > 0.25 * gap { flat } else { [p0[0] + gap, p0[1]] }
+        if gap > 0.0 && gap.is_finite() {
+            if conformal(m, local.global.view_of(), local.lv.view_of(), tris.t.view_of(), planar.view_of(), pin0, pin1, p1) is .Some(solved) {
+                let bad = count_bad(tris, solved.view_of(), area)
+                let improves = if bad == 0 && best_bad == 0 {
+                    let (s_new, _) = chart_distortion(m, local.global.view_of(), tris.t.view_of(), solved.view_of())
+                    let (s_old, _) = chart_distortion(m, local.global.view_of(), tris.t.view_of(), uvs.view_of())
+                    s_new <= s_old
+                } else {
+                    bad < best_bad
+                }
+                if improves {
+                    uvs = solved.clone()
+                    best_bad = bad
+                }
+            }
+        }
+
+        // Relax doubly curved charts whose texel density varies.
+        if best_bad == 0 && tris.t.len() >= 2 && tris.t.len() <= 8000 && area > 1e-12 {
+            let (stretch, cv) = chart_distortion(m, local.global.view_of(), tris.t.view_of(), uvs.view_of())
+            if cv > 0.08 {
+                let relaxed = uvs.clone()
+                if relax_arap(m, local.global.view_of(), tris.t.view_of(), mut relaxed, area, 5) && count_bad(tris, relaxed.view_of(), area) == 0 {
+                    let (s2, cv2) = chart_distortion(m, local.global.view_of(), tris.t.view_of(), relaxed.view_of())
+                    if cv2 < cv * 0.95 && s2 <= stretch + 0.004 { uvs = relaxed.clone() }
+                }
+            }
+        }
+    }
+
+    orient_chart(m, faces, local.lv.clone(), move uvs, area, best_bad)
+}
+
+priv fn first_normal(prep: Prep, faces: [u64]) -> sculta.math.Vec3 {
+    for fi in faces {
+        if prep.face_n[fi].len_sq() > 1e-18 { return prep.face_n[fi] }
+    }
+    sculta.math.Z
+}
+
+/// Lay a single face out as a convex polygon on a circle, spaced by edge length: the fold-free
+/// last resort for a face whose own outline cannot be projected.
+pub fn convex_face_chart(m: sculta.mesh.PolyMesh, prep: Prep, fi: u64) -> Chart {
+    let l = m.loop_of(fi)
+    let k = l.len()
+    let edges: Vec<f64> = Vec.with_capacity(k)
+    let perimeter = 0.0
+    for i in 0..k {
+        let len = m.verts[l[(i + 1) % k].to_u64()].sub(m.verts[l[i].to_u64()]).len()
+        let len = if len.is_finite() { len } else { 0.0 }
+        edges.push(len)
+        perimeter += len
+    }
+    // Every edge gets a minimum arc, so no corner lands on another one.
+    let floor = std.f64.max(perimeter, 1e-9) * 0.02 / (if k > 1 { k } else { 1 }).to_f64()
+    let total = 0.0
+    for i in 0..k {
+        edges[i] = std.f64.max(edges[i], floor)
+        total += edges[i]
+    }
+    let turn = std.f64.TAU / std.f64.max(total, std.f64.MIN_POSITIVE)
+    let area = prep.face_a[fi]
+    let radius = std.f64.max((area / std.f64.PI).sqrt(), 1e-6)
+    let angle = 0.0
+    let uvs: Vec<[f64; 2]> = Vec.with_capacity(k)
+    let corners: Vec<u32> = Vec.with_capacity(k)
+    for i in 0..k {
+        uvs.push([radius * angle.cos(), radius * angle.sin()])
+        angle += edges[i] * turn
+        corners.push(i.to_u32())
+    }
+    let lv: Vec<Vec<u32>> = [move corners]
+    let faces: [u64; 1] = [fi]
+    let bad = count_bad(chart_tris(m, faces, lv.view_of()), uvs.view_of(), area)
+    orient_chart(m, faces, move lv, move uvs, area, bad)
+}

@@ -1,0 +1,50 @@
+namespace sculta.render
+
+/// 5000 triangles, the size the preview budget is set for.
+fn bench_part() -> sculta.mesh.PolyMesh {
+    let m = sculta.mesh.PolyMesh.new()
+    let n: u32 = 50
+    for j: u32 in 0..n + 1 { for i in 0..n {
+        let (s, c) = std.f64.sin_cos(2.0 * std.f64.PI * i.to_f64() / n.to_f64())
+        let (t, d) = std.f64.sin_cos(std.f64.PI * (j.to_f64() + 0.5) / (n.to_f64() + 1.0))
+        let r = 1.0 + 0.2 * (if (i / 5 + j / 5) % 2 == 0 { 1.0 } else { 0.0 })
+        let _ = m.add_vert(sculta.math.v3(r * t * c, r * t * s, -r * d))
+    } }
+    for j: u32 in 0..n { for i in 0..n {
+        let a = j * n + i
+        let b = j * n + (i + 1) % n
+        let low: [u32; 3] = [a, b, b + n]
+        let high: [u32; 3] = [a, b + n, a + n]
+        let _ = m.add_face(low, 0)
+        let _ = m.add_face(high, 0)
+    } }
+    m
+}
+
+pub fn bench_quad_512(mut b: std.perf.Bencher) -> u64 {
+    let m = bench_part()
+    let n: u64 = 0
+    while b.step() { n += (render_quad_png_bytes(m, 512) catch { _ => [] }).len() }
+    n
+}
+
+pub fn bench_iso_512(mut b: std.perf.Bencher) -> u64 {
+    let m = bench_part()
+    let n: u64 = 0
+    while b.step() { n += (render_view_png_bytes(m, 512, "iso") catch { _ => [] }).len() }
+    n
+}
+
+pub fn bench_quad_512_aa(mut b: std.perf.Bencher) -> u64 {
+    let m = bench_part()
+    let n: u64 = 0
+    while b.step() { n += (render_view_png_with_options(m, 512, "quad", PreviewOptions { aa: true }) catch { _ => [] }).len() }
+    n
+}
+
+pub fn bench_blueprint(mut b: std.perf.Bencher) -> u64 {
+    let m = bench_part()
+    let n: u64 = 0
+    while b.step() { n += (render_blueprint_svg_string(m, "part") catch { _ => "" }).len() }
+    n
+}

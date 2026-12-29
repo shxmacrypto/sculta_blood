@@ -1,0 +1,787 @@
+namespace sculta.step_brep
+
+/// The mesh cannot become an exact solid; the caller writes flat facets instead.
+priv struct NoLift {}
+
+/// "None" in the `u32` index arrays below.
+const NONE: u32 = 0xFFFF_FFFF
+
+/// An emitted solid and the material of each of its faces.
+priv struct Solid {
+    id: u64
+    faces: Vec<u64>
+    mats: Vec<u16>
+}
+
+@derive(Copy)
+priv struct Tri {
+    v: [u32; 3]
+    /// Index in `Lift.surfs` times 2, plus 1 when the normals agree; `NONE` for a flat facet.
+    surf: u32
+    /// Keeps faces apart that an imprint has split on purpose.
+    split: u32
+    mat: u16
+}
+
+/// Triangles of one future STEP face: `region_tris[start..start + n]`.
+@derive(Copy)
+priv struct Region { start: u64, n: u64, surf: u32 }
+
+/// Part of the border of region `left`, from corner to corner: `chain_verts[start..start + n]`.
+/// The same edge seen from `right` is another chain.
+@derive(Copy)
+priv struct Chain {
+    start: u64
+    n: u64
+    /// First and last half-edges. Half-edge `3 t + k` leaves corner `k` of triangle `t`.
+    first: u64
+    last: u64
+    left: u32
+    right: u32
+    closed: bool
+    edge: u32
+    /// This side goes along the STEP edge, not against it.
+    along: bool
+}
+
+@derive(Copy)
+priv struct Edge { id: u64, straight: bool }
+
+priv struct Lift {
+    char_len: f64
+    pts: [sculta.math.Vec3]
+    /// `pts` with the corners moved onto their exact surfaces.
+    snapped: Vec<sculta.math.Vec3>
+    surfs: Vec<sculta.analytic.Surface>
+    tris: Vec<Tri>
+    twin: Vec<u32>
+    region_of: Vec<u32>
+    region_tris: Vec<u32>
+    regions: Vec<Region>
+    /// Half-edges between regions, by start vertex: `border[border_at[v]..border_at[v + 1]]`.
+    border: Vec<u32>
+    border_at: Vec<u32>
+    corner: Vec<bool>
+    chains: Vec<Chain>
+    chain_verts: Vec<u32>
+    /// Chain that starts with a half-edge.
+    chain_at: Vec<u32>
+}
+
+@inline priv fn next_of(h: u64) -> u64 { if h % 3 == 2 { h - 2 } else { h + 1 } }
+@inline priv fn from_of(l: Lift, h: u64) -> u64 { l.tris[h / 3].v[h % 3].to_u64() }
+@inline priv fn twin_of(l: Lift, h: u64) -> u64 { l.twin[h].to_u64() }
+@inline priv fn region_at(l: Lift, h: u64) -> u32 { l.region_of[h / 3] }
+
+/// Distance allowed inside the surface (chords of a 16-sided circle) and outside it.
+priv fn band(s: sculta.analytic.Surface, char_len: f64) -> (f64, f64) {
+    let base = 1e-4 * char_len
+    let r = match s.kind {
+        .Plane => 0.0,
+        .Cylinder | .Sphere => s.r0,
+        .Cone => s.r0.max(char_len * 0.25 * std.f64.sin(s.r1)),
+        .Torus => s.r0 + s.r1,
+    }
+    (base.max(0.036 * r), base)
+}
+
+/// Surfaces of the mesh with equal ones merged. Looks up `slots[2 id + sense]` first.
+priv fn canonical(m: sculta.mesh.PolyMesh, f: sculta.mesh.Face, tol: f64, mut slots: Vec<u32>, mut surfs: Vec<sculta.analytic.Surface>) -> u32 {
+    if f.surf.to_u64() >= m.surfaces.len() { return NONE }
+    let slot = f.surf.to_u64() * 2 + (if f.same_sense { 1 } else { 0 })
+    if slots[slot] != NONE { return slots[slot] }
+    let s = m.surfaces[f.surf.to_u64()]
+    if !s.is_valid() { return NONE }
+    let plane = s.kind == sculta.analytic.Kind.Plane
+    // Stored planes always face out of the solid.
+    if plane && !f.same_sense {
+        s.axis = s.axis.neg()
+        s.ref_dir = sculta.analytic.ortho_ref_dir(s.axis, .Some(s.ref_dir))
+    }
+    let id = surfs.len()
+    for i in 0..surfs.len() {
+        if if plane { surfs[i].same_oriented_plane(true, s, true, tol) } else { surfs[i].same_oriented_quadric(true, s, true, tol) } {
+            id = i
+            break
+        }
+    }
+    if id == surfs.len() { surfs.push(s) }
+    let out = id.to_u32() * 2 + (if plane || f.same_sense { 1 } else { 0 })
+    slots[slot] = out
+    out
+}
+
+/// Pair every half-edge with its opposite. Fails when the triangles are not closed and oriented.
+priv fn pair_edges(tris: [Tri], nv: u64) -> Vec<u32> fails { NoLift } {
+    let twin: Vec<u32> = Vec.filled(tris.len() * 3, NONE)
+    let head: Vec<u32> = Vec.filled(nv, NONE)
+    // Unpaired or paired first half-edges of each undirected edge, listed at its lower vertex.
+    let next: Vec<u32> = Vec.filled(tris.len() * 3, NONE)
+    let open: u64 = 0
+    for t in 0..tris.len() {
+        for k in 0..3 {
+            let h = t * 3 + k
+            let u = tris[t].v[k]
+            let v = tris[t].v[if k == 2 { 0 } else { k + 1 }]
+            let lo = std.num.min(u, v).to_u64()
+            let cur = head[lo]
+            while cur != NONE {
+                let c = cur.to_u64()
+                let a = tris[c / 3].v[c % 3]
+                let b = tris[c / 3].v[next_of(c) % 3]
+                if a == u && b == v { fail NoLift {} }
+                if a == v && b == u {
+                    if twin[c] != NONE { fail NoLift {} }
+                    twin[c] = h.to_u32()
+                    twin[h] = cur
+                    break
+                }
+                cur = next[c]
+            }
+            if cur == NONE {
+                next[h] = head[lo]
+                head[lo] = h.to_u32()
+                open += 1
+            } else {
+                open -= 1
+            }
+        }
+    }
+    if open != 0 { fail NoLift {} }
+    twin
+}
+
+/// Write the shell made of `faces` as a solid bounded by exact surfaces. `vmap` gives the index in
+/// `pts` of a mesh vertex. On failure the writer is back in its first state.
+priv fn lift_solid(mut w: Writer, m: sculta.mesh.PolyMesh, faces: [u32], pts: [sculta.math.Vec3], vmap: [u32], name: str) -> Option<Solid> {
+    let len = w.out.len()
+    let id = w.next_id
+    try { .Some(lift_or_fail(mut w, m, faces, pts, vmap, name)?) } catch {
+        NoLift {} => {
+            w.out.truncate(len)
+            w.next_id = id
+            .None
+        }
+    }
+}
+
+priv fn lift_or_fail(mut w: Writer, m: sculta.mesh.PolyMesh, faces: [u32], pts: [sculta.math.Vec3], vmap: [u32], name: str) -> Solid fails { NoLift } {
+    let bb = sculta.math.Aabb.empty()
+    for p in pts { bb.include(p) }
+    if !bb.is_valid() { fail NoLift {} }
+    let char_len = bb.size().len().max(1.0)
+    let surfs: Vec<sculta.analytic.Surface> = []
+    let tris = work_tris(m, faces, pts, vmap, char_len, mut surfs)?
+    let twin = pair_edges(tris, pts.len())?
+    let l = Lift {
+        char_len, pts, snapped: [], surfs, tris, twin, region_of: [], region_tris: [], regions: [],
+        border: [], border_at: [], corner: [], chains: [], chain_verts: [], chain_at: [],
+    }
+    grow_regions(mut l)
+    if l.regions.len() == 1 { return whole_surface(mut w, l, name)? }
+    find_border(mut l)
+    if l.border.len() == 0 { fail NoLift {} }
+    find_corners(mut l)
+    trace_chains(mut l)?
+    let edge_ends = pair_chains(mut l)?
+    let vertex_ids = snap_corners(mut w, mut l)
+    let edges = write_edges(mut w, l, edge_ends, vertex_ids)?
+    write_faces(mut w, l, edges, name)?
+}
+
+/// Triangles with the surface each one really lies on.
+priv fn work_tris(m: sculta.mesh.PolyMesh, faces: [u32], pts: [sculta.math.Vec3], vmap: [u32], char_len: f64, mut surfs: Vec<sculta.analytic.Surface>) -> Vec<Tri> fails { NoLift } {
+    let slots: Vec<u32> = Vec.filled(m.surfaces.len() * 2, NONE)
+    // Tag sets that hold an imprint tag.
+    let imprint: Vec<bool> = [t.names.contains("imprint") || t.names.contains("imprint_split") for t in m.tagsets]
+    let tris: Vec<Tri> = Vec.with_capacity(faces.len() * 2)
+    let cut: Vec<[u32; 3]> = []
+    let exact = false
+    for fi in faces {
+        let f = m.faces[fi.to_u64()]
+        let surf = canonical(m, f, 1e-6 * char_len, mut slots, mut surfs)
+        let split = if f.surf != sculta.mesh.NO_SURF && imprint[f.tags.to_u64()] { f.surf + 1 } else { 0 }
+        cut.clear()
+        m.triangulate_face_into(fi.to_u64(), mut cut)
+        for c in cut {
+            let v = [vmap[c[0].to_u64()], vmap[c[1].to_u64()], vmap[c[2].to_u64()]]
+            if v[0] == v[1] || v[1] == v[2] || v[2] == v[0] { continue }
+            let p = [pts[v[0].to_u64()], pts[v[1].to_u64()], pts[v[2].to_u64()]]
+            let cross = p[1].sub(p[0]).cross(p[2].sub(p[0]))
+            let l2 = cross.len_sq()
+            if !l2.is_finite() || l2 <= 1e-48 { continue }
+            let on = surf
+            if surf != NONE {
+                let s = surfs[(surf / 2).to_u64()]
+                let (inside, outside) = band(s, char_len)
+                for q in p {
+                    let d = s.signed_distance(q)
+                    if !(d >= -inside && d <= outside) { on = NONE }
+                }
+                let mid = p[0].add(p[1]).add(p[2]).div(3.0)
+                if !(cross.dot(s.oriented_normal(mid, surf % 2 == 1)) > 0.65 * l2.sqrt()) { on = NONE }
+            }
+            if on != NONE { exact = true }
+            tris.push(Tri { v, surf: on, split, mat: f.mat_id })
+        }
+    }
+    if !exact || tris.len() < 4 { fail NoLift {} }
+    tris
+}
+
+/// Join neighbouring triangles of one surface. A flat facet stays alone.
+priv fn grow_regions(mut l: Lift) {
+    let n = l.tris.len()
+    l.region_of = Vec.filled(n, NONE)
+    l.region_tris = Vec.with_capacity(n)
+    for seed in 0..n {
+        if l.region_of[seed] != NONE { continue }
+        let id = l.regions.len().to_u32()
+        let surf = l.tris[seed].surf
+        let split = l.tris[seed].split
+        let start = l.region_tris.len()
+        l.region_of[seed] = id
+        l.region_tris.push(seed.to_u32())
+        let at = start
+        while surf != NONE && at < l.region_tris.len() {
+            let t = l.region_tris[at].to_u64()
+            at += 1
+            for k in 0..3 {
+                let o = twin_of(l, t * 3 + k) / 3
+                if l.region_of[o] == NONE && l.tris[o].surf == surf && l.tris[o].split == split {
+                    l.region_of[o] = id
+                    l.region_tris.push(o.to_u32())
+                }
+            }
+        }
+        l.regions.push(Region { start, n: l.region_tris.len() - start, surf })
+    }
+}
+
+/// List the half-edges between regions by start vertex, then by end vertex.
+priv fn find_border(mut l: Lift) {
+    let nv = l.pts.len()
+    let at: Vec<u32> = Vec.filled(nv + 1, 0)
+    let count: u32 = 0
+    for h in 0..l.twin.len() {
+        if region_at(l, h) != region_at(l, twin_of(l, h)) {
+            at[from_of(l, h) + 1] += 1
+            count += 1
+        }
+    }
+    for v in 0..nv { at[v + 1] += at[v] }
+    let fill = at.clone()
+    let border: Vec<u32> = Vec.filled(count.to_u64(), 0)
+    for h in 0..l.twin.len() {
+        if region_at(l, h) == region_at(l, twin_of(l, h)) { continue }
+        let v = from_of(l, h)
+        let to = from_of(l, next_of(h))
+        let i = fill[v].to_u64()
+        fill[v] += 1
+        while i > at[v].to_u64() && from_of(l, next_of(border[i - 1].to_u64())) > to {
+            border[i] = border[i - 1]
+            i -= 1
+        }
+        border[i] = h.to_u32()
+    }
+    l.border = border
+    l.border_at = at
+}
+
+/// Regions around border vertex `v`, ascending.
+priv fn regions_around(l: Lift, v: u64, mut out: Vec<u32>) {
+    out.clear()
+    for i in l.border_at[v].to_u64()..l.border_at[v + 1].to_u64() {
+        let h = l.border[i].to_u64()
+        for r in [region_at(l, h), region_at(l, twin_of(l, h))] {
+            if !out.contains(r) { out.push(r) }
+        }
+    }
+    out.sort()
+}
+
+/// Corners join three regions or more, pinch a border, or bend it by more than 45 degrees.
+priv fn find_corners(mut l: Lift) {
+    let nv = l.pts.len()
+    let corner: Vec<bool> = Vec.filled(nv, false)
+    let around: Vec<u32> = []
+    for v in 0..nv {
+        let from = l.border_at[v].to_u64()
+        let deg = l.border_at[v + 1].to_u64() - from
+        if deg == 0 { continue }
+        if deg != 2 {
+            corner[v] = true
+            continue
+        }
+        regions_around(l, v, mut around)
+        let p = l.pts[v]
+        let a = p.sub(l.pts[from_of(l, next_of(l.border[from].to_u64()))]).normalized()
+        let b = l.pts[from_of(l, next_of(l.border[from + 1].to_u64()))].sub(p).normalized()
+        corner[v] = around.len() > 2 || a.dot(b) < 0.70
+    }
+    l.corner = corner
+}
+
+/// The border half-edge that follows `h` around the same region.
+priv fn next_border(l: Lift, h: u64) -> u64 {
+    let r = region_at(l, h)
+    let n = next_of(h)
+    while region_at(l, twin_of(l, n)) == r { n = next_of(twin_of(l, n)) }
+    n
+}
+
+/// Cut every border into chains: from corner to corner first, then closed loops without corner.
+priv fn trace_chains(mut l: Lift) fails { NoLift } {
+    let seen: Vec<bool> = Vec.filled(l.twin.len(), false)
+    let hs: Vec<u32> = []
+    for open in [true, false] {
+        for i in 0..l.border.len() {
+            let h0 = l.border[i].to_u64()
+            if seen[h0] || (open && !l.corner[from_of(l, h0)]) { continue }
+            let left = region_at(l, h0)
+            let right = region_at(l, twin_of(l, h0))
+            hs.clear()
+            let h = h0
+            // The lowest vertex starts a closed loop, so that both sides agree on it.
+            let low: u64 = 0
+            loop {
+                if seen[h] || region_at(l, twin_of(l, h)) != right { fail NoLift {} }
+                seen[h] = true
+                if from_of(l, h) < from_of(l, hs_first(hs, low, h)) { low = hs.len() }
+                hs.push(h.to_u32())
+                let end = from_of(l, next_of(h))
+                if (open && l.corner[end]) || end == from_of(l, h0) { break }
+                h = next_border(l, h)
+            }
+            if open { low = 0 }
+            let n = hs.len()
+            let start = l.chain_verts.len()
+            for k in 0..n { l.chain_verts.push(from_of(l, hs[(low + k) % n].to_u64()).to_u32()) }
+            let first = hs[low].to_u64()
+            let last = hs[(low + n - 1) % n].to_u64()
+            let end = from_of(l, next_of(last))
+            l.chain_verts.push(end.to_u32())
+            if !open { l.corner[end] = true }
+            l.chains.push(Chain { start, n: n + 1, first, last, left, right, closed: end == from_of(l, first), edge: NONE, along: true })
+        }
+    }
+    // By region, in the order found.
+    let at: Vec<u64> = Vec.filled(l.regions.len() + 1, 0)
+    for c in l.chains { at[c.left.to_u64() + 1] += 1 }
+    for r in 0..l.regions.len() { at[r + 1] += at[r] }
+    let sorted = l.chains.clone()
+    for c in l.chains {
+        sorted[at[c.left.to_u64()]] = c
+        at[c.left.to_u64()] += 1
+    }
+    l.chains = sorted
+}
+
+@inline priv fn hs_first(hs: [u32], low: u64, h: u64) -> u64 { if hs.len() == 0 { h } else { hs[low].to_u64() } }
+
+/// Give the two chains of each edge one number. Returns the chain that leads each edge.
+priv fn pair_chains(mut l: Lift) -> Vec<u32> fails { NoLift } {
+    l.chain_at = Vec.filled(l.twin.len(), NONE)
+    for i in 0..l.chains.len() { l.chain_at[l.chains[i].first] = i.to_u32() }
+    let leads: Vec<u32> = []
+    for i in 0..l.chains.len() {
+        let c = l.chains[i]
+        let o = l.chain_at[twin_of(l, c.last)]
+        if o == NONE || o.to_u64() == i { fail NoLift {} }
+        let other = l.chains[o.to_u64()]
+        if other.n != c.n || l.chain_at[twin_of(l, other.last)].to_u64() != i { fail NoLift {} }
+        if other.edge == NONE {
+            l.chains[i].edge = leads.len().to_u32()
+            leads.push(i.to_u32())
+        } else {
+            l.chains[i].edge = other.edge
+            l.chains[i].along = false
+        }
+    }
+    leads
+}
+
+/// Move the corners onto their surfaces and write them. Returns their point numbers.
+priv fn snap_corners(mut w: Writer, mut l: Lift) -> Vec<u64> {
+    let ids: Vec<u64> = Vec.filled(l.pts.len(), 0)
+    let snapped: Vec<sculta.math.Vec3> = Vec.with_capacity(l.pts.len())
+    let around: Vec<u32> = []
+    let near: Vec<u32> = []
+    for v in 0..l.pts.len() {
+        let p = l.pts[v]
+        if l.corner[v] {
+            regions_around(l, v, mut around)
+            near.clear()
+            let facet = false
+            for r in around {
+                let s = l.regions[r.to_u64()].surf
+                if s == NONE { facet = true } else if !near.contains(s / 2) { near.push(s / 2) }
+            }
+            // A flat facet would tilt if its corner moved.
+            if !facet { p = snap(l, near, p) }
+            ids[v] = vertex(mut w, p)
+        }
+        snapped.push(p)
+    }
+    l.snapped = snapped
+    ids
+}
+
+priv fn snap(l: Lift, near: [u32], seed: sculta.math.Vec3) -> sculta.math.Vec3 {
+    let reach = 0.03 * l.char_len
+    let surf = l.surfs.view_of()
+    if near.len() == 1 {
+        let p = surf[near[0].to_u64()].project_point(seed)
+        return if p.sub(seed).len() <= reach { p } else { seed }
+    }
+    // The three surfaces that cross at the clearest angles.
+    let k = std.num.min(near.len(), 8)
+    let best = 1e-4
+    let pick: [u64; 3] = [0, 0, 0]
+    for a in 0..k {
+        let ga = surf[near[a].to_u64()].unit_normal(seed)
+        for b in a + 1..k {
+            let ab = ga.cross(surf[near[b].to_u64()].unit_normal(seed))
+            for c in b + 1..k {
+                let det = ab.dot(surf[near[c].to_u64()].unit_normal(seed)).abs()
+                if det > best {
+                    best = det
+                    pick = [near[a].to_u64(), near[b].to_u64(), near[c].to_u64()]
+                }
+            }
+        }
+    }
+    if best == 1e-4 { return sculta.analytic.project_2_surfaces(surf[near[0].to_u64()], surf[near[1].to_u64()], seed, reach) }
+    let .Some(p) = sculta.analytic.snap_3_surfaces(surf[pick[0]], surf[pick[1]], surf[pick[2]], seed, reach) else { return seed }
+    for s in near {
+        if surf[s.to_u64()].signed_distance(p).abs() > 1e-6 * l.char_len { return seed }
+    }
+    p
+}
+
+/// Surface of a region; the plane of a facet when `flat`.
+priv fn region_surface(l: Lift, r: u32, flat: bool) -> Option<sculta.analytic.Surface> {
+    let reg = l.regions[r.to_u64()]
+    if reg.surf != NONE { return .Some(l.surfs[(reg.surf / 2).to_u64()]) }
+    if !flat { return .None }
+    let v = l.tris[l.region_tris[reg.start].to_u64()].v
+    let p = l.pts[v[0].to_u64()]
+    let e = l.pts[v[1].to_u64()].sub(p)
+    let n = e.cross(l.pts[v[2].to_u64()].sub(p)).normalized()
+    if n.len_sq() < 0.5 { return .None }
+    .Some(sculta.analytic.Surface { kind: .Plane, origin: p, axis: n, ref_dir: sculta.analytic.ortho_ref_dir(n, .Some(e)) })
+}
+
+priv fn write_edges(mut w: Writer, l: Lift, leads: [u32], vertex_ids: [u64]) -> Vec<Edge> fails { NoLift } {
+    let edges: Vec<Edge> = Vec.with_capacity(leads.len())
+    let poly: Vec<sculta.math.Vec3> = []
+    for lead in leads {
+        let c = l.chains[lead.to_u64()]
+        poly.clear()
+        // Inner vertices keep their place; only the ends are corners.
+        for i in c.start..c.start + c.n { poly.push(l.snapped[l.chain_verts[i].to_u64()]) }
+        if !c.closed && poly[0].sub(poly[c.n - 1]).len() <= 1e-7 * l.char_len { fail NoLift {} }
+        let facet_a = l.regions[c.left.to_u64()].surf == NONE
+        let facet_b = l.regions[c.right.to_u64()].surf == NONE
+        let a = region_surface(l, c.left, !facet_b)
+        let b = region_surface(l, c.right, !facet_a)
+        let v0 = vertex_ids[l.chain_verts[c.start].to_u64()]
+        let v1 = vertex_ids[l.chain_verts[c.start + c.n - 1].to_u64()]
+        let .Some(curve) = lift_curve(mut w, poly, c.closed, v0, a, b, facet_a || facet_b, l.char_len) else { fail NoLift {} }
+        edges.push(Edge { id: edge_curve(mut w, v0 + 1, v1 + 1, curve.0), straight: curve.1 })
+    }
+    edges
+}
+
+/// Put the chains of region `r` in loop order. `ends[i]` is where loop `i` stops in `order`.
+priv fn join_loops(l: Lift, from: u64, to: u64, mut used: Vec<bool>, mut order: Vec<u32>, mut ends: Vec<u64>) fails { NoLift } {
+    order.clear()
+    ends.clear()
+    for first in from..to {
+        if used[first] { continue }
+        let c = first
+        loop {
+            if used[c] { fail NoLift {} }
+            used[c] = true
+            order.push(c.to_u32())
+            let chain = l.chains[c]
+            if l.chain_verts[chain.start + chain.n - 1] == l.chain_verts[l.chains[first].start] { break }
+            let n = l.chain_at[next_border(l, chain.last)]
+            if n == NONE { fail NoLift {} }
+            c = n.to_u64()
+        }
+        ends.push(order.len())
+    }
+}
+
+priv fn write_faces(mut w: Writer, l: Lift, edges: [Edge], name: str) -> Solid fails { NoLift } {
+    let surf_ids: Vec<u64> = Vec.filled(l.surfs.len(), 0)
+    let used: Vec<bool> = Vec.filled(l.chains.len(), false)
+    let order: Vec<u32> = []
+    let ends: Vec<u64> = []
+    let pts: Vec<sculta.math.Vec3> = []
+    let refs: Vec<u64> = []
+    let bounds: Vec<u64> = []
+    let out = Solid { id: 0, faces: Vec.with_capacity(l.regions.len()), mats: Vec.with_capacity(l.regions.len()) }
+    let min_area = 1e-10 * l.char_len * l.char_len
+    let chain: u64 = 0
+    for r in 0..l.regions.len() {
+        let reg = l.regions[r]
+        let from = chain
+        while chain < l.chains.len() && l.chains[chain].left.to_u64() == r { chain += 1 }
+        join_loops(l, from, chain, mut used, mut order, mut ends)?
+        if ends.len() == 0 { fail NoLift {} }
+        let outer: Option<u64> = .Some(0)
+        let surf_id: u64 = 0
+        let same_sense = true
+        let base: Option<sculta.analytic.Surface> = .None
+        if reg.surf != NONE {
+            let si = (reg.surf / 2).to_u64()
+            let s = l.surfs[si]
+            base = .Some(s)
+            same_sense = reg.surf % 2 == 1
+            outer = outer_loop(l, s, edges, order, ends, min_area, mut pts)?
+            if seam_in_gap(l, s, reg) is .Some(turned) {
+                surf_id = surface_ent(mut w, turned)
+            } else {
+                if surf_ids[si] == 0 { surf_ids[si] = surface_ent(mut w, s) }
+                surf_id = surf_ids[si]
+            }
+        } else {
+            let v = l.tris[l.region_tris[reg.start].to_u64()].v
+            let a = v[0].to_u64()
+            let b = v[1].to_u64()
+            let c = v[2].to_u64()
+            let e = l.snapped[b].sub(l.snapped[a])
+            let cross = e.cross(l.snapped[c].sub(l.snapped[a]))
+            let area2 = cross.len()
+            let before = l.pts[b].sub(l.pts[a]).cross(l.pts[c].sub(l.pts[a]))
+            if !(0.5 * area2 > min_area) || !area2.is_finite() || before.dot(cross) <= 0.0 { fail NoLift {} }
+            let n = cross.div(area2)
+            surf_id = surface_ent(mut w, sculta.analytic.Surface { kind: .Plane, origin: l.snapped[a], axis: n, ref_dir: sculta.analytic.ortho_ref_dir(n, .Some(e)) })
+        }
+        bounds.clear()
+        let at: u64 = 0
+        for i in 0..ends.len() {
+            refs.clear()
+            while at < ends[i] {
+                let c = l.chains[order[at].to_u64()]
+                refs.push(oriented_edge(mut w, edges[c.edge.to_u64()].id, c.along))
+                at += 1
+            }
+            bounds.push(bound(mut w, refs, outer is .Some(o) && o == i))
+        }
+        if base is .Some(s) && s.kind == sculta.analytic.Kind.Cone && inner_apex(l, s, reg) is .Some(tip) {
+            let vp = vertex(mut w, tip) + 1
+            let vl = ent(mut w, "VERTEX_LOOP('',@)", [vp])
+            bounds.push(ent(mut w, "FACE_BOUND('',@,.T.)", [vl]))
+        }
+        bounds.push(surf_id)
+        out.faces.push(face(mut w, bounds, same_sense))
+        out.mats.push(main_material(l, reg))
+    }
+    out.id = solid(mut w, out.faces, name)
+    out
+}
+
+/// The most used material of a region; the lowest number wins a tie.
+priv fn main_material(l: Lift, reg: Region) -> u16 {
+    let first = l.tris[l.region_tris[reg.start].to_u64()].mat
+    let mats: Vec<u16> = []
+    for i in reg.start..reg.start + reg.n {
+        let mat = l.tris[l.region_tris[i].to_u64()].mat
+        // Nothing to count while there is one material.
+        if mats.len() == 0 && mat != first { for _ in reg.start..i { mats.push(first) } }
+        if mats.len() > 0 || mat != first { mats.push(mat) }
+    }
+    if mats.len() == 0 { return first }
+    mats.sort()
+    let best: u64 = 0
+    let run: u64 = 0
+    for i in 0..mats.len() {
+        run = if i > 0 && mats[i] == mats[i - 1] { run + 1 } else { 1 }
+        if run > best {
+            best = run
+            first = mats[i]
+        }
+    }
+    first
+}
+
+/// Which loop is the outer bound; `.None` when a cylinder or cone is bounded by two full rings.
+/// Fails when a plane's loops enclose nothing.
+priv fn outer_loop(l: Lift, s: sculta.analytic.Surface, edges: [Edge], order: [u32], ends: [u64], min_area: f64, mut pts: Vec<sculta.math.Vec3>) -> Option<u64> fails { NoLift } {
+    let plane = s.kind == sculta.analytic.Kind.Plane
+    if !plane && ends.len() == 1 { return .Some(0) }
+    let u = sculta.analytic.ortho_ref_dir(s.axis, if plane { .Some(s.ref_dir) } else { .None })
+    let v = s.axis.cross(u).normalized()
+    let round = s.kind == sculta.analytic.Kind.Cylinder || s.kind == sculta.analytic.Kind.Cone
+    let best: u64 = 0
+    let top = if plane { 0.0 } else { -1.0 }
+    let net = 0.0
+    let rings: u64 = 0
+    let at: u64 = 0
+    for i in 0..ends.len() {
+        pts.clear()
+        while at < ends[i] {
+            let c = l.chains[order[at].to_u64()]
+            // A straight edge has no point between its corners.
+            let n = if plane && edges[c.edge.to_u64()].straight { 1 } else { c.n - 1 }
+            for k in c.start..c.start + n { pts.push(l.snapped[l.chain_verts[k].to_u64()]) }
+            at += 1
+        }
+        let n = pts.len()
+        if plane {
+            if n < 3 { fail NoLift {} }
+            let area = 0.0
+            let a = pts[n - 1].sub(s.origin)
+            for p in pts {
+                let b = p.sub(s.origin)
+                area += 0.5 * (a.dot(u) * b.dot(v) - a.dot(v) * b.dot(u))
+                a = b
+            }
+            if !area.is_finite() || area.abs() <= min_area { fail NoLift {} }
+            net += area
+            if area > top {
+                top = area
+                best = i
+            }
+        } else {
+            let box = sculta.math.Aabb.empty()
+            for p in pts { box.include(p) }
+            if box.size().len() > top {
+                top = box.size().len()
+                best = i
+            }
+            if round && turns_around(s.origin, u, v, pts) { rings += 1 }
+        }
+    }
+    if plane && !(top > 0.0 && net > min_area) { fail NoLift {} }
+    if rings >= 2 { .None } else { .Some(best) }
+}
+
+/// The closed polygon goes all the way around the axis normal to `u` and `v`.
+priv fn turns_around(o: sculta.math.Vec3, u: sculta.math.Vec3, v: sculta.math.Vec3, pts: [sculta.math.Vec3]) -> bool {
+    let total = 0.0
+    let last = pts[pts.len() - 1].sub(o)
+    let a = std.f64.atan2(last.dot(v), last.dot(u))
+    for p in pts {
+        let d = p.sub(o)
+        let b = std.f64.atan2(d.dot(v), d.dot(u))
+        let step = b - a
+        if step > std.f64.PI { step -= std.f64.TAU } else if step < -std.f64.PI { step += std.f64.TAU }
+        total += step
+        a = b
+    }
+    total.abs() > 1.5 * std.f64.PI
+}
+
+const BINS: u64 = 64
+
+/// When a cylinder or cone face leaves an opening, turn the surface so that its seam is there.
+priv fn seam_in_gap(l: Lift, s: sculta.analytic.Surface, reg: Region) -> Option<sculta.analytic.Surface> {
+    if s.kind != sculta.analytic.Kind.Cylinder && s.kind != sculta.analytic.Kind.Cone { return .None }
+    let u = sculta.analytic.ortho_ref_dir(s.axis, .None)
+    let v = s.axis.cross(u).normalized()
+    // First and last angle in each bin. Bins are narrower than any opening that counts.
+    let lo: [f64; 64] = [9.0; 64]
+    let hi: [f64; 64] = [-9.0; 64]
+    let first: f64 = 9.0
+    for i in reg.start..reg.start + reg.n {
+        for vi in l.tris[l.region_tris[i].to_u64()].v {
+            let d = l.pts[vi.to_u64()].sub(s.origin)
+            let radial = d.add_scaled(s.axis, -d.dot(s.axis))
+            if radial.len_sq() <= 1e-18 { continue }
+            let a = std.f64.atan2(radial.dot(v), radial.dot(u))
+            let b = std.num.min(((a + std.f64.PI) * (BINS.to_f64() / std.f64.TAU)).to_u64(), BINS - 1)
+            lo[b] = lo[b].min(a)
+            hi[b] = hi[b].max(a)
+            first = first.min(a)
+        }
+    }
+    if first == 9.0 { return .None }
+    let widest = 0.25
+    let middle = 0.0
+    let last = first
+    for b in 0..BINS + 1 {
+        let next = if b == BINS { first + std.f64.TAU } else { lo[b] }
+        if next == 9.0 { continue }
+        if next - last > widest {
+            widest = next - last
+            middle = 0.5 * (last + next)
+        }
+        if b < BINS { last = hi[b] }
+    }
+    if widest == 0.25 { return .None }
+    let (sn, cs) = std.f64.sin_cos(middle)
+    .Some(sculta.analytic.Surface { ref_dir: u.mul(cs).add_scaled(v, sn).normalized(), ..s })
+}
+
+/// The tip of a cone when it is inside the face rather than on its border.
+priv fn inner_apex(l: Lift, s: sculta.analytic.Surface, reg: Region) -> Option<sculta.math.Vec3> {
+    let tip = s.origin.add_scaled(s.axis, -s.r0 / std.f64.tan(s.r1))
+    for i in reg.start..reg.start + reg.n {
+        for v in l.tris[l.region_tris[i].to_u64()].v {
+            if !l.corner[v.to_u64()] && l.pts[v.to_u64()].sub(tip).len() <= 1e-4 * l.char_len { return .Some(tip) }
+        }
+    }
+    .None
+}
+
+/// A full sphere or torus has no border: cut it into 2 or 4 faces.
+priv fn whole_surface(mut w: Writer, l: Lift, name: str) -> Solid fails { NoLift } {
+    let reg = l.regions[0]
+    if reg.surf == NONE { fail NoLift {} }
+    let s = l.surfs[(reg.surf / 2).to_u64()]
+    let ring = s.kind == sculta.analytic.Kind.Torus
+    if !ring && s.kind != sculta.analytic.Kind.Sphere { fail NoLift {} }
+    let o = s.origin
+    let z = s.axis.normalized()
+    let x = sculta.analytic.ortho_ref_dir(z, .Some(s.ref_dir))
+    let y = z.cross(x).normalized()
+    // Half circles: around the axis on both sides of `x`, and for a torus around the tube.
+    let v: Vec<u64> = []
+    let e: Vec<u64> = []
+    let radii: Vec<f64> = if ring { [s.r0 + s.r1, s.r0 - s.r1] } else { [s.r0] }
+    for r in radii {
+        v.push(vertex(mut w, o.add_scaled(x, r)) + 1)
+        v.push(vertex(mut w, o.add_scaled(x, -r)) + 1)
+    }
+    if ring {
+        for i in 0..2 {
+            for side in 0..2 {
+                let c = circle(mut w, o, z, if side == 0 { x } else { x.neg() }, radii[i])
+                e.push(edge_curve(mut w, v[2 * i + side], v[2 * i + 1 - side], c))
+            }
+        }
+        for side in 0..2 {
+            let out = if side == 0 { x } else { x.neg() }
+            for half in 0..2 {
+                let c = circle(mut w, o.add_scaled(out, s.r0), if side == 0 { y.neg() } else { y }, if half == 0 { out } else { out.neg() }, s.r1)
+                e.push(edge_curve(mut w, v[side + 2 * half], v[side + 2 - 2 * half], c))
+            }
+        }
+    } else {
+        let front = circle(mut w, o, z, x, s.r0)
+        let back = circle(mut w, o, z, x.neg(), s.r0)
+        e.push(edge_curve(mut w, v[0], v[1], front))
+        e.push(edge_curve(mut w, v[1], v[0], back))
+    }
+    let surf_id = surface_ent(mut w, sculta.analytic.Surface { axis: z, ref_dir: x, ..s })
+    // Edges of each face; 8 is added to run against one.
+    // Torus edges: outer front, outer back, inner front, inner back, then the tube at +x and at
+    // -x, upper half first.
+    let loops: Vec<u64> = if ring { [0, 6, 10, 12, 1, 4, 11, 14, 2, 7, 8, 13, 3, 5, 9, 15] } else { [0, 1, 9, 8] }
+    let per: u64 = if ring { 4 } else { 2 }
+    let out = Solid { id: 0, faces: [], mats: [] }
+    let refs: Vec<u64> = []
+    for i in 0..loops.len() / per {
+        refs.clear()
+        for k in 0..per { refs.push(oriented_edge(mut w, e[loops[i * per + k] % 8], loops[i * per + k] < 8)) }
+        let b = bound(mut w, refs, true)
+        out.faces.push(face(mut w, [b, surf_id], reg.surf % 2 == 1))
+        out.mats.push(l.tris[0].mat)
+    }
+    out.id = solid(mut w, out.faces, name)
+    out
+}

@@ -1,0 +1,442 @@
+namespace sculta.formats
+
+// Property types: char, uchar, short, ushort, int, uint, float, double.
+const PLY_SCALAR: u64 = 8
+
+priv struct PlyProp {
+    /// 0 x, 1 y, 2 z, 3 red, 4 green, 5 blue, 6 alpha, 7 vertex indices, 8 other.
+    role: u64
+    /// Type of the list count, or `PLY_SCALAR`.
+    count_ty: u64
+    ty: u64
+}
+
+priv struct PlyElement {
+    /// 0 vertex, 1 face, 2 other.
+    kind: u64
+    count: u64
+    props: Vec<PlyProp>
+}
+
+priv struct PlyRaw {
+    verts: Vec<sculta.math.Vec3> = []
+    colors: Vec<[f32; 4]> = []
+    has_colors: bool = false
+    idx: Vec<u32> = []
+    lens: Vec<u32> = []
+    /// Per kept face.
+    face_colors: Vec<[f32; 4]> = []
+    face_has: Vec<bool> = []
+    vert_rows: u64 = 0
+    face_rows: u64 = 0
+}
+
+priv fn ply_type(s: [u8]) -> u64 fails { sculta.Error } {
+    let names: [str; 16] = ["char", "int8", "uchar", "uint8", "short", "int16", "ushort", "uint16", "int", "int32", "uint", "uint32", "float", "float32", "double", "float64"]
+    for i in 0..16 {
+        if eq_lit(s, names[i]) { return i / 2 }
+    }
+    fail sculta.Error { msg: "unsupported PLY property type '${text_of(s)}'" }
+}
+
+@inline priv fn ply_size(ty: u64) -> u64 { if ty < 2 { 1 } else if ty < 4 { 2 } else if ty < 7 { 4 } else { 8 } }
+
+priv fn ply_role(s: [u8]) -> u64 {
+    let names: [str; 13] = ["x", "y", "z", "red", "green", "blue", "alpha", "vertex_indices", "r", "g", "b", "a", "vertex_index"]
+    let roles: [u64; 13] = [0, 1, 2, 3, 4, 5, 6, 7, 3, 4, 5, 6, 7]
+    for i in 0..13 {
+        if eq_lit(s, names[i]) { return roles[i] }
+    }
+    8
+}
+
+priv fn ply_color(v: f64, ty: u64) -> f32 {
+    if !v.is_finite() { return 1.0 }
+    let x = if ty >= 6 { v } else { v / 255.0 }
+    x.max(0.0).min(1.0).to_f32()
+}
+
+priv struct PlyBody {
+    at: u64
+    ascii: bool
+    le: bool
+}
+
+/// The next non-blank line, its words in `spans`. False at the end.
+priv fn ply_line(src: [u8], mut at: u64, mut spans: Vec<(u64, u64)>) -> bool {
+    while at < src.len() {
+        let (end, next) = line_at(src, at, false)
+        words(src, at, end, ' ', mut spans)
+        at = next
+        if spans.len() > 0 { return true }
+    }
+    false
+}
+
+priv fn ply_read(src: [u8], mut at: u64, ty: u64, le: bool) -> f64 fails { sculta.Error } {
+    let n = ply_size(ty)
+    if at + n > src.len() { fail sculta.Error { msg: "truncated binary PLY payload" } }
+    let v = uint_at(src, at, n, le)
+    at += n
+    if ty == 6 { return std.f32.from_bits(v.to_u32()).to_f64() }
+    if ty == 7 { return std.f64.from_bits(v) }
+    if ty == 1 || ty == 3 || ty == 5 { return v.to_f64() }
+    signed(v, n * 8).to_f64()
+}
+
+priv fn ply_read_count(src: [u8], mut at: u64, ty: u64, le: bool) -> u64 fails { sculta.Error } {
+    let v = ply_read(src, mut at, ty, le)?
+    if !v.is_finite() || v < 0.0 || v > 1.8e19 { fail sculta.Error { msg: "invalid negative or out-of-range PLY index/count" } }
+    v.to_u64()
+}
+
+/// One value of the current row: the next word (ASCII) or the next bytes (binary).
+priv fn ply_value(src: [u8], mut body: PlyBody, spans: [(u64, u64)], mut tok: u64, ty: u64, missing: str, bad: str) -> f64 fails { sculta.Error } {
+    if !body.ascii { return ply_read(src, mut body.at, ty, body.le)? }
+    if tok >= spans.len() { fail sculta.Error { msg: missing.clone() } }
+    let s = src[spans[tok].0..spans[tok].1]
+    tok += 1
+    need_f64(s, bad)?
+}
+
+/// A list length or a vertex index.
+priv fn ply_uint(src: [u8], mut body: PlyBody, spans: [(u64, u64)], mut tok: u64, ty: u64, missing: str, bad: str) -> u64 fails { sculta.Error } {
+    if !body.ascii { return ply_read_count(src, mut body.at, ty, body.le)? }
+    if tok >= spans.len() { fail sculta.Error { msg: missing.clone() } }
+    let s = src[spans[tok].0..spans[tok].1]
+    tok += 1
+    need_u64(s, bad)?
+}
+
+priv fn ply_skip(src: [u8], mut body: PlyBody, spans: [(u64, u64)], mut tok: u64, ty: u64, n: u64, missing: str) fails { sculta.Error } {
+    if body.ascii {
+        if tok > spans.len() || n > spans.len() - tok { fail sculta.Error { msg: missing.clone() } }
+        tok += n
+    } else {
+        let size = ply_size(ty)
+        if n > (src.len() - body.at) / size { fail sculta.Error { msg: "truncated binary PLY payload" } }
+        body.at += n * size
+    }
+}
+
+priv fn ply_element(src: [u8], mut body: PlyBody, elem: PlyElement, mut raw: PlyRaw) fails { sculta.Error } {
+    let spans: Vec<(u64, u64)> = []
+    let has_color = false
+    for p in elem.props {
+        if p.role >= 3 && p.role <= 5 { has_color = true }
+    }
+    if elem.kind == 0 {
+        if elem.count > MAX_IMPORT_VERTS - raw.vert_rows { fail sculta.Error { msg: "PLY exceeds max vertex budget ($MAX_IMPORT_VERTS)" } }
+        raw.vert_rows += elem.count
+        raw.has_colors = has_color
+    } else if elem.kind == 1 {
+        if elem.count > MAX_IMPORT_FACES - raw.face_rows { fail sculta.Error { msg: "PLY exceeds max face budget ($MAX_IMPORT_FACES)" } }
+        raw.face_rows += elem.count
+    } else if body.ascii {
+        for _ in 0..elem.count {
+            if !ply_line(src, mut body.at, mut spans) { break }
+        }
+        return
+    } else if elem.props.len() == 0 {
+        return
+    }
+    for _ in 0..elem.count {
+        if body.ascii && !ply_line(src, mut body.at, mut spans) {
+            fail sculta.Error { msg: if elem.kind == 0 { "truncated ASCII PLY vertex data" } else { "truncated ASCII PLY face data" } }
+        }
+        let tok: u64 = 0
+        let xyz: [f64; 3] = [0.0, 0.0, 0.0]
+        let col: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+        let before = raw.idx.len()
+        for p in elem.props {
+            if p.count_ty != PLY_SCALAR {
+                let missing: str = if elem.kind == 1 { "truncated ASCII PLY face count" } else { "truncated ASCII PLY list count" }
+                let bad: str = if elem.kind == 1 { "PLY face count" } else { "PLY list count" }
+                let n = ply_uint(src, mut body, spans, mut tok, p.count_ty, missing, bad)?
+                if elem.kind == 1 && (p.role == 7 || raw.idx.len() == before) {
+                    for _ in 0..n {
+                        let vi = ply_uint(src, mut body, spans, mut tok, p.ty, "truncated ASCII PLY face index", "PLY face index")?
+                        if vi >= raw.verts.len() { fail sculta.Error { msg: "PLY face vertex index out of bounds" } }
+                        raw.idx.push(vi.to_u32())
+                    }
+                } else {
+                    let what: str = if elem.kind == 1 { "truncated ASCII PLY face index" } else { "truncated ASCII PLY list item" }
+                    ply_skip(src, mut body, spans, mut tok, p.ty, n, what)?
+                }
+            } else if elem.kind == 2 {
+                ply_skip(src, mut body, spans, mut tok, p.ty, 1, "")?
+            } else {
+                let missing: str = if elem.kind == 0 { "truncated ASCII PLY vertex property" } else { "truncated ASCII PLY face property" }
+                let bad: str = if elem.kind == 0 { "PLY vertex value" } else { "PLY face value" }
+                let v = ply_value(src, mut body, spans, mut tok, p.ty, missing, bad)?
+                if p.role >= 3 && p.role <= 6 {
+                    col[p.role - 3] = ply_color(v, p.ty)
+                } else if p.role < 3 && elem.kind == 0 {
+                    xyz[p.role] = v
+                }
+            }
+        }
+        if elem.kind == 0 {
+            if !xyz[0].is_finite() || !xyz[1].is_finite() || !xyz[2].is_finite() { fail sculta.Error { msg: "PLY contains non-finite vertex coordinate" } }
+            raw.verts.push(sculta.math.v3(xyz[0], xyz[1], xyz[2]))
+            if has_color {
+                while raw.colors.len() + 1 < raw.verts.len() { raw.colors.push([1.0, 1.0, 1.0, 1.0]) }
+                raw.colors.push(col)
+            }
+        } else if elem.kind == 1 {
+            let n = raw.idx.len() - before
+            if n >= 3 {
+                raw.lens.push(n.to_u32())
+                raw.face_colors.push(col)
+                raw.face_has.push(has_color)
+            } else {
+                raw.idx.truncate(before)
+            }
+        }
+    }
+}
+
+priv fn ply_header(src: [u8]) -> (u64, u64) fails { sculta.Error } {
+    let at: u64 = 0
+    while at < src.len() {
+        let (end, next) = line_at(src, at, false)
+        if eq_lit(src[at..end], "end_header") || end > at && src[end - 1] == 13 && eq_lit(src[at..end - 1], "end_header") {
+            return (at, next)
+        }
+        at = next
+    }
+    fail sculta.Error { msg: "PLY missing 'end_header'" }
+}
+
+/// Read a Stanford PLY mesh: ASCII or binary, any property layout, optional vertex or face colours.
+pub fn read_ply_bytes(bytes: [u8]) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if bytes.len() > MAX_IMPORT_BYTES { fail sculta.Error { msg: "PLY exceeds max size ($MAX_IMPORT_BYTES bytes)" } }
+    let (head_end, body_start) = ply_header(bytes)?
+    let head = bytes[..head_end]
+    let _ = utf8(head, "PLY header")?
+    let at: u64 = 0
+    let spans: Vec<(u64, u64)> = []
+    if !ply_line(head, mut at, mut spans) || spans.len() != 1 || !eq_lit(head[spans[0].0..spans[0].1], "ply") {
+        fail sculta.Error { msg: "PLY file must start with 'ply'" }
+    }
+    let format: u64 = 3
+    let elements: Vec<PlyElement> = []
+    let total_props: u64 = 0
+    while ply_line(head, mut at, mut spans) {
+        let n = spans.len()
+        let kw = head[spans[0].0..spans[0].1]
+        if eq_lit(kw, "format") {
+            if n < 2 { fail sculta.Error { msg: "PLY format missing kind" } }
+            let kind = head[spans[1].0..spans[1].1]
+            if eq_lit(kind, "ascii") {
+                format = 0
+            } else if eq_lit(kind, "binary_little_endian") {
+                format = 1
+            } else if eq_lit(kind, "binary_big_endian") {
+                format = 2
+            } else {
+                fail sculta.Error { msg: "unsupported PLY format '${text_of(kind)}'" }
+            }
+        } else if eq_lit(kw, "element") {
+            if n < 2 { fail sculta.Error { msg: "PLY element missing name" } }
+            if n < 3 { fail sculta.Error { msg: "PLY element missing count" } }
+            let name = head[spans[1].0..spans[1].1]
+            let count = need_u64(head[spans[2].0..spans[2].1], "PLY element count")?
+            let kind: u64 = if eq_lit(name, "vertex") { 0 } else if eq_lit(name, "face") { 1 } else { 2 }
+            if elements.len() >= 1024 { fail sculta.Error { msg: "PLY header has too many elements" } }
+            elements.push(PlyElement { kind: kind, count: count, props: [] })
+        } else if eq_lit(kw, "property") {
+            if elements.len() == 0 { fail sculta.Error { msg: "PLY property before element declaration" } }
+            if n < 2 { fail sculta.Error { msg: "PLY property missing type" } }
+            let first = head[spans[1].0..spans[1].1]
+            let prop = PlyProp { role: 8, count_ty: PLY_SCALAR, ty: 0 }
+            let name_at: u64 = 2
+            if eq_lit(first, "list") {
+                if n < 3 { fail sculta.Error { msg: "PLY list missing count type" } }
+                prop.count_ty = ply_type(head[spans[2].0..spans[2].1])?
+                if n < 4 { fail sculta.Error { msg: "PLY list missing item type" } }
+                prop.ty = ply_type(head[spans[3].0..spans[3].1])?
+                if n < 5 { fail sculta.Error { msg: "PLY list missing name" } }
+                name_at = 4
+            } else {
+                prop.ty = ply_type(first)?
+                if n < 3 { fail sculta.Error { msg: "PLY property missing name" } }
+            }
+            prop.role = ply_role(head[spans[name_at].0..spans[name_at].1])
+            total_props += 1
+            if total_props > 1024 { fail sculta.Error { msg: "PLY header has too many properties" } }
+            elements[elements.len() - 1].props.push(prop)
+        }
+    }
+    if format == 3 { fail sculta.Error { msg: "PLY missing format declaration" } }
+
+    let body = PlyBody { at: body_start, ascii: format == 0, le: format == 1 }
+    if body.ascii {
+        let _ = std.text.from_utf8_slice(bytes[body_start..]) catch { std.Malformed { at } => fail sculta.Error { msg: "ASCII PLY body invalid UTF-8: invalid utf-8 sequence starting at byte $at" } }
+    }
+    let raw = PlyRaw {}
+    for i in 0..elements.len() { ply_element(bytes, mut body, elements[i], mut raw)? }
+    if raw.lens.len() == 0 { fail sculta.Error { msg: "PLY contained no valid faces" } }
+
+    let m = sculta.mesh.PolyMesh.new()
+    let tags = imported_tags(mut m)
+    let weld = Weld.new(raw.verts.len())
+    let ring: Vec<u32> = []
+    let cols: Vec<[f32; 4]> = []
+    let k: u64 = 0
+    for f in 0..raw.lens.len() {
+        ring.clear()
+        cols.clear()
+        for j in 0..raw.lens[f].to_u64() {
+            let src = raw.idx[k + j].to_u64()
+            let v = weld.vertex(mut m, raw.verts[src])
+            if ring.len() == 0 || ring[ring.len() - 1] != v {
+                ring.push(v)
+                if raw.has_colors {
+                    cols.push(if src < raw.colors.len() { raw.colors[src] } else { [1.0, 1.0, 1.0, 1.0] })
+                } else if raw.face_has[f] {
+                    cols.push(raw.face_colors[f])
+                }
+            }
+        }
+        k += raw.lens[f].to_u64()
+        push_ring(mut m, mut ring, mut cols, tags)
+    }
+    if m.faces.len() == 0 { fail sculta.Error { msg: "PLY contained no valid faces" } }
+    seal_corners(mut m)
+    ensure_outward(mut m)
+    m
+}
+
+/// A colour per vertex, when the mesh has corner colours or a material other than the default colour.
+pub fn export_vertex_colors(m: sculta.mesh.PolyMesh) -> Option<Vec<[u8; 4]>> {
+    let fallback = sculta.mesh.Material.default().color
+    let wanted = false
+    for i in 0..m.corners.len() {
+        if corner_color(m, i).is_some() {
+            wanted = true
+            break
+        }
+    }
+    for mat in m.materials {
+        for k in 0..4 {
+            if (mat.color[k] - fallback[k]).abs() > 0.0001 { wanted = true }
+        }
+    }
+    if !wanted { return .None }
+    let sums: Vec<[f64; 4]> = Vec.filled(m.verts.len(), [0.0, 0.0, 0.0, 0.0])
+    let counts: Vec<u32> = Vec.filled(m.verts.len(), 0)
+    for f in m.faces {
+        let id = f.mat_id.to_u64()
+        let mat_col = if id < m.materials.len() { m.materials[id].color } else { fallback }
+        for i in f.start.to_u64()..f.start.to_u64() + f.n.to_u64() {
+            let col = corner_color(m, i) ?? mat_col
+            let v = m.corners[i].to_u64()
+            for k in 0..4 { sums[v][k] = sums[v][k] + col[k].to_f64() }
+            counts[v] = counts[v] + 1
+        }
+    }
+    let out: Vec<[u8; 4]> = Vec.with_capacity(m.verts.len())
+    for v in 0..m.verts.len() {
+        if counts[v] == 0 {
+            out.push([191, 199, 209, 255])
+            continue
+        }
+        let inv = 1.0 / counts[v].to_f64()
+        let c: [u8; 4] = [0, 0, 0, 0]
+        for k in 0..4 { c[k] = std.f64.round((sums[v][k] * inv).max(0.0).min(1.0) * 255.0).to_u64().to_u8() }
+        out.push(c)
+    }
+    .Some(out)
+}
+
+/// The vertex rows of the text formats: coordinates, then the colour when there is one.
+pub fn push_vertex_rows(mut out: std.bytes.Bytes, m: sculta.mesh.PolyMesh, colors: Option<Vec<[u8; 4]>>) {
+    for v in 0..m.verts.len() {
+        push_point(mut out, m.verts[v], " ")
+        if colors is .Some(c) {
+            for k in 0..4 {
+                out.push_byte(' ')
+                out.push_u64(c[v][k].to_u64())
+            }
+        }
+        out.push_byte(10)
+    }
+}
+
+pub fn push_ring_row(mut out: std.bytes.Bytes, ring: [u32]) {
+    out.push_u64(ring.len())
+    for v in ring {
+        out.push_byte(' ')
+        out.push_u64(v.to_u64())
+    }
+    out.push_byte(10)
+}
+
+/// Stanford PLY, binary little-endian or ASCII.
+pub fn write_ply(m: sculta.mesh.PolyMesh, ascii: bool) -> Vec<u8> fails { sculta.Error } {
+    if m.verts.len() == 0 || m.faces.len() == 0 { fail sculta.Error { msg: "cannot export empty mesh to PLY" } }
+    let colors = export_vertex_colors(m)
+    // Faces of up to 255 corners go out as they are; longer ones as triangles.
+    let n_faces: u64 = 0
+    let flat: Vec<u32> = Vec.with_capacity(m.corners.len())
+    let lens: Vec<u32> = Vec.with_capacity(m.faces.len())
+    for fi in 0..m.faces.len() {
+        let ring = m.loop_of(fi)
+        if ring.len() <= 255 {
+            for v in ring { flat.push(v) }
+            lens.push(ring.len().to_u32())
+        } else {
+            for t in m.triangulate_face(fi) {
+                for k in 0..3 { flat.push(t[k]) }
+                lens.push(3)
+            }
+        }
+    }
+    n_faces = lens.len()
+    let out = std.bytes.Bytes.with_capacity(256 + m.verts.len() * 40 + flat.len() * 8)
+    line(mut out, "ply")
+    line(mut out, if ascii { "format ascii 1.0" } else { "format binary_little_endian 1.0" })
+    line(mut out, "comment Exported by sculta-core ${sculta.VERSION}")
+    line(mut out, "element vertex ${m.verts.len()}")
+    line(mut out, "property float x")
+    line(mut out, "property float y")
+    line(mut out, "property float z")
+    if colors.is_some() {
+        line(mut out, "property uchar red")
+        line(mut out, "property uchar green")
+        line(mut out, "property uchar blue")
+        line(mut out, "property uchar alpha")
+    }
+    line(mut out, "element face $n_faces")
+    line(mut out, "property list uchar int vertex_indices")
+    line(mut out, "end_header")
+    let k: u64 = 0
+    if ascii {
+        push_vertex_rows(mut out, m, colors)
+        for n in lens {
+            push_ring_row(mut out, flat.view_of()[k..k + n.to_u64()])
+            k += n.to_u64()
+        }
+    } else {
+        for v in 0..m.verts.len() {
+            let p = m.verts[v]
+            out.push_u32_le(p.x.to_f32().to_bits())
+            out.push_u32_le(p.y.to_f32().to_bits())
+            out.push_u32_le(p.z.to_f32().to_bits())
+            if colors is .Some(c) {
+                for i in 0..4 { out.push_byte(c[v][i]) }
+            }
+        }
+        for n in lens {
+            out.push_byte(n.to_u8())
+            for i in k..k + n.to_u64() { out.push_u32_le(flat[i]) }
+            k += n.to_u64()
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn write_ply_bytes(m: sculta.mesh.PolyMesh) -> Vec<u8> fails { sculta.Error } { write_ply(m, false)? }
+
+pub fn write_ply_ascii_bytes(m: sculta.mesh.PolyMesh) -> Vec<u8> fails { sculta.Error } { write_ply(m, true)? }

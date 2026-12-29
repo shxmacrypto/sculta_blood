@@ -1,0 +1,59 @@
+namespace sculta.uv
+
+priv fn paint(mesh: sculta.mesh.PolyMesh, move params: VColorParams) -> sculta.mesh.PolyMesh {
+    try { op_vcolor(mesh, params)? } catch { sculta.Error { .. } => sculta.mesh.PolyMesh.new() }
+}
+
+priv fn paint_error(move params: VColorParams) -> str {
+    try {
+        let _ = op_vcolor(sculta.deform.test_box(1.0, 1.0, 1.0), params)?
+        ""
+    } catch { sculta.Error { msg } => msg }
+}
+
+priv fn close(a: [f32; 4], b: [f32; 4]) -> bool {
+    (a[0] - b[0]).abs() < 1e-5 && (a[1] - b[1]).abs() < 1e-5 && (a[2] - b[2]).abs() < 1e-5 && (a[3] - b[3]).abs() < 1e-5
+}
+
+test "a height gradient runs from low to high" {
+    let low: [f32; 4] = [0.2, 0.3, 0.4, 1.0]
+    let high: [f32; 4] = [0.8, 0.9, 1.0, 1.0]
+    let out = paint(sculta.deform.test_box(1.0, 1.0, 2.0), VColorParams { low: .Some(low), high: .Some(high) })
+    assert out.colors.len() == out.corners.len()
+    for k in 0..out.corners.len() {
+        let z = out.verts[out.corners[k].to_u64()].z
+        assert close(out.colors[k], if z < 0.0 { low } else { high })
+    }
+}
+
+test "toon bands with occlusion darken the underside" {
+    let out = paint(sculta.deform.test_box(2.0, 2.0, 2.0), VColorParams { color: .Some([0.9, 0.6, 0.3, 1.0]), sun: .Some(sculta.math.Z), ambient: 0.3, steps: 3, ao: 0.25 })
+    let top = out.colors[out.faces[0].start.to_u64()]
+    let bottom = out.colors[out.faces[1].start.to_u64()]
+    assert top[0] > 0.85
+    assert bottom[0] < 0.25
+}
+
+test "multiply layers over an earlier pass" {
+    let red = paint(sculta.deform.test_box(1.0, 1.0, 1.0), VColorParams { color: .Some([1.0, 0.0, 0.0, 1.0]) })
+    let out = paint(red, VColorParams { color: .Some([0.5, 0.5, 0.5, 1.0]), multiply: true })
+    for c in out.colors { assert close(c, [0.5, 0.0, 0.0, 1.0]) }
+}
+
+test "a ramp takes the later stop at a sharp step" {
+    let a: [f32; 4] = [1.0, 0.0, 0.0, 1.0]
+    let b: [f32; 4] = [0.0, 1.0, 0.0, 1.0]
+    let out = paint(sculta.deform.test_box(1.0, 1.0, 2.0), VColorParams { ramp: .Some([(-1.0, a), (-1.0, b), (1.0, a)]) })
+    for k in 0..out.corners.len() {
+        let z = out.verts[out.corners[k].to_u64()].z
+        assert close(out.colors[k], if z < 0.0 { b } else { a })
+    }
+}
+
+test "bad colour parameters are refused" {
+    assert paint_error(VColorParams { axis: 3 }) == "vcolor: axis must be 0 (x), 1 (y), or 2 (z) (got 3)"
+    assert paint_error(VColorParams { ambient: 2.0 }) == "vcolor: ambient must be in [0, 1] (got 2)"
+    assert paint_error(VColorParams { steps: 1 }) == "vcolor: steps must be 0 (smooth) or >= 2 (toon bands)"
+    assert paint_error(VColorParams { ramp: .Some([(0.0, [1.0, 1.0, 1.0, 1.0])]) }) == "vcolor: ramp needs at least 2 stops (got 1)"
+    assert paint_error(VColorParams { sun: .Some(sculta.math.ZERO) }) == "vcolor: sun direction must be a finite non-zero vector"
+}

@@ -1,0 +1,199 @@
+namespace sculta.remesh
+
+priv const NONE: u32 = 0xFFFF_FFFF
+
+priv struct Cut {
+    sd: Vec<f64>
+    map: Vec<u32>
+    cuts: Map<u64, u32>
+    eps: f64
+    dir: sculta.math.Vec3
+}
+
+priv fn kept(mut c: Cut, mesh: sculta.mesh.PolyMesh, mut out: sculta.mesh.PolyMesh, vi: u64) -> u32 {
+    if c.map[vi] != NONE { return c.map[vi] }
+    // Vertices on the plane are projected exactly onto it.
+    let p = mesh.verts[vi]
+    if c.sd[vi].abs() <= c.eps { p = p.add_scaled(c.dir, -c.sd[vi]) }
+    let id = out.add_vert(p)
+    c.map[vi] = id
+    id
+}
+
+priv fn cut(mut c: Cut, mesh: sculta.mesh.PolyMesh, mut out: sculta.mesh.PolyMesh, u: u32, v: u32) -> u32 {
+    if c.sd[u.to_u64()].abs() <= c.eps { return kept(mut c, mesh, mut out, u.to_u64()) }
+    if c.sd[v.to_u64()].abs() <= c.eps { return kept(mut c, mesh, mut out, v.to_u64()) }
+    let key = sculta.deform.edge_key(u, v)
+    if c.cuts.lookup(key) is .Some(id) { return id }
+    let a = key >> 32
+    let b = key.to_u32().to_u64()
+    let t = std.f64.max(0.0, std.f64.min(-c.sd[a] / (c.sd[b] - c.sd[a]), 1.0))
+    let id = out.add_vert(mesh.verts[a].lerp(mesh.verts[b], t))
+    c.cuts.insert(key, id)
+    id
+}
+
+priv fn emit(mut out: sculta.mesh.PolyMesh, src: sculta.mesh.Face, a: u32, b: u32, c: u32) {
+    if a == b || b == c || c == a { return }
+    sculta.deform.push_tri(mut out, a, b, c, src.tags, src.mat_id, src.op_id)
+    let fi = out.faces.len() - 1
+    out.faces[fi].lineage = src.lineage
+    out.faces[fi].surf = src.surf
+    out.faces[fi].same_sense = src.same_sense
+}
+
+/// Clip to the half-space `dir · p <= d_plane` without a boolean. A closed solid gets a flat
+/// `bisect_cap`; a surface open on the kept side is only clipped. `None` means the cut could
+/// not be sealed and the caller should use a slower method.
+pub fn bisect_plane_direct(mesh: sculta.mesh.PolyMesh, dir: sculta.math.Vec3, d_plane: f64, op_id: u32) -> Option<sculta.mesh.PolyMesh> {
+    if mesh.verts.len() == 0 || mesh.faces.len() == 0 { return .None }
+    let eps = 1e-9 * std.f64.max(mesh.aabb().size().len(), 1e-6)
+    let c = Cut { sd: Vec.with_capacity(mesh.verts.len()), map: Vec.filled(mesh.verts.len(), NONE), cuts: Map.new(), eps, dir }
+    let any_cut = false
+    let any_keep = false
+    for i in 0..mesh.verts.len() {
+        let d = mesh.verts[i].dot(dir) - d_plane
+        if d > eps { any_cut = true }
+        if d < -eps { any_keep = true }
+        c.sd.push(d)
+    }
+    if !any_cut { return .Some(mesh.clone()) }
+    if !any_keep { return .Some(sculta.mesh.PolyMesh.new()) }
+
+    // Open or closed is decided by what survives: a boundary edge cut away entirely leaves a
+    // rim on the plane that the cap can close.
+    let open = false
+    let keys = sculta.deform.all_directed_edges(mesh)
+    for i in 0..keys.len() {
+        let u = keys[i] >> 32
+        let v = keys[i].to_u32().to_u64()
+        let uses = sculta.deform.count_of(keys, keys[i]) + sculta.deform.count_of(keys, (v << 32) | u)
+        if uses == 1 && (std.f64.min(c.sd[u], c.sd[v]) < -eps || std.f64.max(c.sd[u].abs(), c.sd[v].abs()) <= eps) {
+            open = true
+            break
+        }
+    }
+
+    let out = sculta.deform.empty_like(mesh)
+    out.surfaces = mesh.surfaces.clone()
+    for fi in 0..mesh.faces.len() {
+        let f = mesh.faces[fi]
+        for tri in mesh.triangulate_face(fi) {
+            let keep: [bool; 3] = [c.sd[tri[0].to_u64()] <= eps, c.sd[tri[1].to_u64()] <= eps, c.sd[tri[2].to_u64()] <= eps]
+            let count: u64 = 0
+            for k in 0..3 {
+                if keep[k] { count += 1 }
+            }
+            if count == 3 {
+                // On a closed solid the cap replaces triangles lying in the plane.
+                if open || c.sd[tri[0].to_u64()] < -eps || c.sd[tri[1].to_u64()] < -eps || c.sd[tri[2].to_u64()] < -eps {
+                    let a = kept(mut c, mesh, mut out, tri[0].to_u64())
+                    let b = kept(mut c, mesh, mut out, tri[1].to_u64())
+                    let d = kept(mut c, mesh, mut out, tri[2].to_u64())
+                    emit(mut out, f, a, b, d)
+                }
+            } else if count == 1 {
+                let k: u64 = if keep[0] { 0 } else if keep[1] { 1 } else { 2 }
+                let ao = tri[k]
+                if c.sd[ao.to_u64()] < -eps {
+                    let a = kept(mut c, mesh, mut out, ao.to_u64())
+                    let ab = cut(mut c, mesh, mut out, ao, tri[(k + 1) % 3])
+                    let ac = cut(mut c, mesh, mut out, ao, tri[(k + 2) % 3])
+                    emit(mut out, f, a, ab, ac)
+                }
+            } else if count == 2 {
+                let cp: u64 = if !keep[0] { 0 } else if !keep[1] { 1 } else { 2 }
+                let ao = tri[(cp + 1) % 3]
+                let bo = tri[(cp + 2) % 3]
+                if c.sd[ao.to_u64()].abs() <= eps && c.sd[bo.to_u64()].abs() <= eps { continue }
+                let a = kept(mut c, mesh, mut out, ao.to_u64())
+                let b = kept(mut c, mesh, mut out, bo.to_u64())
+                let bc = cut(mut c, mesh, mut out, bo, tri[cp])
+                let ac = cut(mut c, mesh, mut out, ao, tri[cp])
+                emit(mut out, f, a, b, bc)
+                emit(mut out, f, a, bc, ac)
+            }
+        }
+    }
+    if out.faces.len() == 0 { return .Some(sculta.mesh.PolyMesh.new()) }
+    if open { return .Some(out) }
+
+    // Every unpaired half-edge `u -> v` needs a cap half-edge `v -> u`.
+    let cut_keys = sculta.deform.all_directed_edges(out)
+    let pairs: Vec<u64> = []
+    for i in 0..cut_keys.len() {
+        let k = cut_keys[i]
+        if i > 0 && cut_keys[i - 1] == k { continue }
+        let u = k >> 32
+        let v = k.to_u32().to_u64()
+        let cnt = sculta.deform.count_of(cut_keys, k)
+        let rev = sculta.deform.count_of(cut_keys, (v << 32) | u)
+        if cnt > rev {
+            // Anything but a simple gap on the plane is a defect the cap would not close.
+            if cnt - rev != 1 || (out.verts[u].dot(dir) - d_plane).abs() > eps || (out.verts[v].dot(dir) - d_plane).abs() > eps {
+                return .None
+            }
+            pairs.push((v << 32) | u)
+        }
+    }
+    if pairs.len() > 0 {
+        std.slice.sort_u64(mut pairs.items.slice_mut(0, pairs.len()))
+        // Plane basis with `bu × bv = dir`.
+        let up = if dir.z.abs() < 0.9 { sculta.math.Z } else { sculta.math.X }
+        let bu = up.cross(dir).normalized()
+        let bv = dir.cross(bu).normalized()
+        let origin = dir.mul(d_plane)
+        let flat: Vec<(f64, f64)> = Vec.with_capacity(out.verts.len())
+        for i in 0..out.verts.len() {
+            let d = out.verts[i].sub(origin)
+            flat.push((d.dot(bu), d.dot(bv)))
+        }
+        let tags = out.intern_tags(["bisect_cap"])
+        let _count = sculta.deform.cap_loops(mut out, pairs, flat, false, tags, 0, op_id)?
+    }
+    let inv = sculta.invariants.MeshInvariants.compute(out)
+    if inv.watertight && inv.non_manifold_edges == 0 && (pairs.len() == 0 || (inv.consistent_winding && inv.boundary_edges == 0)) {
+        .Some(out)
+    } else {
+        .None
+    }
+}
+
+/// Cut with the plane `normal · p = offset` and keep the side below it, or above it with
+/// `clear_inner`. Solids are capped and stay closed; open surfaces are only clipped.
+pub fn bisect_mesh(mesh: sculta.mesh.PolyMesh, normal: sculta.math.Vec3, offset: f64, clear_inner: bool, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let n = normal.normalized()
+    if !(n.len_sq() >= 1e-12) { fail sculta.Error { msg: "bisect plane normal cannot be zero" } }
+    let dir = if clear_inner { n.neg() } else { n }
+    let d_plane = if clear_inner { -offset } else { offset }
+    if bisect_plane_direct(mesh, dir, d_plane, op_id) is .Some(out) { return out }
+
+    // Fallback for non-watertight or unusual inputs: subtract a half-space box.
+    let bb = mesh.aabb()
+    let span = std.f64.max(bb.size().len(), 1.0) * 4.0
+    let up = if dir.z.abs() < 0.9 { sculta.math.Z } else { sculta.math.X }
+    let u = up.cross(dir).normalized()
+    let v = dir.cross(u).normalized()
+    let center = bb.center()
+    let base = center.sub(n.mul(center.dot(n) - offset))
+    if !base.x.is_finite() { base = n.mul(offset) }
+    let hs = span * 0.5
+    let cutter = sculta.mesh.PolyMesh.new()
+    let su: [f64; 4] = [-1.0, 1.0, 1.0, -1.0]
+    let sv: [f64; 4] = [-1.0, -1.0, 1.0, 1.0]
+    for i in 0..8 {
+        let p = base.add_scaled(u, su[i % 4] * hs).add_scaled(v, sv[i % 4] * hs)
+        cutter.verts.push(if i < 4 { p } else { p.add_scaled(dir, span) })
+    }
+    let bottom: [u32; 4] = [0, 3, 2, 1]
+    let top: [u32; 4] = [4, 5, 6, 7]
+    cutter.add_face_with_tag(bottom, op_id, "bisect_cap")
+    cutter.add_face_with_tag(top, op_id, "cutter")
+    for i in 0..4 {
+        let j = (i + 1) % 4
+        let side: [u32; 4] = [i.to_u32(), j.to_u32(), j.to_u32() + 4, i.to_u32() + 4]
+        cutter.add_face_with_tag(side, op_id, "cutter")
+    }
+    cutter.ensure_outward_winding()
+    sculta.boolean.boolean_op(mesh, cutter, sculta.boolean.BoolOp.Difference, .Some("bisect"), op_id)?
+}

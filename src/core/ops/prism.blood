@@ -1,0 +1,451 @@
+namespace sculta.ops
+
+/// A curved surface and the side of it the solid is on.
+@derive(Copy)
+pub struct Wall { pub surf: sculta.analytic.Surface, pub same_sense: bool }
+
+/// Give every face that lies on one of `walls` and faces the same way that surface.
+pub fn tag_matching_surfaces(mut m: sculta.mesh.PolyMesh, walls: [Wall]) {
+    let bb = m.aabb()
+    if walls.len() == 0 || !bb.is_valid() { return }
+    let tol = 1e-4 * bb.size().len().max(1.0)
+    let ids: Vec<u32> = Vec.filled(walls.len(), sculta.mesh.NO_SURF)
+    for fi in 0..m.faces.len() {
+        let n = m.face_normal(fi)
+        if n.len_sq() < 0.5 { continue }
+        let c = m.face_centroid(fi)
+        for w in 0..walls.len() {
+            let s = walls[w].surf
+            if !s.is_valid() || n.dot(s.oriented_normal(c, walls[w].same_sense)) < 0.85 { continue }
+            let on = true
+            for v in m.loop_of(fi) { on = on && s.signed_distance(m.verts[v.to_u64()]).abs() <= tol }
+            if !on { continue }
+            if ids[w] == sculta.mesh.NO_SURF { ids[w] = m.add_surface(s) }
+            m.faces[fi].surf = ids[w]
+            m.faces[fi].same_sense = walls[w].same_sense
+            break
+        }
+    }
+}
+
+/// Give every face without a surface its plane, when it is flat to within `tol`.
+pub fn tag_planar_faces(mut m: sculta.mesh.PolyMesh, tol: f64) {
+    for fi in 0..m.faces.len() {
+        if m.faces[fi].surf != sculta.mesh.NO_SURF || m.faces[fi].n < 3 { continue }
+        let n = m.face_normal(fi)
+        if n.len_sq() < 0.5 { continue }
+        let o = m.verts[m.loop_of(fi)[0].to_u64()]
+        let off: f64 = 0.0
+        for v in m.loop_of(fi) { off = off.max(m.verts[v.to_u64()].sub(o).dot(n).abs()) }
+        if off <= tol {
+            m.faces[fi].surf = m.add_surface(sculta.analytic.Surface.plane(o, n))
+            m.faces[fi].same_sense = true
+        }
+    }
+}
+
+/// The upright cylinders among the surfaces of `m`, each once per side.
+pub fn upright_cylinders(m: sculta.mesh.PolyMesh) -> Vec<Wall> {
+    let out: Vec<Wall> = []
+    let seen: Vec<u8> = Vec.filled(m.surfaces.len(), 0)
+    for f in m.faces {
+        if surf_of(m, f) is .Some(surf) {
+            let bit: u8 = if f.same_sense { 1 } else { 2 }
+            let id = f.surf.to_u64()
+            if surf.kind == .Cylinder && surf.axis.z.abs() > 1.0 - 1e-7 && seen[id] & bit == 0 {
+                seen[id] = seen[id] | bit
+                out.push(Wall { surf, same_sense: f.same_sense })
+            }
+        }
+    }
+    out
+}
+
+pub fn take_policy(mut out: sculta.mesh.PolyMesh, m: sculta.mesh.PolyMesh) {
+    out.smooth_angle_deg = m.smooth_angle_deg
+    out.weighted_normals = m.weighted_normals
+    out.pivot = m.pivot
+    out.tangent_mode = m.tangent_mode
+    out.decal_anchors = m.decal_anchors.clone()
+    out.smooth_spans = m.smooth_spans.clone()
+}
+
+/// A bevelled solid, the width it had to be reduced to, and the number of hole rims left sharp.
+pub struct Bevelled { pub mesh: sculta.mesh.PolyMesh, pub clamped: Option<f64>, pub skipped: u64 }
+
+pub fn least(a: Option<f64>, b: f64) -> Option<f64> { if a is .Some(x) { .Some(x.min(b)) } else { .Some(b) } }
+
+/// Round the upright edges of a prism by rounding the corners of its outline. `None` when `m` is
+/// not an upright prism or the rounded outline does not work.
+pub fn bevel_upright(m: sculta.mesh.PolyMesh, radius: f64, segments: u64, shape: f64, op_id: u32) -> Option<Bevelled> {
+    let .Some(fp) = footprint_of(m) else { return .None }
+    let custom = (shape - 0.5).abs() > 1e-12
+    let arc: Vec<(f64, f64)> = if custom && segments > 1 { sculta.bevel_pro.sample_superellipse_2d(segments, shape) } else { [] }
+    let n = fp.outer.len()
+    let round: Vec<(f64, f64)> = Vec.with_capacity(n * (segments + 1))
+    let walls: Vec<Wall> = []
+    let clamped: Option<f64> = .None
+    let any = false
+    for i in 0..n {
+        let c = fp.outer[i]
+        let (p, q) = (fp.outer[(i + n - 1) % n], fp.outer[(i + 1) % n])
+        let (l1, l2) = (gap(p, c), gap(q, c))
+        if l1 < 1e-6 || l2 < 1e-6 { return .None }
+        let (ax, ay) = ((p.0 - c.0) / l1, (p.1 - c.1) / l1)
+        let (bx, by) = ((q.0 - c.0) / l2, (q.1 - c.1) / l2)
+        // Corners of less than 20 degrees belong to a curve.
+        if -(ax * bx + ay * by) > 0.9396926207859084 {
+            round.push(c)
+            continue
+        }
+        any = true
+        // Two rounded corners share an edge, so each may take half of it. At exactly half the two
+        // arcs meet and the edge disappears.
+        let d = radius.min(l1 * 0.5).min(l2 * 0.5)
+        if d < radius - 1e-9 { clamped = least(clamped, d) }
+        let from = (c.0 + ax * d, c.1 + ay * d)
+        let to = (c.0 + bx * d, c.1 + by * d)
+        if segments == 1 {
+            round.push(from)
+            round.push(to)
+            continue
+        }
+        if custom {
+            let (ox, oy) = (c.0 + (ax + bx) * d, c.1 + (ay + by) * d)
+            for uv in arc { round.push((ox - bx * (d * uv.0) - ax * (d * uv.1), oy - by * (d * uv.0) - ay * (d * uv.1))) }
+            continue
+        }
+        let half = (ax * bx + ay * by).clamp(-0.999, 0.999).acos() * 0.5
+        let r = d * half.tan()
+        let (mx, my) = (ax + bx, ay + by)
+        let ml = mx.hypot(my)
+        if ml < 1e-6 {
+            round.push(from)
+            round.push(to)
+            continue
+        }
+        let far = d / half.cos()
+        let (ox, oy) = (c.0 + mx / ml * far, c.1 + my / ml * far)
+        if segments >= 3 && r > 1e-7 {
+            let o = sculta.math.v3(ox, oy, 0.5 * (fp.z0 + fp.z1))
+            walls.push(Wall { surf: sculta.analytic.Surface.cylinder(o, sculta.math.Z, r), same_sense: bx * ay - by * ax >= 0.0 })
+        }
+        let a0 = (from.1 - oy).atan2(from.0 - ox)
+        let da = (to.1 - oy).atan2(to.0 - ox) - a0
+        while da > std.f64.PI { da -= 2.0 * std.f64.PI }
+        while da < -std.f64.PI { da += 2.0 * std.f64.PI }
+        for s in 0..segments + 1 {
+            let (sin, cos) = std.f64.sin_cos(a0 + da * (s.to_f64() / segments.to_f64()))
+            round.push((ox + r * cos, oy + r * sin))
+        }
+    }
+    if !any { return .None }
+    let outline = simplify_collinear(round, 1e-8)
+    if outline.len() < 3 || outline_crosses_itself(outline) { return .None }
+    for h in 0..fp.holes.len() {
+        if !contains_outline(outline, fp.holes[h]) { return .None }
+    }
+    let out = extrude_outline(outline, fp.holes, fp.z0, fp.z1, op_id) catch { sculta.Error { .. } => return .None }
+    for w in upright_cylinders(m) { walls.push(w) }
+    tag_matching_surfaces(mut out, walls)
+    out.tag_all_faces("bevel")
+    if m.materials.len() == 1 {
+        out.assign_material(m.materials[0].clone(), .None)
+    } else if m.materials.len() > 1 {
+        take_materials(mut out, m)
+    }
+    take_policy(mut out, m)
+    .Some(Bevelled { mesh: out, clamped, skipped: 0 })
+}
+
+pub fn extrude_outline(outer: [(f64, f64)], holes: [Vec<(f64, f64)>], z0: f64, z1: f64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if holes.len() == 0 { sculta.primitives.make_extrude_2d(outer, z0, z1, op_id)? } else { sculta.curves.make_extrude_2d_with_holes(outer, holes, z0, z1, op_id)? }
+}
+
+/// Give every face of `out`, rebuilt from `m`, the material of the closest face of `m` that
+/// faces the same way.
+priv fn take_materials(mut out: sculta.mesh.PolyMesh, m: sculta.mesh.PolyMesh) {
+    out.materials = m.materials.clone()
+    let centres: Vec<sculta.math.Vec3> = Vec.from_fn(m.faces.len()) { i => m.face_centroid(i) }
+    let normals: Vec<sculta.math.Vec3> = Vec.from_fn(m.faces.len()) { i => m.face_normal(i) }
+    for fi in 0..out.faces.len() {
+        let c = out.face_centroid(fi)
+        let n = out.face_normal(fi)
+        let best = std.f64.INFINITY
+        for i in 0..m.faces.len() {
+            let facing = n.dot(normals[i])
+            if facing < 0.5 { continue }
+            let d = centres[i].sub(c).len_sq() * (2.0 - facing)
+            if d < best {
+                best = d
+                out.faces[fi].mat_id = m.faces[i].mat_id
+            }
+        }
+    }
+}
+
+/// A level outline of a prism; `side` says that the wall below it is upright.
+priv struct Ring { pts: Vec<(f64, f64)>, z: f64, side: bool }
+
+/// The outlines from the bottom to the top face of a solid made of closed bands of quads.
+priv fn rings_of(m: sculta.mesh.PolyMesh, bottom: u64, top: u64, tol: f64) -> Option<Vec<Ring>> {
+    let n = m.faces[bottom].n.to_u64()
+    if n < 3 || m.faces[top].n.to_u64() != n { return .None }
+    let table = sculta.selector.EdgeTable.of(m, .None)
+    let seen: Vec<bool> = Vec.filled(m.faces.len(), false)
+    seen[bottom] = true
+    seen[top] = true
+    let last: Vec<bool> = Vec.filled(m.verts.len(), false)
+    for v in m.loop_of(top) { last[v.to_u64()] = true }
+    // The bottom face looks down, so its reverse runs counterclockwise from above.
+    let ring: Vec<u32> = Vec.from_fn(n) { i => m.loop_of(bottom)[n - 1 - i] }
+    let out: Vec<Ring> = []
+    for step in 0..65 {
+        let z = m.verts[ring[0].to_u64()].z
+        let done = true
+        for v in ring {
+            if (m.verts[v.to_u64()].z - z).abs() > tol { return .None }
+            done = done && last[v.to_u64()]
+        }
+        out.push(Ring { pts: [(m.verts[v.to_u64()].x, m.verts[v.to_u64()].y) for v in ring], z, side: false })
+        if done { return if out.len() < 2 { .None } else { .Some(out) } }
+        if step == 64 { return .None }
+        let up: Vec<u32> = Vec.filled(n, NONE)
+        for j in 0..n {
+            let (u, v) = (ring[j], ring[(j + 1) % n])
+            let quad = m.faces.len()
+            for e in uses_of(table, u, v) {
+                if quad == m.faces.len() && !seen[e.face.to_u64()] { quad = e.face.to_u64() }
+            }
+            if quad == m.faces.len() || m.faces[quad].n != 4 { return .None }
+            let q = m.loop_of(quad)
+            let (iu, iv): (u64, u64) = (4, 4)
+            for k in 0..4 {
+                if q[3 - k] == u { iu = 3 - k }
+                if q[3 - k] == v { iv = 3 - k }
+            }
+            let (a, b) = if (iu + 1) % 4 == iv { (q[(iu + 3) % 4], q[(iv + 1) % 4]) } else { (q[(iu + 1) % 4], q[(iv + 3) % 4]) }
+            if (iu + 1) % 4 != iv && (iv + 1) % 4 != iu { return .None }
+            if (up[j] != NONE && up[j] != a) || (up[(j + 1) % n] != NONE && up[(j + 1) % n] != b) { return .None }
+            up[j] = a
+            up[(j + 1) % n] = b
+        }
+        for j in 0..n {
+            for e in uses_of(table, ring[j], ring[(j + 1) % n]) { seen[e.face.to_u64()] = true }
+        }
+        ring = up
+    }
+    .None
+}
+
+/// The only face at height `z` that looks up (`sign` 1) or down (-1).
+priv fn only_cap(m: sculta.mesh.PolyMesh, z: f64, sign: f64, tol: f64) -> Option<u64> {
+    let hit: Option<u64> = .None
+    for fi in 0..m.faces.len() {
+        if m.face_normal(fi).z * sign > 0.99 && (m.face_centroid(fi).z - z).abs() < tol {
+            if hit.is_some() { return .None }
+            hit = .Some(fi)
+        }
+    }
+    hit
+}
+
+priv fn same_outline(a: [(f64, f64)], b: [(f64, f64)], tol: f64) -> bool {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if !(gap(a[i], b[i]) < tol) { return false }
+    }
+    true
+}
+
+/// Stacks outlines, leaving out one that repeats the last.
+priv fn push_ring(mut rings: Vec<Ring>, move r: Ring, tol: f64) {
+    if rings.len() > 0 {
+        let k = rings.len() - 1
+        if (rings[k].z - r.z).abs() < 1e-7 && same_outline(rings[k].pts, r.pts, tol) { return }
+    }
+    rings.push(r)
+}
+
+/// The rounded lower end of a prism: outlines widening from the bottom face to the wall.
+priv fn push_low_rim(mut rings: Vec<Ring>, base: [(f64, f64)], z0: f64, w: f64, arc: [(f64, f64)], tol: f64) {
+    for uv in arc { push_ring(mut rings, Ring { pts: inset_outline(base, w * (1.0 - uv.1)), z: z0 + w * (1.0 - uv.0), side: false }, tol) }
+}
+
+/// The rounded upper end: outlines narrowing from the wall to the top face.
+priv fn push_high_rim(mut rings: Vec<Ring>, base: [(f64, f64)], z1: f64, w: f64, arc: [(f64, f64)], tol: f64) {
+    for s in 0..arc.len() {
+        push_ring(mut rings, Ring { pts: inset_outline(base, w * (1.0 - arc[s].0)), z: z1 - w * (1.0 - arc[s].1), side: s == 0 }, tol)
+    }
+}
+
+priv fn stack_verts(mut out: sculta.mesh.PolyMesh, rings: [Ring]) -> Vec<Vec<u32>> {
+    let ids: Vec<Vec<u32>> = []
+    for r in 0..rings.len() {
+        let z = rings[r].z
+        let row: Vec<u32> = []
+        for p in rings[r].pts { row.push(out.add_vert(sculta.math.v3(p.0, p.1, z))) }
+        ids.push(row)
+    }
+    ids
+}
+
+priv fn stack_bands(mut out: sculta.mesh.PolyMesh, rings: [Ring], ids: [Vec<u32>], op_id: u32) {
+    let side = out.intern_tags(["side"])
+    let bevel = out.intern_tags(["bevel"])
+    for i in 0..ids.len() - 1 {
+        let (lo, hi) = (ids[i].view_of(), ids[i + 1].view_of())
+        for j in 0..lo.len() {
+            let k = (j + 1) % lo.len()
+            new_face(mut out, [lo[j], lo[k], hi[k], hi[j]], op_id, if rings[i + 1].side { side } else { bevel })
+        }
+    }
+}
+
+priv fn add_cap(mut out: sculta.mesh.PolyMesh, ring: [u32], op_id: u32, top: bool) {
+    let n = ring.len()
+    let l: Vec<u32> = Vec.from_fn(n) { i => ring[if top { i } else { n - 1 - i }] }
+    let _ = out.add_face_with_tag(l, op_id, if top { "top" } else { "bottom" })
+}
+
+/// Bevel the outer rims of an upright prism, keeping a bevel that the other end already has.
+/// `None` when `m` is not such a solid.
+pub fn bevel_rims(m: sculta.mesh.PolyMesh, width: f64, segments: u64, shape: f64, do_top: bool, do_bot: bool, op_id: u32) -> Option<Bevelled> {
+    let bb = m.aabb()
+    let (z0, z1) = (bb.min.z, bb.max.z)
+    let h = z1 - z0
+    if h < 1e-9 { return .None }
+    let z_tol = (1e-4 * h).max(1e-9)
+    let tol = (1e-5 * bb.size().x.max(bb.size().y)).max(1e-9)
+    // One segment is a straight chamfer whatever the shape.
+    let arc: Vec<(f64, f64)> = if segments == 1 { [(1.0, 0.0), (0.0, 1.0)] } else { sculta.bevel_pro.sample_superellipse_2d(segments, shape) }
+    let .Some(top) = only_cap(m, z1, 1.0, z_tol) else { return bevel_holed_rims(m, width, arc, do_top, do_bot, tol, op_id) }
+    let .Some(bottom) = only_cap(m, z0, -1.0, z_tol) else { return bevel_holed_rims(m, width, arc, do_top, do_bot, tol, op_id) }
+    let .Some(old) = rings_of(m, bottom, top, z_tol) else { return bevel_holed_rims(m, width, arc, do_top, do_bot, tol, op_id) }
+
+    let k = old.len()
+    let low_wall = same_outline(old[0].pts, old[1].pts, tol)
+    let high_wall = same_outline(old[k - 2].pts, old[k - 1].pts, tol)
+    let low_max = max_safe_inset(old[0].pts)
+    let high_max = max_safe_inset(old[k - 1].pts)
+    let w0 = width.min((old[1].z - old[0].z) * 0.9).min(low_max)
+    let w1 = width.min((old[k - 1].z - old[k - 2].z) * 0.9).min(high_max)
+    if k == 2 && do_top && do_bot {
+        // Both ends share the height.
+        w0 = width.min(h * 0.45).min(low_max).min(high_max)
+        w1 = w0
+    }
+    let clamped: Option<f64> = .None
+    if do_bot && low_wall && w0 < width - 1e-9 { clamped = least(clamped, w0) }
+    if do_top && high_wall && w1 < width - 1e-9 { clamped = least(clamped, w1) }
+    let low = do_bot && low_wall && w0 > 1e-7
+    let high = do_top && high_wall && w1 > 1e-7
+
+    let rings: Vec<Ring> = []
+    if low {
+        push_low_rim(mut rings, old[0].pts, z0, w0, arc, tol)
+    } else {
+        push_ring(mut rings, Ring { pts: old[0].pts.clone(), z: old[0].z, side: true }, tol)
+    }
+    for i in 1..k - 1 {
+        push_ring(mut rings, Ring { pts: old[i].pts.clone(), z: old[i].z, side: same_outline(old[i - 1].pts, old[i].pts, tol) }, tol)
+    }
+    if high {
+        push_high_rim(mut rings, old[k - 1].pts, z1, w1, arc, tol)
+    } else {
+        push_ring(mut rings, Ring { pts: old[k - 1].pts.clone(), z: old[k - 1].z, side: high_wall }, tol)
+    }
+
+    let out = sculta.mesh.PolyMesh.new()
+    out.materials = m.materials.clone()
+    take_policy(mut out, m)
+    let ids = stack_verts(mut out, rings)
+    add_cap(mut out, ids[0], op_id, false)
+    stack_bands(mut out, rings, ids, op_id)
+    add_cap(mut out, ids[ids.len() - 1], op_id, true)
+    out.ensure_outward_winding()
+
+    let walls = upright_cylinders(m)
+    if segments == 1 {
+        let cylinders = walls.len()
+        for i in 0..cylinders {
+            let w = walls[i]
+            if !w.same_sense { continue }
+            if high && w.surf.r0 > w1 + 1e-7 { walls.push(chamfer_cone(mut out, w.surf, z1, -1.0, w.surf.r0 - w1)) }
+            if low && w.surf.r0 > w0 + 1e-7 { walls.push(chamfer_cone(mut out, w.surf, z0, 1.0, w.surf.r0 - w0)) }
+        }
+    }
+    tag_matching_surfaces(mut out, walls)
+    tag_planar_faces(mut out, 1e-6)
+    .Some(Bevelled { mesh: out, clamped, skipped: 0 })
+}
+
+/// The cone of a chamfer on the end `z` of a round prism. The corners of its small end, which
+/// moved by a mitre, go to radius `r` exactly.
+priv fn chamfer_cone(mut m: sculta.mesh.PolyMesh, cyl: sculta.analytic.Surface, z: f64, up: f64, r: f64) -> Wall {
+    let o = sculta.math.v3(cyl.origin.x, cyl.origin.y, z)
+    for i in 0..m.verts.len() {
+        let v = m.verts[i]
+        let d = (v.x - o.x).hypot(v.y - o.y)
+        if (v.z - z).abs() < 1e-6 && d > 1e-9 && (d - r).abs() < 0.05 * r {
+            m.verts[i] = sculta.math.v3(o.x + (v.x - o.x) * (r / d), o.y + (v.y - o.y) * (r / d), v.z)
+        }
+    }
+    Wall { surf: sculta.analytic.Surface.cone(o, sculta.math.v3(0.0, 0.0, up), r, std.f64.PI / 4.0), same_sense: true }
+}
+
+/// The same for a prism with holes or with ends made of several faces. The rims of its holes
+/// stay sharp.
+priv fn bevel_holed_rims(m: sculta.mesh.PolyMesh, width: f64, arc: [(f64, f64)], do_top: bool, do_bot: bool, tol: f64, op_id: u32) -> Option<Bevelled> {
+    let .Some(fp) = footprint_of(m) else { return .None }
+    let h = fp.z1 - fp.z0
+    let room = max_safe_inset(fp.outer)
+    for i in 0..fp.holes.len() { room = room.min(outline_clearance(fp.outer, fp.holes[i]) * 0.85) }
+    let w = width.min(if do_top && do_bot { h * 0.45 } else { h * 0.9 }).min(room)
+    if w <= 1e-7 { return .None }
+    // The inner outline must stay simple and keep every hole inside.
+    let fits = false
+    for attempt in 0..6 {
+        let inner = inset_outline(fp.outer, w)
+        fits = !outline_crosses_itself(inner)
+        for i in 0..fp.holes.len() { fits = fits && contains_outline(inner, fp.holes[i]) }
+        if fits { break }
+        w *= 0.5
+        if w <= 1e-7 { break }
+    }
+    if !fits { return .None }
+
+    let rings: Vec<Ring> = []
+    if do_bot { push_low_rim(mut rings, fp.outer, fp.z0, w, arc, tol) } else { push_ring(mut rings, Ring { pts: fp.outer.clone(), z: fp.z0, side: true }, tol) }
+    if do_top { push_high_rim(mut rings, fp.outer, fp.z1, w, arc, tol) } else { push_ring(mut rings, Ring { pts: fp.outer.clone(), z: fp.z1, side: true }, tol) }
+    if rings.len() < 2 { return .None }
+
+    let out = sculta.mesh.PolyMesh.new()
+    out.materials = m.materials.clone()
+    take_policy(mut out, m)
+    let ids = stack_verts(mut out, rings)
+    stack_bands(mut out, rings, ids, op_id)
+    let lows: Vec<(Vec<(f64, f64)>, Vec<u32>)> = []
+    let highs: Vec<(Vec<(f64, f64)>, Vec<u32>)> = []
+    for i in 0..fp.holes.len() {
+        let hole = fp.holes[i].clone()
+        let walls: [Ring] = [Ring { pts: hole.clone(), z: fp.z0, side: true }, Ring { pts: hole.clone(), z: fp.z1, side: true }]
+        let ends = stack_verts(mut out, walls)
+        stack_bands(mut out, walls, ends, op_id)
+        lows.push((hole.clone(), ends[0].clone()))
+        highs.push((hole, ends[1].clone()))
+    }
+    let last = rings.len() - 1
+    if fp.holes.len() == 0 {
+        add_cap(mut out, ids[0], op_id, false)
+        add_cap(mut out, ids[last], op_id, true)
+    } else {
+        let below = sculta.curves.triangulate_polygon_with_holes_2d(rings[0].pts, ids[0], lows)
+        let above = sculta.curves.triangulate_polygon_with_holes_2d(rings[last].pts, ids[last], highs)
+        if below.len() == 0 || above.len() == 0 { return .None }
+        for t in below { out.add_face_with_tag([t[0], t[2], t[1]], op_id, "bottom") }
+        for t in above { out.add_face_with_tag(t, op_id, "top") }
+    }
+    out.ensure_outward_winding()
+    if !sculta.invariants.MeshInvariants.compute(out).is_valid_solid() { return .None }
+    .Some(Bevelled { mesh: out, clamped: if w < width - 1e-9 { .Some(w) } else { .None }, skipped: fp.holes.len() })
+}

@@ -1,0 +1,36 @@
+/// Lists of `(name, value)` sorted by name.
+namespace sculta.scene
+
+/// Index of the first name that is not below `name`.
+pub fn lower<V>(xs: [(str, V)], name: str) -> u64 {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if xs[mid].0 < name { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+pub fn find<V>(xs: [(str, V)], name: str) -> Option<u64> {
+    let i = lower(xs, name)
+    if i < xs.len() && xs[i].0 == name { .Some(i) } else { .None }
+}
+
+/// Insert or replace. True when the name was there.
+pub fn put<V>(mut xs: Vec<(str, V)>, name: str, move v: V) -> bool {
+    let i = lower(xs, name)
+    if i < xs.len() && xs[i].0 == name {
+        xs[i].1 = v
+        return true
+    }
+    let _ = try xs.insert(i, (name.clone(), v))
+    false
+}
+
+/// Remove. True when the name was there.
+pub fn drop_key<V>(mut xs: Vec<(str, V)>, name: str) -> bool {
+    let .Some(i) = find(xs, name) else { return false }
+    let _ = xs.try_remove(i)
+    true
+}

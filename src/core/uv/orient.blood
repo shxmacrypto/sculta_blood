@@ -1,0 +1,111 @@
+namespace sculta.uv
+
+// Turn a solved chart to its smallest box and give it the texel density of its surface.
+
+priv fn cross2(o: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+}
+
+/// One side of the monotone chain over `pts`, walked forward or backward, without its last point.
+priv fn chain(pts: [[f64; 2]], backward: bool, mut hull: Vec<[f64; 2]>) {
+    let base = hull.len()
+    for i in 0..pts.len() {
+        let p = pts[if backward { pts.len() - 1 - i } else { i }]
+        while hull.len() >= base + 2 && cross2(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0.0 {
+            let _ = hull.pop() catch { std.NotFound { .. } => p }
+        }
+        hull.push(p)
+    }
+    if hull.len() > base { let _ = hull.pop() catch { std.NotFound { .. } => pts[0] } }
+}
+
+priv fn convex_hull(uvs: [[f64; 2]]) -> Vec<[f64; 2]> {
+    let pts: Vec<[f64; 2]> = Vec.with_capacity(uvs.len())
+    for p in uvs { pts.push(p) }
+    pts.sort_by { a, b => cmp_f64(a[0], b[0]).then(cmp_f64(a[1], b[1])) }
+    let kept: Vec<[f64; 2]> = Vec.with_capacity(pts.len())
+    for p in pts {
+        if !kept.is_empty() {
+            let q = kept[kept.len() - 1]
+            if (p[0] - q[0]).abs() < 1e-11 && (p[1] - q[1]).abs() < 1e-11 { continue }
+        }
+        kept.push(p)
+    }
+    let hull: Vec<[f64; 2]> = []
+    if kept.len() >= 3 {
+        chain(kept.view_of(), false, mut hull)
+        chain(kept.view_of(), true, mut hull)
+    }
+    hull
+}
+
+/// `(min u, max u, min v, max v)` of the points turned by the angle with sine `s`, cosine `c`.
+priv fn turned_bounds(pts: [[f64; 2]], s: f64, c: f64) -> (f64, f64, f64, f64) {
+    let lo_u = std.f64.INFINITY
+    let hi_u = std.f64.NEG_INFINITY
+    let lo_v = std.f64.INFINITY
+    let hi_v = std.f64.NEG_INFINITY
+    for p in pts {
+        let u = p[0] * c - p[1] * s
+        let v = p[0] * s + p[1] * c
+        lo_u = std.f64.min(lo_u, u)
+        hi_u = std.f64.max(hi_u, u)
+        lo_v = std.f64.min(lo_v, v)
+        hi_v = std.f64.max(hi_v, v)
+    }
+    (lo_u, hi_u, lo_v, hi_v)
+}
+
+/// Orient by rotating calipers over the hull, then scale the image area to the surface area.
+pub fn orient_chart(m: sculta.mesh.PolyMesh, faces: [u64], move lv: Vec<Vec<u32>>, move uvs: Vec<[f64; 2]>, area_3d: f64, bad: u64) -> Chart {
+    let hull = convex_hull(uvs.view_of())
+    let best_s = 0.0
+    let best_c = 1.0
+    let best_area = std.f64.INFINITY
+    let n = hull.len()
+    if n >= 3 {
+        for i in 0..n {
+            let a = hull[i]
+            let b = hull[(i + 1) % n]
+            let dx = b[0] - a[0]
+            let dy = b[1] - a[1]
+            let len_sq = dx * dx + dy * dy
+            if len_sq < 1e-18 { continue }
+            let inv = 1.0 / len_sq.sqrt()
+            let c = dx * inv
+            let s = -dy * inv
+            let (lo_u, hi_u, lo_v, hi_v) = turned_bounds(hull.view_of(), s, c)
+            let area = (hi_u - lo_u) * (hi_v - lo_v)
+            if area < best_area {
+                best_area = area
+                best_s = s
+                best_c = c
+            }
+        }
+    }
+    let (min_u, max_u, min_v, max_v) = turned_bounds(uvs.view_of(), best_s, best_c)
+    for i in 0..uvs.len() {
+        let p = uvs[i]
+        uvs[i] = [p[0] * best_c - p[1] * best_s, p[0] * best_s + p[1] * best_c]
+    }
+    let image = 0.0
+    for i in 0..faces.len() {
+        let local = lv[i].view_of()
+        for c in m.triangulate_face_corners(faces[i]) {
+            image += signed_uv_area(uvs.view_of(), [local[c[0].to_u64()], local[c[1].to_u64()], local[c[2].to_u64()]]).abs()
+        }
+    }
+    let scale = if image > 1e-12 && area_3d > 1e-12 { (area_3d / image).sqrt() } else { 1.0 }
+    for i in 0..uvs.len() { uvs[i] = [(uvs[i][0] - min_u) * scale, (uvs[i][1] - min_v) * scale] }
+    let own: Vec<u64> = Vec.with_capacity(faces.len())
+    for f in faces { own.push(f) }
+    Chart {
+        faces: own,
+        lv,
+        uvs,
+        w: std.f64.max((max_u - min_u) * scale, 1e-5),
+        h: std.f64.max((max_v - min_v) * scale, 1e-5),
+        bad,
+        iso: false,
+    }
+}
