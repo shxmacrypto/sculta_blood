@@ -197,7 +197,8 @@ test "state: a list of three scales for three instances is refused as ambiguous"
         assert scales(3, "[(0.5 + 0.25*k, 0.5 + 0.25*k, 0.5 + 0.25*k) for k in range(3)]") == "0.5,0.5,0.5 0.75,0.75,0.75 1,1,1"
         assert scales(3, "[(1, 2, 3)]") == "1,2,3 1,2,3 1,2,3" && scales(3, "(2, 2, 2)") == "2,2,2 2,2,2 2,2,2"
         assert scales(3, "0.5") == "0.5,0.5,0.5 0.5,0.5,0.5 0.5,0.5,0.5" && scales(4, "(1, 2, 3)") == "1,2,3 1,2,3 1,2,3 1,2,3"
-        for n in [1u64, 3, 4] { assert scales(n, "[1, 0, 2]").contains("scale must be positive (got 0)") }
+        assert scales(3, "[1, 0, 2]").contains("scale must be positive (got 0)")
+        assert scales(1, "(0, 0, 0)").contains("scale list has 3 items for 1 instances")
         assert error_of("_p = box(1,1,1)\ninst(_p, [(0,0,0),(2,0,0),(4,0,0)], (0,0,0), (1,2,3))").contains("ambiguous")
     }
 }
