@@ -1,0 +1,88 @@
+ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('Open CASCADE Model'),'2;1');
+FILE_NAME('curve.step','2026-12-23T00:00:00',('Author'),(''),'Open CASCADE STEP processor 8.0','build123d','');
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));
+ENDSEC;
+DATA;
+#1 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );
+#10 = MANIFOLD_SOLID_BREP('ExtrudedBezier',#11);
+#11 = CLOSED_SHELL('',(#100,#110,#120,#130));
+
+#20 = DIRECTION('',(1.,0.,0.));
+#21 = DIRECTION('',(0.,1.,0.));
+#22 = DIRECTION('',(0.,0.,1.));
+#23 = DIRECTION('',(0.,0.,-1.));
+#24 = DIRECTION('',(0.,-1.,0.));
+
+#30 = CARTESIAN_POINT('',(0.,0.,0.));
+#31 = CARTESIAN_POINT('',(5.,8.,0.));
+#32 = CARTESIAN_POINT('',(10.,0.,0.));
+#33 = CARTESIAN_POINT('',(0.,0.,3.));
+#34 = CARTESIAN_POINT('',(5.,8.,3.));
+#35 = CARTESIAN_POINT('',(10.,0.,3.));
+
+#40 = VERTEX_POINT('',#30);
+#41 = VERTEX_POINT('',#32);
+#42 = VERTEX_POINT('',#33);
+#43 = VERTEX_POINT('',#35);
+
+#50 = VECTOR('',#22,1.);
+#51 = VECTOR('',#20,1.);
+
+/* Bottom and top quadratic Bezier curves */
+#60 = B_SPLINE_CURVE_WITH_KNOTS('',2,(#30,#31,#32),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.PIECEWISE_BEZIER_KNOTS.);
+#61 = B_SPLINE_CURVE_WITH_KNOTS('',2,(#33,#34,#35),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.PIECEWISE_BEZIER_KNOTS.);
+/* Straight baseline and vertical ruling lines */
+#62 = LINE('',#32,#51);
+#63 = LINE('',#35,#51);
+#64 = LINE('',#30,#50);
+#65 = LINE('',#32,#50);
+
+#70 = EDGE_CURVE('',#40,#41,#60,.T.); /* bottom bezier: (0,0,0) -> (10,0,0) */
+#71 = EDGE_CURVE('',#41,#40,#62,.F.); /* bottom line:   (10,0,0) -> (0,0,0) */
+#72 = EDGE_CURVE('',#42,#43,#61,.T.); /* top bezier:    (0,0,3) -> (10,0,3) */
+#73 = EDGE_CURVE('',#43,#42,#63,.F.); /* top line:      (10,0,3) -> (0,0,3) */
+#74 = EDGE_CURVE('',#40,#42,#64,.T.); /* vertical at x=0: (0,0,0) -> (0,0,3) */
+#75 = EDGE_CURVE('',#41,#43,#65,.T.); /* vertical at x=10: (10,0,0) -> (10,0,3) */
+
+/* Bottom cap (-Z): CCW from -Z is (0,0,0) -> Bezier -> (10,0,0) -> Line -> (0,0,0) */
+#100 = ADVANCED_FACE('',(#101),#102,.T.);
+#101 = FACE_OUTER_BOUND('',#103,.T.);
+#102 = PLANE('',#104);
+#104 = AXIS2_PLACEMENT_3D('',#30,#23,#20);
+#103 = EDGE_LOOP('',(#105,#106));
+#105 = ORIENTED_EDGE('',*,*,#70,.T.);
+#106 = ORIENTED_EDGE('',*,*,#71,.T.);
+
+/* Top cap (+Z): CCW from +Z is (0,0,3) -> Line rev -> (10,0,3) -> Bezier rev -> (0,0,3) */
+#110 = ADVANCED_FACE('',(#111),#112,.T.);
+#111 = FACE_OUTER_BOUND('',#113,.T.);
+#112 = PLANE('',#114);
+#114 = AXIS2_PLACEMENT_3D('',#33,#22,#20);
+#113 = EDGE_LOOP('',(#115,#116));
+#115 = ORIENTED_EDGE('',*,*,#73,.F.);
+#116 = ORIENTED_EDGE('',*,*,#72,.F.);
+
+/* Flat front wall (-Y): (0,0,0) -> (10,0,0) -> (10,0,3) -> (0,0,3) */
+#120 = ADVANCED_FACE('',(#121),#122,.T.);
+#121 = FACE_OUTER_BOUND('',#123,.T.);
+#122 = PLANE('',#124);
+#124 = AXIS2_PLACEMENT_3D('',#30,#24,#20);
+#123 = EDGE_LOOP('',(#125,#126,#127,#128));
+#125 = ORIENTED_EDGE('',*,*,#71,.F.);
+#126 = ORIENTED_EDGE('',*,*,#75,.T.);
+#127 = ORIENTED_EDGE('',*,*,#73,.T.);
+#128 = ORIENTED_EDGE('',*,*,#74,.F.);
+
+/* Curved extruded Bezier wall: SURFACE_OF_LINEAR_EXTRUSION */
+#130 = ADVANCED_FACE('',(#131),#132,.T.);
+#131 = FACE_OUTER_BOUND('',#133,.T.);
+#132 = SURFACE_OF_LINEAR_EXTRUSION('',#60,#50);
+#133 = EDGE_LOOP('',(#134,#135,#136,#137));
+#134 = ORIENTED_EDGE('',*,*,#70,.F.); /* (10,0,0) -> Bezier -> (0,0,0) */
+#135 = ORIENTED_EDGE('',*,*,#74,.T.); /* (0,0,0) -> (0,0,3) */
+#136 = ORIENTED_EDGE('',*,*,#72,.T.); /* (0,0,3) -> Bezier -> (10,0,3) */
+#137 = ORIENTED_EDGE('',*,*,#75,.F.); /* (10,0,3) -> (10,0,0) */
+ENDSEC;
+END-ISO-10303-21;

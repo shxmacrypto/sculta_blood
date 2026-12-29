@@ -95,6 +95,12 @@ fn Js.put_counts(mut j: Js, k: str, v: [(str, u64)]) {
     j.close("}")
 }
 
+/// The variant of an enum without the name of its type: `Pass` for `CncCheckStatus.Pass`.
+fn variant(shown: str) -> str {
+    let dot = shown.find(".") ?? 0
+    if dot > 0 { shown[dot + 1..].clone() } else { shown.clone() }
+}
+
 /// Laid out over lines with two spaces per level.
 fn pretty(text: str) -> str { std.json.format_pretty(text) catch { std.json.Bad { .. } => text.clone() } }
 

@@ -161,6 +161,8 @@ pub fn load_cad_conversion(input: str, from: Option<str>, dialect: sculta.lang.D
         }
         let format: Option<sculta.convert.Format> = .None
         if from is .Some(f) { format = .Some(sculta.convert.Format.from_extension(f) catch { sculta.Error { msg } => fail Error.new(.InvalidOption, msg) }) }
+        // The converter words a missing file differently from the system.
+        let _ = std.sys.Fs.stat(input) catch { e => fail Error.new(.InvalidGeometry, "I/O error on '$input': ${sculta.cli.os_reason(e.kind)}") }
         sculta.convert.load_scene_from_file(input, format, opts)?
     } catch {
         sculta.Error { msg } => fail Error.new(.InvalidGeometry, msg)

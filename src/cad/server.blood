@@ -281,7 +281,7 @@ pub fn Server.respond(mut s: Server, req: sculta.cli.Json) -> Option<str> needs 
     let method = sculta.cli.str_at(req, "method") ?? ""
     if method.starts_with("notifications/") { return .None }
     .Some(match method {
-        "initialize" => result_reply(id, "{\"capabilities\":{\"tools\":{}},\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"sculta-cad\",\"version\":\"${sculta.VERSION}\"}}")
+        "initialize" => result_reply(id, "{\"capabilities\":{\"tools\":{}},\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"sculta-cad\",\"version\":\"$CAD_VERSION\"}}")
         "ping" => result_reply(id, "{}")
         "tools/list" => result_reply(id, tools_json())
         "tools/call" => s.call(id, req)

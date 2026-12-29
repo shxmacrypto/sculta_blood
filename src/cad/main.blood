@@ -24,7 +24,6 @@ priv fn usage(msg: str) -> Stop { Stop { code: USAGE, msg: msg.clone() } }
 priv const ABOUT: str = "pure-Rust STEP/NURBS import, CNC DFM, ISO 286 fits, parametric schemas & spatial probing"
 
 priv const HELP: str = """
-
     USAGE:
     sculta-cad inspect-step <file.step> [--json]
     sculta-cad import-step <file.step> [--out <path>] [--view <v>] [--size <px>] [--no-strict] [--json]
@@ -74,11 +73,11 @@ fn command(args: [str]) -> Done needs { std.sys.Host } fails { Stop } {
     let name = if args.len() == 0 { "help" } else { args[0].clone() }
     let d = Done {}
     if name == "help" || name == "-h" || name == "--help" {
-        d.line("sculta-cad ${sculta.VERSION} — $ABOUT\n\n$HELP")
+        d.line("sculta-cad $CAD_VERSION — $ABOUT\n\n$HELP")
         return d
     }
     if name == "-V" || name == "--version" {
-        d.line("sculta-cad ${sculta.VERSION}")
+        d.line("sculta-cad $CAD_VERSION")
         return d
     }
     let rest = args[1..]
@@ -230,7 +229,7 @@ priv fn cmd_cnc(args: [str]) -> Done needs { std.sys.Host } fails { Error, Stop 
     }
     for r in reports {
         let undercut = if r.undercut_area_mm2 > 1e-4 { "  undercut_area=${fixed(r.undercut_area_mm2, 2)} mm²" } else { "" }
-        d.line("CNC DFM [${r.part_name} | ${r.machine.label()} / ${r.material}]  overall=${r.overall}  setups=${r.estimated_setups}$undercut  size=[${fixed(r.size_mm[0], 1)} x ${fixed(r.size_mm[1], 1)} x ${fixed(r.size_mm[2], 1)} mm]")
+        d.line("CNC DFM [${r.part_name} | ${r.machine.label()} / ${variant("${r.material}")}]  overall=${variant("${r.overall}")}  setups=${r.estimated_setups}$undercut  size=[${fixed(r.size_mm[0], 1)} x ${fixed(r.size_mm[1], 1)} x ${fixed(r.size_mm[2], 1)} mm]")
         if r.accessibility is .Some(a) {
             d.line("  machined faces: ${a.machined_faces} (excluded ${a.stock_envelope_faces} stock-envelope; rule: $MACHINED_FACE_RULE)  dirs=[${std.text.join(a.setup_directions, ", ")}]")
         }
@@ -252,7 +251,7 @@ priv fn cmd_fit(args: [str]) -> Done fails { Error, Stop } {
         d.line(pretty(f.to_json()))
         return d
     }
-    d.line("ISO 286 ${f.fit_designation} (${fixed(f.nominal_mm, 3)} mm): ${f.fit_class}")
+    d.line("ISO 286 ${f.fit_designation} (${fixed(f.nominal_mm, 3)} mm): ${variant("${f.fit_class}")}")
     d.line("  Hole  ${band_text(f.hole)}")
     d.line("  Shaft ${band_text(f.shaft)}")
     d.line("  Clearance: min ${signed(f.min_clearance_um, 1)} um .. max ${signed(f.max_clearance_um, 1)} um")

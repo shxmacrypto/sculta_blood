@@ -2,6 +2,9 @@
 /// fits, parameters, CNC checks, spatial queries, a command line and an MCP server.
 namespace sculta.cad
 
+/// This program counts its versions apart from the engine.
+pub const CAD_VERSION: str = "0.1.0"
+
 @derive(Copy, Eq, Show)
 pub enum ErrorKind { StepParse, Nurbs, InvalidOption, InvalidFit, InvalidGeometry, Export, Scene, Lang, Io }
 

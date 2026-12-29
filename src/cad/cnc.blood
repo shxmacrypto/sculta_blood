@@ -212,17 +212,18 @@ priv fn CncReport.walls(mut r: CncReport, feats: sculta.features.MeshFeatures, m
     let id = "thin_wall_chatter"
     let need = material.min_wall_mm()
     let need_text = fixed(need, 2)
+    let name = variant("$material")
     let .Some(w) = feats.wall_thickness else {
         r.check(id, .Pass, "wall thickness check skipped (insufficient opposing faces)", "")
         return
     }
     let p01 = fixed(w.p01, 2)
     if w.p01 < need * 0.7 {
-        r.check(id, .Fail, "wall_p01=${p01}mm (min=${fixed(w.min, 2)}mm) is below $material CNC minimum ${need_text}mm", "thicken walls to >= ${need_text}mm to avoid deflection and machining chatter")
+        r.check(id, .Fail, "wall_p01=${p01}mm (min=${fixed(w.min, 2)}mm) is below $name CNC minimum ${need_text}mm", "thicken walls to >= ${need_text}mm to avoid deflection and machining chatter")
     } else if w.p01 < need {
-        r.check(id, .Warn, "thin wall_p01=${p01}mm approaches $material floor ${need_text}mm", "target >= ${need_text}mm wall thickness for rigid milling")
+        r.check(id, .Warn, "thin wall_p01=${p01}mm approaches $name floor ${need_text}mm", "target >= ${need_text}mm wall thickness for rigid milling")
     } else {
-        r.check(id, .Pass, "wall_p01=${p01}mm (med=${fixed(w.median, 2)}mm) >= $material floor ${need_text}mm", "")
+        r.check(id, .Pass, "wall_p01=${p01}mm (med=${fixed(w.median, 2)}mm) >= $name floor ${need_text}mm", "")
     }
 }
 
