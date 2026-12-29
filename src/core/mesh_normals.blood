@@ -84,7 +84,6 @@ pub fn PolyMesh.compute_corner_normals_flat(m: PolyMesh) -> (Vec<sculta.math.Vec
     let normals: Vec<sculta.math.Vec3> = Vec.with_capacity(nf)
     let raw: Vec<f64> = Vec.with_capacity(if any_weighted { nf } else { 0 })
     let any_degen = false
-    let vs: [sculta.math.Vec3] = m.verts
     for fi in 0..nf {
         let newell = m.newell(fi)
         let len = newell.len()

@@ -159,7 +159,7 @@ priv fn clip_ears(pts: [(f64, f64)], l: [u32], first: u64, mut out: Vec<[u32; 3]
             if !inside {
                 out.push([prev.to_u32(), curr.to_u32(), next.to_u32()])
                 for k in i + 1..poly.len() { poly[k - 1] = poly[k] }
-                let _ = try poly.pop()
+                poly.truncate(poly.len() - 1)
                 clipped = true
                 break
             }
