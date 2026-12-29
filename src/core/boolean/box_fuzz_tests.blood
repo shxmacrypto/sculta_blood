@@ -1,0 +1,165 @@
+namespace sculta.boolean
+
+// Ported from crates/sculta-core/tests/box_boolean_fuzz.rs: sequences of boxes on a grid against
+// the exact volume from splitting space along every box side.
+
+@derive(Copy)
+priv struct GridBox { lo: [i64; 3], hi: [i64; 3] }
+@derive(Copy)
+priv struct GridStep { op: BoolOp, box: GridBox }
+
+@overflow(wrap) priv fn splitmix(mut s: u64) -> u64 {
+    s = s + 0x9E37_79B9_7F4A_7C15
+    let z = s
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+priv fn between(mut s: u64, lo: i64, hi: i64) -> i64 { lo + (splitmix(mut s) % (hi - lo + 1).to_u64()).to_i64() }
+
+priv fn random_grid_box(mut s: u64) -> GridBox {
+    let b = GridBox { lo: [0; 3], hi: [0; 3] }
+    for k in 0..3 {
+        let size = between(mut s, 1, 5)
+        b.lo[k] = between(mut s, 0, 10 - size)
+        b.hi[k] = b.lo[k] + size
+    }
+    b
+}
+
+priv fn grid_mesh(b: GridBox, g: f64) -> sculta.mesh.PolyMesh {
+    let m = sculta.primitives.make_box((b.hi[0] - b.lo[0]).to_f64() * g, (b.hi[1] - b.lo[1]).to_f64() * g, (b.hi[2] - b.lo[2]).to_f64() * g, 1)
+    m.translate(sculta.math.v3((b.lo[0] + b.hi[0]).to_f64() * g * 0.5, (b.lo[1] + b.hi[1]).to_f64() * g * 0.5, (b.lo[2] + b.hi[2]).to_f64() * g * 0.5))
+    m
+}
+
+/// Volume in grid cells: every cell of the grid is inside or outside each box.
+priv fn exact_cells(first: GridBox, steps: [GridStep]) -> u64 {
+    let cells: u64 = 0
+    for x: i64 in -1..10 {
+        for y: i64 in -1..10 {
+            for z: i64 in -1..10 {
+                let p: [i64; 3] = [x, y, z]
+                let inside = holds(first, p)
+                for s in steps {
+                    let t = holds(s.box, p)
+                    inside = if s.op == .Union { inside || t } else if s.op == .Difference { inside && !t } else { inside && t }
+                }
+                if inside { cells += 1 }
+            }
+        }
+    }
+    cells
+}
+priv fn holds(b: GridBox, p: [i64; 3]) -> bool {
+    for k in 0..3 { if p[k] < b.lo[k] || p[k] >= b.hi[k] { return false } }
+    true
+}
+
+priv fn grid_fault(first: GridBox, steps: [GridStep], g: f64) -> str {
+    let acc = grid_mesh(first, g)
+    for i in 0..steps.len() {
+        let .Some(m) = (try boolean_op(acc, grid_mesh(steps[i].box, g), steps[i].op, .None, i.to_u32() + 2)).ok() else { return "step $i refused" }
+        acc = m
+    }
+    let want = exact_cells(first, steps).to_f64() * g * g * g
+    if want == 0.0 { return if acc.faces.len() == 0 { "" } else { "not empty" } }
+    let k = sculta.invariants.MeshInvariants.compute(acc)
+    if !k.watertight || !k.consistent_winding || k.non_manifold_edges > 0 || k.non_manifold_verts > 0 || k.nan_verts > 0 || k.has_negligible_volume() { return "invalid" }
+    if k.components > 1 && check_overlapping_components(acc) != .Clear { return "shells overlap" }
+    if check_self_intersections(acc, SELF_INTERSECTION_BUDGET) != .Clear { return "crosses itself" }
+    if (k.signed_volume - want).abs() > 1e-9 * want { return "volume" }
+    if acc.nudges.len() > 0 { return "shifted" }
+    ""
+}
+
+/// The 800 cases of a seed, of which those in `from..to` run.
+priv fn grid_faults(seed: u64, from: u64, to: u64) -> str {
+    let s = seed
+    let out: str = ""
+    for i: u64 in 0..to {
+        let n = between(mut s, 2, 6)
+        let first = random_grid_box(mut s)
+        let steps: Vec<GridStep> = []
+        for _ in 1..n {
+            let t = splitmix(mut s) % 20
+            steps.push(GridStep { op: if t <= 8 { .Union } else if t <= 15 { .Difference } else { .Intersect }, box: random_grid_box(mut s) })
+        }
+        if i < from { continue }
+        let f = grid_fault(first, steps, if i < 600 { 0.5 } else { 0.37 })
+        if f != "" { out.push("\nseed $seed case $i: $f") }
+    }
+    out
+}
+
+test "box fuzz 1" { assert grid_faults(0x5eed_0190, 0, 200) == "" }
+test "box fuzz 2" { assert grid_faults(0x5eed_0190, 200, 400) == "" }
+test "box fuzz 3" { assert grid_faults(0x5eed_0190, 400, 600) == "" }
+test "box fuzz 4" { assert grid_faults(0x5eed_0190, 600, 800) == "" }
+test "box fuzz, other seeds" { for seed in [1u64, 2, 80] { assert grid_faults(seed, 0, 800) == "" } }
+
+priv fn gb(lo: [i64; 3], hi: [i64; 3]) -> GridBox { GridBox { lo, hi } }
+
+test "three box union" {
+    assert grid_fault(gb([6, 1, 4], [9, 5, 8]), [GridStep { op: .Union, box: gb([4, 5, 1], [6, 9, 4]) }, GridStep { op: .Union, box: gb([3, 1, 2], [7, 3, 6]) }], 0.5) == ""
+}
+test "edge touching union is exact" {
+    assert grid_fault(gb([-1, -1, -1], [1, 1, 1]), [GridStep { op: .Union, box: gb([1, 1, -1], [3, 3, 1]) }], 0.5) == ""
+}
+test "touching intersect stays empty" {
+    let steps: Vec<GridStep> = [
+        GridStep { op: .Union, box: gb([1, 0, 5], [6, 5, 9]) }, GridStep { op: .Union, box: gb([6, 5, 3], [9, 7, 7]) },
+        GridStep { op: .Intersect, box: gb([6, 4, 4], [10, 5, 9]) }, GridStep { op: .Difference, box: gb([3, 2, 3], [4, 5, 8]) },
+    ]
+    assert exact_cells(gb([7, 5, 6], [9, 6, 10]), steps) == 0
+    assert grid_fault(gb([7, 5, 6], [9, 6, 10]), steps, 0.5) == ""
+}
+test "cut edge closing through both ends" {
+    assert grid_fault(gb([2, 5, 1], [7, 8, 4]), [
+        GridStep { op: .Union, box: gb([7, 3, 0], [10, 7, 5]) }, GridStep { op: .Difference, box: gb([5, 3, 1], [8, 6, 5]) },
+        GridStep { op: .Difference, box: gb([8, 6, 1], [10, 9, 4]) },
+    ], 0.5) == ""
+}
+test "cavity touching a reentrant edge is not a second solid" {
+    assert grid_fault(gb([2, 1, 2], [6, 6, 7]), [
+        GridStep { op: .Union, box: gb([5, 0, 1], [9, 4, 5]) }, GridStep { op: .Union, box: gb([3, 2, 5], [7, 5, 9]) },
+        GridStep { op: .Difference, box: gb([4, 2, 3], [6, 3, 6]) },
+    ], 0.37) == ""
+}
+
+test "tangent cut preserves the original mesh and batched holes" {
+    let part = sculta.primitives.make_box(2.0, 2.0, 2.0, 1)
+    part.translate(sculta.math.v3(1e-6, 0.0, 0.0))
+    let tool = sculta.primitives.make_box(1.0, 1.0, 1.0, 2)
+    let hole = tool.clone()
+    hole.translate(sculta.math.v3(-0.25, 0.0, 0.0))
+    for at in [sculta.math.v3(1.5, 1.5, 1.5), sculta.math.v3(1.5, 1.5, 0.0), sculta.math.v3(0.0, 1.5, 0.0)] {
+        let tangent = tool.clone()
+        tangent.translate(at)
+        let cut = boolean_op(part, tangent, .Difference, .None, 3)?
+        assert cut.verts == part.verts && cut.faces.len() == part.faces.len()
+        assert boolean_op(part, tangent, .Intersect, .None, 3)?.faces.len() == 0
+        let tools: Vec<sculta.mesh.PolyMesh> = [tangent, hole.clone()]
+        assert (boolean_batch(part, tools, .Difference, .None, 3)?.signed_volume() - 7.0).abs() < 1e-9
+    }
+}
+
+test "edge against face distinguishes tangency from penetration" {
+    let cases: Vec<(f64, OverlapCheck)> = [(2.0, .Clear), (1.999, .Overlap)]
+    for (x, want) in cases {
+        let m = sculta.primitives.make_cylinder(1.0, 2.0, 64, 1)
+        let slab = sculta.primitives.make_box(2.0, 3.0, 3.0, 2)
+        slab.translate(sculta.math.v3(x, 0.0, 0.0))
+        m.append_mesh(slab)
+        assert check_overlapping_components(m) == want
+    }
+}
+
+test "cavity crossing the outer wall still reports overlap" {
+    let outer = sculta.primitives.make_box(2.0, 2.0, 2.0, 1)
+    let cavity = sculta.primitives.make_box(1.0, 1.0, 1.0, 2)
+    cavity.flip_winding()
+    cavity.translate(sculta.math.v3(0.51, 0.0, 0.0))
+    outer.append_mesh(cavity)
+    assert check_overlapping_components(outer) == .Overlap
+}
