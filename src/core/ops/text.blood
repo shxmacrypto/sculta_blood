@@ -1,0 +1,29 @@
+namespace sculta.ops
+
+/// A number as Rust prints it: the shortest digits that read back the same, never an exponent.
+pub fn fmt_num(x: f64) -> str {
+    let s: str = ""
+    s.push_f64_shortest(x)
+    let e = s.find("e") catch { NotFound { .. } => s.len() }
+    if e == s.len() { return if s.ends_with(".0") { s[..s.len() - 2].clone() } else { s } }
+    let exp = std.num.parse_i64(s[e + 1..]) catch { _ => 0 }
+    let neg = s.starts_with("-")
+    let digits = s[(if neg { 1 } else { 0 })..e].clone().replace(".", "")
+    let out: str = if neg { "-" } else { "" }
+    if exp < 0 {
+        out.push("0.")
+        out.push(std.text.repeat("0", (-exp).to_u64() - 1))
+        out.push(digits)
+        return out
+    }
+    let whole = exp.to_u64() + 1
+    if digits.len() <= whole {
+        out.push(digits)
+        out.push(std.text.repeat("0", whole - digits.len()))
+    } else {
+        out.push(digits[..whole])
+        out.push(".")
+        out.push(digits[whole..])
+    }
+    out
+}
