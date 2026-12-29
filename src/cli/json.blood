@@ -14,6 +14,7 @@ pub enum Json {
 
 const MAX_DEPTH: u64 = 128
 
+@derive(Copy)
 priv struct Parser {
     at: u64 = 0
     depth: u64 = 0
@@ -281,12 +282,18 @@ priv fn number(src: [u8], mut p: Parser) -> Json fails { JsonError } {
     // Integers that fit in 64 bits stay as written; everything else is a double, as in serde_json.
     if !float {
         let fits = if src[from] == '-' {
-            try { std.num.parse_i64(text)? != 0 } catch { _ => false }
+            try { std.num.parse_i64(text)? != 0 } catch {
+                std.Malformed { .. } => false,
+                std.Overflow { .. } => false,
+            }
         } else {
             try {
                 let _ = std.num.parse_u64(text)?
                 true
-            } catch { _ => false }
+            } catch {
+                std.Malformed { .. } => false,
+                std.Overflow { .. } => false,
+            }
         }
         if fits { return .Num(text) }
     }

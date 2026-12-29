@@ -232,11 +232,11 @@ priv fn observation_json(obs: sculta.scene.Observation, ms: f64) -> str {
     out
 }
 
-pub fn handle_process(body: [u8]) -> Response needs { std.sys.Clock, std.sys.Fs } {
+pub fn handle_process(body: [u8]) -> Response needs { std.sys.Clock } {
     try { process_request(body)? } catch { sculta.Error { msg } => client_error(msg) }
 }
 
-priv fn process_request(body: [u8]) -> Response needs { std.sys.Clock, std.sys.Fs } fails { sculta.Error } {
+priv fn process_request(body: [u8]) -> Response needs { std.sys.Clock } fails { sculta.Error } {
     let t0 = std.sys.Clock.now()
     let req = request_json(body)?
     let .Some(data) = sculta.cli.str_at(req, "asset_base64") else { return client_error("missing 'asset_base64'") }

@@ -151,7 +151,7 @@ struct Reader {
 }
 
 /// Read once more, waiting no longer than the deadline.
-priv fn fill(mut r: Reader, mut poller: std.sys.Poller, stream: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { ReadFailure } {
+priv fn fill(mut r: Reader, mut poller: std.sys.Poller, stream: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ReadFailure } {
     let now = std.sys.Clock.now()
     if now >= r.deadline { fail ReadFailure { status: 408, problem: "request read timeout" } }
     let events: Vec<std.sys.PollEvent> = []
@@ -167,7 +167,7 @@ priv fn fill(mut r: Reader, mut poller: std.sys.Poller, stream: std.os.Fd) needs
 }
 
 /// The next line with its newline, or what is left at the end of the input.
-priv fn read_line(mut r: Reader, mut poller: std.sys.Poller, stream: std.os.Fd) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { ReadFailure } {
+priv fn read_line(mut r: Reader, mut poller: std.sys.Poller, stream: std.os.Fd) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ReadFailure } {
     let scanned: u64 = 0
     loop {
         let data = r.data.view_of()

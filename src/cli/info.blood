@@ -52,7 +52,10 @@ priv fn probe_tool(bin: str) -> Option<str> needs { std.sys.Process } {
         let out = std.sys.Process.run(cmd)?
         let text: str = out.stdout.trim().clone()
         if text.is_empty() { .None } else { .Some(text) }
-    } catch { _ => .None }
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.sys.Nonzero { .. } => .None,
+    }
 }
 
 priv fn exe_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {

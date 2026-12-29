@@ -44,7 +44,7 @@ priv fn angle_argument(args: [str], i: u64) -> f64 needs { std.sys.Stdio } fails
     std.num.min(deg, 180.0)
 }
 
-priv fn parse_script_args(args: [str]) -> ScriptOptions needs { std.sys.Stdio, std.sys.Env } fails { Exit } {
+priv fn parse_script_args(args: [str]) -> ScriptOptions needs { std.sys.Stdio } fails { Exit } {
     let is_render = args[0] == "render"
     let is_draw = args[0] == "draw"
     let o = ScriptOptions {

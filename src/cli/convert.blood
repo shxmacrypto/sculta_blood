@@ -150,7 +150,7 @@ priv fn fail_convert<T>(msg: str, as_json: bool) -> T needs { std.sys.Stdio } fa
     fail Exit { code: 1 }
 }
 
-priv fn load_input(a: ConvertArgs, input: str, is_script: bool, from: Option<sculta.convert.Format>) -> sculta.convert.LoadedConversion needs { std.sys.Host } fails { sculta.Error, Exit } {
+priv fn load_input(a: ConvertArgs, input: str, is_script: bool, from: Option<sculta.convert.Format>) -> sculta.convert.LoadedConversion needs { std.sys.Host } fails { sculta.Error } {
     if !is_script {
         // The converter words a missing file differently from the system.
         let _ = try { std.sys.Fs.stat(input)? } catch {
@@ -223,7 +223,7 @@ priv fn convert(args: [str]) -> u8 needs { std.sys.Host } fails { Exit } {
     a.opts.limits = limits
 
     let t0 = std.sys.Clock.now()
-    let loaded = try { load_input(a, input, is_script, from)? } catch { sculta.Error { msg } => fail_convert(msg, a.as_json)?, _ => ? }
+    let loaded = try { load_input(a, input, is_script, from)? } catch { sculta.Error { msg } => fail_convert(msg, a.as_json)? }
     let reports: Vec<sculta.convert.ConvertReport> = []
     for i in 0..outputs.len() {
         reports.push(try { sculta.convert.export_loaded_to_file(loaded, outputs[i], .Some(formats[i]), a.opts)? } catch {

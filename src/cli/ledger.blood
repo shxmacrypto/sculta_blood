@@ -30,6 +30,7 @@ pub struct SkillFileEntry {
     pub tokens: u64
 }
 
+@derive(Copy)
 pub struct HostSummary {
     pub turns: u64 = 0
     pub doc_read_calls: u64 = 0

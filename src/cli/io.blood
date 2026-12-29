@@ -2,6 +2,7 @@
 namespace sculta.cli
 
 /// The command ends now with this exit status; its messages are already written.
+@derive(Copy)
 pub struct Exit { code: u8 }
 
 /// One line on stdout. `false` when a downstream pipe (`head`, `grep -q`) has closed.

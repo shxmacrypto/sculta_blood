@@ -17,7 +17,10 @@ priv fn there(path: str) -> bool needs { std.sys.Fs } {
 priv fn bytes_of(path: str) -> Vec<u8> needs { std.sys.Fs } { std.sys.Fs.read(path) ?? [] }
 
 priv fn text_of(path: str) -> str needs { std.sys.Fs } {
-    std.sys.Fs.read_text(path) catch { _ => "" }
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => "<unreadable>",
+        std.Malformed { .. } => "<not utf-8>",
+    }
 }
 
 priv fn glb_json_text(path: str) -> str needs { std.sys.Fs } {
@@ -347,7 +350,7 @@ priv fn multipart(d: str) needs { std.sys.Host, std.tasks.Tasks } fails { std.sy
     assert help.out.contains("KEY OPTIONS:") && help.out.contains("--scene")
 }
 
-priv fn doctor_checks(d: str) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+priv fn doctor_checks(d: str) needs { std.sys.Host, std.tasks.Tasks } fails { std.Malformed } {
     provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("SCULTA_MCP_ROOT", d)?) } {
         let t = sculta(["doctor"])
         assert t.code == 0
@@ -576,7 +579,6 @@ test "doctor checks the MCP root" {
             let tmp = std.r#test.TempDir.with_prefix("sculta_doctor")?
             let d: str = tmp.path().clone()
             try { doctor_checks(d)? } catch {
-                std.sys.IoError { kind, .. } => { assert "${kind}" == "" },
                 std.Malformed { .. } => { assert false },
             }
             tmp.close()?
