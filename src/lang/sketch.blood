@@ -2,7 +2,7 @@ namespace sculta.lang
 
 /// `rect2d`, `circle2d` and the other closed outlines.
 fn sketch_shape(mut sc: sculta.scene.Scene, key: str, a: Args) -> Val fails { sculta.Error } {
-    let at = (0.0, 0.0)
+    let at: (f64, f64) = (0.0, 0.0)
     if a.at("at") is .Some(v) { at = vec2(v)? }
     let pts = match key {
         "rect2d" | "rrect" => {
@@ -75,7 +75,7 @@ fn Run.sketch_call(mut r: Run, mut sc: sculta.scene.Scene, key: str, move a: Arg
     r.sketch_op(mut sc, first, key, move a) catch { e => { fail at(line, "| $key()", e) } }
 }
 
-/// An operation on a 2D region. All but `extrude2d` give a region.
+/// An operation on a 2D shape. All but `extrude2d` give a shape.
 fn Run.sketch_op(mut r: Run, mut sc: sculta.scene.Scene, input: Val, name: str, move a: Args) -> Val fails { sculta.Error } {
     let row = PIPES[table_row(mut r.pipe_rows, PIPES, name).to_u64()]
     a.params = row.params.clone()
@@ -83,28 +83,28 @@ fn Run.sketch_op(mut r: Run, mut sc: sculta.scene.Scene, input: Val, name: str, 
     if name == "fillet2d" {
         if fillet_corners(input, a)? is .Some(v) { return v }
     }
-    let region = loops_2d(input)?
+    let shape = loops_2d(input)?
     let out: Vec<Vec<(f64, f64)>> = []
     match name {
         "fillet2d" => {
             let radius = num(a.need("r", "missing fillet radius r")?)?
             let segs = a.count("segs")?
-            for l in region { out.push(sculta.sketch2d.fillet_2d(l, radius, segs)?) }
+            for l in shape { out.push(sculta.sketch2d.fillet_2d(l, radius, segs)?) }
         }
         "chamfer2d" => {
             let d = num(a.need("d", "missing chamfer distance d")?)?
-            for l in region { out.push(sculta.sketch2d.chamfer_2d(l, d)?) }
+            for l in shape { out.push(sculta.sketch2d.chamfer_2d(l, d)?) }
         }
         "offset2d" => {
             let d = num(a.need("d", "missing offset distance d")?)?
             let join = sculta.sketch2d.JoinStyle2d.parse(a.text("join", "miter")?)?
             let segs = a.count("segs")?
-            for l in region {
+            for l in shape {
                 for made in sculta.sketch2d.offset_2d(l, d, join, segs)? { out.push(made.clone()) }
             }
         }
         "extrude2d" => {
-            let m = extrude_sketch(move region, a, sc.next_op())?
+            let m = extrude_sketch(move shape, a, sc.next_op())?
             if a.at("rot") is .Some(v) {
                 let turn = vec3(v)?
                 m.rotate_deg(turn.x, turn.y, turn.z)
@@ -115,7 +115,7 @@ fn Run.sketch_op(mut r: Run, mut sc: sculta.scene.Scene, input: Val, name: str, 
         _ => {
             let other = loops_2d(a.need("other", "missing second 2D profile")?)?
             let op: sculta.sketch2d.BoolOp2d = if name == "union2d" { .Union } else if name == "cut2d" { .Difference } else { .Intersection }
-            out = sculta.sketch2d.boolean_2d(region, other, op)?
+            out = sculta.sketch2d.boolean_2d(shape, other, op)?
         }
     }
     region_value(out)
@@ -150,7 +150,7 @@ fn num_corner(v: Val) -> (f64, f64, Option<f64>) fails { sculta.Error } {
     fail bad("expected (x, y) or (x, y, r) points")
 }
 
-/// Extrudes a region along the normal of `plane`. The bounds have their own names per plane.
+/// Extrudes a shape along the normal of `plane`. The bounds have their own names per plane.
 fn extrude_sketch(move loops: Vec<Vec<(f64, f64)>>, a: Args, op: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
     let plane: sculta.curves.SketchPlane = .Xy
     if a.at("plane") is .Some(v) { plane = sculta.curves.SketchPlane.parse(text(v)?)? }
@@ -162,10 +162,11 @@ fn extrude_sketch(move loops: Vec<Vec<(f64, f64)>>, a: Args, op: u32) -> sculta.
         .Yz => { if y { fail bad("y0/y1 require plane=\"xz\" (plane=\"yz\" extrudes along X: use positional args, x0/x1, or d0/d1)") } }
     }
     let own = match plane { .Xy => "z", .Xz => "y", .Yz => "x" }
-    let bounds = [0.0, 1.0]
+    let bounds: [f64; 2] = [0.0, 1.0]
     for i in 0..2 {
         // The plane's own name, then `d`, then `z`, then the position.
-        let k = a.keyword("$own$i") ?? a.keyword("d$i")
+        let k = a.keyword("$own$i")
+        if k.is_none() { k = a.keyword("d$i") }
         if k.is_none() { k = a.keyword("z$i") }
         if k is .Some(j) { bounds[i] = num(a.kw[j].val)? } else { bounds[i] = a.num_or("z$i", bounds[i])? }
     }

@@ -1,0 +1,275 @@
+namespace sculta.lang
+
+const MAX_LAMBDA_EVALS: u64 = 262144
+
+/// Operations on the look of a mesh: materials, colours, shading, UVs and tangents.
+fn Run.finish(mut r: Run, mut sc: sculta.scene.Scene, move m: sculta.mesh.PolyMesh, key: str, a: Args, line: u32) -> sculta.mesh.PolyMesh needs { std.sys.Fs } fails { sculta.Error } {
+    match key {
+        "mat" => {
+            let mat = material(mut sc, a, "line $line: | mat()")?
+            let bare = a.pos.len() == 1 || (a.pos.is_empty() && a.has_kw("name"))
+            for k in a.kw { if k.name != "name" && k.name != "faces" && k.name != "tag" { bare = false } }
+            if bare {
+                let known = false
+                for n in r.named_only { if n.mat.name == mat.name { known = true } }
+                if !known { r.named_only.push(NamedOnly { line, mat: mat.clone() }) }
+            }
+            m.assign_material(move mat, a.some_text("faces")?)
+            m
+        }
+        "color" => {
+            let mat = plain_color(mut sc, a, "line $line: | color()")?
+            m.assign_material(move mat, a.some_text("faces")?)
+            m
+        }
+        "vcolor" => {
+            if a.either("fn", 99) is .Some(f) { return r.color_corners(mut sc, move m, f, a)? }
+            sculta.ops.op_vcolor(m, vcolor_params(mut sc, a, "line $line: | vcolor()")?)?
+        }
+        "smooth" => {
+            let angle = a.num_or("angle", 35.0)?
+            let weighted = a.flag("weighted", true)?
+            let used = std.f64.clamp(angle, 0.0, 180.0)
+            if std.f64.is_finite(angle) && used != angle {
+                sc.push_warning("smooth: angle=${num_text(angle)} clamped to ${num_text(used)} (allowed: 0 to 180 degrees)")
+            }
+            m.smooth_angle_deg = if used > 0.0 { .Some(used) } else { .None }
+            m.weighted_normals = used > 0.0 && weighted
+            m.set_smooth_spans([])
+            m
+        }
+        "flat" => {
+            m.smooth_angle_deg = .None
+            m.weighted_normals = false
+            m.set_smooth_spans([])
+            m
+        }
+        "unwrap" => {
+            if a.either("fn", 99) is .Some(f) { return r.uv_corners(mut sc, move m, f, a)? }
+            let angle = a.num_or("angle", 45.0)?
+            let u = sculta.uv.unwrap_lscm(mut m, angle, a.num_or("margin", 0.01)?.to_f32())?
+            sc.push_note("uv: charts=${u.charts} util=${fixed(u.utilization * 100.0, 1)}% stretch=${fixed(u.mean_stretch, 3)} inv=${u.inverted_tris}")
+            m
+        }
+        "box_uv" => {
+            let scale = a.num("scale")?
+            let axis: Option<u8> = .None
+            if a.some_text("axis")? is .Some(s) && !s.is_empty() { axis = .Some(s.byte(0)) }
+            let rect: Option<[f64; 4]> = .None
+            if a.at("rect") is .Some(v) {
+                if v is .List(xs) && xs.len() == 4 {
+                    rect = .Some([num(xs[0])?, num(xs[1])?, num(xs[2])?, num(xs[3])?])
+                } else {
+                    fail bad("rect must be a 4-tuple (u0, v0, u1, v1)")
+                }
+            }
+            sculta.uv.box_uv_project_ex(mut m, scale, axis, rect)?
+            m
+        }
+        _ => {
+            tangents(mut m, a)?
+            m
+        }
+    }
+}
+
+fn to_f32x3(v: sculta.math.Vec3) -> [f32; 3] { [v.x.to_f32(), v.y.to_f32(), v.z.to_f32()] }
+
+fn material(mut sc: sculta.scene.Scene, a: Args, ctx: str) -> sculta.mesh.Material needs { std.sys.Fs } fails { sculta.Error } {
+    let name = a.text("name", "mat")?
+    let c: [f32; 4] = if a.at("color") is .Some(v) { rgba(v)? } else { [0.78, 0.80, 0.84, 1.0] }
+    let metallic = a.num("metallic")?.to_f32()
+    let roughness = a.num("roughness")?.to_f32()
+    if a.at("alpha") is .Some(v) { c[3] = num(v)?.to_f32() }
+    warn_if_rgba_outside_unit(mut sc, ctx, "color", c)
+    warn_if_outside_unit(mut sc, ctx, "metallic", [metallic])
+    warn_if_outside_unit(mut sc, ctx, "roughness", [roughness])
+    let glow: [f32; 3] = [0.0, 0.0, 0.0]
+    if a.at("emissive") is .Some(v) {
+        let e = to_f32x3(vec3(v)?)
+        warn_if_outside_unit(mut sc, ctx, "emissive", e)
+        glow = [unit_clamp(e[0]), unit_clamp(e[1]), unit_clamp(e[2])]
+    }
+    let strength = a.num("emissive_strength")?.to_f32()
+    warn_if_outside(mut sc, ctx, "emissive_strength", [strength], 0.0, std.f64.INFINITY.to_f32(), "")
+    let transmission = a.num("transmission")?.to_f32()
+    warn_if_outside_unit(mut sc, ctx, "transmission", [transmission])
+    let ior = a.num("ior")?.to_f32()
+    warn_if_outside(mut sc, ctx, "ior", [ior], 1.0, 3.0, "")
+    let double_sided = a.flag("double_sided", false)?
+    let _ = a.some_text("faces")?
+    let base_color_tex: Option<sculta.mesh.Texture> = if a.some_text("texture")? is .Some(p) { .Some(load_texture(sc, p)?) } else { .None }
+    let emissive_tex: Option<sculta.mesh.Texture> = if a.some_text("emissive_texture")? is .Some(p) { .Some(load_texture(sc, p)?) } else { .None }
+    sculta.mesh.Material {
+        name, color: unit_color(c), metallic: unit_clamp(metallic), roughness: unit_clamp(roughness), emissive: glow,
+        emissive_strength: if strength > 0.0 { strength } else { 0.0 }, transmission: unit_clamp(transmission),
+        ior: if ior < 1.0 { 1.0 } else if ior > 3.0 { 3.0 } else { ior }, double_sided, base_color_tex, emissive_tex,
+    }
+}
+
+fn load_texture(sc: sculta.scene.Scene, path: str) -> sculta.mesh.Texture needs { std.sys.Fs } fails { sculta.Error } {
+    let data = sc.read_sandboxed_asset_bytes(path)?
+    let png = begins(data, [137, 80, 78, 71, 13, 10, 26, 10])
+    if !png && !begins(data, [255, 216, 255]) { fail bad("texture '$path' must be a PNG or JPEG image (glTF 2.0 core formats)") }
+    let from: u64 = 0
+    for i in 0..path.len() { if (path.byte(i) == '/' || path.byte(i) == '\\') && i + 1 < path.len() { from = i + 1 } }
+    sculta.mesh.Texture { name: path[from..].clone(), mime: if png { "image/png" } else { "image/jpeg" }, data, sampler: [0, 0, 0, 0] }
+}
+
+fn begins(data: [u8], magic: [u8]) -> bool {
+    if data.len() < magic.len() { return false }
+    for i in 0..magic.len() { if data[i] != magic[i] { return false } }
+    true
+}
+
+fn plain_color(mut sc: sculta.scene.Scene, a: Args, ctx: str) -> sculta.mesh.Material fails { sculta.Error } {
+    let c: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+    if a.pos.len() == 1 {
+        c = rgba(a.pos[0])?
+    } else {
+        let names = ["r", "g", "b"]
+        for i in 0..3 {
+            if i >= a.pos.len() { fail bad("missing ${names[i]}") }
+            c[i] = num(a.pos[i])?.to_f32()
+        }
+        c[3] = a.nth(3, 1.0)?.to_f32()
+    }
+    if a.at("alpha") is .Some(v) { c[3] = num(v)?.to_f32() }
+    warn_if_rgba_outside_unit(mut sc, ctx, "color", c)
+    c = unit_color(c)
+    let name = "${fixed(c[0].to_f64(), 2)}_${fixed(c[1].to_f64(), 2)}_${fixed(c[2].to_f64(), 2)}"
+    let clear = c[3].to_f64() < 0.9999
+    name = if clear { "rgba_${name}_${fixed(c[3].to_f64(), 2)}" } else { "rgb_$name" }
+    sculta.mesh.Material { name, color: c, roughness: 0.5, emissive: [0.0, 0.0, 0.0] }
+}
+
+const RAMP_SHAPE: str = "ramp= takes a list of (position, color) pairs, such as [(0, (0.3, 0.5, 0.2)), (8, (0.95, 0.95, 0.95))]"
+
+fn color_arg(mut sc: sculta.scene.Scene, a: Args, ctx: str, name: str) -> Option<[f32; 4]> fails { sculta.Error } {
+    let .Some(v) = a.at(name) else { return .None }
+    let c = rgba(v)?
+    warn_if_rgba_outside_unit(mut sc, ctx, name, c)
+    .Some(c)
+}
+
+fn vcolor_params(mut sc: sculta.scene.Scene, a: Args, ctx: str) -> sculta.ops.VColorParams fails { sculta.Error } {
+    let p = sculta.ops.VColorParams.default()
+    p.color = color_arg(mut sc, a, ctx, "color")?
+    p.low = color_arg(mut sc, a, ctx, "low")?
+    p.high = color_arg(mut sc, a, ctx, "high")?
+    if p.low.is_some() != p.high.is_some() { fail bad("gradient requires both low= and high= colors") }
+    if a.at("ramp") is .Some(v) {
+        if p.low.is_some() { fail bad("use ramp= or low=/high=, not both") }
+        let .List(items) = v else { fail bad(RAMP_SHAPE) }
+        let stops: Vec<(f64, [f32; 4])> = []
+        for item in items {
+            let .List(pair) = item else { fail bad(RAMP_SHAPE) }
+            if pair.len() != 2 { fail bad(RAMP_SHAPE) }
+            let x = num(pair[0])?
+            let c = rgba(pair[1])?
+            warn_if_rgba_outside_unit(mut sc, ctx, "ramp", c)
+            stops.push((x, c))
+        }
+        p.ramp = .Some(move stops)
+    }
+    if a.some_text("axis")? is .Some(s) {
+        match lower(s) {
+            "x" => { p.axis = 0 }
+            "y" => { p.axis = 1 }
+            "z" => { p.axis = 2 }
+            _ => { fail bad("axis must be x, y, or z (got '$s')") }
+        }
+    }
+    if a.at("sun") is .Some(v) { p.sun = .Some(vec3(v)?) }
+    p.shadow = color_arg(mut sc, a, ctx, "shadow")?
+    if a.some_num("ambient")? is .Some(x) { p.ambient = x.to_f32() }
+    if a.some_num("steps")? is .Some(x) { p.steps = std.num.min(whole(x)?, 4294967295).to_u32() }
+    if a.some_num("ao")? is .Some(x) { p.ao = x.to_f32() }
+    if a.either("faces", 99) is .Some(v) { p.selector = .Some(sculta.selector.FaceSelector.parse_simple(text(v)?)?) }
+    p.multiply = a.flag("multiply", false)?
+    p
+}
+
+/// Which faces a `fn=` call is for.
+fn chosen_faces(m: sculta.mesh.PolyMesh, a: Args) -> Vec<bool> fails { sculta.Error } {
+    let .Some(sel) = face_selector(a, "faces")? else { return Vec.filled<bool>(m.faces.len(), true) }
+    let on = Vec.filled<bool>(m.faces.len(), false)
+    for f in sel.select(m) { if f < on.len() { on[f] = true } }
+    on
+}
+
+/// Calls the function of `fn=` with the position and normal of every chosen corner, in order.
+fn Run.each_corner(mut r: Run, mut sc: sculta.scene.Scene, m: sculta.mesh.PolyMesh, f: Val, a: Args, on: [bool]) -> Vec<Val> needs { std.sys.Fs } fails { sculta.Error } {
+    let def = r.callable(f)?
+    let (normals, starts) = m.compute_corner_normals_flat()
+    let out: Vec<Val> = []
+    for i in 0..m.faces.len() {
+        if !on[i] { continue }
+        for c in 0..m.faces[i].n.to_u64() {
+            if out.len() >= MAX_LAMBDA_EVALS { fail bad("fn= corner evaluation count exceeds limit ($MAX_LAMBDA_EVALS)") }
+            let p = m.verts[m.corners[m.faces[i].start.to_u64() + c].to_u64()]
+            let k = starts[i] + c
+            let n = if k < normals.len() { normals[k] } else { m.face_normal(i) }
+            out.push(r.apply_fn(mut sc, def, [point3(p), point3(n)], a.node)?)
+        }
+    }
+    out
+}
+
+fn Run.uv_corners(mut r: Run, mut sc: sculta.scene.Scene, move m: sculta.mesh.PolyMesh, f: Val, a: Args) -> sculta.mesh.PolyMesh needs { std.sys.Fs } fails { sculta.Error } {
+    let _ = r.callable(f)?
+    let on = chosen_faces(m, a)?
+    let made = r.each_corner(mut sc, m, f, a, on)?
+    let none = std.f64.NAN.to_f32()
+    if m.uvs.is_empty() { m.uvs = Vec.filled<[f32; 2]>(m.corners.len(), [none, none]) }
+    let k: u64 = 0
+    for i in 0..m.faces.len() {
+        if !on[i] { continue }
+        for c in 0..m.faces[i].n.to_u64() {
+            let (u, v) = vec2(made[k])?
+            if !std.f64.is_finite(u) || !std.f64.is_finite(v) { fail bad("fn= returned non-finite UV (${num_text(u)}, ${num_text(v)})") }
+            m.uvs[m.faces[i].start.to_u64() + c] = [u.to_f32(), v.to_f32()]
+            k += 1
+        }
+    }
+    m
+}
+
+fn Run.color_corners(mut r: Run, mut sc: sculta.scene.Scene, move m: sculta.mesh.PolyMesh, f: Val, a: Args) -> sculta.mesh.PolyMesh needs { std.sys.Fs } fails { sculta.Error } {
+    let _ = r.callable(f)?
+    let on = chosen_faces(m, a)?
+    let multiply = a.flag("multiply", false)?
+    let made = r.each_corner(mut sc, m, f, a, on)?
+    let none = std.f64.NAN.to_f32()
+    if m.colors.is_empty() { m.colors = Vec.filled<[f32; 4]>(m.corners.len(), [none, none, none, none]) }
+    let k: u64 = 0
+    for i in 0..m.faces.len() {
+        if !on[i] { continue }
+        for c in 0..m.faces[i].n.to_u64() {
+            let col = unit_color(rgba(made[k])?)
+            let old = m.colors[m.faces[i].start.to_u64() + c]
+            if multiply && old[0] == old[0] { for j in 0..4 { col[j] = col[j] * old[j] } }
+            m.colors[m.faces[i].start.to_u64() + c] = col
+            k += 1
+        }
+    }
+    m
+}
+
+fn tangents(mut m: sculta.mesh.PolyMesh, a: Args) fails { sculta.Error } {
+    let mode = lower(a.text("mode", "mikk")?.trim())
+    match mode {
+        "mikk" | "uv" | "auto" => {
+            if a.has("origin") || a.has("axis") { fail bad("origin=/axis= apply only to tangents(\"radial\", origin=, axis=)") }
+            m.set_tangent_mode(.Some(.Mikk))
+        }
+        "radial" | "spun" | "aniso_radial" => {
+            let found = m.infer_radial_axis()
+            let origin = a.vec3("origin", found.0)?
+            let axis = if a.at("axis") is .Some(v) { direction(v)? } else { found.1 }
+            if axis.len_sq() <= 1e-18 { fail bad("axis vector must be non-zero") }
+            m.set_tangent_mode(.Some(.Radial { origin, axis: axis.normalized() }))
+        }
+        _ => { fail bad("unknown tangent mode '$mode' (expected \"mikk\" or \"radial\")") }
+    }
+}

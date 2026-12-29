@@ -32,7 +32,7 @@ fn Run.shape_call(mut r: Run, mut sc: sculta.scene.Scene, key: str, a: Args, lin
         }
         "hull" | "merge" => {
             let all: Vec<Val> = []
-            if a.at("parts") is .Some(v) { all.push(v.clone()) }
+            if a.at("parts") is .Some(v) { all.push(v.to_owned()) }
             for v in a.pos { all.push(v.clone()) }
             r.gather_with(key, all, op)?
         }
@@ -45,7 +45,7 @@ fn Run.shape_call(mut r: Run, mut sc: sculta.scene.Scene, key: str, a: Args, lin
 /// `rot`, `at` and `z0`, in this order.
 fn place(sc: sculta.scene.Scene, key: str, move m: sculta.mesh.PolyMesh, a: Args, op: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
     if a.kw.is_empty() { return m }
-    if a.keyword("rot") ?? a.keyword("rotate") is .Some(k) {
+    if (if a.has_kw("rot") { a.keyword("rot") } else { a.keyword("rotate") }) is .Some(k) {
         let v = vec3(a.kw[k].val)?
         m.rotate_deg(v.x, v.y, v.z)
     }
@@ -104,8 +104,10 @@ fn copies(sc: sculta.scene.Scene, base: sculta.mesh.PolyMesh, pts: [sculta.math.
 /// Turns a shape made along z to another axis. Any other value is an error, never a silent z.
 fn turn_to_axis(mut m: sculta.mesh.PolyMesh, a: Args) fails { sculta.Error } {
     let .Some(v) = a.at("axis") else { return }
-    if v is .Str(s) | .Axis(s) {
-        match lower(s) {
+    if v is .Str(_) | .Axis(_) {
+        let s = text(v)?
+        let w = lower(s)
+        match w {
             "x" => m.rotate_deg(0.0, 90.0, 0.0)
             "y" => m.rotate_deg(90.0, 0.0, 0.0)
             "z" => {}
@@ -316,7 +318,7 @@ fn sweep(mut sc: sculta.scene.Scene, tube: bool, a: Args, op: u32) -> sculta.mes
     let twist = if tube { 0.0 } else { a.num("twist")? }
     let up: Option<sculta.math.Vec3> = .None
     if !tube && a.at("up") is .Some(v) { up = .Some(direction(v)?) }
-    let list = if scaled { Option.Some(scales.view_of()) } else { .None }
+    let list: Option<[f64]> = if scaled { .Some(scales.view_of()) } else { .None }
     if scaled || !(cap is .Flat) || std.f64.abs(end - 1.0) > 1e-6 || std.f64.abs(twist) > 1e-6 {
         if tube { return sculta.curves.make_tube_tapered(path, r, segs, closed, end, list, cap, op)? }
         return sculta.curves.make_sweep_advanced_ex(outline, path, end, list, twist, closed, up, cap, op)?
@@ -523,7 +525,8 @@ fn heightfield(sc: sculta.scene.Scene, a: Args, op: u32) -> sculta.mesh.PolyMesh
     let rows: Vec<Vec<f64>> = []
     let size = 1.0
     match src {
-        .Str(path) => {
+        .Str(_) => {
+            let path = text(src)?
             let words = utf8_asset(sc, path)?
             if lower(words).contains("ncols") {
                 let parsed = sculta.primitives.parse_esri_ascii_grid(words)?
@@ -559,9 +562,7 @@ fn import_mesh(mut sc: sculta.scene.Scene, key: str, a: Args, op: u32, ctx: str)
     let unite = !solid && a.flag("union", false)?
     let m = sculta.mesh.PolyMesh.new()
     if solid {
-        let parts: Vec<sculta.import.GlbPart> = []
-        for p in sc.load_glb_parts_with_warnings(path, yup, mut lost)? { parts.push(sculta.import.GlbPart { name: p.0.clone(), group: "", mesh: p.1.clone() }) }
-        m = sculta.import.union_glb_parts(parts)?
+        m = sculta.import.union_glb_parts(sc.load_glb_parts_with_warnings(path, yup, mut lost)?)?
     } else {
         m = sc.load_asset_mesh_with_warnings(path, yup, mut lost)?
     }

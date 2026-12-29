@@ -51,7 +51,7 @@ struct NamedOnly {
 
 fn Run.new(sc: sculta.scene.Scene, move src: Source) -> Run {
     let r = Run {
-        code: Code.new(move src), pool: Pool { slots: [], free: [] }, locals: [], vars: Map.new(), macros: Map.new(),
+        code: Code.new(move src), pool: Pool { slots: [], free: [], nudges: [] }, locals: [], vars: Map.new(), macros: Map.new(),
         call_rows: Map.new(), pipe_rows: Map.new(), dir: sc.script_dir(), includes: [], consumed: [], refined: [], named_only: [],
     }
     r.load_scalars(sc)
@@ -356,11 +356,11 @@ fn Run.name(mut r: Run, mut sc: sculta.scene.Scene, n: Node) -> Val fails { scul
     }
     if r.vars.get_view(id) is .Some(v) {
         if r.boolean_reads > 0 && sc.has_part(id) { r.consumed.push(id.clone()) }
-        return v.clone()
+        return v.to_owned()
     }
     if sc.try_get_part(id) is .Some(m) {
         if r.boolean_reads > 0 { r.consumed.push(id.clone()) }
-        return r.pool.put(m.clone())
+        return r.pool.put(m.to_owned())
     }
     if r.macros.lookup(id) is .Some(f) { return .Fn(f) }
     if id == "x" || id == "y" || id == "z" { return .Axis(id) }
@@ -505,8 +505,8 @@ fn Run.slice(mut r: Run, mut sc: sculta.scene.Scene, n: Node) -> Val needs { std
 
 /// The characters at these positions, as a string.
 fn pick_chars(s: str, at: [i64]) -> Val {
-    let chars: Vec<u32> = []
-    for c: u32 in s.chars() { chars.push(c) }
+    let chars: Vec<std.text.Char> = []
+    for c in s.chars() { chars.push(c) }
     let out = ""
     for i in at { std.text.push_char(mut out, chars[i.to_u64()]) }
     .Str(out)
@@ -704,7 +704,7 @@ fn Run.pipe(mut r: Run, mut sc: sculta.scene.Scene, n: Node) -> Val needs { std.
         }
         let list = cur is .List(_)
         if list && a.pos.is_empty() && a.kw.is_empty() && (name == "hull" || name == "merge") {
-            let m = r.gather(mut sc, name, [cur]) catch { e => { fail at(line, "| $name()", e) } }
+            let m = r.gather(mut sc, name, [cur.clone()]) catch { e => { fail at(line, "| $name()", e) } }
             r.pool.done(cur)
             cur = r.pool.put(move m)
             continue

@@ -30,7 +30,7 @@ fn Run.builtin(mut r: Run, mut sc: sculta.scene.Scene, name: str, move a: Args, 
             a.brief = true
             sketch_shape(mut sc, key, a)?
         }
-        "fillet2d" | "chamfer2d" | "offset2d" | "union2d" | "cut2d" | "intersect2d" => r.sketch_call(mut sc, key, move a, line)?
+        "fillet2d" | "chamfer2d" | "offset2d" | "union2d" | "cut2d" | "intersect2d" => { return r.sketch_call(mut sc, key, move a, line)? }
         "clearance" | "section" | "features" | "scatter" => r.measure(mut sc, key, a)?
         "swing_clear" | "slide_clear" | "grounded" | "connected" | "section_loops" | "section_area" | "volume" | "size_x" | "size_y" | "size_z" => {
             a.brief = true
@@ -272,9 +272,10 @@ fn sample_curve(mut sc: sculta.scene.Scene, key: str, a: Args) -> Val fails { sc
             let segs = a.count("segs")?
             warn_if_clamped(mut sc, "nurbs", "segs", segs, 4, 128)
             let weights: Vec<f64> = []
-            let given = a.at("weights") is .Some(w)
+            let given = a.has("weights")
             if a.at("weights") is .Some(w) { weights = num_list(w, "weights must be list of numbers")? }
-            pts = sculta.curves.eval_nurbs_3d(ctrl, if given { .Some(weights.view_of()) } else { .None }, degree, segs)?
+            let pull: Option<[f64]> = if given { .Some(weights.view_of()) } else { .None }
+            pts = sculta.curves.eval_nurbs_3d(ctrl, pull, degree, segs)?
         }
         _ => {
             let segs = a.count("segs")?
@@ -327,8 +328,9 @@ fn Run.measure(mut r: Run, mut sc: sculta.scene.Scene, key: str, a: Args) -> Val
         "features" => {
             let v = a.need("part", "missing part")?
             let name = r.arg_name(a, "part")
-            if name is .Some(n) {
-                match try sc.features(.Some(n)) {
+            if name is .Some(word) {
+                let n = word.clone()
+                match try sc.features(.Some(n.clone())) {
                     .Ok(found) => {
                         sc.push_note(found.1.summary(n, sc.now.unit))
                         return .Num((found.1.planes.len() + found.1.cylinders.len()).to_f64())
@@ -363,8 +365,10 @@ fn Run.query(mut r: Run, mut sc: sculta.scene.Scene, key: str, a: Args) -> Val f
         "swing_clear" | "slide_clear" => {
             let m = mesh_id(a.need("moving", "missing moving part")?)?
             let o = mesh_id(a.need("obstacle", "missing obstacle part")?)?
-            let mn = (if a.pos.len() > 0 { r.arg_name(a, "moving") } else { .None }) ?? "moving"
-            let on = (if a.pos.len() > 1 { r.arg_name(a, "obstacle") } else { .None }) ?? "obstacle"
+            let mn = "moving"
+            if a.pos.len() > 0 && r.arg_name(a, "moving") is .Some(w) { mn = w.clone() }
+            let on = "obstacle"
+            if a.pos.len() > 1 && r.arg_name(a, "obstacle") is .Some(w) { on = w.clone() }
             if key == "swing_clear" {
                 let origin = a.vec3("origin", sculta.math.ZERO)?
                 let axis = if a.at("axis") is .Some(v) { direction(v)? } else { sculta.math.v3(0.0, 0.0, 1.0) }
@@ -385,7 +389,7 @@ fn Run.query(mut r: Run, mut sc: sculta.scene.Scene, key: str, a: Args) -> Val f
             let tol = a.some_num("tol")?
             let parts: Vec<(str, sculta.mesh.PolyMesh)> = []
             for n in sc.part_names() {
-                if sc.try_get_part(n) is .Some(m) { parts.push((n.clone(), m.clone())) }
+                if sc.try_get_part(n) is .Some(m) { parts.push((n.clone(), m.to_owned())) }
             }
             return .Bool(sculta.spatial.is_assembly_connected(parts, tol).0)
         }
@@ -438,7 +442,8 @@ fn Run.scene_call(mut r: Run, mut sc: sculta.scene.Scene, key: str, a: Args) -> 
     match key {
         "checkpoint" => { sc.checkpoint(text(a.need("name", "missing tag")?)?) }
         "rollback" => {
-            sc.rollback(text(a.need("name", "missing tag")?)?) catch { e => { fail bad(e.text()) } }
+            let tag = text(a.need("name", "missing tag")?)?
+            sc.rollback(tag) catch { e => { fail bad(e.text()) } }
             r.load_scalars(sc)
         }
         "undo" => {
@@ -526,7 +531,10 @@ fn group_parts(mut sc: sculta.scene.Scene, a: Args) -> Val fails { sculta.Error 
         _ => { fail bad("parts must be a part name string or list of part name strings") }
     }
     for n in names { sc.set_part_group(n, path) catch { e => { fail bad(e.text()) } } }
-    if a.at("pivot") is .Some(v) { sc.set_group_pivot(path, pivot(v)?) catch { e => { fail bad(e.text()) } } }
+    if a.at("pivot") is .Some(v) {
+        let p = pivot(v)?
+        sc.set_group_pivot(path, p) catch { e => { fail bad(e.text()) } }
+    }
     .Num(names.len().to_f64())
 }
 
@@ -650,7 +658,7 @@ fn Run.scene_anchor(mut r: Run, mut sc: sculta.scene.Scene, a: Args, line: u32) 
 fn decal_anchor(a: Args, box: sculta.math.Aabb) -> sculta.mesh.DecalAnchor fails { sculta.Error } {
     let name = text(a.need("name", "missing anchor name")?)?
     let sv = a.need("size", "missing size=(width, height[, depth])")?
-    let size = [0.0, 0.0, 0.0]
+    let size: [f64; 3] = [0.0, 0.0, 0.0]
     let pair = false
     if sv is .List(xs) {
         if xs.len() == 2 {
@@ -682,7 +690,7 @@ fn decal_anchor(a: Args, box: sculta.math.Aabb) -> sculta.mesh.DecalAnchor fails
 
 fn utf8_asset(sc: sculta.scene.Scene, path: str) -> str needs { std.sys.Fs } fails { sculta.Error } {
     let bytes = sc.read_sandboxed_asset_bytes(path)?
-    std.text.from_utf8(move bytes) catch { _ => { fail bad("'$path' is not valid UTF-8") } }
+    std.text.from_utf8(bytes) catch { _ => { fail bad("'$path' is not valid UTF-8") } }
 }
 
 fn load_csv(sc: sculta.scene.Scene, a: Args) -> Val needs { std.sys.Fs } fails { sculta.Error } {
@@ -721,7 +729,7 @@ fn load_json(sc: sculta.scene.Scene, a: Args) -> Val needs { std.sys.Fs } fails 
     let path = text(a.need("path", "missing JSON path or asset key")?)?
     let key = a.text("key", "")?
     let bytes = sc.read_sandboxed_asset_bytes(path)?
-    let cur = std.json.Value.parse_bytes(bytes) catch { e => { fail bad("invalid JSON in '$path': ${e.message()}") } }
+    let cur = std.json.Value.parse_bytes(bytes) catch { e => { fail bad("invalid JSON in '$path': ${e.format()}") } }
     for seg in key.split(".") {
         if seg.is_empty() { continue }
         match cur {
@@ -748,14 +756,14 @@ fn json_value(v: std.json.Value) -> Val fails { sculta.Error } {
         .Null => .Num(0.0)
         .Bool { value } => .Bool(value)
         .Number { .. } => {
-            let n = v.as_f64() catch { _ => { fail bad("JSON number out of f64 range") } }
+            let .Some(n) = v.as_f64() else { fail bad("JSON number out of f64 range") }
             if !std.f64.is_finite(n) { fail bad("non-finite JSON number") }
             .Num(n)
         }
         .Str { value } => .Str(value.clone())
         .List { items } => {
             let out = Vec.with_capacity<Val>(items.len())
-            for x in items { out.push(json_value(x)?) }
+            for i in 0..items.len() { out.push(json_value(items[i])?) }
             .List(move out)
         }
         .Object { keys, values } => {
