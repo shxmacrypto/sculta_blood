@@ -16,6 +16,7 @@ priv struct Node {
     ints: Vec<i64> = []
 }
 
+@derive(Copy)
 priv struct FbxParse {
     pos: u64 = 0
     nodes: u64 = 0
