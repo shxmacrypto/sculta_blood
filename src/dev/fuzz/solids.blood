@@ -1,0 +1,316 @@
+namespace sculta.fuzz
+
+pub fn fuzz_primitives(mut c: Case) {
+    let which = c.below(10)
+    if which == 0 {
+        let x = c.size(0.1, 10.0)
+        let y = c.size(0.1, 10.0)
+        let z = c.size(0.1, 10.0)
+        c.note("make_box($x, $y, $z)")
+        c.expect_solid("make_box", sculta.primitives.make_box(x, y, z, 1))
+    } else if which == 1 {
+        let r = c.size(0.1, 10.0)
+        let h = c.size(0.1, 10.0)
+        let segs = c.count(3, 40)
+        c.note("make_cylinder($r, $h, $segs)")
+        c.expect_solid("make_cylinder", sculta.primitives.make_cylinder(r, h, segs, 1))
+    } else if which == 2 {
+        let a = if c.chance(20) { 0.0 } else { c.size(0.1, 10.0) }
+        let b = c.size(0.1, 10.0)
+        let h = c.size(0.1, 10.0)
+        let segs = c.count(3, 40)
+        c.note("make_cone($a, $b, $h, $segs)")
+        c.expect_solid("make_cone", sculta.primitives.make_cone(a, b, h, segs, 1))
+    } else if which == 3 {
+        let r = c.size(0.1, 10.0)
+        let u = c.count(3, 32)
+        let v = c.count(2, 16)
+        c.note("make_sphere($r, $u, $v)")
+        c.expect_solid("make_sphere", sculta.primitives.make_sphere(r, u, v, 1))
+    } else if which == 4 {
+        let r = c.size(0.1, 10.0)
+        let n = c.below(4)
+        c.note("make_icosphere($r, $n)")
+        c.expect_solid("make_icosphere", sculta.primitives.make_icosphere(r, n, 1))
+    } else if which == 5 {
+        let major = c.size(2.0, 10.0)
+        let minor = c.size(0.1, 1.5)
+        let a = c.count(3, 32)
+        let b = c.count(3, 16)
+        c.note("make_torus($major, $minor, $a, $b)")
+        c.expect_solid("make_torus", sculta.primitives.make_torus(major, minor, a, b, 1))
+    } else if which == 6 {
+        let x = c.size(0.1, 10.0)
+        let y = c.size(0.1, 10.0)
+        let z = c.size(0.1, 10.0)
+        let segs = c.count(3, 32)
+        let rings = c.count(2, 16)
+        c.note("make_ellipsoid($x, $y, $z, $segs, $rings)")
+        c.expect_result("make_ellipsoid", try sculta.primitives.make_ellipsoid(x, y, z, segs, rings, 1))
+    } else if which == 7 {
+        let r = c.size(0.1, 3.0)
+        let h = c.size(6.5, 12.0)
+        let segs = c.count(3, 32)
+        let axis = ["x", "y", "z", "w"][c.below(if c.sane { 3 } else { 4 })]
+        c.note("make_capsule($r, $h, $segs, $axis)")
+        c.expect_result("make_capsule", try sculta.primitives.make_capsule(r, h, segs, axis, 1))
+    } else if which == 8 {
+        let ro = c.size(2.0, 5.0)
+        let ri = c.size(0.1, 1.9)
+        let h = c.size(0.1, 10.0)
+        let segs = c.count(3, 32)
+        c.note("make_pipe($ro, $ri, $h, $segs)")
+        c.expect_result("make_pipe", try sculta.primitives.make_pipe(ro, ri, h, segs, 1))
+    } else {
+        let r = c.size(0.1, 10.0)
+        let tol = c.size(0.001, 1.0)
+        let want = c.count(3, 64)
+        // A cap under 3 breaks the contract (Rust panics in `clamp`), so none is drawn.
+        let most = std.num.max(c.count(3, 500), 3)
+        c.note("segs_for_chord_tol($r, $tol, $want, $most)")
+        let (n, capped) = sculta.primitives.segs_for_chord_tol(r, tol, want, most)
+        c.feed(n)
+        c.feed(if capped { 1 } else { 0 })
+        if n < 3 { c.bug("segs_for_chord_tol returned $n segments") }
+    }
+}
+
+priv fn z_values(mut c: Case) -> (f64, f64) {
+    let z0 = c.size(-5.0, 0.0)
+    (z0, z0 + c.size(0.1, 5.0))
+}
+
+pub fn fuzz_shapes(mut c: Case) {
+    let which = c.below(14)
+    if which == 0 {
+        let pts = if c.chance(70) { c.star(0.0, 0.0, 5.0, 3, 12) } else { c.scribble(8) }
+        // A scribble may cross itself, which no solid can promise to survive.
+        let crossing = !is_simple(pts)
+        if crossing { c.sane = false }
+        let (z0, z1) = z_values(mut c)
+        c.note("make_extrude_2d(${show_loop(pts)}, $z0, $z1)")
+        c.expect_result("make_extrude_2d", try sculta.primitives.make_extrude_2d(pts, z0, z1, 1))
+    } else if which == 1 {
+        let n = c.below(4) + 2
+        let profile: Vec<(f64, f64)> = []
+        let z = 0.0f64
+        if c.chance(50) {
+            // A closed cross-section away from the axis.
+            let around = c.star(5.0, 0.0, 2.0, 3, 8)
+            for p in around { profile.push(p) }
+        } else {
+            for i in 0..n {
+                let r = if (i == 0 || i == n - 1) && c.chance(40) { 0.0 } else { c.size(0.5, 4.0) }
+                profile.push((r, z))
+                z += c.size(0.2, 2.0)
+            }
+        }
+        // Every point on the axis sweeps no solid; an empty mesh is then the answer.
+        let off_axis = false
+        for p in profile { if p.0 > 0.0 { off_axis = true } }
+        if !off_axis { c.sane = false }
+        let segs = c.count(3, 32)
+        c.note("make_revolve(${show_loop(profile)}, $segs)")
+        match try sculta.primitives.make_revolve(profile, segs, 1) {
+            .Ok(m) => c.expect_solid("make_revolve", m),
+            .Err(e) => c.feed_str(e.msg),
+        }
+    } else if which == 2 {
+        let n = c.below(3) + 2
+        let points = c.count(3, 10)
+        let sections: Vec<(f64, Vec<(f64, f64)>)> = []
+        let z = 0.0f64
+        for _ in 0..n {
+            let size = c.size(1.0, 4.0)
+            let ring: Vec<(f64, f64)> = []
+            for i in 0..points {
+                let a = i.to_f64() / points.to_f64() * std.f64.TAU
+                ring.push((size * std.f64.cos(a), size * std.f64.sin(a)))
+            }
+            sections.push((z, ring))
+            z += c.size(0.5, 3.0)
+        }
+        let segs = c.count(3, 16)
+        c.note("make_loft($n sections of $points points, $segs)")
+        c.expect_result("make_loft", try sculta.primitives.make_loft(sections, segs, 1))
+    } else if which == 3 {
+        let profile = c.star(0.0, 0.0, 0.3, 3, 8)
+        let path = c.path(2, 5)
+        let closed = c.chance(15)
+        if closed { c.sane = false }
+        c.note("make_sweep(${show_loop(profile)}, ${show_path(path)}, closed=$closed)")
+        c.expect_result("make_sweep", try sculta.primitives.make_sweep(profile, path, closed, 1))
+    } else if which == 4 {
+        let path = c.path(2, 5)
+        let r = c.size(0.05, 0.3)
+        let segs = c.count(3, 16)
+        let closed = c.chance(15)
+        if closed { c.sane = false }
+        c.note("make_tube(${show_path(path)}, $r, $segs, closed=$closed)")
+        c.expect_result("make_tube", try sculta.primitives.make_tube(path, r, segs, closed, 1))
+    } else if which == 5 {
+        let center = c.point(3.0)
+        let rx = c.size(2.0, 5.0)
+        let rz = c.size(2.0, 5.0)
+        let a = c.size(0.0, 90.0)
+        let b = a + c.size(20.0, 250.0)
+        let r = c.size(0.05, 0.4)
+        let arc = c.count(3, 24)
+        let ring = c.count(3, 12)
+        c.note("make_arc_tube(rx=$rx, rz=$rz, $a..$b, r=$r, $arc, $ring)")
+        c.expect_result("make_arc_tube", try sculta.primitives.make_arc_tube(center, rx, rz, a, b, r, arc, ring, 1))
+    } else if which == 6 {
+        let nu = c.count(2, 6)
+        let nv = c.count(2, 6)
+        let grid: Vec<Vec<sculta.math.Vec3>> = []
+        for i in 0..nu {
+            let row: Vec<sculta.math.Vec3> = []
+            for j in 0..nv { row.push(sculta.math.v3(i.to_f64(), j.to_f64(), c.size(-0.3, 0.3))) }
+            grid.push(row)
+        }
+        let t = c.size(0.05, 0.3)
+        let wrap = c.chance(10)
+        if wrap { c.sane = false }
+        c.note("make_sheet($nu x $nv, $t, wrap=$wrap)")
+        c.expect_result("make_sheet", try sculta.primitives.make_sheet(grid, t, wrap, 1))
+    } else if which == 7 {
+        let nu = c.count(2, 5)
+        let nv = c.count(2, 5)
+        let heights: Vec<Vec<f64>> = []
+        for _ in 0..nv {
+            let row: Vec<f64> = []
+            for _ in 0..nu { row.push(c.size(0.0, 3.0)) }
+            heights.push(row)
+        }
+        let cx = c.size(0.2, 2.0)
+        let cy = c.size(0.2, 2.0)
+        let base = c.size(-3.0, -0.5)
+        let zs = c.size(0.2, 2.0)
+        c.note("make_heightfield_from_grid($nv x $nu, $cx, $cy, $base, $zs)")
+        c.expect_result("make_heightfield", try sculta.primitives.make_heightfield_from_grid(heights, cx, cy, base, zs, 1))
+    } else if which == 8 {
+        let teeth = c.count(8, 30)
+        let module = c.size(0.5, 3.0)
+        let h = c.size(0.5, 5.0)
+        let pa = c.size(14.5, 25.0)
+        let bore = if c.chance(50) { c.size(0.2, 1.0) } else { 0.0 }
+        let kind = c.below(3)
+        c.note("gear kind=$kind teeth=$teeth module=$module h=$h pa=$pa bore=$bore")
+        if kind == 0 {
+            c.expect_result("make_gear", try sculta.primitives.make_gear(teeth, module, h, pa, bore, 1))
+        } else if kind == 1 {
+            let helix = c.size(-30.0, 30.0)
+            c.note("helix=$helix")
+            c.expect_result("make_gear_helical", try sculta.primitives.make_gear_helical(teeth, module, h, pa, bore, helix, .None, 1))
+        } else {
+            let rim = c.size(1.0, 4.0)
+            c.note("rim=$rim")
+            c.expect_result("make_gear_internal", try sculta.primitives.make_gear_internal(teeth, module, h, pa, rim, 1))
+        }
+    } else if which == 9 {
+        let teeth = c.count(10, 30)
+        let module = c.size(0.5, 2.0)
+        let cone = c.size(20.0, 70.0)
+        let face = c.size(1.0, 3.0)
+        let bore = if c.chance(50) { c.size(0.2, 1.0) } else { 0.0 }
+        c.note("make_bevel_gear($teeth, $module, $cone, $face, 20, $bore)")
+        c.expect_result("make_bevel_gear", try sculta.primitives.make_bevel_gear(teeth, module, cone, face, 20.0, bore, 1))
+    } else if which == 10 {
+        let module = c.size(0.5, 2.0)
+        let starts = c.count(1, 3)
+        let len = c.size(3.0, 12.0)
+        let r = c.size(3.0, 8.0)
+        c.note("make_worm($module, $starts, $len, $r)")
+        c.expect_result("make_worm", try sculta.primitives.make_worm(module, starts, len, r, 1))
+    } else if which == 11 {
+        let minor = c.size(2.0, 4.0)
+        let major = minor + c.size(0.2, 1.0)
+        let pitch = c.size(0.5, 2.0)
+        let turns = c.size(0.5, 4.0)
+        let segs = c.count(8, 32)
+        c.note("make_thread($minor, $major, $pitch, $turns, $segs)")
+        c.expect_result("make_thread", try sculta.primitives.make_thread(minor, major, pitch, turns, segs, 1))
+    } else if which == 12 {
+        let pool = ["A", "B", "g", "q", "y", "Q", "W", "M", "i", "j", "0", "4", "8", " ", ".", "-", "_", "!", "?", "@", "#", "&", "%", "+", "=", "é", "ß", "€", "\t", "O", "e", "R"]
+        let text = ""
+        let n = c.count(1, 5)
+        for _ in 0..std.num.min(n, 8) { text.push(pool[c.below(pool.len())]) }
+        let h = c.size(1.0, 10.0)
+        let d = c.size(0.2, 3.0)
+        c.note("make_text_3d('$text', $h, $d)")
+        if text.trim().len() == 0 { c.sane = false }
+        c.expect_result("make_text_3d", try sculta.primitives.make_text_3d(text, h, d, 1))
+    } else {
+        let points: Vec<sculta.math.Vec3> = []
+        let n = c.count(3, 8)
+        for _ in 0..n { points.push(c.point(3.0)) }
+        let faces: Vec<Vec<u64>> = []
+        for _ in 0..c.below(5) {
+            let face: Vec<u64> = []
+            for _ in 0..c.below(5) + 2 {
+                face.push(if n == 0 || (!c.sane && c.chance(5)) { n + c.below(3) } else { c.below(n) })
+            }
+            faces.push(face)
+        }
+        // Random faces promise nothing but a result.
+        c.sane = false
+        let thick: Option<f64> = if c.chance(50) { .Some(c.size(0.1, 0.5)) } else { .None }
+        let off = c.size(-1.0, 1.0)
+        c.note("make_facets($n points, ${faces.len()} faces, offset=$off)")
+        match try sculta.primitives.make_facets(points, faces, thick, off, .None, 1) {
+            .Ok(m) => {
+                c.feed_mesh(m)
+                let bad = valid_fault(m)
+                if bad.len() > 0 { c.bug("make_facets: $bad") }
+            }
+            .Err(e) => c.feed_str(e.msg),
+        }
+    }
+}
+
+pub fn show_loop(pts: [(f64, f64)]) -> str {
+    let s = "["
+    for p in pts { s.push("(${p.0},${p.1})") }
+    s.push("]")
+    s
+}
+
+pub fn show_path(pts: [sculta.math.Vec3]) -> str {
+    let s = "["
+    for p in pts { s.push("(${p.x},${p.y},${p.z})") }
+    s.push("]")
+    s
+}
+
+priv fn turn(a: (f64, f64), b: (f64, f64), p: (f64, f64)) -> f64 {
+    (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0)
+}
+
+/// No two edges that are not neighbours meet, no repeated points, and some area.
+pub fn is_simple(pts: [(f64, f64)]) -> bool {
+    let n = pts.len()
+    if n < 3 { return false }
+    for i in 0..n {
+        for j in i + 1..n {
+            if pts[i] == pts[j] { return false }
+        }
+    }
+    for i in 0..n {
+        for j in 0..n {
+            let a = pts[i]
+            let b = pts[(i + 1) % n]
+            let p = pts[j]
+            if j == i || j == (i + 1) % n { continue }
+            // A point on an edge it does not belong to.
+            if turn(a, b, p) == 0.0 && p.0 >= a.0.min(b.0) && p.0 <= a.0.max(b.0) && p.1 >= a.1.min(b.1) && p.1 <= a.1.max(b.1) {
+                return false
+            }
+            let q = pts[(j + 1) % n]
+            if (j + 1) % n == i || (j + 1) % n == (i + 1) % n { continue }
+            if turn(a, b, p) * turn(a, b, q) < 0.0 && turn(p, q, a) * turn(p, q, b) < 0.0 { return false }
+        }
+    }
+    let area = 0.0f64
+    for i in 0..n { area += pts[i].0 * pts[(i + 1) % n].1 - pts[(i + 1) % n].0 * pts[i].1 }
+    area.abs() > 1e-9
+}
