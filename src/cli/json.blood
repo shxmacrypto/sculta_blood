@@ -161,8 +161,8 @@ priv fn put_member(mut keys: Vec<str>, mut vals: Vec<Json>, move key: str, move 
             },
         }
     }
-    keys.insert(lo, key)
-    vals.insert(lo, v)
+    let _ = try keys.insert(lo, key)
+    let _ = try vals.insert(lo, v)
 }
 
 priv fn hex4(src: [u8], mut p: Parser) -> u32 fails { JsonError } {

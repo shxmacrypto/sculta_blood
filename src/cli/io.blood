@@ -63,9 +63,9 @@ pub fn write_file(path: str, move bytes: Vec<u8>) needs { std.sys.Fs } fails { s
     }
 }
 
-/// Seconds since an earlier `std.time.Instant.now()`, in milliseconds.
-pub fn ms_since(t0: std.time.Instant) -> f64 needs { std.sys.Clock } {
-    std.time.Instant.elapsed(t0).as_nanos().to_f64() / 1000000.0
+/// Milliseconds since an earlier `std.sys.Clock.now()`.
+pub fn ms_since(t0: u64) -> f64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - t0).to_f64() / 1000000.0
 }
 
 pub fn fixed2(x: f64) -> str { std.text.fmt_f64_fixed_ties_even(x, 2) }

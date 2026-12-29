@@ -46,16 +46,9 @@ priv fn load(scene: sculta.scene.Scene, path: str, unit: sculta.units.Unit, yup:
             }
         },
         "gltf" => {
-            let parts = try sculta.import.read_gltf_parts_with_groups_file(path, yup)
+            let parts = try gltf_parts(path, yup)
             match move parts {
-                .Ok(p) => {
-                    let named: Vec<(str, sculta.mesh.PolyMesh)> = []
-                    for part in move p {
-                        let (name, _, mesh) = part
-                        named.push((move name, move mesh))
-                    }
-                    scale_parts(.Meter, unit, move named)?
-                },
+                .Ok(p) => scale_parts(.Meter, unit, move p)?,
                 .Err(_) => whole(scene, path, yup)?,
             }
         },
@@ -123,7 +116,7 @@ priv fn inspect(args: [str]) -> u8 needs { std.sys.Host } fails { Exit } {
     let .Some(path) = file else {
         return die(2, "`sculta inspect` requires a mesh or 2D file (.glb, .gltf, .obj, .stl, .3mf, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .fbx, .vox, .dxf, or .svg)")?
     }
-    let t0 = std.time.Instant.now()
+    let t0 = std.sys.Clock.now()
     let scene = sculta.scene.Scene.new()
     scene.set_unit(unit)
     try {
@@ -172,6 +165,15 @@ priv fn inspect(args: [str]) -> u8 needs { std.sys.Host } fails { Exit } {
                 err_line("ERR: $msg")
             }
             1
-        }
+        },
+        _ => ?,
     }
+}
+
+priv fn gltf_parts(path: str, yup: Option<bool>) -> Vec<(str, sculta.mesh.PolyMesh)> needs { std.sys.Fs } fails { sculta.Error } {
+    let options = sculta.import.GltfOptions { yup: yup, separate_parts: true }
+    let import = sculta.import.read_gltf_file_bytes(read_bytes(path)?, sculta.import.parent_dir(path), options)?
+    let out: Vec<(str, sculta.mesh.PolyMesh)> = []
+    for part in import.parts { out.push((part.name.clone(), part.mesh.clone())) }
+    out
 }

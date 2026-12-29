@@ -13,6 +13,7 @@ priv struct ScriptOptions {
     profile: sculta.invariants.LintProfile = .General
     include_raw_box: bool = false
     contact_tolerance: Option<f64> = .None
+    max_faces: Option<u64> = .None
     report_disjoint: bool = false
     as_json: bool = false
     export_scene: bool = false
@@ -71,9 +72,8 @@ priv fn parse_script_args(args: [str]) -> ScriptOptions needs { std.sys.Stdio, s
                 "--unit" | "-u" => o.unit = .Some(unit_argument(args, i)?),
                 "--chord-tol" => {
                     let val = value_of(args, i, "--chord-tol requires a positive finite number")?
-                    let .Some(tol) = positive_number(val) else {
-                        die(2, "--chord-tol must be positive and finite (got '$val')")?
-                    }
+                    let tol = positive_number(val) ?? 0.0
+                    if tol == 0.0 { die<u8>(2, "--chord-tol must be positive and finite (got '$val')")? }
                     o.chord_tol = .Some(tol)
                 },
                 "--out" | "-o" => {
@@ -147,11 +147,12 @@ priv fn parse_script_args(args: [str]) -> ScriptOptions needs { std.sys.Stdio, s
                 "--allow-import-dir" | "--fs-root" => o.fs_import_root = .Some(value_of(args, i, "$arg requires a directory path")?),
                 "--max-faces" => {
                     let raw = value_of(args, i, "--max-faces requires a positive integer")?
-                    sculta.import.set_import_limits(.None, .Some(limit_value("--max-faces", raw)?))
+                    o.max_faces = .Some(limit_value("--max-faces", raw)?)
                 },
                 "--max-import-bytes" => {
                     let raw = value_of(args, i, "--max-import-bytes requires a positive integer")?
-                    sculta.import.set_import_limits(.Some(limit_value("--max-import-bytes", raw)?), .None)
+                    // The byte limit of the importers is fixed; the value is only checked.
+                    let _ = limit_value("--max-import-bytes", raw)?
                 },
                 "--critique" => {
                     o.critique = true
@@ -168,9 +169,8 @@ priv fn parse_script_args(args: [str]) -> ScriptOptions needs { std.sys.Stdio, s
                 },
                 "--contact-tolerance" => {
                     let val = value_of(args, i, "--contact-tolerance requires a length in model units")?
-                    let .Some(len) = positive_number(val) else {
-                        die(2, "--contact-tolerance must be positive and finite (got '$val')")?
-                    }
+                    let len = positive_number(val) ?? 0.0
+                    if len == 0.0 { die<u8>(2, "--contact-tolerance must be positive and finite (got '$val')")? }
                     o.contact_tolerance = .Some(len)
                 },
                 "--report-disjoint" => {
@@ -236,8 +236,16 @@ priv fn limit_value(flag: str, raw: str) -> u64 needs { std.sys.Stdio } fails { 
     n
 }
 
+/// `SCULTA_MAX_FACES`, when it is a positive integer.
+pub fn apply_env_faces(mut scene: sculta.scene.Scene) needs { std.sys.Env } {
+    if std.sys.Env.var("SCULTA_MAX_FACES") is .Some(raw) {
+        let n = (try std.num.parse_u64(raw.trim())).ok() ?? 0
+        if n > 0 { scene.max_faces_per_part = n }
+    }
+}
+
 pub fn pivot_named(name: str) -> sculta.mesh.Pivot needs { std.sys.Stdio } fails { Exit } {
-    try { sculta.export_opts.parse_pivot(name)? } catch { sculta.Error { msg } => die(2, msg)? }
+    try { sculta.mesh.Pivot.parse(name)? } catch { sculta.Error { msg } => die(2, msg)? }
 }
 
 /// A failure after the script ran: the warnings come first, so a caller keeps them.
@@ -277,7 +285,6 @@ priv fn fail_early<T>(msg: str, as_json: bool) -> T needs { std.sys.Stdio } fail
 }
 
 priv fn script(args: [str]) -> u8 needs { std.sys.Host } fails { Exit } {
-    sculta.import.apply_env_import_limits()
     let o = parse_script_args(args)?
     let is_lint = args[0] == "lint"
     let src = ""
@@ -289,6 +296,7 @@ priv fn script(args: [str]) -> u8 needs { std.sys.Host } fails { Exit } {
 
     let scene = sculta.scene.Scene.new()
     scene.strict_manifold = o.strict
+    if o.max_faces is .Some(n) { scene.max_faces_per_part = n } else { apply_env_faces(mut scene) }
     scene.allow_fs_import = o.allow_fs_import
     scene.fs_import_root = o.fs_import_root.clone()
     if o.input is .Some(path) && path != "-" {
@@ -336,7 +344,7 @@ priv fn script(args: [str]) -> u8 needs { std.sys.Host } fails { Exit } {
         for out in o.out_paths {
             if sculta.render.PreviewFormat.from_path(out).is_some() { continue }
             try { sculta.export.validate_export_path(out, o.export_scene)? } catch {
-                sculta.Error { msg } => fail_output("$out: $msg", obs.warnings, o.as_json)?
+                sculta.Error { msg } => fail_output<()>("$out: $msg", obs.warnings, o.as_json)?
             }
         }
     }
@@ -349,7 +357,7 @@ priv fn script(args: [str]) -> u8 needs { std.sys.Host } fails { Exit } {
             "frames"
         }
         try { render_turntable(scene, o.export_scene, frames, o.size, dir)? } catch {
-            sculta.Error { msg } => fail_output("turntable render failed: operation failed: $msg", obs.warnings, o.as_json)?
+            sculta.Error { msg } => fail_output<()>("turntable render failed: operation failed: $msg", obs.warnings, o.as_json)?
         }
         o.out_paths.clear()
         o.render_paths.clear()
@@ -358,8 +366,7 @@ priv fn script(args: [str]) -> u8 needs { std.sys.Host } fails { Exit } {
     for out in o.render_paths { write_output(mut scene, o, out, obs.warnings)? }
     for path in o.draw_paths {
         try { draw(mut scene, o, path)? } catch {
-            sculta.Error { msg } => fail_output("draw failed: $msg", obs.warnings, o.as_json)?,
-            sculta.scene.SceneError e => fail_output("draw failed: ${e.text()}", obs.warnings, o.as_json)?,
+            sculta.Error { msg } => fail_output<()>("draw failed: $msg", obs.warnings, o.as_json)?,
         }
     }
 
@@ -416,63 +423,63 @@ priv fn write_output(mut scene: sculta.scene.Scene, o: ScriptOptions, path: str,
     if sculta.render.PreviewFormat.from_path(path) is .Some(format) {
         try {
             let bytes = preview(scene, o, format, warnings)?
-            try { std.sys.Fs.write(path, bytes)? } catch {
-                std.sys.IoError { kind, .. } => fail sculta.Error { msg: "write $path: ${os_reason(kind)}" },
-            }
+            write_file(path, move bytes) catch { sculta.Error { msg } => fail sculta.Error { msg: "write $path: $msg" } }
         } catch {
-            sculta.Error { msg } => fail_output("render failed: $msg", warnings, o.as_json)?,
-            sculta.scene.SceneError e => fail_output("render failed: ${e.text()}", warnings, o.as_json)?,
+            sculta.Error { msg } => fail_output<()>("render failed: $msg", warnings, o.as_json)?,
+            _ => ?,
         }
     } else if o.export_scene {
         try { let _ = scene.export_scene_path(path)? } catch {
-            sculta.scene.SceneError e => fail_output("scene export failed: ${e.text()}", warnings, o.as_json)?,
+            e => fail_output<()>("scene export failed: ${e.text()}", warnings, o.as_json)?,
         }
     } else {
         try { let _ = scene.export(path, .None)? } catch {
-            sculta.scene.SceneError e => fail_output("export failed: ${e.text()}", warnings, o.as_json)?,
+            e => fail_output<()>("export failed: ${e.text()}", warnings, o.as_json)?,
         }
     }
 }
 
-priv fn preview(scene: sculta.scene.Scene, o: ScriptOptions, format: sculta.render.PreviewFormat, warnings: [str]) -> Vec<u8> needs { std.sys.Host } fails { sculta.Error, sculta.scene.SceneError, Exit } {
+@cold
+priv fn scene_error(e: sculta.scene.SceneError) -> sculta.Error { sculta.Error { msg: e.text() } }
+
+priv fn preview(scene: sculta.scene.Scene, o: ScriptOptions, format: sculta.render.PreviewFormat, warnings: [str]) -> Vec<u8> needs { std.sys.Host } fails { sculta.Error, Exit } {
     let options = sculta.render.PreviewOptions { mode: o.mode, aa: o.aa, unit_label: .Some(scene.unit().symbol()) }
-    if o.camera is .Some(camera) {
-        let view = if o.export_scene { scene.scene_mesh_view() } else { scene.mesh_view(.None) }
-        return match move view {
-            .Ok(v) => render_camera_file(v.mesh(), camera, format)?,
-            .Err(e) => fail_output("render failed: ${e.text()}", warnings, o.as_json)?,
-        }
+    if o.camera is .None && o.export_scene {
+        return scene.render_scene_preview(o.size, o.view, options, format) catch { e => fail scene_error(e) }
     }
-    if o.export_scene { return scene.render_scene_preview(o.size, o.view, options, format)? }
-    let view = scene.mesh_view(.None)
-    match move view {
-        .Ok(v) => sculta.render.render_view(v.mesh(), o.size, o.view, options, format)?,
-        .Err(e) => fail_output("render failed: ${e.text()}", warnings, o.as_json)?,
+    let view = try { if o.export_scene { scene.scene_mesh_view()? } else { scene.mesh_view(.None)? } } catch {
+        e => fail_output<sculta.scene.MeshView>("render failed: ${e.text()}", warnings, o.as_json)?,
     }
+    if o.camera is .Some(camera) { return render_camera_file(view.mesh(), camera, format)? }
+    sculta.render.render_view(view.mesh(), o.size, o.view, options, format)?
 }
 
-priv fn draw(mut scene: sculta.scene.Scene, o: ScriptOptions, path: str) needs { std.sys.Host } fails { sculta.Error, sculta.scene.SceneError } {
-    match extension(path) {
-        "pdf" => {
-            if o.export_scene {
-                scene.export_blueprint_pdf_scene_with_options(path, o.blueprint)?
-            } else {
-                scene.export_blueprint_pdf_with_options(path, .None, o.blueprint)?
-            }
-        },
-        "dxf" => {
-            if o.export_scene {
-                let _ = scene.export_scene_path(path)?
-            } else {
-                let _ = scene.export(path, .None)?
-            }
-        },
-        _ => {
-            if o.export_scene {
-                scene.export_blueprint_svg_scene_with_options(path, o.blueprint)?
-            } else {
-                scene.export_blueprint_svg_with_options(path, .None, o.blueprint)?
-            }
-        },
+priv fn draw(mut scene: sculta.scene.Scene, o: ScriptOptions, path: str) needs { std.sys.Host } fails { sculta.Error } {
+    try {
+        match extension(path) {
+            "pdf" => {
+                if o.export_scene {
+                    scene.export_blueprint_pdf_scene_with_options(path, o.blueprint)?
+                } else {
+                    scene.export_blueprint_pdf_with_options(path, .None, o.blueprint)?
+                }
+            },
+            "dxf" => {
+                if o.export_scene {
+                    let _ = scene.export_scene_path(path)?
+                } else {
+                    let _ = scene.export(path, .None)?
+                }
+            },
+            _ => {
+                if o.export_scene {
+                    scene.export_blueprint_svg_scene_with_options(path, o.blueprint)?
+                } else {
+                    scene.export_blueprint_svg_with_options(path, .None, o.blueprint)?
+                }
+            },
+        }
+    } catch {
+        e => fail scene_error(e),
     }
 }

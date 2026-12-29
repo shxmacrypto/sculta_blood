@@ -48,7 +48,7 @@ pub fn Tally.add(mut t: Tally, name: str) {
     if i < t.rows.len() && t.rows[i].0 == name {
         t.rows[i].1 += 1
     } else {
-        t.rows.insert(i, (name.clone(), 1))
+        let _ = try t.rows.insert(i, (name.clone(), 1))
     }
 }
 
@@ -119,7 +119,10 @@ pub fn classify_error(tool: str, text: str) -> str {
 
 priv fn is_doc_read_tool(name: str) -> bool {
     let lower = sculta.formats.lower_str(name)
-    ["read", "read_file", "view_file", "glob", "grep", "grep_search", "find_by_name", "list_dir", "ls"].contains(lower)
+    match lower {
+        "read" | "read_file" | "view_file" | "glob" | "grep" | "grep_search" | "find_by_name" | "list_dir" | "ls" => true,
+        _ => false,
+    }
 }
 
 priv fn content_text(val: Json, mut out: str) {
@@ -327,7 +330,7 @@ pub fn analyze_jsonl(jsonl: str, opts: LedgerOptions) -> LedgerReport needs { st
 
         let ok = flag_at(rec, "ok") ?? true
         let args = Json.Null
-        if rec.member("args") is .Some(a) { args = a.clone() }
+        if rec.member("args") is .Some(a) { args = a.to_owned() }
         let text = str_at(rec, "text") ?? ""
         let images = count_at(rec, "images") ?? 0
         r.stale_render_end = flag_at(rec, "stale_render") ?? false
@@ -557,7 +560,8 @@ priv fn ledger_command(args: [str]) -> u8 needs { std.sys.Host } fails { Exit } 
                 err_line("ERR: $msg")
             }
             1
-        }
+        },
+        _ => ?,
     }
 }
 

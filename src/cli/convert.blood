@@ -73,8 +73,7 @@ priv fn parse_convert_args(args: [str]) -> ConvertArgs needs { std.sys.Stdio } f
                     step = 1
                 },
                 "--extrude" => {
-                    let depth = number_after(args, i)
-                    let .Some(d) = depth else { die(2, "--extrude requires a non-zero finite thickness (e.g. 5.0)")? }
+                    let d = number_after(args, i) ?? std.f64.NAN
                     if !std.f64.is_finite(d) || std.f64.abs(d) <= 1e-9 {
                         die<u8>(2, "--extrude requires a non-zero finite thickness (e.g. 5.0)")?
                     }
@@ -154,7 +153,7 @@ priv fn load_input(a: ConvertArgs, input: str, is_script: bool, from: Option<scu
     try { let _ = sculta.lang.eval_script_typed(mut scene, a.dialect, src)? } catch {
         sculta.lang.LangError { msg, .. } => fail sculta.Error { msg: "import failed: $msg" }
     }
-    sculta.convert.LoadedConversion.from_scene(move scene, "sculta", a.opts)?
+    sculta.convert.LoadedConversion.from_scene(scene, "sculta", a.opts)?
 }
 
 /// The report as JSON with its keys in order; `extra` holds more `"key":value` pairs.
@@ -203,8 +202,8 @@ priv fn convert(args: [str]) -> u8 needs { std.sys.Host } fails { Exit } {
         formats.push(format)
     }
 
-    let t0 = std.time.Instant.now()
-    let loaded = try { load_input(a, input, is_script, from)? } catch { sculta.Error { msg } => fail_convert(msg, a.as_json)? }
+    let t0 = std.sys.Clock.now()
+    let loaded = try { load_input(a, input, is_script, from)? } catch { sculta.Error { msg } => fail_convert(msg, a.as_json)?, _ => ? }
     let reports: Vec<sculta.convert.ConvertReport> = []
     for i in 0..outputs.len() {
         reports.push(try { sculta.convert.export_loaded_to_file(loaded, outputs[i], .Some(formats[i]), a.opts)? } catch {
