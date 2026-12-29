@@ -1,0 +1,14 @@
+/// The `tools/list` result, byte for byte as the Rust server sends it, around the language spec.
+namespace sculta.mcp
+
+priv const HEAD: str = r#"{"tools":[{"description":"Run Sculta-Pipe (strict=true auto-rolls back; auto-lints; out[] exports; inline=false skips .png embed).\n"#
+priv const TAIL: str = r#"","inputSchema":{"properties":{"code":{"type":"string"},"inline":{"type":"boolean"},"mode":{"enum":["shaded","section","wire","scale"],"type":"string"},"out":{"description":"Export/render paths (.png return inline).","items":{"type":"string"},"type":"array"},"part":{"type":"string"},"scene":{"description":"All parts.","type":"boolean"},"size":{"type":"integer"},"strict":{"type":"boolean"},"view":{"enum":["quad","front","back","right","left","top","iso"],"type":"string"}},"required":["code"],"type":"object"},"name":"eval"},{"description":"Scene invariants, single-part features, full lint/contacts, or topic spec.","inputSchema":{"properties":{"lint":{"type":"boolean"},"part":{"type":"string"},"topic":{"description":"Spec topic.","enum":["patterns","deform","curves","uv","normals","remesh","scene","stdlib","limits"],"type":"string"}},"type":"object"},"name":"inspect"},{"description":"CoW snapshot (eval strict=true auto-rolls back errors).","inputSchema":{"properties":{"action":{"enum":["checkpoint","rollback","undo","reset"],"type":"string"},"tag":{"type":"string"}},"required":["action"],"type":"object"},"name":"tx"},{"description":"Export .glb/.step/.3mf/.stl/.obj/.svg/.blend/.png (inline=false skips image embed).","inputSchema":{"properties":{"inline":{"type":"boolean"},"mode":{"enum":["shaded","section","wire","scale"],"type":"string"},"part":{"type":"string"},"path":{"type":"string"},"paths":{"items":{"type":"string"},"type":"array"},"scene":{"description":"All parts.","type":"boolean"},"size":{"description":"Preview px.","type":"integer"},"view":{"description":"quad|front|back|right|left|top|iso","type":"string"}},"type":"object"},"name":"export"}]}"#
+
+/// `{"tools":[...]}` with its keys in order.
+pub fn tools_list() -> str {
+    let spec = sculta.cli.quoted(sculta.lang.SPEC_PIPE)
+    let out: str = HEAD.clone()
+    out.push(spec[1..spec.len() - 1])
+    out.push(TAIL)
+    out
+}

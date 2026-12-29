@@ -1,0 +1,137 @@
+/// The prompts and resources. `bin/sculta-mcp.mjs` serves the same ones; keep the two in step.
+namespace sculta.mcp
+
+priv struct Prompt {
+    name: str
+    description: str
+    argument: str
+    argument_description: str
+    /// Stands in for a missing or blank argument.
+    fallback: str
+    before: str
+    after: str
+}
+
+priv struct Resource {
+    uri: str
+    name: str
+    description: str
+}
+
+priv const SPEC_URI: str = "sculta://spec"
+
+priv fn prompts() -> Vec<Prompt> {
+    [
+        Prompt {
+            name: "print-ready-part",
+            description: "Model a part in millimetres, prove it is printable, and write a preview and a 3MF file.",
+            argument: "part",
+            argument_description: "Part to prepare; the whole scene if omitted.",
+            fallback: "the whole scene",
+            before: "Get ",
+            after: " ready for 3D printing with Sculta. Begin the script with units(\"mm\") and send it to eval with strict=true, so a broken solid is rolled back. Next call inspect with part set to each part's name: the solid must be closed (WT=ok NM=0 B=0), its bbox should start at z=0 so that it rests on the print bed, and wall_min and wall_p01 should be at least 1.2 mm, or the minimum the user gave for their printer. Call inspect with lint=true for loose shells and other faults, correct them with eval, and measure again. Once everything passes, call export once with paths=[\"preview.png\", \"print.3mf\"], plus part for a single part or scene=true for all parts. Look at the preview, then report the size, the thinnest wall and the files written.",
+        },
+        Prompt {
+            name: "visual-review",
+            description: "Judge the shape and proportions of a part from its measurements, several views and a section.",
+            argument: "part",
+            argument_description: "Part to review; the whole scene if omitted.",
+            fallback: "the whole scene",
+            before: "Review how ",
+            after: " looks before it is exported from Sculta. Start with the numbers: call inspect with part set to the part's name for size, symmetry and walls (no arguments for the whole scene), then inspect with lint=true for its findings. Then look at it: call export with a .png path and view=\"quad\", again with view=\"iso\" and size=1024, and once more with mode=\"section\" to see the inside; add part for a single part or scene=true for all parts. Compare the pictures with what was asked for: outline, proportions, edge softness, how details sit on the surface, and hollow or solid areas. Name the most visible problem first, change only the lines that cause it with eval, and render the same views again. Export the final model only when both the numbers and the pictures are right.",
+        },
+        Prompt {
+            name: "assembly-check",
+            description: "Check that the parts of a scene rest, touch and clear each other as intended, then export it.",
+            argument: "parts",
+            argument_description: "Parts to check, separated by commas; every part in the scene if omitted.",
+            fallback: "every part in the scene",
+            before: "Check the fit of ",
+            after: " in Sculta. Call inspect without arguments to list the parts with their positions, and inspect with topic=\"scene\" for the assert syntax. Decide for each pair whether it should touch, be joined or keep a gap. Call inspect with lint=true and compare its contacts line and findings with that plan: look for floating parts, overlaps and gaps too small to be meant. State the plan as checks in an eval call, using assert with grounded(part) for what stands on the floor, connected() when all parts must hang together, connected(part) for a part that must be one piece, and clearance(a, b) compared with the gap you want, or with 0.001 for parts that touch. Move or resize the parts that fail and repeat until all checks pass. Finish with export using scene=true and paths=[\"assembly.png\", \"assembly.glb\"], confirm in the picture that no part is missing, and list any contact you left on purpose.",
+        },
+    ]
+}
+
+priv fn resources() -> Vec<Resource> {
+    [
+        Resource { uri: "sculta://spec", name: "Sculta-Pipe specification", description: "Short specification of the modeling language." },
+        Resource { uri: "sculta://spec/patterns", name: "Modeling patterns", description: "Ways to build detailed props from several parts." },
+        Resource { uri: "sculta://spec/deform", name: "Deforming and blending", description: "Hollowing, bending, surface mapping and smooth blends." },
+        Resource { uri: "sculta://spec/curves", name: "Sketches and curves", description: "2D profiles, splines, extrusions and sweeps." },
+        Resource { uri: "sculta://spec/uv", name: "UVs and vertex colors", description: "Unwrapping, tangents, vertex colors and decimation." },
+        Resource { uri: "sculta://spec/normals", name: "Normals and shading", description: "Smooth and flat shading, normals and tangents." },
+        Resource { uri: "sculta://spec/remesh", name: "Repair and import", description: "Mesh repair, remeshing, plane cuts and file import." },
+        Resource { uri: "sculta://spec/scene", name: "Scenes and assertions", description: "Groups, instances and checks between parts." },
+    ]
+}
+
+/// Answer a prompt or resource method with the result as JSON. A failure is about the parameters.
+pub fn guidance(method: str, params: sculta.cli.Json) -> str fails { sculta.Error } {
+    match method {
+        "prompts/list" => prompt_list(),
+        "prompts/get" => get_prompt(params)?,
+        "resources/list" => resource_list(),
+        _ => read_resource(params)?,
+    }
+}
+
+priv fn prompt_list() -> str {
+    let out = "{\"prompts\":["
+    let all = prompts()
+    for i in 0..all.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"arguments\":[{\"description\":${sculta.cli.quoted(all[i].argument_description)},\"name\":${sculta.cli.quoted(all[i].argument)},\"required\":false}],\"description\":${sculta.cli.quoted(all[i].description)},\"name\":${sculta.cli.quoted(all[i].name)}}")
+    }
+    out.push("]}")
+    out
+}
+
+priv fn resource_list() -> str {
+    let out = "{\"resources\":["
+    let all = resources()
+    for i in 0..all.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"description\":${sculta.cli.quoted(all[i].description)},\"mimeType\":\"text/plain\",\"name\":${sculta.cli.quoted(all[i].name)},\"uri\":${sculta.cli.quoted(all[i].uri)}}")
+    }
+    out.push("]}")
+    out
+}
+
+/// The string member `key`, when `v` is an object that has one.
+priv fn string_member(v: sculta.cli.Json, key: str) -> Option<str> { sculta.cli.str_at(v, key) }
+
+priv fn get_prompt(params: sculta.cli.Json) -> str fails { sculta.Error } {
+    let all = prompts()
+    let wanted = string_member(params, "name")
+    for i in 0..all.len() {
+        if wanted is .Some(name) && name == all[i].name {
+            let target: str = all[i].fallback.clone()
+            if params.member("arguments") is .Some(args) {
+                if args.member(all[i].argument) is .Some(value) {
+                    if value.text() is .Some(given) {
+                        let trimmed = given.trim()
+                        if !trimmed.is_empty() { target = trimmed.clone() }
+                    }
+                }
+            }
+            let text = "${all[i].before}$target${all[i].after}"
+            return "{\"description\":${sculta.cli.quoted(all[i].description)},\"messages\":[{\"content\":{\"text\":${sculta.cli.quoted(text)},\"type\":\"text\"},\"role\":\"user\"}]}"
+        }
+    }
+    let names = std.text.join([p.name.clone() for p in all], ", ")
+    fail sculta.Error { msg: "unknown prompt; use one of: $names" }
+}
+
+priv fn read_resource(params: sculta.cli.Json) -> str fails { sculta.Error } {
+    let all = resources()
+    let wanted = string_member(params, "uri")
+    for r in all {
+        if wanted is .Some(uri) && uri == r.uri {
+            let text: str = sculta.lang.SPEC_PIPE.clone()
+            if r.uri.len() > SPEC_URI.len() { text = sculta.lang.spec_topic(r.uri[SPEC_URI.len() + 1..r.uri.len()])? }
+            return "{\"contents\":[{\"mimeType\":\"text/plain\",\"text\":${sculta.cli.quoted(text)},\"uri\":${sculta.cli.quoted(r.uri)}}]}"
+        }
+    }
+    let uris = std.text.join([r.uri.clone() for r in all], ", ")
+    fail sculta.Error { msg: "unknown resource; use one of: $uris" }
+}

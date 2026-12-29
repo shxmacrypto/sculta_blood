@@ -1,0 +1,139 @@
+namespace sculta.server
+
+test "the worker count is clamped" {
+    assert parse_worker_count(.Some("0"), 4) == 1
+    assert parse_worker_count(.Some("999999"), 4) == 64
+    assert parse_worker_count(.Some("abc"), 4) == 4
+    assert parse_worker_count(.None, 4) == 4
+    assert parse_worker_count(.Some("8"), 4) == 8
+}
+
+test "base64 is read leniently and stops at the padding" {
+    assert base64_decode("Zm9v\nYmFy")? == std.bytes.of_str("foobar")
+    assert base64_decode("Zm8=ignored")? == std.bytes.of_str("fo")
+    assert base64_decode("")?.is_empty()
+    assert (try base64_decode("a!")) is .Err(_)
+}
+
+test "routes, the spec and unknown paths" {
+    provide { std.sys.Host } {
+        assert route("GET", "/health", [], 3).status == 200
+        assert route("GET", "/spec?topic=uv", [], 1).status == 200
+        assert route("GET", "/spec?topic=zz", [], 1).status == 400
+        assert route("GET", "/spec?gbnf=1", [], 1).status == 200
+        assert route("GET", "/nope", [], 1).status == 404
+        assert route("POST", "/health", [], 1).status == 404
+    }
+}
+
+test "client errors have status 400" {
+    provide { std.sys.Host } {
+        for body in ["{bad", "{}", "{\"code\":\"a\",\"dialect\":\"z\"}", "{\"code\":\"a\",\"unit\":\"parsec\"}"] {
+            assert handle_eval(std.bytes.of_str(body)).status == 400
+        }
+        assert handle_process(std.bytes.of_str("{}")).status == 400
+        assert handle_process(std.bytes.of_str("{\"asset_base64\":\"!!\"}")).status == 400
+    }
+}
+
+test "process converts a mesh and reports its invariants" {
+    let stl = sculta.export.export_mesh_bytes(sculta.primitives.make_box(10.0, 20.0, 30.0, 1), "stl")?
+    let data = sculta.codecs.base64_encode(stl.view_of())
+    provide { std.sys.Host } {
+        let body = "{\"asset_base64\":\"$data\",\"input_format\":\"stl\",\"output_format\":\"stl\",\"unit\":\"mm\",\"scale\":[2,1,1],\"center_z0\":true}"
+        let resp = handle_process(std.bytes.of_str(body))
+        assert resp.status == 200
+        assert resp.headers.contains("X-Sculta-Watertight: true")
+        let back = sculta.import.import_mesh_bytes(resp.body.view_of(), "stl")?
+        let size = back.aabb().size()
+        assert std.f64.abs(size.x - 20.0) < 1.0e-6
+        assert std.f64.abs(size.z - 30.0) < 1.0e-6
+        assert std.f64.abs(back.aabb().min.z) < 1.0e-6
+        let zero = handle_process(std.bytes.of_str("{\"asset_base64\":\"$data\",\"input_format\":\"stl\",\"scale\":0}"))
+        assert zero.status == 400
+    }
+}
+
+priv fn exchange(addr: std.sys.SocketAddr, request: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let client = std.sys.Net.connect(addr, .None)?
+    defer std.sys.Net.close_quiet(move client)
+    std.sys.Net.send(client, std.bytes.of_str(request).view_of())?
+    let reply = std.bytes.Bytes.with_capacity(4096)
+    while std.sys.Net.recv(client, mut reply)? > 0 {}
+    (try reply.to_str()).ok() ?? "binary"
+}
+
+test "a connection answers Expect: 100-continue and refuses a bad Content-Length" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?, std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let addr = std.sys.SocketAddr.parse("127.0.0.1:${std.sys.Net.local_port(listener)?}")?
+            scope {
+                let server = fork {
+                    for _ in 0..2 {
+                        if (try std.sys.Net.accept(listener)) is .Ok(stream) { handle_connection(move stream, 2) }
+                    }
+                }
+                let first = (try exchange(addr, "POST /nope HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\nhi")).ok() ?? ""
+                assert first.starts_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 404 Not Found\r\n")
+                let second = (try exchange(addr, "POST /v1/eval HTTP/1.1\r\nContent-Length: nope\r\n\r\n")).ok() ?? ""
+                assert second.starts_with("HTTP/1.1 400 Bad Request\r\n")
+                std.tasks.Task.join_ok(move server)
+            }
+        }
+    }
+}
+
+test "a grazing contact is solved exactly" {
+    provide { std.sys.Host } {
+        let code = "p=box(2,2,2)|add(box(1,1,1)|rot(0,0,0.0000001),at=(1.499999,1,1.5))"
+        for format in ["json", "stl", "glb"] {
+            let resp = handle_eval(std.bytes.of_str("{\"code\":\"$code\",\"strict\":true,\"format\":\"$format\"}"))
+            assert resp.status == 200
+            if format == "json" { assert (std.text.from_utf8_slice(resp.body.view_of()) ?? "").contains("\"boolean_approximate\":false") }
+        }
+    }
+}
+
+test "exact booleans are not marked" {
+    provide { std.sys.Host } {
+        let resp = handle_eval(std.bytes.of_str("{\"code\":\"p=box(2,2,2)|add(box(2,2,2),at=(1,0,0))\"}"))
+        assert resp.status == 200
+        assert (std.text.from_utf8_slice(resp.body.view_of()) ?? "").contains("\"boolean_approximate\":false")
+    }
+}
+
+test "the unit field sets the scene unit and bad names are client errors" {
+    provide { std.sys.Host } {
+        assert handle_eval(std.bytes.of_str("{\"code\":\"p = box(1,1,1)\",\"unit\":\"mm\",\"format\":\"3mf\"}")).status == 200
+        let bad = handle_eval(std.bytes.of_str("{\"code\":\"p = box(1,1,1)\",\"unit\":\"parsec\"}"))
+        assert bad.status == 400 && bad.reason == "Bad Request"
+        assert (std.text.from_utf8_slice(bad.body.view_of()) ?? "").contains("\"ok\":false")
+    }
+}
+
+priv fn processed(format: str, asset: [u8], out: str, unit: str) -> sculta.math.Vec3 needs { std.sys.Host } fails { sculta.Error } {
+    let data = sculta.codecs.base64_encode(asset)
+    let body = "{\"asset_base64\":\"$data\",\"input_format\":\"$format\",\"output_format\":\"$out\",\"unit\":\"$unit\"}"
+    let resp = handle_process(std.bytes.of_str(body))
+    assert resp.status == 200
+    sculta.import.import_mesh_bytes(resp.body.view_of(), out)?.aabb().size()
+}
+
+priv fn close(a: sculta.math.Vec3, b: sculta.math.Vec3, scale: f64) -> bool {
+    let limit = 1.0e-6 * scale
+    std.f64.abs(a.x - b.x) < limit && std.f64.abs(a.y - b.y) < limit && std.f64.abs(a.z - b.z) < limit
+}
+
+test "process converts GLB metres to the requested unit" {
+    let glb = sculta.export.export_mesh_bytes(sculta.primitives.make_box(0.1, 0.2, 0.3, 1), "glb")?
+    let metres = sculta.import.import_mesh_bytes(glb.view_of(), "glb")?.aabb().size()
+    let stl = sculta.export.export_mesh_bytes(sculta.primitives.make_box(10.0, 20.0, 30.0, 1), "stl")?
+    provide { std.sys.Host } {
+        for unit in ["m", "cm", "mm", "in"] { assert close(processed("glb", glb.view_of(), "glb", unit)?, metres, 0.3) }
+        let mm = sculta.math.Vec3 { x: metres.x * 1000.0, y: metres.y * 1000.0, z: metres.z * 1000.0 }
+        assert close(processed("glb", glb.view_of(), "stl", "mm")?, mm, 300.0)
+        assert close(processed("stl", stl.view_of(), "stl", "mm")?, sculta.math.Vec3 { x: 10.0, y: 20.0, z: 30.0 }, 30.0)
+    }
+}

@@ -1,0 +1,106 @@
+/// JSON of the lint report and the feature sheet, with the field names of the Rust types.
+namespace sculta.cli
+
+priv fn push_triple(mut out: str, key: str, v: [f64; 3]) {
+    out.push(",\"$key\":[")
+    for i in 0..3 {
+        if i > 0 { out.push(",") }
+        push_num(mut out, v[i])
+    }
+    out.push("]")
+}
+
+priv fn push_field(mut out: str, key: str, v: f64) {
+    out.push(",\"$key\":")
+    push_num(mut out, v)
+}
+
+pub fn lint_json(r: sculta.invariants.LintReport) -> str {
+    let out = "{\"clean\":${r.clean},\"findings\":["
+    for i in 0..r.findings.len() {
+        if i > 0 { out.push(",") }
+        let severity = sculta.formats.lower_str(r.findings[i].severity.as_str())
+        out.push("{\"severity\":\"$severity\",\"code\":")
+        push_quoted(mut out, r.findings[i].code)
+        out.push(",\"part\":")
+        push_quoted(mut out, r.findings[i].part)
+        out.push(",\"message\":")
+        push_quoted(mut out, r.findings[i].message)
+        out.push("}")
+    }
+    out.push("],\"contacts\":[")
+    for i in 0..r.contacts.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"a\":")
+        push_quoted(mut out, r.contacts[i].a)
+        out.push(",\"b\":")
+        push_quoted(mut out, r.contacts[i].b)
+        let kind = match r.contacts[i].kind {
+            .Intersecting => "Intersecting",
+            .FlushContact => "FlushContact",
+            .NearGap => "NearGap",
+            .Disjoint => "Disjoint",
+        }
+        out.push(",\"kind\":\"$kind\"")
+        push_field(mut out, "min_distance", r.contacts[i].min_distance)
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}
+
+pub fn invariants_json(v: sculta.invariants.MeshInvariants) -> str {
+    let out = ""
+    sculta.scene.push_json_invariants(mut out, v)
+    out
+}
+
+pub fn features_json(f: sculta.features.MeshFeatures) -> str {
+    let out = "{\"surface_area\":"
+    push_num(mut out, f.surface_area)
+    push_triple(mut out, "bbox_min", f.bbox_min)
+    push_triple(mut out, "bbox_max", f.bbox_max)
+    push_triple(mut out, "size", f.size)
+    push_triple(mut out, "center", f.center)
+    out.push(",\"symmetry\":[${f.symmetry[0]},${f.symmetry[1]},${f.symmetry[2]}],\"wall_thickness\":")
+    if f.wall_thickness is .Some(w) {
+        out.push("{\"samples\":${w.samples}")
+        push_field(mut out, "min", w.min)
+        push_field(mut out, "p01", w.p01)
+        push_field(mut out, "median", w.median)
+        out.push("}")
+    } else {
+        out.push("null")
+    }
+    out.push(",\"planes\":[")
+    for i in 0..f.planes.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"face_count\":${f.planes[i].face_count},\"orientation\":")
+        push_quoted(mut out, f.planes[i].orientation)
+        push_triple(mut out, "normal", f.planes[i].normal)
+        push_field(mut out, "offset", f.planes[i].offset)
+        push_field(mut out, "area", f.planes[i].area)
+        push_triple(mut out, "centroid", f.planes[i].centroid)
+        push_triple(mut out, "bbox_min", f.planes[i].bbox_min)
+        push_triple(mut out, "bbox_max", f.planes[i].bbox_max)
+        push_triple(mut out, "span", f.planes[i].span)
+        out.push("}")
+    }
+    out.push("],\"cylinders\":[")
+    for i in 0..f.cylinders.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"face_count\":${f.cylinders[i].face_count},\"kind\":")
+        push_quoted(mut out, f.cylinders[i].kind)
+        out.push(",\"axis_label\":")
+        push_quoted(mut out, f.cylinders[i].axis_label)
+        push_triple(mut out, "axis", f.cylinders[i].axis)
+        push_triple(mut out, "center", f.cylinders[i].center)
+        push_field(mut out, "radius", f.cylinders[i].radius)
+        push_field(mut out, "diameter", f.cylinders[i].diameter)
+        push_field(mut out, "height", f.cylinders[i].height)
+        push_field(mut out, "arc_deg", f.cylinders[i].arc_deg)
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}
