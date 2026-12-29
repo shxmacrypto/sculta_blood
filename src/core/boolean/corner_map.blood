@@ -1,0 +1,259 @@
+namespace sculta.boolean
+
+/// A value stored per face corner that a `CornerSample` can blend.
+pub trait CornerValue {
+    fn value_len(x: Self) -> u64
+    fn value_at(x: Self, i: u64) -> f32
+    fn set_value(mut x: Self, i: u64, v: f32)
+}
+impl CornerValue for [f32; 2] {
+    @inline fn value_len(x: [f32; 2]) -> u64 { 2 }
+    @inline fn value_at(x: [f32; 2], i: u64) -> f32 { x[i] }
+    @inline fn set_value(mut x: [f32; 2], i: u64, v: f32) { x[i] = v }
+}
+impl CornerValue for [f32; 3] {
+    @inline fn value_len(x: [f32; 3]) -> u64 { 3 }
+    @inline fn value_at(x: [f32; 3], i: u64) -> f32 { x[i] }
+    @inline fn set_value(mut x: [f32; 3], i: u64, v: f32) { x[i] = v }
+}
+impl CornerValue for [f32; 4] {
+    @inline fn value_len(x: [f32; 4]) -> u64 { 4 }
+    @inline fn value_at(x: [f32; 4], i: u64) -> f32 { x[i] }
+    @inline fn set_value(mut x: [f32; 4], i: u64, v: f32) { x[i] = v }
+}
+
+/// The weights are finite and the corners exist in a layer of `n` values.
+priv fn CornerSample.fits(s: CornerSample, n: u64) -> bool {
+    for k in 0..3 { if !s.weights[k].is_finite() || s.indices[k] >= n { return false } }
+    true
+}
+
+/// The corner that has all the weight.
+priv fn CornerSample.sole_corner(s: CornerSample) -> Option<u64> {
+    for k: u64 in 0..3 { if s.weights[k] == 1.0 && s.weights[(k + 1) % 3] == 0.0 && s.weights[(k + 2) % 3] == 0.0 { return .Some(s.indices[k]) } }
+    .None
+}
+
+/// Blend the corner values `attrs` of the source face. A sample on a corner returns its value
+/// unchanged, to the bit. `None` when a corner is missing or a number is not finite.
+pub fn CornerSample.interpolate<T: CornerValue + std.Copy + std.Storable>(s: CornerSample, attrs: [T]) -> Option<T> {
+    if !s.fits(attrs.len()) { return .None }
+    let out: T = attrs[s.indices[0]]
+    let n = CornerValue.value_len(out)
+    if s.sole_corner() is .Some(c) {
+        for j in 0..n { if !CornerValue.value_at(attrs[c], j).is_finite() { return .None } }
+        return .Some(attrs[c])
+    }
+    for j in 0..n {
+        let sum: f64 = 0.0
+        for k in 0..3 { sum += CornerValue.value_at(attrs[s.indices[k]], j).to_f64() * s.weights[k] }
+        let v = sum.to_f32()
+        if !v.is_finite() { return .None }
+        CornerValue.set_value(mut out, j, v)
+    }
+    .Some(out)
+}
+
+/// Blend corner normals and make the result one unit long. `None` also when they cancel out.
+pub fn CornerSample.interpolate_normal(s: CornerSample, normals: [[f32; 3]]) -> Option<[f32; 3]> {
+    if !s.fits(normals.len()) { return .None }
+    let sum = sculta.math.ZERO
+    let sole = s.sole_corner()
+    for k in 0..3 {
+        let n = normals[if sole is .Some(c) { c } else { s.indices[k] }]
+        let p = sculta.math.v3(n[0].to_f64(), n[1].to_f64(), n[2].to_f64())
+        if !p.is_finite() { return .None }
+        sum = if sole.is_some() { p } else { sum.add_scaled(p, s.weights[k]) }
+    }
+    let l = sum.len()
+    if !l.is_finite() || l <= 1e-12 { return .None }
+    if sole is .Some(c) { return .Some(normals[c]) }
+    .Some([(sum.x / l).to_f32(), (sum.y / l).to_f32(), (sum.z / l).to_f32()])
+}
+
+/// Faces of `m` with UVs on only some corners are an error.
+priv fn check_uvs(m: sculta.mesh.PolyMesh, label: str) fails { sculta.Error } {
+    if m.uvs.len() == 0 { return }
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        let have: u64 = 0
+        for c in f.start.to_u64()..(f.start + f.n).to_u64() { if c < m.uvs.len() && !m.uvs[c][0].is_nan() { have += 1 } }
+        if have != 0 && have != f.n.to_u64() { fail sculta.Error { msg: "incomplete UV array on $label face $fi: $have UVs for ${f.n} vertices" } }
+    }
+}
+
+/// `m` with its faces numbered from `first` in `lineage`, and without UVs.
+priv fn numbered(m: sculta.mesh.PolyMesh, first: u64) -> sculta.mesh.PolyMesh {
+    let out = m.clone()
+    out.uvs = []
+    out.nudges = []
+    for fi in 0..out.faces.len() { out.faces[fi].lineage = first + fi }
+    out
+}
+
+/// Triangles of the source faces, cut on first use.
+priv struct FaceTris { from: Vec<u32>, count: Vec<u32>, tris: Vec<[u32; 3]> }
+
+priv fn FaceTris.new(n: u64) -> FaceTris { FaceTris { from: Vec.filled<u32>(n, NONE), count: Vec.filled<u32>(n, 0), tris: [] } }
+
+priv fn FaceTris.need(mut t: FaceTris, m: sculta.mesh.PolyMesh, fi: u64) {
+    if t.from[fi] != NONE { return }
+    t.from[fi] = t.tris.len().to_u32()
+    m.triangulate_face_corners_into(fi, mut t.tris)
+    t.count[fi] = t.tris.len().to_u32() - t.from[fi]
+}
+
+/// Quads that are not flat become the triangles their source face has.
+priv fn split_bent_quads(mut m: sculta.mesh.PolyMesh) {
+    let bent: Vec<u64> = []
+    for fi in 0..m.faces.len() {
+        if m.faces[fi].n != 4 { continue }
+        let l = m.loop_of(fi)
+        let p: [sculta.math.Vec3; 4] = [m.verts[l[0].to_u64()], m.verts[l[1].to_u64()], m.verts[l[2].to_u64()], m.verts[l[3].to_u64()]]
+        let k: u64 = if sculta.mesh.quad_uses_02(p[0], p[1], p[2], p[3]) { 0 } else { 1 }
+        let d = p[k + 2].sub(p[k])
+        let n0 = p[k + 1].sub(p[k]).cross(d).normalized()
+        let n1 = d.cross(p[(k + 3) % 4].sub(p[k])).normalized()
+        if n0.dot(n1) < 1.0 - 1e-6 { bent.push(fi) }
+    }
+    if bent.len() == 0 { return }
+    let old = std.mem.replace(mut m.faces, [])
+    let corners = std.mem.replace(mut m.corners, [])
+    let colors = std.mem.replace(mut m.colors, [])
+    let at: u64 = 0
+    let tris: Vec<[u32; 3]> = []
+    for fi in 0..old.len() {
+        let f = old[fi]
+        tris.clear()
+        let whole = at == bent.len() || bent[at] != fi
+        if !whole {
+            at += 1
+            let c = f.start.to_u64()
+            let p: [sculta.math.Vec3; 4] = [m.verts[corners[c].to_u64()], m.verts[corners[c + 1].to_u64()], m.verts[corners[c + 2].to_u64()], m.verts[corners[c + 3].to_u64()]]
+            if sculta.mesh.quad_uses_02(p[0], p[1], p[2], p[3]) {
+                tris.push([0, 1, 2])
+                tris.push([0, 2, 3])
+            } else {
+                tris.push([1, 2, 3])
+                tris.push([1, 3, 0])
+            }
+        }
+        let pieces = if whole { 1 } else { tris.len() }
+        for i in 0..pieces {
+            let g = f
+            g.start = m.corners.len().to_u32()
+            g.n = if whole { f.n } else { 3 }
+            for j in 0..g.n {
+                let c = (f.start + if whole { j } else { tris[i][j.to_u64()] }).to_u64()
+                m.corners.push(corners[c])
+                if colors.len() > 0 { m.colors.push(colors[c]) }
+            }
+            m.faces.push(g)
+        }
+    }
+}
+
+/// Where output corner `i`, at `p`, lies on face `fi` of `m`.
+priv fn corner_sample(m: sculta.mesh.PolyMesh, fi: u64, t: FaceTris, i: u64, p: sculta.math.Vec3, tol: f64) -> CornerSample fails { sculta.Error } {
+    let l = m.loop_of(fi)
+    let from = t.from[fi].to_u64()
+    let to = from + t.count[fi].to_u64()
+    if from == to { fail sculta.Error { msg: "source face $fi has no valid triangulation" } }
+    // A corner of the source keeps its exact values. Try the same place in the loop first: a loop
+    // can pass one point twice.
+    let hit = l.len()
+    for step in 0..l.len() {
+        let c = (i + step) % l.len()
+        if m.verts[l[c].to_u64()] == p {
+            hit = c
+            break
+        }
+    }
+    let best = CornerSample { indices: [0; 3], weights: [0.0; 3] }
+    let far = std.f64.INFINITY
+    for k in from..to {
+        let c = t.tris[k]
+        let idx: [u64; 3] = [c[0].to_u64(), c[1].to_u64(), c[2].to_u64()]
+        for j in 0..3 {
+            if idx[j] == hit {
+                let w: [f64; 3] = [0.0; 3]
+                w[j] = 1.0
+                return CornerSample { indices: idx, weights: w }
+            }
+        }
+        let got = sculta.spatial.closest_barycentric_on_tri(p, [m.verts[l[idx[0]].to_u64()], m.verts[l[idx[1]].to_u64()], m.verts[l[idx[2]].to_u64()]])
+        if got is .Some((d, w)) {
+            if d < far {
+                far = d
+                best = CornerSample { indices: idx, weights: w }
+            }
+        }
+    }
+    if far == std.f64.INFINITY { fail sculta.Error { msg: "corner outside source polygon" } }
+    if !(far <= tol * tol) { fail sculta.Error { msg: "corner outside source polygon (dist ${sci(far.sqrt(), 3)} > tol ${sci(tol, 3)})" } }
+    best
+}
+
+/// Boolean operation that also returns the source face of every output face and gives cut faces
+/// blended UVs. Fails on faces with UVs on only some corners, when the tool had to be shifted,
+/// and when a corner is off its source face.
+pub fn boolean_op_with_uvs(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op: BoolOp, b_name: Option<str>, op_id: u32) -> (sculta.mesh.PolyMesh, Vec<BooleanSource>) fails { sculta.Error } {
+    boolean_op_with_corner_map(a, b, op, b_name, op_id, { _, _ => () })?
+}
+
+/// Like `boolean_op_with_uvs`, and calls `on_corner(source, sample)` for each corner of the
+/// output faces in order. Nothing is called when the operation fails.
+pub fn boolean_op_with_corner_map(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op: BoolOp, b_name: Option<str>, op_id: u32, on_corner: (BooleanSource, CornerSample) -> ()) -> (sculta.mesh.PolyMesh, Vec<BooleanSource>) fails { sculta.Error } {
+    check_uvs(a, "base")?
+    check_uvs(b, "tool")?
+    let na = a.faces.len()
+    let nb = b.faces.len()
+    let out = boolean_op(numbered(a, 1), numbered(b, na + 1), op, b_name, op_id)?
+    let nudges = take_tool_nudges(mut out)
+    if nudges.len() > 0 { fail sculta.Error { msg: tool_nudge_warning(nudges) ?? "boolean required tool perturbation" } }
+    split_bent_quads(mut out)
+    out.nudges.append_copy(a.nudges)
+    out.nudges.append_copy(b.nudges)
+    out.next_lineage = if a.next_lineage > b.next_lineage { a.next_lineage } else { b.next_lineage }
+
+    let box = a.aabb()
+    for p in b.verts { box.include(p) }
+    let tol = 1e-4 * box.size().len().max(1.0)
+    let tris_a = FaceTris.new(na)
+    let tris_b = FaceTris.new(nb)
+    let sources: Vec<BooleanSource> = Vec.with_capacity(out.faces.len())
+    let samples: Vec<CornerSample> = Vec.with_capacity(out.corners.len())
+    let uvs: Vec<[f32; 2]> = []
+    let with_uvs = a.uvs.len() > 0 || b.uvs.len() > 0
+    if with_uvs { uvs = Vec.filled<[f32; 2]>(out.corners.len(), NO_UV) }
+    for fi in 0..out.faces.len() {
+        let f = out.faces[fi]
+        let id = f.lineage
+        if id == 0 || id > na + nb { fail sculta.Error { msg: "boolean output face has unrecognized source lineage $id" } }
+        let is_a = id <= na
+        let src = if is_a { id - 1 } else { id - 1 - na }
+        sources.push(if is_a { .Base(src) } else { .Tool(src) })
+        out.faces[fi].lineage = if is_a { a.faces[src].lineage } else { b.faces[src].lineage }
+        if is_a { tris_a.need(a, src) } else { tris_b.need(b, src) }
+        for i in 0..f.n.to_u64() {
+            let c = f.start.to_u64() + i
+            let p = out.verts[out.corners[c].to_u64()]
+            let s = if is_a { corner_sample(a, src, tris_a, i, p, tol)? } else { corner_sample(b, src, tris_b, i, p, tol)? }
+            samples.push(s)
+            if with_uvs { uvs[c] = if is_a { source_uv(a, src, s) } else { source_uv(b, src, s) } }
+        }
+    }
+    out.uvs = uvs
+    for fi in 0..out.faces.len() {
+        let f = out.faces[fi]
+        for c in f.start.to_u64()..(f.start + f.n).to_u64() { on_corner(sources[fi], samples[c]) }
+    }
+    (out, sources)
+}
+
+/// The UV at sample `s` of face `fi`, or `NO_UV` when the face has none.
+priv fn source_uv(m: sculta.mesh.PolyMesh, fi: u64, s: CornerSample) -> [f32; 2] {
+    if m.uvs.len() == 0 { return NO_UV }
+    let f = m.faces[fi]
+    s.interpolate(m.uvs[f.start.to_u64()..(f.start + f.n).to_u64()]) ?? NO_UV
+}

@@ -124,6 +124,7 @@ pub fn union_components(m: sculta.mesh.PolyMesh, op_id: u32) -> sculta.mesh.Poly
     let acc = sculta.mesh.PolyMesh.new()
     for p in 0..count {
         let sub = shell_of(m)
+        if p > 0 { sub.nudges = [] }
         for v in 0..slot.len() { slot[v] = NONE }
         for fi in 0..part.len() {
             if part[fi].to_u64() != p { continue }

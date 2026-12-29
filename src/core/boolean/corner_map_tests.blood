@@ -1,0 +1,143 @@
+namespace sculta.boolean
+
+const ALL_OPS: [BoolOp; 3] = [.Union, .Difference, .Intersect]
+
+priv fn moved(move m: sculta.mesh.PolyMesh, x: f64, y: f64, z: f64) -> sculta.mesh.PolyMesh {
+    let out = m
+    for i in 0..out.verts.len() { out.verts[i] = out.verts[i].add(sculta.math.v3(x, y, z)) }
+    for i in 0..out.surfaces.len() { out.surfaces[i].origin = out.surfaces[i].origin.add(sculta.math.v3(x, y, z)) }
+    out
+}
+
+/// Each corner gets `(x + shift, z)`.
+priv fn project_uvs(mut m: sculta.mesh.PolyMesh, shift: f64) {
+    m.uvs = [[(m.verts[v.to_u64()].x + shift).to_f32(), m.verts[v.to_u64()].z.to_f32()] for v in m.corners]
+}
+
+test "corner samples blend values and normals" {
+    let half = CornerSample { indices: [2, 0, 1], weights: [0.5, 0.5, 0.0] }
+    let red: [f32; 4] = [1.0, 0.0, 0.0, 1.0]
+    let green: [f32; 4] = [0.0, 1.0, 0.0, 1.0]
+    let clear_blue: [f32; 4] = [0.0, 0.0, 1.0, 0.0]
+    let three: [[f32; 4]; 3] = [red, green, clear_blue]
+    let two: [[f32; 4]; 2] = [red, green]
+    let want: [f32; 4] = [0.5, 0.0, 0.5, 0.5]
+    assert half.interpolate(three) == .Some(want)
+    assert half.interpolate(two).is_none()
+    let x: [f32; 3] = [1.0, 0.0, 0.0]
+    let y: [f32; 3] = [0.0, 1.0, 0.0]
+    let z: [f32; 3] = [0.0, 0.0, 1.0]
+    let back: [f32; 3] = [-1.0, 0.0, 0.0]
+    let xzy: [[f32; 3]; 3] = [x, z, y]
+    let .Some(n) = half.interpolate_normal(xzy) else { assert false }
+    assert (n[0] - 0.70710677).abs() < 1e-6 && (n[1] - 0.70710677).abs() < 1e-6 && n[2].abs() < 1e-6
+    let xz: [[f32; 3]; 2] = [x, z]
+    assert half.interpolate_normal(xz).is_none()
+    let opposite: [[f32; 3]; 3] = [x, z, back]
+    assert half.interpolate_normal(opposite).is_none()
+    let exact = CornerSample { indices: [2, 0, 1], weights: [0.0, 1.0, 0.0] }
+    let signed_zero: [f32; 3] = [-0.0, 1.0, -0.0]
+    let layer: [[f32; 3]; 3] = [signed_zero, x, y]
+    let .Some(p) = exact.interpolate(layer) else { assert false }
+    let .Some(q) = exact.interpolate_normal(layer) else { assert false }
+    for k in 0..3 { assert p[k].to_bits() == signed_zero[k].to_bits() && q[k].to_bits() == signed_zero[k].to_bits() }
+    let broken = CornerSample { indices: [0, 1, 2], weights: [std.f64.NAN, 0.5, 0.5] }
+    assert broken.interpolate(layer).is_none() && broken.interpolate_normal(layer).is_none()
+}
+
+test "a boolean carries UVs and corner samples" {
+    let ball_ = sculta.primitives.make_sphere(1.0, 32, 16, 1)
+    let block = moved(sculta.primitives.make_box(0.8, 0.8, 0.8, 2), 0.2, 0.1, 0.9)
+    project_uvs(mut ball_, 0.0)
+    project_uvs(mut block, 2.0)
+    for op in ALL_OPS {
+        let (out, sources) = boolean_op_with_uvs(ball_, block, op, .None, 3)?
+        let from: Vec<BooleanSource> = []
+        let samples: Vec<CornerSample> = []
+        let (mapped, mapped_sources) = boolean_op_with_corner_map(ball_, block, op, .None, 3, { s, c =>
+            from.push(s)
+            samples.push(c)
+        })?
+        assert sources.len() == out.faces.len() && mapped_sources == sources && samples.len() == mapped.corners.len()
+        let tools: u64 = 0
+        let at: u64 = 0
+        for fi in 0..out.faces.len() {
+            let shift: f64 = 0.0
+            let mesh = ball_.clone()
+            let sf: u64 = 0
+            match sources[fi] {
+                .Base(f) => { sf = f }
+                .Tool(f) => {
+                    sf = f
+                    shift = 2.0
+                    mesh = block.clone()
+                    tools += 1
+                }
+            }
+            assert out.faces[fi].lineage == mesh.faces[sf].lineage
+            for c in out.faces[fi].start.to_u64()..(out.faces[fi].start + out.faces[fi].n).to_u64() {
+                let p = out.verts[out.corners[c].to_u64()]
+                assert (out.uvs[c][0].to_f64() - p.x - shift).abs() < 2e-6 && (out.uvs[c][1].to_f64() - p.z).abs() < 2e-6
+                assert from[at] == sources[fi]
+                let blend = sculta.math.ZERO
+                for k in 0..3 { blend = blend.add_scaled(mesh.verts[mesh.loop_of(sf)[samples[at].indices[k]].to_u64()], samples[at].weights[k]) }
+                assert blend.sub(p).len() < 2e-6
+                at += 1
+            }
+        }
+        assert tools > 0
+    }
+    let torn = ball_.clone()
+    torn.uvs[torn.faces[5].start.to_u64()] = NO_UV
+    let calls: u64 = 0
+    let failed = try boolean_op_with_corner_map(torn, block, .Union, .None, 3, { _, _ => calls += 1 })
+    let .Err(e) = failed else { assert false }
+    assert e.msg == "incomplete UV array on base face 5: ${torn.faces[5].n - 1} UVs for ${torn.faces[5].n} vertices"
+    assert calls == 0
+}
+
+/// Pieces of face `fi` of a raised cube after a cut in its top: their corner counts.
+priv fn cut_raised(raise: f64) -> Vec<Vec<u32>> fails { sculta.Error } {
+    let unit: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+    let base = sculta.primitives.make_box(2.0, 2.0, 2.0, 1)
+    base.verts[0].z += raise
+    for i: u64 in 0..24 { base.uvs.push(unit[i % 4]) }
+    let (out, sources) = boolean_op_with_uvs(base, moved(sculta.primitives.make_box(0.7, 0.6, 0.8, 2), 0.13, 0.17, 0.9), .Difference, .None, 3)?
+    let pieces: Vec<Vec<u32>> = [[], [], [], [], [], []]
+    for fi in 0..out.faces.len() {
+        if sources[fi] is .Base(f) {
+            pieces[f].push(out.faces[fi].n)
+            if out.faces[fi].n == 4 && f > 0 { for k in 0..4 { assert out.uvs[out.faces[fi].start.to_u64() + k] == unit[k] } }
+        }
+    }
+    pieces
+}
+
+test "untouched quads come back whole" {
+    let flat = cut_raised(0.000_002)?
+    for f in 1..6 { assert flat[f] == [4] }
+    let bent = cut_raised(0.15)?
+    assert bent[1] == [3, 3]
+}
+
+/// A box whose bottom is a fan around its middle.
+test "UVs on fanned faces" {
+    let box = sculta.primitives.make_box(2.0, 2.0, 2.0, 1)
+    let base = sculta.mesh.PolyMesh.new()
+    for p in box.verts { let _ = base.add_vert(p) }
+    for fi in 0..6 {
+        let l = box.loop_of(fi)
+        let mid = base.add_vert(box.face_centroid(fi))
+        for k: u64 in 0..4 { let _ = base.add_face([l[k], l[(k + 1) % 4], mid], 1) }
+    }
+    let tool = moved(sculta.primitives.make_box(0.8, 0.8, 0.8, 2), 0.2, 0.1, 0.9)
+    project_uvs(mut base, 0.0)
+    project_uvs(mut tool, 2.0)
+    for op in ALL_OPS {
+        let (out, sources) = boolean_op_with_uvs(base, tool, op, .None, 3)?
+        assert sources.len() == out.faces.len() && is_closed(out)
+        let tools: u64 = 0
+        for s in sources { if s is .Tool(_) { tools += 1 } }
+        assert tools > 0
+    }
+}
