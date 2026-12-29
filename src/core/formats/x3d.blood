@@ -1,0 +1,252 @@
+namespace sculta.formats
+
+priv fn x3d_header(mut out: std.bytes.Bytes) {
+    line(mut out, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+    line(mut out, "<X3D profile=\"Interchange\" version=\"3.3\" xmlns:xsd=\"http://www.w3.org/2001/XMLSchema-instance\">")
+    line(mut out, "  <head><meta name=\"generator\" content=\"sculta-core ${sculta.VERSION}\"/></head>")
+    line(mut out, "  <Scene>")
+}
+
+priv fn x3d_shape(mut out: std.bytes.Bytes, name: str, m: sculta.mesh.PolyMesh, yup: bool) {
+    let c = representative_color(m)
+    let clear = (1.0 - c[3]).max(0.0).min(1.0)
+    line(mut out, "    <Group DEF=\"${xml_escape(name)}\">")
+    line(mut out, "      <Shape>")
+    line(mut out, "        <Appearance><Material diffuseColor=\"${fixed32(c[0], 5)} ${fixed32(c[1], 5)} ${fixed32(c[2], 5)}\" transparency=\"${fixed32(clear, 5)}\"/></Appearance>")
+    out.push_str("        <IndexedFaceSet solid=\"true\" coordIndex=\"")
+    let first = true
+    for fi in 0..m.faces.len() {
+        for v in m.loop_of(fi) {
+            if !first { out.push_byte(' ') }
+            first = false
+            out.push_u64(v.to_u64())
+        }
+        out.push_str(" -1")
+    }
+    line(mut out, "\">")
+    out.push_str("          <Coordinate point=\"")
+    for vi in 0..m.verts.len() {
+        if vi > 0 { out.push_byte(' ') }
+        let v = m.verts[vi]
+        push_point(mut out, if yup { zup_to_yup(v) } else { v }, " ")
+    }
+    line(mut out, "\"/>")
+    line(mut out, "        </IndexedFaceSet>")
+    line(mut out, "      </Shape>")
+    line(mut out, "    </Group>")
+}
+
+priv fn x3d_end(mut out: std.bytes.Bytes) {
+    line(mut out, "  </Scene>")
+    line(mut out, "</X3D>")
+}
+
+pub fn write_scene_x3d_bytes(parts: [(str, view sculta.mesh.PolyMesh)], yup: bool) -> Vec<u8> fails { sculta.Error } {
+    let keep = keep_parts(parts)
+    if keep.len() == 0 { fail sculta.Error { msg: "cannot export empty scene to X3D" } }
+    let out = std.bytes.Bytes.with_capacity(4096)
+    x3d_header(mut out)
+    for k in 0..keep.len() { x3d_shape(mut out, parts[keep[k]].0, parts[keep[k]].1, yup) }
+    x3d_end(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn write_x3d_bytes(m: sculta.mesh.PolyMesh, yup: bool) -> Vec<u8> fails { sculta.Error } {
+    if !has_geometry(m) { fail sculta.Error { msg: "cannot export empty scene to X3D" } }
+    let out = std.bytes.Bytes.with_capacity(4096)
+    x3d_header(mut out)
+    x3d_shape(mut out, "mesh", m, yup)
+    x3d_end(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv struct X3d {
+    yup: bool
+    transforms: Vec<[[f64; 4]; 4]> = []
+    names: Vec<str> = []
+    color: Option<[f32; 4]> = .None
+    /// 0 no index, 1 `coordIndex`, 2 triangle `index`.
+    mode: u64 = 0
+    coord_index: Vec<i64> = []
+    tri_index: Vec<u64> = []
+    points: Vec<sculta.math.Vec3> = []
+    parts: Vec<(str, sculta.mesh.PolyMesh)> = []
+    used: Set<str> = Set.new()
+    faces: u64 = 0
+    work: u64 = 0
+}
+
+/// Build the mesh of the face set that just closed.
+priv fn flush(mut s: X3d, name: str) fails { sculta.Error } {
+    let np = s.points.len()
+    if np == 0 { return }
+    let index: Vec<u64> = []
+    let lens: Vec<u64> = []
+    if s.mode == 1 {
+        let start: u64 = 0
+        for k in 0..s.coord_index.len() + 1 {
+            let v: i64 = if k < s.coord_index.len() { s.coord_index[k] } else { -1 }
+            if v >= 0 {
+                index.push(v.to_u64())
+                continue
+            }
+            if index.len() - start >= 3 {
+                lens.push(index.len() - start)
+            } else {
+                index.truncate(start)
+            }
+            start = index.len()
+        }
+    } else if s.mode == 2 {
+        for t in 0..s.tri_index.len() / 3 {
+            for k in 0..3 { index.push(s.tri_index[t * 3 + k]) }
+            lens.push(3)
+        }
+    }
+    if lens.len() == 0 { return }
+    s.work += np + index.len()
+    if s.work > 20000000 { fail sculta.Error { msg: "X3D exceeds max face budget ($MAX_IMPORT_FACES)" } }
+    let xf = IDENTITY
+    if s.transforms.len() > 0 { xf = s.transforms[s.transforms.len() - 1] }
+    let flip = mat4_det3(xf) < 0.0
+    let m = sculta.mesh.PolyMesh.new()
+    if s.color is .Some(c) {
+        let label: str = if name.is_empty() { "x3d_mat" } else { name.clone() }
+        add_material(mut m, label, c)
+    }
+    let tags = imported_tags(mut m)
+    let weld = Weld.new(std.num.min(np, index.len()))
+    let ring: Vec<u32> = []
+    let at: u64 = 0
+    for len in lens {
+        if s.faces >= MAX_IMPORT_FACES { fail sculta.Error { msg: "X3D exceeds max face budget ($MAX_IMPORT_FACES)" } }
+        ring.clear()
+        for k in at..at + len {
+            let vi = index[k]
+            if vi >= np { fail sculta.Error { msg: "X3D coordinate index out of bounds" } }
+            ring_push(mut ring, weld.vertex(mut m, doc_point(xf, s.points[vi], if s.yup { 1 } else { 2 })))
+        }
+        at += len
+        ring_close(mut ring)
+        if flip { reverse(mut ring) }
+        if ring.len() >= 3 {
+            let _ = push_face(mut m, ring, tags)
+            s.faces += 1
+        }
+    }
+    if m.faces.len() > 0 {
+        ensure_outward(mut m)
+        s.parts.push((push_unique_name(name, mut s.used), m))
+    }
+}
+
+priv fn pop_name(mut s: X3d) {
+    if s.names.len() > 0 { s.names.truncate(s.names.len() - 1) }
+}
+
+priv fn x3d_end_tag(mut s: X3d, local: str) fails { sculta.Error } {
+    if local == "Transform" {
+        if s.transforms.len() > 0 { s.transforms.truncate(s.transforms.len() - 1) }
+        pop_name(mut s)
+    } else if local == "Group" {
+        pop_name(mut s)
+    } else if local == "IndexedFaceSet" || local == "IndexedTriangleSet" {
+        let name: str = "shape"
+        let i = s.names.len()
+        while i > 0 {
+            i -= 1
+            if !s.names[i].is_empty() {
+                name = s.names[i].clone()
+                break
+            }
+        }
+        flush(mut s, name)?
+        s.points.clear()
+        s.mode = 0
+    } else if local == "Shape" {
+        s.color = .None
+        pop_name(mut s)
+    }
+}
+
+priv fn attr_numbers(x: Xml, key: str) -> Vec<f64> {
+    let v = x.attr(key) ?? return []
+    f64_list(std.bytes.of_str(v))
+}
+
+priv fn push_name(mut s: X3d, x: Xml) fails { sculta.Error } {
+    if s.names.len() >= 4096 { fail sculta.Error { msg: "X3D node hierarchy exceeds max nesting depth" } }
+    s.names.push(x.attr_or("def", ""))
+}
+
+priv fn x3d_start_tag(mut s: X3d, x: Xml, local: str) fails { sculta.Error } {
+    if local == "Transform" {
+        if x.self_closing { return }
+        let m = IDENTITY
+        if s.transforms.len() > 0 { m = s.transforms[s.transforms.len() - 1] }
+        let t = attr_numbers(x, "translation")
+        if t.len() >= 3 { m = mat4_mul(m, mat4_translate(sculta.math.v3(t[0], t[1], t[2]))) }
+        let r = attr_numbers(x, "rotation")
+        if r.len() >= 4 { m = mat4_mul(m, mat4_axis_angle(sculta.math.v3(r[0], r[1], r[2]), r[3])) }
+        let c = attr_numbers(x, "scale")
+        if c.len() >= 3 { m = mat4_mul(m, mat4_scale(sculta.math.v3(c[0], c[1], c[2]))) }
+        push_name(mut s, x)?
+        s.transforms.push(m)
+    } else if local == "Group" || local == "Shape" {
+        if !x.self_closing { push_name(mut s, x)? }
+    } else if local == "Material" {
+        let c = attr_numbers(x, "diffusecolor")
+        if c.len() >= 3 {
+            let clear = x.attr_f64("transparency") ?? 0.0
+            s.color = .Some([
+                c[0].max(0.0).min(1.0).to_f32(),
+                c[1].max(0.0).min(1.0).to_f32(),
+                c[2].max(0.0).min(1.0).to_f32(),
+                (1.0 - clear.to_f32()).max(0.0).min(1.0),
+            ])
+        }
+    } else if local == "IndexedFaceSet" {
+        s.points.clear()
+        s.mode = 0
+        if x.attr("coordindex") is .Some(v) {
+            s.mode = 1
+            s.coord_index = i64_list(std.bytes.of_str(v))
+        }
+    } else if local == "IndexedTriangleSet" {
+        s.points.clear()
+        s.mode = 0
+        if x.attr("index") is .Some(v) {
+            s.mode = 2
+            s.tri_index = u64_list(std.bytes.of_str(v))
+        }
+    } else if local == "Coordinate" {
+        if x.attr("point") is .Some(v) {
+            let n = f64_list(std.bytes.of_str(v))
+            if n.len() / 3 > MAX_IMPORT_VERTS { fail sculta.Error { msg: "X3D exceeds max vertex budget ($MAX_IMPORT_VERTS)" } }
+            s.points.clear()
+            for k in 0..n.len() / 3 { s.points.push(sculta.math.v3(n[k * 3], n[k * 3 + 1], n[k * 3 + 2])) }
+        }
+    }
+}
+
+/// X3D shapes; the format is Y-up, `convert_yup` turns it Z-up.
+pub fn read_x3d_parts(bytes: [u8], convert_yup: bool) -> Vec<(str, sculta.mesh.PolyMesh)> fails { sculta.Error } {
+    if bytes.len() > MAX_IMPORT_BYTES { fail sculta.Error { msg: "X3D exceeds max size ($MAX_IMPORT_BYTES bytes)" } }
+    let _ = utf8(bytes, "X3D")?
+    let s = X3d { yup: convert_yup }
+    let x = Xml.new()
+    while x.next_tag(bytes)? {
+        if x.is_end {
+            x3d_end_tag(mut s, x.local().clone())?
+        } else {
+            x3d_start_tag(mut s, x, x.local().clone())?
+        }
+    }
+    if s.parts.len() == 0 { fail sculta.Error { msg: "X3D contained no valid IndexedFaceSet/IndexedTriangleSet meshes" } }
+    std.mem.replace(mut s.parts, [])
+}
+
+pub fn read_x3d_bytes(bytes: [u8]) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let parts = read_x3d_parts(bytes, true)?
+    merge_parts(move parts, "X3D contained no valid meshes")?
+}

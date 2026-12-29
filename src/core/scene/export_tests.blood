@@ -1,0 +1,145 @@
+namespace sculta.scene
+
+fn json_of(glb: [u8]) -> str {
+    let n = glb[12].to_u64() | glb[13].to_u64() << 8 | glb[14].to_u64() << 16 | glb[15].to_u64() << 24
+    std.text.from_utf8_slice(glb[20..20 + n]) catch { std.Malformed { .. } => "not text" }
+}
+
+priv fn slab() -> sculta.mesh.PolyMesh { sculta.primitives.make_box(100.0, 50.0, 20.0, 1) }
+
+/// Largest x of the first accessor, the positions: half the length of a centred slab.
+priv fn half_x(s: Scene) -> str fails { SceneError } {
+    let j = json_of(s.export_scene_bytes("glb")?)
+    let i = j.find("\"max\":[") catch { std.NotFound { .. } => return "none" }
+    let e = j.find_from(",", i) catch { std.NotFound { .. } => return "none" }
+    j[i + 7..e].clone()
+}
+
+priv fn refused(s: Scene, ext: str) -> str {
+    match try s.export_scene_bytes(ext) { .Ok(_) => "", .Err(e) => e.text() }
+}
+
+priv fn lit_scene() -> Scene fails { SceneError } {
+    let s = Scene.new()
+    s.set_unit(.Millimeter)
+    let _ = s.add_box("b", 2.0, 2.0, 2.0, sculta.math.ZERO)?
+    let up = sculta.math.v3(0.0, 0.0, 1.0)
+    s.add_camera(SceneCamera { name: "cam", eye: sculta.math.v3(10.0, -10.0, 8.0), target: up, up, fov_deg: 35.0, znear: 0.1 })
+    s.add_camera(SceneCamera { name: "down", eye: sculta.math.v3(0.0, 0.0, 10.0), target: sculta.math.ZERO, up, fov_deg: 35.0, znear: 0.1, zfar: .Some(500.0) })
+    s.add_light(SceneLight { name: "s1", kind: .Spot, color: [1.0, 0.5, 0.25], intensity: 300.0, pos: sculta.math.v3(5.0, 5.0, 10.0), target: sculta.math.ZERO, inner_cone_deg: 10.0, outer_cone_deg: 20.0 })
+    s.add_light(SceneLight { name: "p", kind: .Point, color: [1.0, 1.0, 1.0], intensity: 1.0, pos: sculta.math.v3(5.0, -5.0, 10.0), target: sculta.math.ZERO, inner_cone_deg: 0.0, outer_cone_deg: 45.0 })
+    s
+}
+
+test "scene export: cameras and lights are written like the reference program" {
+    let s = lit_scene()?
+    let j = json_of(s.export_scene_bytes("glb")?)
+    assert j.contains("\"cameras\":[{\"name\":\"cam\",\"perspective\":{\"yfov\":0.6108652381980153,\"znear\":0.0001},\"type\":\"perspective\"},{\"name\":\"down\",\"perspective\":{\"yfov\":0.6108652381980153,\"zfar\":0.5,\"znear\":0.0001},\"type\":\"perspective\"}]")
+    assert j.contains("{\"color\":[1.0,0.5,0.25],\"intensity\":300.0,\"name\":\"s1\",\"spot\":{\"innerConeAngle\":0.17453292519943295,\"outerConeAngle\":0.3490658503988659},\"type\":\"spot\"}")
+    assert j.contains("{\"camera\":0,\"name\":\"cam\",\"rotation\":[-0.2104525485505153,0.3726225966663241,0.08717229984560569,0.8995905265185193],\"translation\":[0.01,0.008,0.01]}")
+    assert j.contains("\"scenes\":[{\"nodes\":[0,1,2,3,4]}]") && j.contains("KHR_lights_punctual")
+    assert s.cameras().len() == 2 && s.lights().len() == 2
+}
+
+test "scene export: a rollback brings the same file back" {
+    let s = lit_scene()?
+    let before = s.export_scene_bytes("glb")?
+    s.checkpoint("v")
+    let _ = s.add_box("other", 1.0, 1.0, 1.0, sculta.math.v3(9.0, 0.0, 0.0))?
+    s.set_unit(.Inch)
+    s.add_light(SceneLight { name: "x", kind: .Point, color: [1.0, 1.0, 1.0], intensity: 1.0, pos: sculta.math.ZERO, target: sculta.math.ZERO, inner_cone_deg: 0.0, outer_cone_deg: 45.0 })
+    assert s.export_scene_bytes("glb")? != before
+    s.rollback("v")?
+    assert s.export_scene_bytes("glb")? == before && s.export_scene_bytes("glb")? == before
+}
+
+test "scene export: groups, pivots and instances become nodes" {
+    let s = Scene.new()
+    let _ = s.add_box("base", 4.0, 4.0, 1.0, sculta.math.ZERO)?
+    let _ = s.add_box("pin", 1.0, 1.0, 2.0, sculta.math.v3(5.0, 0.0, 1.0))?
+    s.set_part_group("pin", "arm/left")?
+    s.set_group_pivot("arm/left", .Base)?
+    let t = sculta.instancing.Trs.from_translation(sculta.math.v3(0.0, 9.0, 0.0))
+    let _ = s.add_instances("peg", sculta.primitives.make_box(0.5, 0.5, 0.5, 1), [sculta.instancing.IDENTITY, t], .None)?
+    let j = json_of(s.export_scene_bytes("glb")?)
+    for name in ["base", "pin", "arm", "left", "peg_0", "peg_1"] { assert j.contains("\"name\":\"$name\"") }
+    // glTF is Y-up: the foot of the pin at (5, 0, 0) stays there, and y = 9 becomes z = -9.
+    assert j.contains("\"name\":\"left\",\"translation\":[5.0,0.0,-0.0]") && j.contains("0.0,0.0,-9.0]")
+    assert j.contains("\"watertight\":true") && j.contains("\"components\":1")
+}
+
+test "scene export: undo and rollback bring the unit back" {
+    let s = Scene.new()
+    let _ = s.set_part("case", slab())?
+    s.set_unit(.Centimeter)
+    s.checkpoint("cm")
+    assert half_x(s)? == "0.5"
+    s.push_undo()
+    s.set_unit(.Foot)
+    assert half_x(s)?.starts_with("15.2")
+    s.undo()?
+    assert s.unit() == .Centimeter && half_x(s)? == "0.5"
+    s.set_unit(.Millimeter)
+    assert half_x(s)?.starts_with("0.05")
+    s.rollback("cm")?
+    assert s.unit() == .Centimeter && half_x(s)? == "0.5"
+}
+
+test "scene export: a loose mesh takes the unit of the scene" {
+    let s = Scene.new()
+    s.set_unit(.Millimeter)
+    let xml = s.export_mesh_bytes(slab(), "glb")?
+    assert json_of(xml).contains("0.05")
+    let t = Scene.new()
+    assert s.export_mesh_bytes(slab(), "stl")? == t.export_mesh_bytes(slab(), "stl")?
+    assert s.export_mesh_bytes(slab(), "obj")? != [] && s.export_mesh_bytes(slab(), "3mf")? != t.export_mesh_bytes(slab(), "3mf")?
+}
+
+test "scene export: every format answers, others are refused with the list" {
+    let s = Scene.new()
+    assert refused(s, "glb") == "operation failed: cannot export empty scene to GLB"
+    assert refused(s, "obj") == "scene has no parts to export" && refused(s, "stl") == "scene has no parts to export"
+    let _ = s.set_part("slab", slab())?
+    for ext in ["glb", "gltf", "obj", "stl", "3mf", "ply", "off", "usda", "usdz", "dae", "amf", "x3d", "wrl", "vox", "dxf", "step", "stp", "png", "svg", "GLB", ".stl"] {
+        assert refused(s, ext) == ""
+    }
+    let fbx = refused(s, "fbx")
+    assert fbx.contains("(supported: .glb") && fbx.contains("export .glb and convert it in Blender")
+    let iges = refused(s, "iges")
+    assert iges.contains("(supported: .glb") && !iges.contains("Blender")
+    assert refused(s, "").contains("supported")
+}
+
+test "scene export: files on disk equal the bytes, a refused one is not made" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sculta-scene-export")?.keep()
+        let s = Scene.new()
+        let first = "first \"part\""
+        let _ = s.set_part(first, slab())?
+        let _ = s.set_part("last", slab())?
+        for part in [Option.Some(first), .None] {
+            let bytes = s.export_part_glb_bytes(part)?
+            let name = if part.is_some() { "first \\\"part\\\"" } else { "last" }
+            assert json_of(bytes).contains("\"name\":\"$name\"")
+            let inv = s.export("$dir/part.glb", part)?
+            assert inv.volume == 100000.0 && std.sys.Fs.read("$dir/part.glb")? == bytes
+        }
+        let size = s.export_scene_path("$dir/all.STL")?
+        assert std.sys.Fs.read("$dir/all.STL")?.len() == size && std.sys.Fs.read("$dir/all.STL")? == s.export_scene_bytes("stl")?
+        for ext in ["FBX", "pdf", "nope"] {
+            assert (try s.export_scene_path("$dir/no.$ext")).is_err() && !std.sys.Fs.exists("$dir/no.$ext")?
+        }
+        assert (try s.export("$dir/no.glb", .Some("missing"))) is .Err(e) && e.text().starts_with("unknown part 'missing'")
+        assert !std.sys.Fs.exists("$dir/no.glb")?
+    }
+}
+
+test "scene export: a part keeps its name when the pivot moves its node" {
+    let s = Scene.new()
+    s.now.export_settings.pivot = .Base
+    let lid = slab()
+    lid.translate(sculta.math.v3(0.0, 0.0, 40.0))
+    let _ = s.set_part("lid", lid)?
+    let j = json_of(s.export_part_glb_bytes(.None)?)
+    assert j.contains("\"name\":\"lid\"") && j.contains("\"translation\":[0.0,30.0,")
+}

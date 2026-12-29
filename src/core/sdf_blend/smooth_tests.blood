@@ -1,0 +1,39 @@
+namespace sculta.sdf_blend
+
+priv fn near(a: f64, b: f64) -> bool { (a - b).abs() < 1e-9 * std.f64.max(1.0, b.abs()) }
+
+priv fn run(op: SmoothBoolOp) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    smooth_boolean(sculta.deform.test_box(2.0, 2.0, 2.0), sculta.deform.test_box(1.0, 1.0, 3.0), op, 0.2, 0.2, 5)?
+}
+
+priv fn check(op: SmoothBoolOp, faces: u64, verts: u64, volume: f64) fails { sculta.Error } {
+    let out = run(op)?
+    let inv = sculta.invariants.MeshInvariants.compute(out)
+    assert inv.watertight && inv.non_manifold_edges == 0
+    assert out.faces.len() == faces
+    assert out.verts.len() == verts
+    assert near(sculta.deform.triangle_volume(out), volume)
+}
+
+test "smooth union matches the reference" { check(SmoothBoolOp.Union, 742, 744, 9.174318677765294)? }
+test "smooth difference matches the reference" { check(SmoothBoolOp.Difference, 1024, 1024, 5.788050381958496)? }
+test "smooth intersection matches the reference" { check(SmoothBoolOp.Intersection, 238, 240, 1.7900837758081591)? }
+
+priv fn message(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, radius: f64, voxel: f64) -> str {
+    try {
+        smooth_boolean(a, b, SmoothBoolOp.Intersection, radius, voxel, 1)?
+        "ok"
+    } catch {
+        sculta.Error { msg } => msg,
+    }
+}
+
+test "smooth boolean refusals" {
+    let b = sculta.deform.test_box(1.0, 1.0, 1.0)
+    assert message(b, b, -1.0, 0.0) == "smooth boolean: radius must be finite and >= 0 (got -1)"
+    assert message(b, b, 0.1, -2.0) == "smooth boolean: voxel_size must be finite and >= 0 (got -2)"
+    assert message(b, sculta.mesh.PolyMesh.new(), 0.1, 0.0) == "smooth boolean: empty mesh"
+    let far = sculta.deform.test_box(1.0, 1.0, 1.0)
+    for i in 0..far.verts.len() { far.verts[i] = far.verts[i].add(sculta.math.v3(10.0, 0.0, 0.0)) }
+    assert message(b, far, 0.1, 0.0) == "smooth boolean: empty domain"
+}

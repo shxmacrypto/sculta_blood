@@ -1,0 +1,143 @@
+namespace sculta.cdt
+
+priv fn rnd(mut s: u64) -> f64 {
+    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (s >> 11).to_f64() / 9007199254740992.0
+}
+
+/// Every triangle turns left, neighbours agree, and the area adds up.
+priv fn check_mesh(c: Cdt) {
+    let sum = 0.0
+    for t in 0..c.tri_count() {
+        assert c.area2(t) > 0.0
+        sum += c.area2(t)
+    }
+    assert (sum - c.area2_of_corners()).abs() <= 1e-9 * c.area2_of_corners()
+    for i in 0..c.v.len() {
+        let e = i.to_u32()
+        let f = c.adj[i]
+        if f != NONE {
+            assert c.adj[f.to_u64()] == e
+            assert c.v[f.to_u64()] == c.v[next(e).to_u64()] && c.v[next(f).to_u64()] == c.v[i]
+            assert c.fixed[i] == c.fixed[f.to_u64()]
+        } else { assert c.fixed[i] }
+    }
+    for w in 0..c.p.len() { assert c.v[c.out_edge[w].to_u64()] == w.to_u32() }
+}
+
+priv fn is_fixed(c: Cdt, a: u32, b: u32) -> bool {
+    let e = c.find_edge(a, b)
+    if e == NONE { e = c.find_edge(b, a) }
+    e != NONE && c.fixed[e.to_u64()]
+}
+
+test "orientation has the exact sign next to a line" {
+    let a: [f64; 2] = [0.1, 0.1]
+    let b: [f64; 2] = [0.3, 0.3]
+    for k in 0..40u64 {
+        let x = 0.1 + 0.013 * k.to_f64()
+        let up = std.f64.from_bits(x.to_bits() + 1)
+        assert orient2d(a, b, [x, x]) == 0.0
+        assert orient2d(a, b, [x, up]) > 0.0
+        assert orient2d(a, b, [up, x]) < 0.0
+        assert orient2d(b, a, [x, up]) < 0.0
+    }
+    assert orient2d([0.0, 0.0], [1.0, 0.0], [0.0, 1.0]) == 1.0
+}
+
+test "insertion distinguishes corners, edges and the inside" {
+    let c = Cdt.with_capacity(8, 8)
+    let corners: [[f64; 2]; 3] = [[0.0, 0.0], [2.0, 0.0], [0.0, 2.0]]
+    for i in 0..3 {
+        assert c.reset(corners, 1e-9)
+        assert c.insert(corners[i]) == .Some(i.to_u32())
+        assert c.tri_count() == 1
+    }
+    let on: [[f64; 2]; 4] = [[0.0, 1.0], [1.0, 0.0], [1.0, 1.0], [0.5, -1e-9]]
+    for p in on {
+        assert c.reset(corners, 1e-9)
+        assert c.insert(p) == .Some(3)
+        assert c.tri_count() == 2
+    }
+    assert c.reset(corners, 1e-9)
+    assert c.insert([0.5, -1.1e-9]) == .None
+    assert c.insert([0.5, 1.1e-9]) == .Some(3)
+    assert c.tri_count() == 3
+    assert c.insert([0.5, 1.1e-9]) == .Some(3)
+    assert c.insert([std.f64.NAN, 0.0]) == .None
+    assert !c.reset([[0.0, 0.0], [1.0, 1.0], [2.0, 2.0]], 0.0)
+}
+
+test "constraints are split at vertices on their way" {
+    let c = Cdt.with_capacity(12, 24)
+    for extra in 0..4u64 {
+        assert c.reset([[0.0, 0.0], [16.0, 0.0], [0.0, 16.0]], 1e-9)
+        let pts: [f64; 5] = [1.0, 5.0, 3.0, 2.0, 6.0]
+        for x in pts { assert c.insert([x, x]).is_some() }
+        let more: [f64; 3] = [4.0, 7.0, 1.5]
+        for k in 0..extra { assert c.insert([more[k], more[k]]).is_some() }
+        assert c.constrain(3, 7).is_some()
+        check_mesh(c)
+        let path: Vec<u32> = [3, 6, 5, 4, 7]
+        if extra >= 1 { path = [3, 6, 5, 8, 4, 7] }
+        if extra == 3 { path = [3, 10, 6, 5, 8, 4, 7] }
+        for k in 1..path.len() { assert is_fixed(c, path[k - 1], path[k]) }
+        if extra >= 2 { assert !is_fixed(c, 7, 9) }
+    }
+}
+
+test "a fixed diagonal survives flips and later splits" {
+    let c = Cdt.with_capacity(8, 12)
+    assert c.reset([[0.0, 0.0], [8.0, 0.0], [0.0, 8.0]], 1e-9)
+    assert c.insert([2.0, 0.0]) == .Some(3)
+    assert c.insert([0.0, 2.0]) == .Some(4)
+    assert c.insert([2.0, 2.0]) == .Some(5)
+    check_mesh(c)
+    let missing = c.find_edge(0, 5) == NONE && c.find_edge(5, 0) == NONE
+    let a: u32 = if missing { 0 } else { 3 }
+    let b: u32 = if missing { 5 } else { 4 }
+    assert c.constrain(a, b).is_some()
+    check_mesh(c)
+    assert c.insert([1.0, 1.0]) == .Some(6)
+    check_mesh(c)
+    assert is_fixed(c, a, 6) && is_fixed(c, 6, b)
+}
+
+test "crossing constraints are refused" {
+    let c = Cdt.with_capacity(8, 12)
+    assert c.reset([[-10.0, -10.0], [20.0, -10.0], [-10.0, 20.0]], 0.0)
+    let square: [[f64; 2]; 4] = [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]]
+    for p in square { assert c.insert(p).is_some() }
+    assert c.constrain(3, 5).is_some()
+    assert c.constrain(4, 6).is_none()
+}
+
+test "random stars and grids stay valid and separate their inside" {
+    for seed in 1..60u64 {
+        let s = seed
+        let c = Cdt.with_capacity(64, 128)
+        assert c.reset([[-10.0, -10.0], [30.0, -10.0], [-10.0, 30.0]], 0.0)
+        let n: u64 = 5 + seed % 23
+        let ring: Vec<u32> = []
+        let area = 0.0
+        let pts: Vec<[f64; 2]> = []
+        for k in 0..n {
+            let (si, co) = std.f64.sin_cos(std.f64.TAU * k.to_f64() / n.to_f64())
+            let r = 0.5 + 3.0 * rnd(mut s)
+            pts.push([4.0 + r * co, 4.0 + r * si])
+        }
+        for p in pts { if c.insert(p) is .Some(i) { ring.push(i) } }
+        for _ in 0..30 { let _ = c.insert([(rnd(mut s) * 16.0).floor() * 0.5, (rnd(mut s) * 16.0).floor() * 0.5]) }
+        assert ring.len() == n
+        for k in 0..n {
+            assert c.constrain(ring[k], ring[(k + 1) % n]).is_some()
+            area += orient2d([4.0, 4.0], pts[k], pts[(k + 1) % n])
+        }
+        check_mesh(c)
+        assert c.compute_regions() == 2
+        let inside = c.label[(c.find_edge(ring[0], ring[1]) / 3).to_u64()]
+        let sum = 0.0
+        for t in 0..c.tri_count() { if c.label[t] == inside { sum += c.area2(t) } }
+        assert (sum - area).abs() < 1e-9
+    }
+}

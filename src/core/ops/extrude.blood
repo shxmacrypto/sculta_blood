@@ -1,0 +1,117 @@
+namespace sculta.ops
+
+/// Extrude selected faces along their average normal, or along `dir`, replacing them with side
+/// walls and a moved cap. Against the surface it carves a pocket.
+pub fn extrude_faces(m: sculta.mesh.PolyMesh, sel: sculta.selector.FaceSelector, dist: f64, dir: Option<sculta.math.Vec3>, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let picked = sel.select(m)
+    picked.sort()
+    dedup(mut picked)
+    if picked.len() == 0 { fail refuse("extrude: face selector matched 0 faces") }
+    let sum = sculta.math.ZERO
+    let own = sculta.math.ZERO
+    for fi in picked {
+        let twice = m.newell(fi)
+        sum = sum.add(twice.normalized())
+        own = own.add(twice.mul(0.5))
+    }
+    // Normals that cancel out leave only rounding noise, which is no direction.
+    if sum.len() < 1e-9 * picked.len().to_f64() { sum = sculta.math.ZERO }
+    let along = if dir is .Some(d) { d.normalized() } else { sum.normalized() }
+    if along.len_sq() < 1e-12 { fail refuse("extrude: selected faces have zero average normal") }
+    let offset = along.mul(dist)
+    if !offset.is_finite() { fail refuse("extrude: distance must be finite (got ${fmt_num(dist)})") }
+    if dist == 0.0 { fail refuse("extrude: distance must be non-zero (got ${fmt_num(dist)})") }
+    if offset.dot(own) < 0.0 { return carve_pocket(m, picked, offset, dist, op_id)? }
+
+    let out = m.clone()
+    out.clear_certs()
+    let nv = m.verts.len()
+    let moved: Vec<u32> = Vec.filled(nv, NONE)
+    for fi in picked {
+        for v in m.loop_of(fi) { moved[v.to_u64()] = 0 }
+    }
+    for v in 0..nv {
+        if moved[v] == 0 { moved[v] = out.add_vert(m.verts[v].add(offset)) }
+    }
+    let surfs: Vec<u32> = Vec.filled(m.surfaces.len(), NONE)
+    let cap = tags_plus_all(mut out, "cap")
+    for fi in picked {
+        let f = m.faces[fi]
+        for c in f.start.to_u64()..f.start.to_u64() + f.n.to_u64() { out.corners[c] = moved[m.corners[c].to_u64()] }
+        if surf_of(m, f) is .Some(base) {
+            let s = f.surf.to_u64()
+            if surfs[s] == NONE { surfs[s] = out.add_surface(sculta.analytic.Surface.translated(base, offset)) }
+            f.surf = surfs[s]
+        } else {
+            f.surf = sculta.mesh.NO_SURF
+        }
+        f.tags = cap[f.tags.to_u64()]
+        f.op_id = op_id
+        out.faces[fi] = f
+    }
+    let wall = out.intern_tags(["wall"])
+    for e in rim_edges(m, picked) {
+        let (u, v) = (key_hi(e), key_lo(e))
+        new_face(mut out, [u, v, moved[v.to_u64()], moved[u.to_u64()]], op_id, wall)
+    }
+    pad_corners(mut out)
+    out.compact_unused_verts()
+    out.ensure_outward_winding()
+    out
+}
+
+/// Cut away the volume the selected faces pass through when they move by `offset`.
+priv fn carve_pocket(m: sculta.mesh.PolyMesh, picked: [u64], offset: sculta.math.Vec3, dist: f64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let cutter = pocket_cutter(m, picked, offset, op_id)
+    let swept = cutter.signed_volume()
+    if swept < 0.0 { cutter.flip_winding() }
+    let d = fmt_num(dist)
+    if !swept.is_finite() || swept.abs() < 1e-300 {
+        fail refuse("extrude: distance $d sweeps no volume (the selected faces are parallel to the extrusion direction)")
+    }
+    let out = sculta.boolean.boolean_op(m, cutter, .Difference, .Some("extrude"), op_id) catch {
+        sculta.Error { msg } => fail refuse("extrude: cutting inward by $d failed: $msg")
+    }
+    if out.faces.len() == 0 {
+        fail refuse("extrude: distance $d cuts through the whole part; nothing would remain")
+    }
+    // The pocket's floor faces against the direction of travel.
+    let inward = offset.normalized()
+    for fi in 0..out.faces.len() {
+        if out.has_tag(fi, "bool:extrude") {
+            out.add_tag(fi, if out.face_normal(fi).dot(inward) < -0.5 { "cap" } else { "wall" })
+        }
+    }
+    out
+}
+
+/// The closed prism the `picked` faces sweep when they move by `offset`: the faces as its lid,
+/// their moved and reversed copy as its floor, and a wall below every edge of the rim.
+/// It is inside out when the faces move against their winding.
+priv fn pocket_cutter(m: sculta.mesh.PolyMesh, picked: [u64], offset: sculta.math.Vec3, op_id: u32) -> sculta.mesh.PolyMesh {
+    let out = sculta.mesh.PolyMesh.new()
+    // Every lid vertex is directly followed by its floor counterpart.
+    let lid: Vec<u32> = Vec.filled(m.verts.len(), NONE)
+    let count = picked.len()
+    let lids: Vec<u64> = []
+    for k in 0..count {
+        let l = m.loop_of(picked[k])
+        let top: Vec<u32> = []
+        for v in l {
+            if lid[v.to_u64()] == NONE {
+                let p = m.verts[v.to_u64()]
+                lid[v.to_u64()] = out.add_vert(p)
+                out.add_vert(p.add(offset))
+            }
+            top.push(lid[v.to_u64()])
+        }
+        lids.push(out.add_face(top, op_id))
+        let floor: Vec<u32> = Vec.from_fn(top.len()) { i => top[top.len() - 1 - i] + 1 }
+        out.add_face(floor, op_id)
+    }
+    for e in rim_edges(out, lids) {
+        let (a, b) = (key_hi(e), key_lo(e))
+        out.add_face([b, a, a + 1, b + 1], op_id)
+    }
+    out
+}

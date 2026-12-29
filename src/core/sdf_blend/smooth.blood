@@ -1,0 +1,299 @@
+namespace sculta.sdf_blend
+
+// Smooth booleans by blending signed distances on a grid, then surface nets with a Newton
+// projection onto the blended field.
+
+@derive(Copy, Eq, Show)
+pub enum SmoothBoolOp { Union, Difference, Intersection }
+
+priv struct SdfMesh {
+    tris: Vec<[sculta.math.Vec3; 3]>
+    boxes: Vec<sculta.math.Aabb>
+    bvh: sculta.bvh4.Bvh4
+    bounds: sculta.math.Aabb
+}
+
+priv fn build_sdf(mesh: sculta.mesh.PolyMesh) -> SdfMesh fails { sculta.Error } {
+    let tris: Vec<[sculta.math.Vec3; 3]> = []
+    let boxes: Vec<sculta.math.Aabb> = []
+    let bounds = sculta.math.Aabb.empty()
+    for fi in 0..mesh.faces.len() {
+        for t in mesh.triangulate_face(fi) {
+            let v: [sculta.math.Vec3; 3] = [mesh.verts[t[0].to_u64()], mesh.verts[t[1].to_u64()], mesh.verts[t[2].to_u64()]]
+            let bb = sculta.math.Aabb { min: v[0].min(v[1]).min(v[2]), max: v[0].max(v[1]).max(v[2]) }
+            bounds.min = bounds.min.min(bb.min)
+            bounds.max = bounds.max.max(bb.max)
+            tris.push(v)
+            boxes.push(bb)
+        }
+    }
+    if tris.len() == 0 { fail sculta.Error { msg: "smooth boolean: empty mesh" } }
+    let bvh = sculta.bvh4.Bvh4.build(tris.len(), { i => boxes[i] }, { i => boxes[i].center() })
+    SdfMesh { tris, boxes, bvh, bounds }
+}
+
+/// Unsigned distance to the mesh; `bound` limits the search and only changes its cost.
+priv fn distance_within(m: SdfMesh, p: sculta.math.Vec3, bound: f64) -> f64 {
+    let query = sculta.math.Aabb { min: p, max: p }
+    let bound_d2 = bound * bound
+    let best_d2 = bound_d2
+    m.bvh.traverse_closest(query, mut best_d2, false) { leaf, mut best =>
+        for idx in leaf {
+            let i = idx.to_u64()
+            let bb = m.boxes[i]
+            let gap = bb.min.sub(p).max(p.sub(bb.max)).max(sculta.math.ZERO)
+            if gap.len_sq() >= best { continue }
+            let (q, _w) = sculta.deform.closest_on_tri(p, m.tris[i][0], m.tris[i][1], m.tris[i][2])
+            let d2 = q.sub(p).len_sq()
+            if d2 < best { best = d2 }
+        }
+        false
+    }
+    if best_d2 >= bound_d2 && bound_d2.is_finite() { return distance_within(m, p, std.f64.INFINITY) }
+    best_d2.sqrt()
+}
+
+@inline priv fn contains(bb: sculta.math.Aabb, p: sculta.math.Vec3) -> bool {
+    p.x >= bb.min.x && p.x <= bb.max.x && p.y >= bb.min.y && p.y <= bb.max.y && p.z >= bb.min.z && p.z <= bb.max.z
+}
+
+/// Inside by the winding number of a ray along +x, jittered off vertices and edges.
+priv fn is_inside(m: SdfMesh, p: sculta.math.Vec3, mut found: Vec<u32>) -> bool {
+    if !contains(m.bounds, p) { return false }
+    let py = p.y + 1.137e-9
+    let pz = p.z + 2.713e-9
+    let ray = sculta.math.Aabb { min: sculta.math.v3(p.x, py, pz), max: sculta.math.v3(m.bounds.max.x + 1e-6, py, pz) }
+    found.clear()
+    m.bvh.query_aabb(ray, 0.0, mut found)
+    let winding: i64 = 0
+    for idx in found {
+        let t = m.tris[idx.to_u64()]
+        let d1y = t[1].y - t[0].y
+        let d1z = t[1].z - t[0].z
+        let d2y = t[2].y - t[0].y
+        let d2z = t[2].z - t[0].z
+        let det = d1y * d2z - d1z * d2y
+        if det.abs() < 1e-18 { continue }
+        let ry = py - t[0].y
+        let rz = pz - t[0].z
+        let inv = 1.0 / det
+        let u = (ry * d2z - rz * d2y) * inv
+        let v = (d1y * rz - d1z * ry) * inv
+        if u >= 0.0 && v >= 0.0 && u + v <= 1.0 {
+            let x = t[0].x + u * (t[1].x - t[0].x) + v * (t[2].x - t[0].x)
+            if x > p.x { winding += if det < 0.0 { 1 } else { -1 } }
+        }
+    }
+    winding != 0
+}
+
+priv fn signed_distance(m: SdfMesh, p: sculta.math.Vec3, mut found: Vec<u32>) -> f64 {
+    let d = distance_within(m, p, std.f64.INFINITY)
+    if is_inside(m, p, mut found) { -d } else { d }
+}
+
+/// C1 smooth minimum, exact outside `|a - b| < k`.
+@inline priv fn smin(a: f64, b: f64, k: f64) -> f64 {
+    if k <= 1e-12 { return std.f64.min(a, b) }
+    let h = std.f64.max(k - (a - b).abs(), 0.0) / k
+    std.f64.min(a, b) - h * h * k * 0.25
+}
+
+priv fn combine(da: f64, db: f64, op: SmoothBoolOp, k: f64) -> f64 {
+    match op {
+        .Union => smin(da, db, k),
+        .Difference => -smin(-da, db, k),
+        .Intersection => -smin(-da, -db, k),
+    }
+}
+
+priv fn inside_grid(m: SdfMesh, origin: sculta.math.Vec3, nx: u64, ny: u64, nz: u64, h: f64) -> Vec<bool> {
+    let rows: Vec<Vec<sculta.remesh.Hit>> = sculta.remesh.buckets(ny * nz)
+    for i in 0..m.tris.len() {
+        sculta.remesh.scan_triangle(mut rows, m.tris[i], 0, 1, 2, origin.y, origin.z, ny, nz, 1.137e-7 * h, 2.713e-7 * h, h)
+    }
+    sculta.remesh.fill_inside(mut rows, origin.x, h, nx, ny, nz)
+}
+
+/// Whether any of the 26 neighbours of sample `(x, y, z)` differs from it.
+priv fn near_flip(grid: [bool], nx: u64, ny: u64, x: u64, y: u64, z: u64) -> bool {
+    let c = grid[(z * ny + y) * nx + x]
+    for k in z - 1..=z + 1 {
+        for j in y - 1..=y + 1 {
+            for i in x - 1..=x + 1 {
+                if grid[(k * ny + j) * nx + i] != c { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn padded(lo: sculta.math.Vec3, hi: sculta.math.Vec3, pad: f64) -> sculta.math.Aabb {
+    let p = sculta.math.Vec3.splat(pad)
+    sculta.math.Aabb { min: lo.sub(p), max: hi.add(p) }
+}
+
+priv const NO_CELL: u32 = 0xFFFF_FFFF
+
+/// Smooth union, difference or intersection with fillet `radius`. `voxel_size` 0 chooses the
+/// resolution from the radius and the size of the parts.
+pub fn smooth_boolean(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op: SmoothBoolOp, radius: f64, voxel_size: f64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if !radius.is_finite() || radius < 0.0 {
+        fail sculta.Error { msg: "smooth boolean: radius must be finite and >= 0 (got ${sculta.deform.num(radius)})" }
+    }
+    if !voxel_size.is_finite() || voxel_size < 0.0 {
+        fail sculta.Error { msg: "smooth boolean: voxel_size must be finite and >= 0 (got ${sculta.deform.num(voxel_size)})" }
+    }
+    let sa = build_sdf(a)?
+    let sb = build_sdf(b)?
+    // Difference and intersection stay inside the first solid.
+    let pad = radius * 1.25
+    let domain = match op {
+        .Union => padded(sa.bounds.min.min(sb.bounds.min), sa.bounds.max.max(sb.bounds.max), pad),
+        .Difference => padded(sa.bounds.min, sa.bounds.max, pad * 0.5),
+        .Intersection => padded(sa.bounds.min.max(sb.bounds.min), sa.bounds.max.min(sb.bounds.max), pad),
+    }
+    // Not `Aabb.size`, which hides an inverted box.
+    let sz = domain.max.sub(domain.min)
+    if !(sz.x > 1e-12 && sz.y > 1e-12 && sz.z > 1e-12) { fail sculta.Error { msg: "smooth boolean: empty domain" } }
+    let longest = std.f64.max(std.f64.max(sz.x, sz.y), sz.z)
+    let diag = sz.len()
+    let h = if voxel_size > 1e-6 {
+        voxel_size
+    } else if radius > 1e-6 {
+        std.f64.min(std.f64.max(radius / 2.5, longest / 72.0), diag / 28.0)
+    } else {
+        diag / 32.0
+    }
+    if longest / h > 96.0 { h = longest / 96.0 }
+    let nx = std.num.max((sz.x / h).ceil().to_u64() + 5, 6)
+    let ny = std.num.max((sz.y / h).ceil().to_u64() + 5, 6)
+    let nz = std.num.max((sz.z / h).ceil().to_u64() + 5, 6)
+    let origin = domain.center().sub(sculta.math.v3((nx - 1).to_f64(), (ny - 1).to_f64(), (nz - 1).to_f64()).mul(0.5 * h))
+
+    let in_a = inside_grid(sa, origin, nx, ny, nz, h)
+    let in_b = inside_grid(sb, origin, nx, ny, nz, h)
+
+    // Exact distances only near a surface or in the blend band; elsewhere the sign is enough.
+    let k = radius * 2.0
+    let total = nx * ny * nz
+    let phi: Vec<f64> = Vec.filled(total, 10.0 * h)
+    let g = sculta.remesh.Grid { nx, ny, nz, inside: Vec.filled(total, false) }
+    let blend = padded(sa.bounds.min.max(sb.bounds.min), sa.bounds.max.min(sb.bounds.max), k + 2.0 * h)
+    let near_a = padded(sa.bounds.min, sa.bounds.max, 2.0 * h)
+    let near_b = padded(sb.bounds.min, sb.bounds.max, 2.0 * h)
+    for z in 1..nz - 1 {
+        for y in 1..ny - 1 {
+            // A step along x changes a distance by at most its length, which bounds the search.
+            let xa = 0.0
+            let da = std.f64.INFINITY
+            let xb = 0.0
+            let db = std.f64.INFINITY
+            for x in 1..nx - 1 {
+                let p = origin.add(sculta.math.v3(x.to_f64() * h, y.to_f64() * h, z.to_f64() * h))
+                let id = (z * ny + y) * nx + x
+                let ia = in_a[id]
+                let ib = in_b[id]
+                let close = contains(blend, p)
+                    || (contains(near_a, p) && near_flip(in_a, nx, ny, x, y, z))
+                    || (contains(near_b, p) && near_flip(in_b, nx, ny, x, y, z))
+                let val = if close {
+                    da = distance_within(sa, p, (da + (p.x - xa)) * (1.0 + 1e-9) + 1e-9 * h)
+                    xa = p.x
+                    db = distance_within(sb, p, (db + (p.x - xb)) * (1.0 + 1e-9) + 1e-9 * h)
+                    xb = p.x
+                    combine(if ia { -da } else { da }, if ib { -db } else { db }, op, k)
+                } else {
+                    let raw = match op {
+                        .Union => ia || ib,
+                        .Difference => ia && !ib,
+                        .Intersection => ia && ib,
+                    }
+                    if raw { -10.0 * h } else { 10.0 * h }
+                }
+                phi[id] = val
+                g.inside[id] = val <= 0.0
+            }
+        }
+    }
+    sculta.remesh.repair_pinches(mut g)
+
+    let out = sculta.mesh.PolyMesh.new()
+    out.materials = a.materials.clone()
+    let b_material = out.materials.len().to_u16()
+    for i in 0..b.materials.len() { out.materials.push(b.materials[i].clone()) }
+    out.smooth_angle_deg = a.smooth_angle_deg
+    out.weighted_normals = a.weighted_normals
+
+    let found: Vec<u32> = []
+    let cells: Vec<u32> = Vec.filled(total, NO_CELL)
+    for z in 0..nz - 1 {
+        for y in 0..ny - 1 {
+            for x in 0..nx - 1 {
+                let base = (z * ny + y) * nx + x
+                let mask = sculta.remesh.cell_mask(g, base)
+                if mask == 0 || mask == 255 { continue }
+                let p0 = origin.add(sculta.math.v3(x.to_f64() * h, y.to_f64() * h, z.to_f64() * h))
+                let sum = sculta.math.ZERO
+                let count: u64 = 0
+                for i in 0..8 {
+                    for axis in 0..3 {
+                        let bit = 1u64 << axis
+                        if i & bit != 0 { continue }
+                        let j = i | bit
+                        if ((mask >> i) & 1) == ((mask >> j) & 1) { continue }
+                        let fa = phi[base + (i & 1) + ((i >> 1) & 1) * nx + ((i >> 2) & 1) * nx * ny]
+                        let fb = phi[base + (j & 1) + ((j >> 1) & 1) * nx + ((j >> 2) & 1) * nx * ny]
+                        let t = if (fa - fb).abs() > 1e-12 { std.f64.max(0.05, std.f64.min(fa / (fa - fb), 0.95)) } else { 0.5 }
+                        let ci = p0.add(sculta.math.v3((i & 1).to_f64() * h, ((i >> 1) & 1).to_f64() * h, ((i >> 2) & 1).to_f64() * h))
+                        let cj = p0.add(sculta.math.v3((j & 1).to_f64() * h, ((j >> 1) & 1).to_f64() * h, ((j >> 2) & 1).to_f64() * h))
+                        sum = sum.add(ci.lerp(cj, t))
+                        count += 1
+                    }
+                }
+                let p = sum.mul(1.0 / count.to_f64())
+                // Two Newton steps onto the blended zero surface, kept inside the cell.
+                let eps = h * 0.05
+                for _step in 0..2 {
+                    let f0 = combine(signed_distance(sa, p, mut found), signed_distance(sb, p, mut found), op, k)
+                    if f0.abs() < h * 1e-4 { break }
+                    let grad = sculta.math.ZERO
+                    for axis in 0..3 {
+                        let d = sculta.math.v3(if axis == 0 { eps } else { 0.0 }, if axis == 1 { eps } else { 0.0 }, if axis == 2 { eps } else { 0.0 })
+                        let hi = p.add(d)
+                        let lo = p.sub(d)
+                        let slope = (combine(signed_distance(sa, hi, mut found), signed_distance(sb, hi, mut found), op, k) - combine(signed_distance(sa, lo, mut found), signed_distance(sb, lo, mut found), op, k)) * (0.5 / eps)
+                        grad = grad.add(d.mul(slope / eps))
+                    }
+                    let g2 = grad.len_sq()
+                    if g2 < 1e-12 { break }
+                    let step = grad.mul(f0 / g2)
+                    let len = step.len()
+                    if len > h * 0.45 { step = step.mul(h * 0.45 / len) }
+                    let lo = p0.add(sculta.math.Vec3.splat(h * 0.02))
+                    let hi = p0.add(sculta.math.Vec3.splat(h * 0.98))
+                    p = p.sub(step).max(lo).min(hi)
+                }
+                cells[base] = out.add_vert(p)
+            }
+        }
+    }
+
+    let tags = out.intern_tags(["smooth"])
+    sculta.remesh.dual_quads(mut out, g, cells, tags, op_id)
+    if out.faces.len() == 0 { fail sculta.Error { msg: "smooth boolean produced an empty mesh" } }
+    // Each face takes the material of the nearer input.
+    if out.materials.len() > 0 && b.materials.len() > 0 {
+        for fi in 0..out.faces.len() {
+            let c = sculta.math.ZERO
+            for v in out.loop_of(fi) { c = c.add(out.verts[v.to_u64()]) }
+            c = c.mul(0.25)
+            if distance_within(sb, c, std.f64.INFINITY) < distance_within(sa, c, std.f64.INFINITY) {
+                out.faces[fi].mat_id = b_material
+            }
+        }
+    }
+    let inv = sculta.invariants.MeshInvariants.compute(out)
+    if inv.boundary_edges == 0 && inv.signed_volume < 0.0 { out.flip_winding() }
+    out
+}

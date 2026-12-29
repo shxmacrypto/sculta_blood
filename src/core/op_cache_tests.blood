@@ -1,0 +1,241 @@
+namespace sculta.op_cache
+
+priv fn cached_scene() -> sculta.scene.Scene {
+    let s = sculta.scene.Scene.new()
+    s.enable_op_cache(1 << 20)
+    s
+}
+
+priv fn key_of(s: sculta.scene.Scene, meshes: [view sculta.mesh.PolyMesh]) -> Option<OpKey> {
+    let k = OpKeyBuilder.new()
+    for i in 0..meshes.len() { k.mesh(meshes[i]) }
+    s.op_key(k)
+}
+
+priv fn result_of(m: sculta.mesh.PolyMesh) -> OpResult { OpResult { mesh: m.clone(), checks: sculta.scene.Checks {} } }
+
+/// Stand-in for a Boolean: joins `a` and `b`, gives one face a new id and leaves a note. Also says
+/// whether the answer came from memory.
+priv fn join(mut s: sculta.scene.Scene, a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh) -> (OpResult, bool) {
+    let key = key_of(s, [a, b])
+    if key is .Some(k) {
+        if s.cached_op(k) is .Some(hit) { return (hit, true) }
+    }
+    let mark = s.op_mark()
+    let _ = s.next_op()
+    let op = s.next_op()
+    let mesh = a.clone()
+    mesh.append_mesh(b)
+    mesh.faces[0].op_id = op
+    s.push_note("joined")
+    let r = OpResult { mesh, checks: sculta.scene.Checks { overlap: .Some(.Clear) } }
+    if key is .Some(k) { s.store_op(k, mark, r) }
+    (r, false)
+}
+
+priv fn boxes(mut s: sculta.scene.Scene) -> (sculta.mesh.PolyMesh, sculta.mesh.PolyMesh) {
+    let a = sculta.primitives.make_box(1.0, 1.0, 1.0, s.next_op())
+    let b = sculta.primitives.make_box(1.0, 2.0, 1.0, s.next_op())
+    b.translate(sculta.math.v3(5.0, 0.0, 0.0))
+    b.faces[2].op_id = 0
+    (a, b)
+}
+
+/// Everything a later operation could see in a mesh.
+priv fn dump(m: sculta.mesh.PolyMesh) -> str {
+    let out = "si=${m.si_cert.0} mf=${m.manifold_cert.0} next=${m.next_lineage} placed=${m.placement_count}"
+    for p in m.verts { out.push(" ${p.x},${p.y},${p.z}") }
+    for f in m.faces { out.push(" [${f.start},${f.n},${f.tags},${f.op_id},${f.mat_id},${f.surf},${f.lineage}]") }
+    for c in m.corners { out.push(" $c") }
+    out
+}
+
+priv fn round_text(mut s: sculta.scene.Scene, round: u64) -> str {
+    for _ in 0..round { let _ = s.next_op() }
+            let (a, b) = boxes(mut s)
+            let (r, hit) = join(mut s, a, b)
+            assert hit == (s.has_op_cache() && round > 0)
+            let clear = r.checks.overlap == .Some(.Clear) && r.checks.self_ix.is_none() && r.certs.is_none()
+    "${dump(r.mesh)} $clear ${std.text.join(s.take_notes(), "|")} ${s.next_op()}"
+}
+
+test "op cache: a hit equals a real run in the current numbering" {
+    let plain = sculta.scene.Scene.new()
+    let cached = cached_scene()
+    for round in 0..3 {
+        let seen: Vec<str> = []
+        for which in 0..2 {
+            // Uneven gaps between ids must not matter.
+            seen.push(if which == 0 { round_text(mut plain, round) } else { round_text(mut cached, round) })
+        }
+        assert seen[0] == seen[1]
+    }
+}
+
+test "op cache: a hit after undo accounts for ids above the counter" {
+    let s = cached_scene()
+    let (a, b) = boxes(mut s)
+    let (first, _) = join(mut s, a, b)
+    // A counter below the inputs' ids: the new ids may now meet theirs.
+    let plain = sculta.scene.Scene.new()
+    let _ = plain.next_op()
+    let (want, _) = join(mut plain, a, b)
+    assert dump(want.mesh) != dump(first.mesh)
+    for round in 0..2 {
+        s = s.fresh_with_same_cache()
+        let _ = s.next_op()
+        let (got, hit) = join(mut s, a, b)
+        assert hit == (round == 1) && dump(got.mesh) == dump(want.mesh)
+    }
+}
+
+priv fn hash_of(ids: [u32]) -> (u64, u64) {
+    let m = sculta.primitives.make_box(1.0, 1.0, 1.0, std.u32.MAX)
+    for i in 0..m.faces.len() { m.faces[i].op_id = ids[i % ids.len()] }
+    let k = OpKeyBuilder.new()
+    k.mesh(m)
+    let .Some(key) = k.finish(1000) else { return (0, 0) }
+    key.hash
+}
+
+test "op cache: keys follow the order and sharing of ids, not their values" {
+    let base = hash_of([1, 2, 3])
+    assert base != (0, 0) && base == hash_of([10, 200, 999])
+    assert base != hash_of([2, 1, 3]) && base != hash_of([1, 2, 2]) && base != hash_of([0, 2, 3])
+    assert hash_of([1, 2, 1001]) != hash_of([1, 2, 1002])
+}
+
+/// Key of a box changed in the way of number `edit`.
+priv fn edited_key(edit: u64) -> (u64, u64) {
+    let m = sculta.primitives.make_box(1.0, 1.0, 1.0, 1)
+    match edit {
+        1 => m.verts[0].x = -m.verts[0].x,
+        2 => m.verts[0].x = std.f64.NAN,
+        3 => m.weighted_normals = !m.weighted_normals,
+        4 => m.smooth_angle_deg = .Some(0.0),
+        5 => m.pivot = .Some(.Origin),
+        6 => m.intents.push("seated"),
+        7 => m.faces[0].mat_id = 1,
+        8 => m.faces[0].tags = 0xFFFF,
+        9 => m.materials.push(sculta.mesh.Material.default()),
+        10 => m.faces[0].lineage = 99,
+        11 => m.verts[0].x = 0.0,
+        12 => m.verts[0].x = -0.0,
+        _ => {},
+    }
+    let k = OpKeyBuilder.new()
+    k.mesh(m)
+    let .Some(done) = k.finish(5) else { return (0, 0) }
+    done.hash
+}
+
+priv fn text_key(a: str, b: str) -> (u64, u64) {
+    let k = OpKeyBuilder.new()
+    k.text(a)
+    k.text(b)
+    let .Some(done) = k.finish(0) else { return (0, 0) }
+    done.hash
+}
+
+test "op cache: every input counts" {
+    let seen: Set<(u64, u64)> = Set.new()
+    for i in 0..13 { assert seen.insert(edited_key(i)) }
+    assert text_key("ab", "c") != text_key("a", "bc") && text_key("", "a") != text_key("a", "")
+    assert text_key("12345678", "") != text_key("1234567", "8")
+}
+
+test "op cache: inputs that cannot be described have no key" {
+    let s = cached_scene()
+    let m = sculta.primitives.make_box(1.0, 1.0, 1.0, 1)
+    m.materials.push(sculta.mesh.Material.default())
+    assert key_of(s, [m]).is_some()
+    assert key_of(sculta.scene.Scene.new(), [m]).is_none()
+    m.materials[0].emissive_tex = .Some(sculta.mesh.Texture { name: "", mime: "image/png", data: [1, 2, 3], sampler: [0, 0, 0, 0] })
+    assert key_of(s, [m]).is_none()
+    let many = sculta.primitives.make_box(1.0, 1.0, 1.0, 0)
+    while many.faces.len() <= MAX_DISTINCT_IDS { many.append_mesh(sculta.primitives.make_box(1.0, 1.0, 1.0, 0)) }
+    for i in 0..MAX_DISTINCT_IDS { many.faces[i].op_id = i.to_u32() }
+    assert key_of(s, [many]).is_some()
+    many.faces[MAX_DISTINCT_IDS].op_id = MAX_DISTINCT_IDS.to_u32()
+    assert key_of(s, [many]).is_none()
+}
+
+test "op cache: results with warnings or foreign ids are not kept" {
+    let s = cached_scene()
+    let (a, b) = boxes(mut s)
+    for foreign in [false, true] {
+        let .Some(key) = key_of(s, [a]) else { fail std.NotFound {} }
+        let mark = s.op_mark()
+        let _ = s.next_op()
+        let m = a.clone()
+        if foreign { m.faces[0].op_id = b.faces[0].op_id } else { s.push_warning("careful") }
+        s.store_op(key, mark, result_of(m))
+        let .Some(again) = key_of(s, [a]) else { fail std.NotFound {} }
+        assert s.cached_op(again).is_none()
+    }
+}
+
+priv fn put_nth(mut c: OpCache, n: u64) -> bool {
+    let m = sculta.primitives.make_box(1.0, 1.0, 1.0, 0)
+    let k = OpKeyBuilder.new()
+    k.word(n)
+    k.mesh(m)
+    let .Some(key) = k.finish(0) else { return false }
+    c.put_op(key, 0, [], result_of(m))
+    true
+}
+
+priv fn has_nth(mut c: OpCache, n: u64) -> bool {
+    let k = OpKeyBuilder.new()
+    k.word(n)
+    k.mesh(sculta.primitives.make_box(1.0, 1.0, 1.0, 0))
+    let .Some(key) = k.finish(0) else { return false }
+    let notes: Vec<str> = []
+    c.replay(key, mut notes).is_some()
+}
+
+test "op cache: the least recently used operation goes first" {
+    let probe = OpCache.new(1 << 20)
+    assert put_nth(mut probe, 1)
+    let size = probe.size
+    let c = OpCache.new(3 * size)
+    for n in [1u64, 2, 3, 2] { assert put_nth(mut c, n) }
+    assert c.size == 3 * size && c.len() == 3
+    assert has_nth(mut c, 1)
+    assert put_nth(mut c, 4)
+    assert has_nth(mut c, 1) && has_nth(mut c, 2) && !has_nth(mut c, 3) && has_nth(mut c, 4)
+    let small = OpCache.new(2 * size - 1)
+    assert put_nth(mut small, 1)
+    assert !has_nth(mut small, 1) && small.size == 0
+}
+
+priv fn repeat_text(mut s: sculta.scene.Scene, strict: bool, shift: f64) -> str fails { sculta.scene.SceneError } {
+    s.strict_manifold = strict
+    let flipped = sculta.primitives.make_box(1.0, 1.0, 1.0, s.next_op())
+    flipped.flip_winding()
+    let _ = s.set_part("flipped", flipped)?
+    for i in 0..2 {
+        let m = sculta.primitives.make_box(1.0, 1.0, 1.0, s.next_op())
+        m.translate(sculta.math.v3(if i == 0 { 3.0 } else { 4.0 + shift }, 0.0, 0.0))
+        let _ = s.set_part(if i == 0 { "a" } else { "b" }, m)?
+    }
+    let out = ""
+    for n in s.part_names() { out.push(dump(s.get_part(n)?)) }
+    out.push(s.observe(0.0, .None).text)
+    let r = s.lint_and_remember(sculta.invariants.LintOptions {})
+    for f in r.findings { out.push("${f.code} ${f.part} ${f.message}") }
+    for c in r.contacts { out.push("${c.a} ${c.b} ${c.min_distance} ${c.kind == .Intersecting} ${c.kind == .NearGap} ${c.kind == .FlushContact}") }
+    let again = s.lint(sculta.invariants.LintOptions {})
+    assert r.contacts == again.contacts && r.findings == again.findings
+    out
+}
+
+test "op cache: repeated parts and contacts equal those of an uncached scene" {
+    let plain = sculta.scene.Scene.new()
+    let cached = cached_scene()
+    for strict in [false, true] {
+        for shift in [0.0f64, 0.001, 0.0] {
+            assert repeat_text(mut plain, strict, shift)? == repeat_text(mut cached, strict, shift)?
+        }
+    }
+}

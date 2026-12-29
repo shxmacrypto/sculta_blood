@@ -1,0 +1,223 @@
+namespace sculta.lang
+
+/// One operation: its names, the most positional arguments it takes, and its parameters.
+///
+/// `params` is the single source for argument binding, defaults, the `valid:` list and the limits
+/// in messages. It lists parameters separated by spaces. A parameter is its accepted keywords
+/// separated by commas (the first one names it), then `=` and a default number if it has one.
+/// Positional arguments fill the parameters in order, except those marked `*`, which only take a
+/// keyword. A keyword wins over a positional argument, except for a parameter marked `^`.
+/// `@` stands for the placement every primitive accepts: `*rot,rotate *at,center *z0`.
+/// `?` alone means that nothing is checked. A name that starts with `-` works, but is left out of
+/// the list of accepted names.
+pub struct Op {
+    pub names: str
+    pub max: u8
+    pub params: str
+}
+
+const NO_MAX: u8 = 255
+const PLACEMENT: str = "*rot,rotate *at,center *z0"
+const CYL: str = "r,radius h,height,len,length segs,segments,sides=32 axis @"
+const CONE: str = "r0,r_bot,r_bottom r1,r_top h,height segs,segments=32 *axis @"
+const PIPE: str = "r_out,ro,outer,r r_in,ri,inner h,height,len,length segs,segments=32 axis @"
+const THREAD: str = "r_minor,r_min,r_in,r0,r r_major,r_maj,r_out,r1 *major *minor pitch,p turns,n *length *h *height segs,segments=28 @"
+const TEXT: str = "text size,h,height=0.5 depth,d,t=0.1 font,fontfile @"
+const NURBS: str = "points,pts degree,deg=3 segs,segments=32 *weights"
+const SPLINE: str = "points,pts segs,segments,n=12 closed"
+const LOAD: str = "path,file yup union @"
+const BOOL2D: str = "^a ^b,other"
+const SECTION: str = "^part,p z=0"
+const PART: str = "^part,p"
+const TAG: str = "^name,tag"
+const INST: str = "part,mesh,proto at,pos rot,rotate scale *group,parent *name"
+const ANCHOR: str = "part name size at origin normal up mode"
+const SMOOTH_BOOL: str = "^a ^b,other r,radius,k voxel_size,size"
+const RECT: str = "w,width h,height *at,center r,radius=0 segs,segments=8"
+const ELLIPSE: str = "rx ry *at,center segs,segments=32"
+
+/// Everything that can be called by name, in the order messages list it.
+pub const CALLS: [Op; 121] = [
+    Op { names: "box", max: 3, params: "sx,x,w,width sy,y,d,depth sz,z,h,height @" },
+    Op { names: "cyl cylinder prism", max: 4, params: CYL },
+    Op { names: "cone frustum", max: 4, params: CONE },
+    Op { names: "sphere", max: 2, params: "r,radius segs,segments=32 *rings @" },
+    Op { names: "icosphere", max: 2, params: "r,radius subdiv,subdivisions,level,levels=1 @" },
+    Op { names: "torus", max: 3, params: "R,major r,minor segs,segments=32 *rings @" },
+    Op { names: "revolve", max: 2, params: "profile,points,pts segs,segments=32 @" },
+    Op { names: "arc_tube", max: 7, params: "center,at rx,r_x rz,r_z start,start_deg,a0=-90 end,end_deg,a1=90 r,tube_r,radius=0.08 segs,segments,arc_segs=16 *rot,rotate *z0" },
+    Op { names: "tube", max: 3, params: "points,pts r,radius=0.08 segs,segments=12 *closed *scale_end,taper=1 *scales *cap @" },
+    Op { names: "extrude2d", max: 3, params: "points,pts z0 z1 *d0 *d1 *y0 *y1 *x0 *x1 *plane *holes *rot,rotate *at,center" },
+    Op { names: "pipe hollow_cyl", max: 5, params: PIPE },
+    Op { names: "loft", max: 3, params: "sections,profiles segs,segments=24 thickness,t,wall=0 *align *exact *interp,interpolation *steps,subdivs @" },
+    Op { names: "sheet", max: 3, params: "rows,grid,points,pts thickness,t,wall wrap_u,closed *open @" },
+    Op { names: "facets", max: 3, params: "points,pts,verts faces thickness,t,wall *offset=0 *tags @" },
+    Op { names: "thread helix", max: 5, params: THREAD },
+    Op { names: "sweep", max: 2, params: "profile path *closed *scale_end,taper=1 *scales *cap *twist,twist_deg=0 *up @" },
+    Op { names: "text3d text", max: 4, params: TEXT },
+    Op { names: "gear", max: 7, params: "teeth,z,n module,m=1 h,height=1 pressure_angle,pa=20 bore,bore_r=0 helix,helix_angle=0 helix_steps,steps *internal *rim,rim_thickness @" },
+    Op { names: "bevel_gear", max: 6, params: "teeth,z,n module,m=1 cone,cone_angle=45 face_width,fw,w pressure_angle,pa=20 bore,bore_r=0 @" },
+    Op { names: "worm", max: 4, params: "module,m=1 starts=1 length,len,l,h pitch_radius,rp,r=0 @" },
+    Op { names: "heightfield", max: 4, params: "source,path,file,grid,heights cell *cell_x *cell_y base,base_z=0 z_scale,scale_z=1 @" },
+    Op { names: "conform", max: 5, params: "profile,points,pts onto,target,mesh t,thickness=0.05 dir,direction offset=0 @" },
+    Op { names: "load_csv", max: 3, params: "path,file header sep,delimiter" },
+    Op { names: "load_json", max: 2, params: "path,file key" },
+    Op { names: "load import", max: 3, params: LOAD },
+    Op { names: "load_scene", max: 2, params: "path yup *frames" },
+    Op { names: "load_solid", max: 2, params: "path yup" },
+    Op { names: "include", max: 1, params: "path,file" },
+    Op { names: "slope", max: 2, params: "min,min_deg max,max_deg" },
+    Op { names: "bezier", max: 2, params: "points,pts segs,segments=24" },
+    Op { names: "nurbs bspline", max: 3, params: NURBS },
+    Op { names: "rect2d", max: 4, params: RECT },
+    Op { names: "circle2d", max: 2, params: "r,radius *at,center segs,segments=32" },
+    Op { names: "ellipse2d", max: 3, params: ELLIPSE },
+    Op { names: "slot2d", max: 3, params: "length,len,l width,w *at,center segs,segments=16" },
+    Op { names: "regpoly2d", max: 3, params: "n,sides r,radius *at,center rot,rotate=0" },
+    Op { names: "fillet2d", max: 3, params: "points,pts,profile r,radius segs,segments closed" },
+    Op { names: "chamfer2d", max: 2, params: "points,pts,profile d,dist,distance" },
+    Op { names: "offset2d", max: 4, params: "points,pts,profile d,delta,dist join segs,segments" },
+    Op { names: "union2d", max: 2, params: BOOL2D },
+    Op { names: "cut2d", max: 2, params: BOOL2D },
+    Op { names: "intersect2d", max: 2, params: BOOL2D },
+    Op { names: "clearance", max: 2, params: "^a ^b *analytic" },
+    Op { names: "swing_clear", max: 7, params: "^moving,part,a ^obstacle,other,b origin,pivot,at axis deg,angle,max_deg=90 steps=24 tol=0" },
+    Op { names: "slide_clear", max: 6, params: "^moving,part,a ^obstacle,other,b dir,axis dist,distance steps=24 tol=0" },
+    Op { names: "grounded", max: 3, params: "^part,p z=0 tol=0.0001" },
+    Op { names: "connected", max: 2, params: "^part,p tol" },
+    Op { names: "section", max: 2, params: SECTION },
+    Op { names: "section_loops", max: 2, params: SECTION },
+    Op { names: "section_area", max: 2, params: SECTION },
+    Op { names: "volume", max: 1, params: PART },
+    Op { names: "size_x", max: 1, params: PART },
+    Op { names: "size_y", max: 1, params: PART },
+    Op { names: "size_z", max: 1, params: PART },
+    Op { names: "features facts", max: 1, params: PART },
+    Op { names: "checkpoint", max: 1, params: TAG },
+    Op { names: "rollback", max: 1, params: TAG },
+    Op { names: "undo", max: 0, params: "" },
+    Op { names: "units unit", max: 1, params: "^name,unit" },
+    Op { names: "chord_tol", max: 1, params: "^tol,tolerance,error" },
+    Op { names: "del remove", max: 1, params: TAG },
+    Op { names: "group", max: 2, params: "^path,name parts,children *pivot" },
+    Op { names: "inst instance", max: NO_MAX, params: INST },
+    Op { names: "between", max: 2, params: "a b" },
+    Op { names: "tangents", max: 4, params: "mode origin,at axis" },
+    Op { names: "decal_anchor anchor", max: 6, params: ANCHOR },
+    Op { names: "sqrt", max: 1, params: "x" },
+    Op { names: "sin", max: 1, params: "x" },
+    Op { names: "cos", max: 1, params: "x" },
+    Op { names: "tan", max: 1, params: "x" },
+    Op { names: "asin", max: 1, params: "x" },
+    Op { names: "acos", max: 1, params: "x" },
+    Op { names: "atan", max: 1, params: "x" },
+    Op { names: "atan2", max: 2, params: "y x" },
+    Op { names: "abs", max: 1, params: "x" },
+    Op { names: "deg", max: 1, params: "x" },
+    Op { names: "rad", max: 1, params: "x" },
+    Op { names: "floor", max: 1, params: "x" },
+    Op { names: "ceil", max: 1, params: "x" },
+    Op { names: "round", max: 1, params: "x" },
+    Op { names: "min", max: NO_MAX, params: "" },
+    Op { names: "max", max: NO_MAX, params: "" },
+    Op { names: "clamp", max: 3, params: "x lo hi" },
+    Op { names: "pow", max: 2, params: "base exp" },
+    Op { names: "rand", max: 2, params: "i seed=0" },
+    Op { names: "noise", max: 4, params: "x y=0 z=0 seed=0" },
+    Op { names: "scatter", max: 4, params: "part,mesh,p count,n seed=0 faces,tag" },
+    Op { names: "len", max: 1, params: "xs,list" },
+    Op { names: "sum", max: 1, params: "xs,list" },
+    // Accepted, but not listed in messages.
+    Op { names: "-lerp", max: 3, params: "a b t" },
+    Op { names: "-smoothstep", max: 3, params: "edge0 edge1 *e0 *e1 x" },
+    Op { names: "-sign", max: 1, params: "x" },
+    Op { names: "-exp", max: 1, params: "x" },
+    Op { names: "-log", max: 1, params: "x" },
+    Op { names: "-hypot", max: 2, params: "a b *x *y" },
+    Op { names: "-linspace", max: 3, params: "start,a stop,b n,count" },
+    Op { names: "-rev", max: 1, params: "xs,list" },
+    Op { names: "-concat", max: NO_MAX, params: "?" },
+    Op { names: "-range", max: 3, params: "" },
+    Op { names: "-spline -curve", max: 3, params: SPLINE },
+    Op { names: "-rrect", max: 4, params: RECT },
+    Op { names: "-ellipse", max: 3, params: ELLIPSE },
+    Op { names: "-superellipse", max: 4, params: "a,rx b,ry n,exp=2.5 segs,segments=48 *at,center" },
+    Op { names: "-lens", max: 3, params: "a,length,l b,width,w segs,segments=32 *at,center" },
+    Op { names: "-ellipsoid", max: 5, params: "rx ry rz segs,segments=32 rings @" },
+    Op { names: "-capsule", max: 4, params: "r,radius h,height,len,length=1 segs,segments=32 axis @" },
+    Op { names: "-nurbs_surface", max: 7, params: "grid,points,pts,ctrl *weights degree_u,deg_u=2 degree_v,deg_v=2 tol,tolerance=0.01 thickness,t,wall=0.05 wrap_u,closed @" },
+    Op { names: "-hull", max: NO_MAX, params: "*parts,points,pts @" },
+    Op { names: "-merge", max: NO_MAX, params: "*parts,meshes @" },
+    Op { names: "-camera", max: 4, params: "eye,at,pos target,look_at up fov,fov_deg=35 *znear=0.01 *zfar *name" },
+    Op { names: "-light", max: 5, params: "kind,type at,pos target,look_at color intensity *inner_cone=15 *outer_cone=30 *name" },
+    Op { names: "-sun", max: 4, params: "at,pos,dir target color intensity *name" },
+    // Forms of pipe ops that check their keywords as a call first.
+    Op { names: "-smooth_add -sadd", max: 4, params: SMOOTH_BOOL },
+    Op { names: "-smooth_cut -scut", max: 4, params: SMOOTH_BOOL },
+    Op { names: "-smooth_intersect -sintersect", max: 4, params: SMOOTH_BOOL },
+    Op { names: "-repair", max: 4, params: "mesh part weld_tol,tol fill_holes fix_winding" },
+    Op { names: "-box_uv", max: 3, params: "mesh part scale,s axis rect,atlas" },
+    Op { names: "-offset", max: 2, params: "mesh part d,dist,distance,offset" },
+    Op { names: "-pivot", max: 2, params: "^mode at" },
+    Op { names: "-smooth", max: 3, params: "angle weighted" },
+    Op { names: "-flat", max: 1, params: "" },
+]
+
+const SMOOTH_PIPE: str = "other,b r,radius,k voxel_size,size *at"
+const MOVE: str = ""
+const BOOLEAN: str = "^other *at *rot,rotate"
+const BOOL2D_PIPE: str = "^other,b"
+
+/// Everything that can follow `|`, in the order messages list it.
+pub const PIPES: [Op; 50] = [
+    Op { names: "add union", max: 1, params: BOOLEAN },
+    Op { names: "cut sub diff", max: 1, params: BOOLEAN },
+    Op { names: "intersect", max: 1, params: BOOLEAN },
+    Op { names: "smooth_add sadd", max: 3, params: SMOOTH_PIPE },
+    Op { names: "smooth_cut scut", max: 3, params: SMOOTH_PIPE },
+    Op { names: "smooth_intersect sintersect", max: 3, params: SMOOTH_PIPE },
+    Op { names: "repair", max: 3, params: "weld_tol,tol fill_holes fix_winding" },
+    Op { names: "fillet2d", max: 3, params: "r,radius segs,segments=6 closed" },
+    Op { names: "chamfer2d", max: 1, params: "d,dist,distance" },
+    Op { names: "offset2d", max: 3, params: "d,delta,dist join segs,segments=6" },
+    Op { names: "union2d", max: 1, params: BOOL2D_PIPE },
+    Op { names: "cut2d", max: 1, params: BOOL2D_PIPE },
+    Op { names: "intersect2d", max: 1, params: BOOL2D_PIPE },
+    Op { names: "extrude2d", max: 2, params: "z0 z1 *d0 *d1 *y0 *y1 *x0 *x1 *plane *holes *rot,rotate *at,center" },
+    Op { names: "bevel", max: 4, params: "edges,select w,width,r,radius segs,segments=1 shape=0.5" },
+    Op { names: "shell", max: 2, params: "t,thickness,wall open_top" },
+    Op { names: "offset", max: 1, params: "d,dist,distance,offset" },
+    Op { names: "extrude", max: 2, params: "faces dist,d" },
+    Op { names: "inset", max: 3, params: "faces amt,amount depth=0" },
+    Op { names: "subsurf subdiv", max: 2, params: "levels,level,n=1 crease" },
+    Op { names: "move translate", max: 3, params: MOVE },
+    Op { names: "rot rotate", max: 3, params: MOVE },
+    Op { names: "scale", max: 3, params: MOVE },
+    Op { names: "align_z0", max: 1, params: "" },
+    Op { names: "align", max: 3, params: "axis mode val,to=0" },
+    Op { names: "on place_on", max: 2, params: "^base gap=0" },
+    Op { names: "mat material", max: 5, params: "name color metallic,m=0 roughness,r=0.5 alpha,opacity,a *emissive *emissive_strength=1 *transmission=0 *ior=1.5 *double_sided *texture,map,base_color_texture *emissive_texture,emissive_map *faces,tag" },
+    Op { names: "color", max: 4, params: "*alpha,opacity,a *faces,tag" },
+    Op { names: "mirror", max: 2, params: "axis union" },
+    Op { names: "pattern_linear array", max: 3, params: "count,n step union" },
+    Op { names: "pattern_radial radial", max: 3, params: "count,n *r,radius axis union" },
+    Op { names: "decimate lod", max: 1, params: "ratio *faces,target_faces" },
+    Op { names: "smooth", max: 2, params: "angle weighted" },
+    Op { names: "flat", max: 0, params: "" },
+    Op { names: "solidify", max: 5, params: "t,thickness offset open_top" },
+    Op { names: "deform", max: 5, params: "mode axis dir path corners angle factor subdivs amount amp scale octaves seed" },
+    Op { names: "map_surface", max: 2, params: "target,onto,surface mode *dir *normal *side *axis *offset *depth *anchor *angle *span *subdivs" },
+    Op { names: "unwrap uv", max: 2, params: "angle margin *fn *faces *tag" },
+    Op { names: "tangents", max: 3, params: "mode origin,at axis" },
+    Op { names: "decal_anchor anchor", max: 6, params: "name size at origin normal up mode" },
+    Op { names: "vcolor bake_color", max: 1, params: "color *low *high *ramp *axis *sun *shadow *ambient *steps *ao *faces,tag *multiply *fn" },
+    Op { names: "remesh", max: 1, params: "voxel_size,size" },
+    Op { names: "bisect", max: 5, params: "normal offset clear_inner" },
+    Op { names: "imprint", max: 2, params: "curves,curve,profile text faces,tag closed" },
+    Op { names: "grid_on", max: 5, params: "faces,face,sel,tag du,u dv,v w,width d,depth,t,thickness origin,at offset" },
+    Op { names: "pivot", max: 1, params: "mode at" },
+    Op { names: "group", max: 1, params: "path,name pivot" },
+    Op { names: "intent", max: 4, params: "kind,tag,intent" },
+    Op { names: "-hull -merge", max: 0, params: "" },
+    Op { names: "-box_uv", max: 2, params: "scale,s=1 *axis rect,atlas" },
+]

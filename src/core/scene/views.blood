@@ -1,0 +1,49 @@
+/// Short forms of the pictures and blueprints in `preview.blood`.
+namespace sculta.scene
+
+/// Four views of one part, or of the last one.
+pub fn Scene.render_preview(s: Scene, path: str, part_opt: Option<str>, size: u64) needs { std.sys.Fs } fails { SceneError } {
+    s.render_preview_view(path, part_opt, size, "quad")?
+}
+
+/// `view` is quad, front, back, right, left, top or iso.
+pub fn Scene.render_preview_view(s: Scene, path: str, part_opt: Option<str>, size: u64, view: str) needs { std.sys.Fs } fails { SceneError } {
+    let v = s.mesh_view(part_opt)?
+    sculta.render.render_view_png(v.mesh(), path, size, view) catch { e => fail SceneError.OpFailed { msg: e.msg.clone() } }
+}
+
+pub fn Scene.render_preview_scene(s: Scene, path: str, size: u64) needs { std.sys.Fs } fails { SceneError } {
+    s.render_preview_scene_view(path, size, "quad")?
+}
+
+priv fn in_mode(mode: sculta.render.RenderMode) -> sculta.render.PreviewOptions { sculta.render.PreviewOptions { mode } }
+
+pub fn Scene.render_preview_view_with_mode(s: Scene, path: str, part_opt: Option<str>, size: u64, view: str, mode: sculta.render.RenderMode) needs { std.sys.Fs } fails { SceneError } {
+    s.render_preview_view_with_options(path, part_opt, size, view, in_mode(mode))?
+}
+
+pub fn Scene.render_preview_scene_view_with_mode(s: Scene, path: str, size: u64, view: str, mode: sculta.render.RenderMode) needs { std.sys.Fs } fails { SceneError } {
+    s.render_preview_scene_view_with_options(path, size, view, in_mode(mode))?
+}
+
+pub fn Scene.render_preview_view_bytes_with_mode(s: Scene, part_opt: Option<str>, size: u64, view: str, mode: sculta.render.RenderMode) -> Vec<u8> fails { SceneError } {
+    let v = s.mesh_view(part_opt)?
+    let how = sculta.render.PreviewOptions { mode, unit_label: .Some(s.now.unit.symbol()) }
+    sculta.render.render_view_png_with_options(v.mesh(), size, view, how) catch { e => fail SceneError.OpFailed { msg: e.msg.clone() } }
+}
+
+pub fn Scene.render_preview_scene_view_bytes_with_mode(s: Scene, size: u64, view: str, mode: sculta.render.RenderMode) -> Vec<u8> fails { SceneError } {
+    s.render_scene_preview(size, view, sculta.render.PreviewOptions { mode, unit_label: .Some(s.now.unit.symbol()) }, .Png)?
+}
+
+pub fn Scene.export_blueprint_svg(s: Scene, path: str, part_opt: Option<str>) needs { std.sys.Fs } fails { SceneError } {
+    s.export_blueprint_svg_with_options(path, part_opt, sculta.render.BlueprintOptions.default())?
+}
+
+pub fn Scene.export_blueprint_svg_scene(s: Scene, path: str) needs { std.sys.Fs } fails { SceneError } {
+    s.export_blueprint_svg_scene_with_options(path, sculta.render.BlueprintOptions.default())?
+}
+
+pub fn Scene.export_blueprint_svg_scene_string(s: Scene) -> str fails { SceneError } {
+    s.export_blueprint_svg_scene_string_with_options(sculta.render.BlueprintOptions.default())?
+}

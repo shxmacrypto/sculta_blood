@@ -1,0 +1,152 @@
+namespace sculta.cad
+
+priv fn near(a: sculta.math.Vec3, b: sculta.math.Vec3, tol: f64) -> bool { a.sub(b).len() <= tol }
+priv fn message<T>(r: Result<T, sculta.Error>) -> str { match r { .Ok(_) => "", .Err(e) => e.msg.clone() } }
+priv fn net(nu: u64, nv: u64) -> Vec<Vec<sculta.math.Vec3>> {
+    [[sculta.math.v3(i.to_f64(), j.to_f64(), std.f64.sin((i * 3 + j * 5).to_f64())) for j in 0..nv] for i in 0..nu]
+}
+
+test "hostile knot counts are refused before any memory is taken" {
+    let small: Vec<Vec<sculta.math.Vec3>> = net(2, 2)
+    let err = message(try NurbsSurface.from_step_knots(1, 1, [1_000_000_000, 2], [0.0, 1.0], [2, 2], [0.0, 1.0], small, .None))
+    assert err == "NURBS error: STEP knot multiplicity sum 1000000002 != expected knot count 4"
+    assert message(try NurbsSurface.from_step_knots(1, 1, [std.u64.MAX, 1], [0.0, 1.0], [2, 2], [0.0, 1.0], small, .None)).contains("overflow")
+    let n = MAX_NURBS_DEGREE + 2
+    assert message(try NurbsSurface.from_step_knots(n - 1, 1, [n, n], [0.0, 1.0], [2, 2], [0.0, 1.0], net(n, 2), .None)).contains("max degree")
+}
+
+test "nets, knots and weights must fit together" {
+    let k = [0.0f64, 0.0, 1.0, 1.0]
+    assert message(try NurbsSurface.new(1, 1, k.to_vec(), k.to_vec(), net(1, 2), .None)).ends_with("at least 2 control rows in U")
+    assert message(try NurbsSurface.new(1, 1, k.to_vec(), k.to_vec(), [net(1, 2)[0].clone(), net(1, 3)[0].clone()], .None)).contains("rectangular")
+    assert message(try NurbsSurface.new(2, 1, k.to_vec(), k.to_vec(), net(2, 2), .None)) == "NURBS error: invalid NURBS degrees (2, 1) for control net 2×2 (max degree 25)"
+    assert message(try NurbsSurface.new(1, 1, [0.0, 1.0], k.to_vec(), net(2, 2), .None)) == "NURBS error: knots_u length 2 != nu (2) + degree_u (1) + 1"
+    assert message(try NurbsSurface.new(1, 1, k.to_vec(), [0.0, 1.0, 0.5, 1.0], net(2, 2), .None)).contains("non-decreasing")
+    assert message(try NurbsSurface.new(1, 1, k.to_vec(), [0.0, 0.0, 1.0, std.f64.NAN], net(2, 2), .None)).contains("non-decreasing")
+    assert message(try NurbsSurface.new(1, 1, k.to_vec(), k.to_vec(), net(2, 2), .Some([[1.0, 1.0]]))).contains("grid dimensions")
+    assert message(try NurbsSurface.new(1, 1, k.to_vec(), k.to_vec(), net(2, 2), .Some([[1.0, 1.0], [1.0, 0.0]]))).contains("strictly positive")
+    assert message(try NurbsSurface.clamped_uniform(3, 3, net(1, 4), .None)).contains("at least 2×2")
+}
+
+test "a rational patch is an exact quarter cylinder" {
+    let h = std.f64.sqrt(0.5)
+    let ctrl: Vec<Vec<sculta.math.Vec3>> = [[sculta.math.v3(p.0, p.1, 0.0), sculta.math.v3(p.0, p.1, 4.0)] for p in [(3.0f64, 0.0f64), (3.0, 3.0), (0.0, 3.0)]]
+    let s = NurbsSurface.from_step_knots(2, 1, [3, 3], [0.0, 1.0], [2, 2], [0.0, 1.0], ctrl, .Some([[1.0, 1.0], [h, h], [1.0, 1.0]]))?
+    assert s.domain() == ((0.0, 1.0), (0.0, 1.0))
+    for i in 0..=20 {
+        let u = i.to_f64() / 20.0
+        let (p, n) = s.eval_point_and_normal(u, 0.3)
+        assert (std.f64.hypot(p.x, p.y) - 3.0).abs() < 1e-12 && (p.z - 1.2).abs() < 1e-12
+        assert near(n, sculta.math.v3(p.x / 3.0, p.y / 3.0, 0.0), 1e-9)
+    }
+    let m = s.tessellate(NurbsTessOptions { u_segs: 8, v_segs: 3, op_id: 7 })?
+    assert m.verts.len() == 36 && m.faces.len() == 24 && m.has_tag(5, "nurbs") && m.faces[5].op_id == 7
+    assert m.face_normal(0).dot(sculta.math.X) > 0.9
+    // Counts are kept between 2 and 256.
+    assert s.tessellate(NurbsTessOptions { u_segs: 0, v_segs: 1 })?.faces.len() == 4
+}
+
+test "partial derivatives agree with small steps" {
+    let w: Vec<Vec<f64>> = [[1.0 + 0.1 * ((i * j) % 4).to_f64() for j in 0u64..6] for i in 0u64..7]
+    let s = NurbsSurface.clamped_uniform(3, 2, net(7, 6), .Some(w))?
+    let e = 1e-6
+    for i in 1u64..10 {
+        let u = i.to_f64() * 0.097
+        let v = 1.0 - u
+        let (p, su, sv) = s.eval_point_and_partials(u, v)
+        assert near(p, s.eval_point(u, v), 0.0)
+        assert near(su, s.eval_point(u + e, v).sub(s.eval_point(u - e, v)).div(2.0 * e), 1e-4)
+        assert near(sv, s.eval_point(u, v + e).sub(s.eval_point(u, v - e)).div(2.0 * e), 1e-4)
+    }
+    // Clamped ends touch the corner points, and parameters outside stay on the border.
+    assert near(s.eval_point(-5.0, -5.0), s.ctrl_pts[0], 1e-12) && near(s.eval_point(9.0, 9.0), s.ctrl_pts[41], 1e-12)
+}
+
+test "projection finds the parameters of a point" {
+    let flat = NurbsSurface.bilinear_patch(sculta.math.ZERO, sculta.math.v3(4.0, 0.0, 0.0), sculta.math.v3(0.0, 2.0, 0.0), sculta.math.v3(4.0, 2.0, 0.0))?
+    let (u, v) = flat.project_uv(sculta.math.v3(1.3, 0.7, 5.0))
+    assert (u - 0.325).abs() < 1e-9 && (v - 0.35).abs() < 1e-9
+    let s = NurbsSurface.clamped_uniform(3, 3, [[sculta.math.v3(i.to_f64(), j.to_f64(), 0.2 * (i * j).to_f64()) for j in 0u64..5] for i in 0u64..5], .None)?
+    for at in [(0.21f64, 0.83f64), (0.5, 0.5), (0.97, 0.04)] {
+        let p = s.eval_point(at.0, at.1)
+        let (pu, pv) = s.project_uv(p)
+        assert near(s.eval_point(pu, pv), p, 1e-9)
+    }
+}
+
+test "a Coons patch runs through its borders" {
+    let line: Vec<f64> = [i.to_f64() / 3.0 for i in 0u64..4]
+    let u0: Vec<sculta.math.Vec3> = [sculta.math.v3(0.0, t, 0.0) for t in line]
+    let u1: Vec<sculta.math.Vec3> = [sculta.math.v3(1.0, t, 0.0) for t in line]
+    let v0: Vec<sculta.math.Vec3> = [sculta.math.v3(t, 0.0, t * (1.0 - t)) for t in line]
+    let v1: Vec<sculta.math.Vec3> = [sculta.math.v3(t, 1.0, 0.0) for t in line]
+    let s = NurbsSurface.coons_patch(u0, u1, v0, v1)?
+    assert s.degree_u == 3 && s.nu == 4 && s.nv == 4
+    for j in 0..4 { assert near(s.ctrl_pts[j], u0[j], 1e-12) && near(s.ctrl_pts[12 + j], u1[j], 1e-12) && near(s.ctrl_pts[4 * j], v0[j], 1e-12) && near(s.ctrl_pts[4 * j + 3], v1[j], 1e-12) }
+    assert message(try NurbsSurface.coons_patch(u0, u1, v0, [sculta.math.ZERO])).contains("matching lengths")
+}
+
+test "a STEP curve is a circle arc and bad ones are refused" {
+    let h = std.f64.sqrt(0.5)
+    let c = [sculta.math.X, sculta.math.v3(1.0, 1.0, 0.0), sculta.math.Y]
+    let arc = eval_bspline_curve_step(2, [3, 3], [0.0, 1.0], c, [1.0, h, 1.0], 16) ?? []
+    assert arc.len() == 17 && near(arc[8], sculta.math.v3(h, h, 0.0), 1e-12)
+    for p in arc { assert (p.len() - 1.0).abs() < 1e-12 }
+    assert (eval_bspline_curve_step(2, [3, 3], [0.0, 1.0], c, [], 1) ?? []).len() == 5
+    assert (eval_bspline_curve_step(2, [3, 3], [0.0, 1.0], c, [], 1000) ?? []).len() == 65
+    assert eval_bspline_curve_step(3, [3, 3], [0.0, 1.0], c, [], 8).is_none()
+    assert eval_bspline_curve_step(2, [3, 2], [0.0, 1.0], c, [], 8).is_none()
+    assert eval_bspline_curve_step(2, [3, 3], [1.0, 1.0], c, [], 8).is_none()
+    assert eval_bspline_curve_step(2, [3, 3], [0.0, 1.0], c, [1.0, -1.0, 1.0], 8).is_none()
+}
+
+test "a drilled ring keeps its exact volume at any resolution" {
+    let want = std.f64.PI * (16.0 * 16.0 - 10.0 * 10.0) * 8.0
+    let volumes: Vec<f64> = []
+    for segs in [24u64, 64] {
+        let ring = AnalyticSolid.cylinder(16.0, 8.0, segs)?.cut_cylinder(sculta.math.ZERO, sculta.math.Z, 10.0, 12.0, segs)?
+        let a = ring.audit_consistency()
+        assert a.step_ready && a.faceted_face_count == 0 && a.analytic_face_groups == 4 && a.adjacency_pairs == 4
+        let v = ring.exact_volume ?? 0.0
+        assert (v - want).abs() < 1e-6
+        volumes.push(v)
+        let step = std.text.from_utf8(ring.export_step_strict(.Millimeter)?)?
+        assert step.contains("CYLINDRICAL_SURFACE") && step.contains("PLANE") && step.contains("MANIFOLD_SOLID_BREP")
+        let bare = ring.mesh.clone()
+        bare.surfaces.clear()
+        for f in mut bare.faces { f.surf = sculta.mesh.NO_SURF }
+        assert message(try AnalyticSolid.from_mesh(bare)?.export_step_strict(.Millimeter)).contains("faceted")
+    }
+    assert (volumes[0] - volumes[1]).abs() < 1e-9
+}
+
+test "a plain cylinder and a box are measured exactly" {
+    let c = AnalyticSolid.cylinder(2.0, 5.0, 3)?
+    assert (c.exact_area - 2.0 * std.f64.PI * 2.0 * (5.0 + 2.0)).abs() < 1e-9 && c.adjacency == [(0, 1), (0, 2)]
+    let b = AnalyticSolid.box_solid(2.0, 3.0, 4.0)?
+    assert (b.exact_volume ?? 0.0) == 24.0 && b.exact_area == 52.0 && b.adjacency.len() == 12
+    let audit = b.audit_consistency()
+    assert audit.step_ready && audit.volume_delta_pct == .Some(0.0)
+    let open = b.mesh.clone()
+    let _ = try open.faces.pop()
+    assert message(try AnalyticSolid.from_mesh(open)?.export_step_strict(.Meter)).contains("not watertight")
+    assert message(try AnalyticSolid.from_mesh(sculta.mesh.PolyMesh.new())).ends_with("empty mesh")
+    for bad in [0.0f64, -1.0, std.f64.NAN, std.f64.INFINITY] {
+        assert (try AnalyticSolid.cylinder(bad, 1.0, 16)).is_err() && (try AnalyticSolid.box_solid(1.0, bad, 1.0)).is_err()
+        assert (try c.cut_cylinder(sculta.math.ZERO, sculta.math.Z, bad, 1.0, 16)).is_err()
+    }
+    assert message(try c.cut_cylinder(sculta.math.ZERO, sculta.math.ZERO, 1.0, 1.0, 16)).contains("axis cannot be zero")
+}
+
+test "a drill keeps its surfaces in any direction" {
+    let at = sculta.math.v3(5.0, -2.0, 1.0)
+    for d in [sculta.math.Z, sculta.math.Z.neg(), sculta.math.X, sculta.math.v3(0.6, 0.0, 0.8), sculta.math.v3(1.0, -2.0, 0.5).normalized()] {
+        let t = bore_tool(at, d, 1.5, 6.0, 24)
+        assert t.signed_volume() > 0.0
+        for fi in 0..t.faces.len() {
+            let s = t.surfaces[t.faces[fi].surf.to_u64()]
+            for v in t.loop_of(fi) { assert s.signed_distance(t.verts[v.to_u64()]).abs() < 1e-12 }
+        }
+        assert t.surfaces[0].axis.dot(d) > 1.0 - 1e-12
+    }
+}

@@ -1,0 +1,254 @@
+namespace sculta.boolean
+
+pub const BOOLEAN_APPROXIMATE_CODE: str = "SCULTA_BOOLEAN_APPROXIMATE"
+
+@inline priv fn fixed3(x: f64) -> str { std.text.fmt_f64_fixed_ties_even(x, 3) }
+
+/// `x` over ten to the power `e`.
+priv fn shifted(x: f64, e: i64) -> f64 { if e >= 0 { x / std.f64.pow(10.0, e.to_f64()) } else { x * std.f64.pow(10.0, (-e).to_f64()) } }
+
+/// `x` as Rust's `{:.Ne}` prints it.
+priv fn sci(x: f64, digits: u64) -> str {
+    if x == 0.0 || !x.is_finite() { return if x == 0.0 { "${std.text.fmt_f64_fixed_ties_even(0.0, digits)}e0" } else { "$x" } }
+    let e = std.f64.log10(x.abs()).floor().to_i64()
+    let m = std.text.fmt_f64_fixed_ties_even(shifted(x, e), digits)
+    if m.starts_with("10") || m.starts_with("-10") {
+        e += 1
+        m = std.text.fmt_f64_fixed_ties_even(shifted(x, e), digits)
+    } else if m.starts_with("0") || m.starts_with("-0") {
+        e -= 1
+        m = std.text.fmt_f64_fixed_ties_even(shifted(x, e), digits)
+    }
+    "${m}e$e"
+}
+
+const LETTERS: [u8; 3] = [120, 121, 122]
+priv fn letter(c: u8) -> str { if c == 120 { "x" } else if c == 121 { "y" } else { "z" } }
+
+/// Planes the bounds of both operands share, with an edit that avoids them.
+pub fn diagnose_boolean_pair(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op: BoolOp) -> Option<str> {
+    let ba = a.aabb()
+    let bb = b.aabb()
+    if !ba.is_valid() || !bb.is_valid() { return .None }
+    let scale = joint_size(ba, bb)
+    let tol = 1e-4 * scale
+    let hits: Vec<str> = []
+    for k in 0..3 {
+        let ax = letter(LETTERS[k])
+        let (a0, a1, b0, b1) = (ba.min.at(k), ba.max.at(k), bb.min.at(k), bb.max.at(k))
+        if (a0 - b0).abs() <= tol { hits.push("$ax=${fixed3(a0)} (min)") }
+        if (a1 - b1).abs() <= tol { hits.push("$ax=${fixed3(a1)} (max)") }
+        if (a1 - b0).abs() <= tol { hits.push("$ax=${fixed3(a1)} (tangent)") }
+        if (a0 - b1).abs() <= tol { hits.push("$ax=${fixed3(a0)} (tangent)") }
+    }
+    if hits.is_empty() { return .None }
+    let action: str = match op {
+        .Difference => "extend cutter past coplanar"
+        .Union => "increase overlap past tangent/coplanar"
+        .Intersect => "widen overlap past coplanar"
+    }
+    .Some("coplanar/grazing face at ${std.text.join(hits, ", ")}; $action face by +${fixed3(edit_stride(scale))}")
+}
+
+@inline priv fn joint_size(a: sculta.math.Aabb, b: sculta.math.Aabb) -> f64 {
+    let e = a.max.max(b.max).sub(a.min.min(b.min))
+    e.x.max(e.y).max(e.z).max(1e-9)
+}
+
+/// Distance to suggest for moving a cutter clear of a face.
+@inline priv fn edit_stride(scale: f64) -> f64 { (0.02 * scale).max(1e-3).min(1.0) }
+
+/// The axis along which a box is flat, if it is wide along another.
+priv fn flat_axis(size: sculta.math.Vec3, tol: f64) -> Option<u64> {
+    let order: [u64; 3] = [2, 0, 1]
+    for k in order { if size.at(k) <= tol && (size.at((k + 1) % 3) > tol || size.at((k + 2) % 3) > tol) { return .Some(k) } }
+    .None
+}
+
+/// Where the open, over-shared or inconsistently turned edges of `m` are, with an edit hint.
+pub fn diagnose_bad_edges(m: sculta.mesh.PolyMesh) -> Option<str> {
+    let imported = Vec.filled<bool>(m.tagsets.len(), false)
+    for i in 0..m.tagsets.len() { imported[i] = m.tagsets[i].names.contains("imported") }
+    let rim = KeyMap.new(m.corners.len() / 2 + 8)
+    // Uses, balance of directions, and whether only imported faces use the edge.
+    let uses: Vec<(u32, i32, bool)> = []
+    for fi in 0..m.faces.len() {
+        let l = m.loop_of(fi)
+        let own = imported[m.faces[fi].tags.to_u64()]
+        for i in 0..l.len() {
+            let u = l[i]
+            let v = l[if i + 1 == l.len() { 0 } else { i + 1 }]
+            if u == v { continue }
+            let e = rim.add(edge_key(u, v)).to_u64()
+            if e == uses.len() { uses.push((0, 0, true)) }
+            let (n, d, all) = uses[e]
+            uses[e] = (n + 1, d + if u < v { 1 } else { -1 }, all && own)
+        }
+    }
+    let bad: Vec<u64> = []
+    let most: u32 = 0
+    let from_file = true
+    for e in 0..uses.len() {
+        let (n, d, all) = uses[e]
+        if n == 2 && d == 0 { continue }
+        bad.push(rim.keys[e])
+        if n > most { most = n }
+        if !all { from_file = false }
+    }
+    // Sorted, so that the rounding of the centre does not depend on the order of the faces.
+    bad.sort_unstable()
+    let sum = sculta.math.ZERO
+    let box = sculta.math.Aabb.empty()
+    let count: u64 = 0
+    for key in bad {
+        let p = m.verts[key >> 32]
+        let q = m.verts[key & 0xFFFF_FFFF]
+        if p.is_finite() && q.is_finite() {
+            sum = sum.add(p.add(q).mul(0.5))
+            box.include(p)
+            box.include(q)
+            count += 1
+        }
+    }
+    if count == 0 { return .None }
+    let c = sum.mul(1.0 / count.to_f64())
+    let span = box.size()
+    let ext = m.aabb().size()
+    let scale = ext.x.max(ext.y).max(ext.z).max(1e-9)
+    let delta = fixed3(edit_stride(scale))
+    let at = "at (${fixed3(c.x)}, ${fixed3(c.y)}, ${fixed3(c.z)}) [$count bad edges"
+    let plane: str = ""
+    if flat_axis(span, 1e-4 * scale) is .Some(k) { plane = "${letter(LETTERS[k])}=${fixed3(c.at(k))}" }
+    let place = if plane != "" { "coplanar at $plane" } else { "span=[${fixed3(span.x)},${fixed3(span.y)},${fixed3(span.z)}]" }
+    if from_file {
+        let hint: str = if most == 1 {
+            "The imported surface is open. Use | repair() to cap holes or | solidify(t) to give it thickness"
+        } else if most == 2 {
+            "Check face winding in the imported mesh or run | repair() to unify orientation"
+        } else {
+            "Run | repair() to prune non-manifold edges shared by more than two faces"
+        }
+        return .Some("$at, $place]. $hint")
+    }
+    if plane != "" { return .Some("$at, $place; extend cutter/overlap past $plane by +$delta]") }
+    .Some("$at, $place]; extend cutter/overlap by +$delta or nudge seam slightly")
+}
+
+/// Warning for the shifted tools of some booleans. `None` when there are none.
+pub fn tool_nudge_warning(events: [ToolNudge]) -> Option<str> {
+    if events.len() == 0 { return .None }
+    let far: f64 = 0.0
+    let known = true
+    let thin: u64 = 0
+    let perturbs = false
+    for e in events {
+        let d = e.displacement ?? -1.0
+        if d >= 0.0 && d.is_finite() { far = far.max(d) } else { known = false }
+        if e.kind == .ThinResultSuppressed { thin += 1 }
+        if e.kind.perturbs_result() { perturbs = true }
+    }
+    let out = "$BOOLEAN_APPROXIMATE_CODE: Boolean used a shifted tool. Maximum measured vertex displacement=${if known { sci(far, 9) } else { "unknown" }} model units. Output error can be larger, and contact or topology may change."
+    if thin > 0 { out.push(" (thin-result suppressions=$thin)") }
+    for e in events {
+        if !e.kind.perturbs_result() || (e.failure_centroid.is_none() && e.coplanar_plane.is_none()) { continue }
+        if e.failure_centroid is .Some(p) { out.push(" Failing seam near (${fixed3(p[0])}, ${fixed3(p[1])}, ${fixed3(p[2])})") }
+        let delta = fixed3(e.suggested_delta ?? 0.02)
+        let action: str = match e.op {
+            .Some(.Difference) => "extend cutter past"
+            .Some(.Union) => "increase overlap past"
+            .Some(.Intersect) => "widen overlap past"
+            .None => "extend cutter/overlap past"
+        }
+        if e.coplanar_plane is .Some((ax, x)) {
+            let plane = "${letter(ax)}=${fixed3(x)}"
+            out.push(" [coplanar at $plane; fix: $action $plane by +$delta, offset the cutter by a small epsilon, or split it]")
+        } else {
+            out.push(" [fix: $action grazing seam by +$delta, offset the cutter by a small epsilon, or split it]")
+        }
+        return .Some(out)
+    }
+    if perturbs { out.push(" [fix: offset the cutter by a small epsilon, extend the cutter past the body, or split it]") }
+    .Some(out)
+}
+
+/// A result that carries a mesh, and with it the tool shifts of the booleans that made it.
+pub trait Nudged { fn take_nudges(mut x: Self) -> Vec<ToolNudge> }
+impl Nudged for sculta.mesh.PolyMesh { fn take_nudges(mut x: sculta.mesh.PolyMesh) -> Vec<ToolNudge> { take_tool_nudges(mut x) } }
+impl Nudged for (sculta.mesh.PolyMesh, (bool, bool)) { fn take_nudges(mut x: (sculta.mesh.PolyMesh, (bool, bool))) -> Vec<ToolNudge> { take_tool_nudges(mut x.0) } }
+impl Nudged for (sculta.mesh.PolyMesh, Option<str>) { fn take_nudges(mut x: (sculta.mesh.PolyMesh, Option<str>)) -> Vec<ToolNudge> { take_tool_nudges(mut x.0) } }
+
+/// Run `f` and return its result with the tool shifts its booleans needed.
+pub fn with_tool_nudge_report<T: Nudged + std.Storable, E>(f: () -> T fails E) -> (T, Vec<ToolNudge>) fails E {
+    let r = f()?
+    let n = Nudged.take_nudges(mut r)
+    (r, n)
+}
+
+/// Step that picks at most 95 of `n` things.
+priv fn stride(n: u64) -> u64 { if n < 96 { 1 } else { n / 48 } }
+
+/// Largest side of `container` over the thinnest of `probe`, when some point of `probe`'s surface is
+/// clearly inside (`want_inside`) or outside `container`. Points within a thousandth of that
+/// thinnest side of `container`'s surface never count, so touching surfaces do not.
+priv fn decisive_sample(container: sculta.mesh.PolyMesh, probe: sculta.mesh.PolyMesh, want_inside: bool) -> Option<f64> {
+    let cb = container.aabb()
+    let pb = probe.aabb()
+    if !cb.is_valid() || !pb.is_valid() || container.signed_volume() == 0.0 || probe.signed_volume() == 0.0 { return .None }
+    let ps = pb.size()
+    let reach = ps.x.max(ps.y).max(ps.z)
+    if !(reach > 0.0) || !reach.is_finite() { return .None }
+    let thin = reach
+    for k in 0..3 { if ps.at(k) > 1e-12 * reach { thin = thin.min(ps.at(k)) } }
+    let clear = 1e-3 * thin
+    let solid = Solid.new(container)
+    solid.grow_tree()
+    let buf: Vec<[u32; 3]> = []
+    let nv = probe.verts.len()
+    let n = nv + probe.faces.len()
+    let i: u64 = 0
+    while i < n {
+        let p = if i < nv { probe.verts[i] } else { probe.face_centroid(i - nv) }
+        if p.is_finite() && solid.contains(container, p, 0.0) == want_inside {
+            let pad = sculta.math.Vec3.splat(clear)
+            let free = solid.tree.visit_box(p.sub(pad), p.add(pad), { leaf =>
+                for f in leaf {
+                    buf.clear()
+                    container.triangulate_face_into(f.to_u64(), mut buf)
+                    for t in buf {
+                        if sculta.spatial.closest_pt_on_tri(p, container.verts[t[0].to_u64()], container.verts[t[1].to_u64()], container.verts[t[2].to_u64()]).sub(p).len_sq() <= clear * clear { return false }
+                    }
+                }
+                true
+            })
+            if free {
+                let cs = cb.size()
+                return .Some(cs.x.max(cs.y).max(cs.z) / thin)
+            }
+        }
+        if i < nv { i = if i + stride(nv) < nv { i + stride(nv) } else { nv } } else { i += stride(probe.faces.len()) }
+    }
+    .None
+}
+
+/// Why `res` cannot be the true result of `a op b`, or `None` when nothing speaks against it.
+/// Ordinary results return after a few comparisons.
+priv fn lost_result_reason(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op: BoolOp, res: sculta.mesh.PolyMesh) -> Option<str> {
+    if a.faces.len() == 0 || b.faces.len() == 0 { return .None }
+    if res.faces.len() == 0 {
+        if op == .Difference && decisive_sample(b, a, false).is_some() {
+            return .Some("cut: everything was cut away even though some of the part is outside the cutter; rescale or split the operation")
+        }
+        if op == .Intersect && decisive_sample(a, b, true) is .Some(ratio) {
+            return .Some("intersect: nothing was returned although the operands overlap (part/tool size ratio ${sci(ratio, 1)}); rescale or split the operation")
+        }
+        return .None
+    }
+    // An unchanged part is wrong when the tool clearly reaches into it (cut) or past it (add).
+    if op == .Intersect || res.verts.len() != a.verts.len() || res.faces.len() > 2 * a.faces.len() { return .None }
+    let va = a.signed_volume()
+    if (res.signed_volume() - va).abs() > 1e-12 * va.abs() { return .None }
+    let .Some(ratio) = decisive_sample(a, b, op == .Difference) else { return .None }
+    let what: str = if op == .Difference { "cut: nothing was removed although the tool reaches into the part" } else { "add: nothing was added although the tool reaches out of the part" }
+    let hint: str = if diagnose_boolean_pair(a, b, op) is .Some(h) { "; $h" } else { "" }
+    .Some("$what (part/tool size ratio ${sci(ratio, 1)} is beyond what the boolean tolerance resolves; rescale or split the operation)$hint")
+}

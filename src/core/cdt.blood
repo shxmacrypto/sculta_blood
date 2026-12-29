@@ -1,0 +1,527 @@
+namespace sculta.cdt
+
+/// "No neighbour", "no region" and "not found".
+pub const NONE: u32 = 0xFFFF_FFFF
+
+/// Constrained Delaunay triangulation inside one starting triangle.
+///
+/// Half-edge `e` belongs to triangle `e / 3` and goes from vertex `v[e]` to `v[next(e)]`,
+/// counter-clockwise. `adj[e]` is the same edge seen from the other side.
+pub struct Cdt {
+    pub p: Vec<[f64; 2]>
+    pub v: Vec<u32>
+    pub adj: Vec<u32>
+    /// The half-edge is a constraint or lies on the outer boundary.
+    pub fixed: Vec<bool>
+    /// Region of each triangle, filled by `compute_regions`.
+    pub label: Vec<u32>
+    /// Points this close to a vertex or an edge snap to it. 0 means exact.
+    tol: f64
+    /// One half-edge leaving each vertex.
+    out_edge: Vec<u32>
+    last: u32
+    stack: Vec<u32>
+    crossed: Vec<(u32, u32)>
+}
+
+/// The half-edge after `e` in its triangle.
+@inline pub fn next(e: u32) -> u32 { if e % 3 == 2 { e - 2 } else { e + 1 } }
+@inline priv fn prev(e: u32) -> u32 { if e % 3 == 0 { e + 2 } else { e - 1 } }
+
+/// Positive when `a`, `b`, `c` turn left, negative when they turn right, 0 when they are exactly
+/// in line. The sign is always right; the size is twice the triangle area, rounded.
+@inline pub fn orient2d(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    let l = (a[0] - c[0]) * (b[1] - c[1])
+    let r = (a[1] - c[1]) * (b[0] - c[0])
+    let det = l - r
+    if det.abs() >= (l.abs() + r.abs()) * 3.3306690738754716e-16 { return det }
+    orient2d_exact(a, b, c)
+}
+
+/// Exact sign of `ax*by - ay*bx + ay*cx - ax*cy + bx*cy - by*cx`.
+@cold priv fn orient2d_exact(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    let x: [f64; 6] = [a[0], -a[1], a[1], -a[0], b[0], -b[1]]
+    let y: [f64; 6] = [b[1], b[0], c[0], c[1], c[1], c[0]]
+    // `sum` is an exact sum of parts that do not overlap, smallest first.
+    let sum: [f64; 12] = [0.0; 12]
+    let n: u64 = 0
+    for k in 0..6 {
+        let hi = x[k] * y[k]
+        let parts: [f64; 2] = [std.f64.fma(x[k], y[k], -hi), hi]
+        for q0 in parts {
+            let q = q0
+            for i in 0..n {
+                let s = q + sum[i]
+                let bb = s - q
+                sum[i] = (q - (s - bb)) + (sum[i] - bb)
+                q = s
+            }
+            sum[n] = q
+            n += 1
+        }
+    }
+    let i = n
+    while i > 0 {
+        i -= 1
+        if sum[i] != 0.0 { return sum[i] }
+    }
+    0.0
+}
+
+/// `d` is inside the circle through the counter-clockwise triangle `a`, `b`, `c`, beyond doubt.
+@inline priv fn in_circle(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+    let ax = a[0] - d[0]
+    let ay = a[1] - d[1]
+    let bx = b[0] - d[0]
+    let by = b[1] - d[1]
+    let cx = c[0] - d[0]
+    let cy = c[1] - d[1]
+    let al = ax * ax + ay * ay
+    let bl = bx * bx + by * by
+    let cl = cx * cx + cy * cy
+    let det = al * (bx * cy - by * cx) + bl * (cx * ay - cy * ax) + cl * (ax * by - ay * bx)
+    let size = al * ((bx * cy).abs() + (by * cx).abs()) + bl * ((cx * ay).abs() + (cy * ax).abs()) + cl * ((ax * by).abs() + (ay * bx).abs())
+    det > size * 1.2e-15
+}
+
+pub fn Cdt.with_capacity(points: u64, tris: u64) -> Cdt {
+    Cdt {
+        p: Vec.with_capacity<[f64; 2]>(points + 3), v: Vec.with_capacity<u32>(tris * 3), adj: Vec.with_capacity<u32>(tris * 3),
+        fixed: Vec.with_capacity<bool>(tris * 3), label: [], tol: 0.0, out_edge: Vec.with_capacity<u32>(points + 3),
+        last: 0, stack: [], crossed: [],
+    }
+}
+
+/// Start again from one counter-clockwise triangle, whose sides are the fixed outer boundary.
+pub fn Cdt.reset(mut c: Cdt, corners: [[f64; 2]; 3], tol: f64) -> bool {
+    if !(orient2d(corners[0], corners[1], corners[2]) > 0.0) { return false }
+    c.p.clear()
+    c.v.clear()
+    c.adj.clear()
+    c.fixed.clear()
+    c.out_edge.clear()
+    c.label.clear()
+    for k in 0..3 {
+        c.p.push(corners[k])
+        c.v.push(k.to_u32())
+        c.adj.push(NONE)
+        c.fixed.push(true)
+        c.out_edge.push(k.to_u32())
+    }
+    c.tol = tol
+    c.last = 0
+    true
+}
+
+@inline pub fn Cdt.tri_count(c: Cdt) -> u64 { c.v.len() / 3 }
+@inline pub fn Cdt.tri(c: Cdt, t: u64) -> [u32; 3] { [c.v[3 * t], c.v[3 * t + 1], c.v[3 * t + 2]] }
+@inline priv fn Cdt.org(c: Cdt, e: u32) -> u32 { c.v[e.to_u64()] }
+@inline priv fn Cdt.at(c: Cdt, e: u32) -> [f64; 2] { c.p[c.v[e.to_u64()].to_u64()] }
+
+/// Twice the area of triangle `t`.
+pub fn Cdt.area2(c: Cdt, t: u64) -> f64 {
+    let e = (3 * t).to_u32()
+    orient2d(c.at(e), c.at(e + 1), c.at(e + 2))
+}
+/// Twice the area of the starting triangle.
+pub fn Cdt.area2_of_corners(c: Cdt) -> f64 { orient2d(c.p[0], c.p[1], c.p[2]) }
+
+@inline priv fn Cdt.link(mut c: Cdt, a: u32, b: u32) {
+    c.adj[a.to_u64()] = b
+    if b != NONE { c.adj[b.to_u64()] = a }
+}
+
+/// Overwrite triangle `t` with `x`, `y`, `q`. Only the edge `x`-`y` keeps an outside neighbour.
+@inline priv fn Cdt.put(mut c: Cdt, t: u32, x: u32, y: u32, q: u32, outer: u32, fix: bool) {
+    let e = (3 * t).to_u64()
+    c.v[e] = x
+    c.v[e + 1] = y
+    c.v[e + 2] = q
+    c.fixed[e] = fix
+    c.fixed[e + 1] = false
+    c.fixed[e + 2] = false
+    c.link(3 * t, outer)
+    c.out_edge[x.to_u64()] = 3 * t
+    c.out_edge[y.to_u64()] = 3 * t + 1
+    c.out_edge[q.to_u64()] = 3 * t + 2
+}
+
+@inline priv fn Cdt.new_tri(mut c: Cdt) -> u32 {
+    let t = (c.v.len() / 3).to_u32()
+    for _ in 0..3 {
+        c.v.push(0)
+        c.adj.push(NONE)
+        c.fixed.push(false)
+    }
+    t
+}
+
+@inline priv fn dist_sq(a: [f64; 2], b: [f64; 2]) -> f64 { (a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) }
+
+/// Distance of `q` from the line through `a` and `b`, positive on its left.
+@inline priv fn line_dist(a: [f64; 2], b: [f64; 2], q: [f64; 2]) -> f64 {
+    let l = dist_sq(a, b).sqrt()
+    if l > 0.0 { orient2d(a, b, q) / l } else { 0.0 }
+}
+
+/// Add a point. Returns its vertex, an existing one when the point snaps to it, or `.None` when it
+/// is outside the starting triangle.
+pub fn Cdt.insert(mut c: Cdt, q: [f64; 2]) -> Option<u32> {
+    if !q[0].is_finite() || !q[1].is_finite() { return .None }
+    let t = c.last
+    let turn: u32 = 0
+    let steps: u64 = 0
+    let limit = 2 * c.v.len() + 16
+    let hull = NONE
+    // Walk towards `q`. Turning the first edge tried keeps the walk from circling.
+    loop {
+        let moved = false
+        for k in 0..3 {
+            let e = 3 * t + (k.to_u32() + turn) % 3
+            if orient2d(c.at(e), c.at(next(e)), q) < 0.0 {
+                let f = c.adj[e.to_u64()]
+                if f == NONE {
+                    hull = e
+                } else {
+                    t = f / 3
+                    moved = true
+                    break
+                }
+            }
+        }
+        if !moved { break }
+        hull = NONE
+        turn = if turn == 2 { 0 } else { turn + 1 }
+        steps += 1
+        if steps > limit { return .None }
+    }
+    c.last = t
+    let b = 3 * t
+    let near = c.tol
+    let near_sq = near * near
+    for k in 0..3 {
+        let w = c.org(b + k.to_u32())
+        let wp = c.p[w.to_u64()]
+        if (wp[0] == q[0] && wp[1] == q[1]) || dist_sq(wp, q) < near_sq || (near > 0.0 && dist_sq(wp, q).sqrt() <= near) { return .Some(w) }
+    }
+    let on = NONE
+    let best = near
+    for k in 0..3 {
+        let e = b + k.to_u32()
+        let d = line_dist(c.at(e), c.at(next(e)), q).abs()
+        if d <= best {
+            best = d
+            on = e
+        }
+    }
+    if hull != NONE && on != hull { return .None }
+    let qi = c.p.len().to_u32()
+    c.p.push(q)
+    c.out_edge.push(0)
+    if on == NONE {
+        let x = c.org(b)
+        let y = c.org(b + 1)
+        let z = c.org(b + 2)
+        let (a0, a1, a2) = (c.adj[b.to_u64()], c.adj[b.to_u64() + 1], c.adj[b.to_u64() + 2])
+        let (f0, f1, f2) = (c.fixed[b.to_u64()], c.fixed[b.to_u64() + 1], c.fixed[b.to_u64() + 2])
+        let t1 = c.new_tri()
+        let t2 = c.new_tri()
+        c.put(t, x, y, qi, a0, f0)
+        c.put(t1, y, z, qi, a1, f1)
+        c.put(t2, z, x, qi, a2, f2)
+        c.link(b + 1, 3 * t1 + 2)
+        c.link(3 * t1 + 1, 3 * t2 + 2)
+        c.link(3 * t2 + 1, b + 2)
+        c.stack.push(b)
+        c.stack.push(3 * t1)
+        c.stack.push(3 * t2)
+    } else {
+        // `on` runs a -> b with apex z; its twin has apex d.
+        let twin = c.adj[on.to_u64()]
+        let fix = c.fixed[on.to_u64()]
+        let va = c.org(on)
+        let vb = c.org(next(on))
+        let vz = c.org(prev(on))
+        let bz = next(on).to_u64()
+        let za = prev(on).to_u64()
+        let (abz, aza) = (c.adj[bz], c.adj[za])
+        let (fbz, fza) = (c.fixed[bz], c.fixed[za])
+        let t1 = c.new_tri()
+        if twin == NONE {
+            c.put(t, vz, va, qi, aza, fza)
+            c.put(t1, vb, vz, qi, abz, fbz)
+            c.link(3 * t1 + 1, 3 * t + 2)
+            c.link(3 * t + 1, NONE)
+            c.link(3 * t1 + 2, NONE)
+        } else {
+            let u = twin / 3
+            let vd = c.org(prev(twin))
+            let ad = next(twin).to_u64()
+            let db = prev(twin).to_u64()
+            let (aad, adb) = (c.adj[ad], c.adj[db])
+            let (fad, fdb) = (c.fixed[ad], c.fixed[db])
+            let t2 = c.new_tri()
+            c.put(t, vz, va, qi, aza, fza)
+            c.put(t1, vb, vz, qi, abz, fbz)
+            c.put(u, va, vd, qi, aad, fad)
+            c.put(t2, vd, vb, qi, adb, fdb)
+            c.link(3 * t + 1, 3 * u + 2)
+            c.link(3 * u + 1, 3 * t2 + 2)
+            c.link(3 * t2 + 1, 3 * t1 + 2)
+            c.link(3 * t1 + 1, 3 * t + 2)
+            c.fixed[(3 * u + 2).to_u64()] = fix
+            c.fixed[(3 * t2 + 1).to_u64()] = fix
+            c.stack.push(3 * u)
+            c.stack.push(3 * t2)
+        }
+        c.fixed[(3 * t + 1).to_u64()] = fix
+        c.fixed[(3 * t1 + 2).to_u64()] = fix
+        c.stack.push(3 * t)
+        c.stack.push(3 * t1)
+    }
+    c.legalize(false)
+    .Some(qi)
+}
+
+/// Swap the diagonal `e` of the two triangles beside it.
+priv fn Cdt.flip(mut c: Cdt, e: u32) {
+    let f = c.adj[e.to_u64()]
+    let t = e / 3
+    let u = f / 3
+    let a = c.org(e)
+    let b = c.org(f)
+    let q = c.org(prev(e))
+    let d = c.org(prev(f))
+    let bq = next(e).to_u64()
+    let qa = prev(e).to_u64()
+    let ad = next(f).to_u64()
+    let db = prev(f).to_u64()
+    let (n_bq, n_qa, n_ad, n_db) = (c.adj[bq], c.adj[qa], c.adj[ad], c.adj[db])
+    let (f_bq, f_qa, f_ad, f_db) = (c.fixed[bq], c.fixed[qa], c.fixed[ad], c.fixed[db])
+    c.put(t, a, d, q, n_ad, f_ad)
+    c.put(u, d, b, q, n_db, f_db)
+    c.link(3 * t + 1, 3 * u + 2)
+    c.link(3 * t + 2, n_qa)
+    c.link(3 * u + 1, n_bq)
+    c.fixed[(3 * t + 2).to_u64()] = f_qa
+    c.fixed[(3 * u + 1).to_u64()] = f_bq
+}
+
+/// Flip stacked edges until they are Delaunay. `all` also checks the edges beside a flip that face
+/// away from it.
+priv fn Cdt.legalize(mut c: Cdt, all: bool) {
+    while c.stack.len() > 0 {
+        let e = c.stack[c.stack.len() - 1]
+        c.stack.truncate(c.stack.len() - 1)
+        let f = c.adj[e.to_u64()]
+        if f == NONE || c.fixed[e.to_u64()] { continue }
+        let a = c.at(e)
+        let b = c.at(f)
+        let q = c.at(prev(e))
+        let d = c.at(prev(f))
+        if in_circle(a, b, q, d) && orient2d(a, d, q) > 0.0 && orient2d(d, b, q) > 0.0 {
+            c.flip(e)
+            c.stack.push(3 * (e / 3))
+            c.stack.push(3 * (f / 3))
+            if all {
+                c.stack.push(3 * (e / 3) + 2)
+                c.stack.push(3 * (f / 3) + 1)
+            }
+        }
+    }
+}
+
+/// The half-edge from `a` to `b`, or `NONE`.
+pub fn Cdt.find_edge(c: Cdt, a: u32, b: u32) -> u32 {
+    let first = c.out_edge[a.to_u64()]
+    let e = first
+    // Counter-clockwise around `a`, then the other way if the boundary is met.
+    loop {
+        if c.org(next(e)) == b { return e }
+        let z = prev(e)
+        let f = c.adj[z.to_u64()]
+        if f == NONE {
+            if c.org(z) == b { return NONE }
+            break
+        }
+        e = f
+        if e == first { return NONE }
+    }
+    e = first
+    loop {
+        let f = c.adj[e.to_u64()]
+        if f == NONE { return NONE }
+        e = next(f)
+        if c.org(next(e)) == b { return e }
+        if e == first { return NONE }
+    }
+}
+
+@inline priv fn Cdt.fix(mut c: Cdt, e: u32) {
+    c.fixed[e.to_u64()] = true
+    let f = c.adj[e.to_u64()]
+    if f != NONE { c.fixed[f.to_u64()] = true }
+}
+
+/// Which side of `a -> b` the point `q` is on: 0 when it is within the tolerance of the line.
+@inline priv fn Cdt.side(c: Cdt, a: [f64; 2], b: [f64; 2], q: [f64; 2]) -> f64 {
+    let o = orient2d(a, b, q)
+    if c.tol > 0.0 && o.abs() <= c.tol * dist_sq(a, b).sqrt() { 0.0 } else { o }
+}
+
+@inline priv fn ahead(a: [f64; 2], b: [f64; 2], q: [f64; 2]) -> bool {
+    (q[0] - a[0]) * (b[0] - a[0]) + (q[1] - a[1]) * (b[1] - a[1]) > 0.0
+}
+
+/// Force the segment `a`-`b` into the triangulation. It is split at vertices lying on it. Fails when
+/// it would cross another constraint.
+pub fn Cdt.constrain(mut c: Cdt, a: u32, b: u32) -> Option<()> {
+    let via: Vec<u32> = []
+    c.constrain_via(a, b, mut via)
+}
+
+/// As `constrain`, and add the vertices that split the segment to `via`, from `a` to `b`.
+pub fn Cdt.constrain_via(mut c: Cdt, a: u32, b: u32, mut via: Vec<u32>) -> Option<()> {
+    let from = a
+    let guard = c.p.len() + 4
+    while from != b {
+        if guard == 0 { return .None }
+        guard -= 1
+        from = c.constrain_step(from, b)?
+        if from != b { via.push(from) }
+    }
+    .Some(())
+}
+
+/// Constrain from `a` up to the first vertex on the segment `a`-`b`, and return that vertex.
+priv fn Cdt.constrain_step(mut c: Cdt, a: u32, b: u32) -> Option<u32> {
+    let direct = c.find_edge(a, b)
+    if direct == NONE { direct = c.find_edge(b, a) }
+    if direct != NONE {
+        c.fix(direct)
+        return .Some(b)
+    }
+    let pa = c.p[a.to_u64()]
+    let pb = c.p[b.to_u64()]
+    // Find the triangle around `a` that the segment enters.
+    let first = c.out_edge[a.to_u64()]
+    let e = first
+    let start = NONE
+    let backwards = false
+    loop {
+        let x = c.org(next(e))
+        let y = c.org(prev(e))
+        let px = c.p[x.to_u64()]
+        let py = c.p[y.to_u64()]
+        let sx = c.side(pa, pb, px)
+        let sy = c.side(pa, pb, py)
+        if sx == 0.0 && ahead(pa, pb, px) {
+            c.fix(e)
+            return .Some(x)
+        }
+        if sy == 0.0 && ahead(pa, pb, py) {
+            c.fix(prev(e))
+            return .Some(y)
+        }
+        if sx < 0.0 && sy > 0.0 {
+            start = next(e)
+            break
+        }
+        if !backwards {
+            let f = c.adj[prev(e).to_u64()]
+            if f == NONE {
+                backwards = true
+                e = first
+            } else {
+                e = f
+                if e == first { return .None }
+            }
+        }
+        if backwards {
+            let f = c.adj[e.to_u64()]
+            if f == NONE { return .None }
+            e = next(f)
+        }
+    }
+    // Collect the edges it crosses, each from its right end to its left end.
+    c.crossed.clear()
+    let goal = b
+    let x = start
+    loop {
+        if c.fixed[x.to_u64()] { return .None }
+        c.crossed.push((c.org(x), c.org(next(x))))
+        let f = c.adj[x.to_u64()]
+        let d = c.org(prev(f))
+        if d == b { break }
+        let s = c.side(pa, pb, c.p[d.to_u64()])
+        if s == 0.0 {
+            goal = d
+            break
+        }
+        x = if s > 0.0 { next(f) } else { prev(f) }
+    }
+    let pg = c.p[goal.to_u64()]
+    // Flip them away.
+    let n = c.crossed.len()
+    let limit = 4 * n * n + 64
+    let i: u64 = 0
+    while i < c.crossed.len() {
+        if i > limit { return .None }
+        let (r, l) = c.crossed[i]
+        i += 1
+        let h = c.find_edge(r, l)
+        if h == NONE { return .None }
+        let q = c.org(prev(h))
+        let d = c.org(prev(c.adj[h.to_u64()]))
+        let pq = c.p[q.to_u64()]
+        let pd = c.p[d.to_u64()]
+        if orient2d(c.at(h), pd, pq) > 0.0 && orient2d(pd, c.at(next(h)), pq) > 0.0 {
+            c.flip(h)
+            // The new diagonal runs d -> q.
+            let still = q != a && d != a && q != goal && d != goal && {
+                let sq = orient2d(pa, pg, pq)
+                let sd = orient2d(pa, pg, pd)
+                (sq > 0.0 && sd < 0.0) || (sq < 0.0 && sd > 0.0)
+            }
+            if still {
+                let left = orient2d(pa, pg, pq) > 0.0
+                c.crossed.push(if left { (d, q) } else { (q, d) })
+            } else {
+                c.stack.push(3 * (h / 3) + 1)
+            }
+        } else {
+            c.crossed.push((r, l))
+        }
+    }
+    let done = c.find_edge(a, goal)
+    if done == NONE { return .None }
+    c.fix(done)
+    c.legalize(true)
+    .Some(goal)
+}
+
+/// Number the areas separated by fixed edges into `label`, and return how many there are.
+pub fn Cdt.compute_regions(mut c: Cdt) -> u64 {
+    let nt = c.tri_count()
+    c.label.clear()
+    for _ in 0..nt { c.label.push(NONE) }
+    let count: u32 = 0
+    for s in 0..nt {
+        if c.label[s] != NONE { continue }
+        c.label[s] = count
+        c.stack.push(s.to_u32())
+        while c.stack.len() > 0 {
+            let t = c.stack[c.stack.len() - 1]
+            c.stack.truncate(c.stack.len() - 1)
+            for e in 3 * t..3 * t + 3 {
+                let f = c.adj[e.to_u64()]
+                if f != NONE && !c.fixed[e.to_u64()] && c.label[(f / 3).to_u64()] == NONE {
+                    c.label[(f / 3).to_u64()] = count
+                    c.stack.push(f / 3)
+                }
+            }
+        }
+        count += 1
+    }
+    count.to_u64()
+}

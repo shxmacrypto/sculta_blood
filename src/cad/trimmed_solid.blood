@@ -1,0 +1,250 @@
+namespace sculta.cad
+
+/// One exact face: all mesh faces on one surface with one sense.
+@derive(Copy)
+pub struct AnalyticFace {
+    pub kind: sculta.analytic.Kind
+    pub surface_id: u32
+    pub origin: sculta.math.Vec3
+    /// Outward normal of a plane, axis of the other kinds.
+    pub axis: sculta.math.Vec3
+    /// Cylinders only.
+    pub radius: f64 = 0.0
+    pub height: f64 = 0.0
+    pub concave_bore: bool = false
+    pub mesh_face_count: u64
+    /// 0 for cones, spheres and tori.
+    pub exact_area: f64 = 0.0
+}
+
+pub struct AnalyticAudit {
+    pub watertight: bool
+    pub non_manifold_edges: u64
+    pub analytic_face_groups: u64
+    pub faceted_face_count: u64
+    pub adjacency_pairs: u64
+    pub exact_volume: Option<f64>
+    pub mesh_volume: f64
+    pub volume_delta_pct: Option<f64>
+    pub exact_area: f64
+    pub step_ready: bool
+}
+
+/// A solid whose planes and cylinders can be asked for whatever the number of mesh segments.
+pub struct AnalyticSolid {
+    pub mesh: sculta.mesh.PolyMesh
+    pub faces: Vec<AnalyticFace>
+    /// Pairs of surfaces that share a mesh edge, lower number first, sorted.
+    pub adjacency: Vec<(u32, u32)>
+    pub faceted_face_count: u64
+    pub exact_volume: Option<f64>
+    pub exact_area: f64
+}
+
+/// Sorted without duplicates.
+priv fn sort_unique(mut v: Vec<u64>) {
+    v.sort()
+    let n: u64 = 0
+    for i in 0..v.len() {
+        if n == 0 || v[i] != v[n - 1] {
+            v[n] = v[i]
+            n += 1
+        }
+    }
+    v.truncate(n)
+}
+
+priv fn adjacent_surfaces(m: sculta.mesh.PolyMesh) -> Vec<(u32, u32)> {
+    // Edges at their lower vertex: higher vertex, surface, next.
+    let head: Vec<u32> = Vec.filled(m.verts.len(), 0xFFFF_FFFFu32)
+    let sides: Vec<[u32; 3]> = Vec.with_capacity(m.corners.len())
+    let pairs: Vec<u64> = []
+    for fi in 0..m.faces.len() {
+        let s = m.faces[fi].surf
+        let l = m.loop_of(fi)
+        if s == sculta.mesh.NO_SURF || l.len() == 0 { continue }
+        let a = l[l.len() - 1]
+        for b in l {
+            let lo = std.num.min(a, b).to_u64()
+            let hi = std.num.max(a, b)
+            a = b
+            let known = false
+            let cur = head[lo]
+            while cur != 0xFFFF_FFFF {
+                let e = sides[cur.to_u64()]
+                if e[0] == hi {
+                    if e[1] == s { known = true } else { pairs.push((std.num.min(e[1], s).to_u64() << 32) | std.num.max(e[1], s).to_u64()) }
+                }
+                cur = e[2]
+            }
+            if !known {
+                sides.push([hi, s, head[lo]])
+                head[lo] = (sides.len() - 1).to_u32()
+            }
+        }
+    }
+    sort_unique(mut pairs)
+    [((p >> 32).to_u32(), (p & 0xFFFF_FFFF).to_u32()) for p in pairs]
+}
+
+priv fn fan_area(m: sculta.mesh.PolyMesh, fi: u64) -> f64 {
+    let l = m.loop_of(fi)
+    let sum = 0.0
+    for k in 2..l.len() {
+        let o = m.verts[l[0].to_u64()]
+        sum += 0.5 * m.verts[l[k - 1].to_u64()].sub(o).cross(m.verts[l[k].to_u64()].sub(o)).len()
+    }
+    sum
+}
+
+/// Group the faces by surface and measure planes and cylinders exactly. The volume is exact for
+/// bodies turned around Z, flat bodies, and boxes with separate bores right through them.
+pub fn AnalyticSolid.from_mesh(move mesh: sculta.mesh.PolyMesh) -> AnalyticSolid fails { sculta.Error } {
+    if mesh.faces.len() == 0 { fail sculta.Error { msg: "invalid or empty geometry: empty mesh" } }
+    let ns = mesh.surfaces.len()
+    // Per surface and sense: faces, flat area, extent along the axis.
+    let count: Vec<u64> = Vec.filled(2 * ns, 0)
+    let area: Vec<f64> = Vec.filled(2 * ns, 0.0)
+    let low: Vec<f64> = Vec.filled(2 * ns, std.f64.INFINITY)
+    let high: Vec<f64> = Vec.filled(2 * ns, -std.f64.INFINITY)
+    let faceted: u64 = 0
+    for fi in 0..mesh.faces.len() {
+        let f = mesh.faces[fi]
+        if f.surf == sculta.mesh.NO_SURF || f.surf.to_u64() >= ns {
+            faceted += 1
+            continue
+        }
+        let g = 2 * f.surf.to_u64() + if f.same_sense { 1 } else { 0 }
+        let s = mesh.surfaces[f.surf.to_u64()]
+        count[g] += 1
+        if s.kind == sculta.analytic.Kind.Plane { area[g] += fan_area(mesh, fi) }
+        if s.kind == sculta.analytic.Kind.Cylinder {
+            let axis = s.axis.normalized()
+            for v in mesh.loop_of(fi) {
+                let t = mesh.verts[v.to_u64()].sub(s.origin).dot(axis)
+                low[g] = low[g].min(t)
+                high[g] = high[g].max(t)
+            }
+        }
+    }
+    let faces: Vec<AnalyticFace> = []
+    let planes: u64 = 0
+    let bores: u64 = 0
+    let cylinders: u64 = 0
+    let upright = true
+    let exact = faceted == 0
+    let cap_z: Vec<f64> = []
+    // Volume of the outer cylinders, less that of the bores.
+    let round = 0.0
+    for g in 0..2 * ns {
+        if count[g] == 0 { continue }
+        let s = mesh.surfaces[g / 2]
+        let along = g % 2 == 1
+        let f = AnalyticFace { kind: s.kind, surface_id: (g / 2).to_u32(), origin: s.origin, axis: s.axis.normalized(), mesh_face_count: count[g] }
+        match s.kind {
+            .Plane => {
+                if !along { f.axis = f.axis.neg() }
+                f.exact_area = area[g]
+                planes += 1
+                if f.axis.z.abs() > 0.9999 { cap_z.push(s.origin.z) }
+            }
+            .Cylinder => {
+                let h = high[g] - low[g]
+                f.radius = s.r0
+                f.height = if h.is_finite() { h.max(0.0) } else { 0.0 }
+                f.concave_bore = !along
+                f.exact_area = 2.0 * std.f64.PI * s.r0 * f.height
+                cylinders += 1
+                if !along { bores += 1 }
+                if !(f.axis.z.abs() > 0.9999) { upright = false }
+                let v = std.f64.PI * s.r0 * s.r0 * f.height
+                round += if along { v } else { -v }
+            }
+            _ => { exact = false }
+        }
+        faces.push(f)
+    }
+    let volume: Option<f64> = .None
+    if exact && cylinders == 0 {
+        volume = .Some(sculta.invariants.MeshInvariants.compute(mesh).volume)
+    } else if exact && upright && planes == 2 && cap_z.len() == 2 {
+        if round > 0.0 {
+            volume = .Some(round)
+            // The caps are exact too.
+            let cap = round / (cap_z[0] - cap_z[1]).abs().max(1e-12)
+            for f in mut faces { if f.kind == sculta.analytic.Kind.Plane { f.exact_area = cap } }
+        }
+    } else if exact && bores == cylinders && planes >= 6 {
+        let bb = mesh.aabb()
+        let size = bb.size()
+        let v = size.x * size.y * size.z + round
+        // Other prisms and crossing bores differ from the mesh by more than the 16-sided bores do.
+        let off = (v - sculta.invariants.MeshInvariants.compute(mesh).volume).abs()
+        if bb.is_valid() && v > 0.0 && off <= -0.026 * round + 1e-9 * v { volume = .Some(v) }
+    }
+    let total = 0.0
+    for f in faces { total += f.exact_area }
+    let adjacency = adjacent_surfaces(mesh)
+    AnalyticSolid { mesh, faces, adjacency, faceted_face_count: faceted, exact_volume: volume, exact_area: total }
+}
+
+priv fn positive(x: f64) -> bool { x.is_finite() && x > 1e-9 }
+
+/// Centred at the origin along +Z.
+pub fn AnalyticSolid.cylinder(radius: f64, height: f64, segs: u64) -> AnalyticSolid fails { sculta.Error } {
+    if !positive(radius) || !positive(height) { fail sculta.Error { msg: "invalid CNC profile or option: cylinder radius and height must be finite and > 0" } }
+    AnalyticSolid.from_mesh(sculta.primitives.make_cylinder(radius, height, std.num.max(segs, sculta.analytic.MIN_ANALYTIC_CURVED_SEGS), 1))?
+}
+
+/// Centred at the origin.
+pub fn AnalyticSolid.box_solid(sx: f64, sy: f64, sz: f64) -> AnalyticSolid fails { sculta.Error } {
+    if !positive(sx) || !positive(sy) || !positive(sz) { fail sculta.Error { msg: "invalid CNC profile or option: box dimensions must be > 0" } }
+    AnalyticSolid.from_mesh(sculta.primitives.make_box(sx, sy, sz, 1))?
+}
+
+/// Cylinder of `depth` centred at `origin` along `axis`, with its exact surfaces.
+priv fn bore_tool(origin: sculta.math.Vec3, axis: sculta.math.Vec3, radius: f64, depth: f64, segs: u64) -> sculta.mesh.PolyMesh {
+    let tool = sculta.primitives.make_cylinder(radius, depth, segs, 2)
+    let x = sculta.analytic.ortho_ref_dir(axis, .Some(sculta.math.X))
+    let y = axis.cross(x).normalized()
+    let turn = [[x.x, y.x, axis.x], [x.y, y.y, axis.y], [x.z, y.z, axis.z]]
+    for p in mut tool.verts { p = p.mul_mat3(turn).add(origin) }
+    for s in mut tool.surfaces { s = s.rotated_mat3(turn).translated(origin) }
+    tool
+}
+
+/// Drill a cylinder of `depth` centred at `origin`, and keep every exact surface.
+pub fn AnalyticSolid.cut_cylinder(s: AnalyticSolid, origin: sculta.math.Vec3, axis: sculta.math.Vec3, radius: f64, depth: f64, segs: u64) -> AnalyticSolid fails { sculta.Error } {
+    if !positive(radius) || !positive(depth) { fail sculta.Error { msg: "invalid CNC profile or option: cut_cylinder radius and depth must be finite and > 0" } }
+    let ax = axis.normalized()
+    if !(ax.len_sq() >= 1e-18) { fail sculta.Error { msg: "invalid CNC profile or option: cut_cylinder axis cannot be zero" } }
+    let tool = bore_tool(origin, ax, radius, depth, std.num.max(segs, sculta.analytic.MIN_ANALYTIC_CURVED_SEGS))
+    let cut = sculta.boolean.boolean_op(s.mesh, tool, .Difference, .None, 3) catch { sculta.Error { msg } => fail sculta.Error { msg: "invalid or empty geometry: $msg" } }
+    AnalyticSolid.from_mesh(move cut)?
+}
+
+pub fn AnalyticSolid.audit_consistency(s: AnalyticSolid) -> AnalyticAudit {
+    let inv = sculta.invariants.MeshInvariants.compute(s.mesh)
+    let delta: Option<f64> = .None
+    if s.exact_volume is .Some(v) { delta = .Some(if v > 1e-12 { (inv.volume - v).abs() / v * 100.0 } else { 0.0 }) }
+    AnalyticAudit {
+        watertight: inv.watertight,
+        non_manifold_edges: inv.non_manifold_edges,
+        analytic_face_groups: s.faces.len(),
+        faceted_face_count: s.faceted_face_count,
+        adjacency_pairs: s.adjacency.len(),
+        exact_volume: s.exact_volume,
+        mesh_volume: inv.volume,
+        volume_delta_pct: delta,
+        exact_area: s.exact_area,
+        step_ready: inv.watertight && inv.non_manifold_edges == 0 && s.faceted_face_count == 0,
+    }
+}
+
+/// STEP bytes, refused when the solid is open or a face has no exact surface.
+pub fn AnalyticSolid.export_step_strict(s: AnalyticSolid, unit: sculta.units.Unit) -> Vec<u8> fails { sculta.Error } {
+    let a = s.audit_consistency()
+    if !a.watertight || a.non_manifold_edges > 0 { fail sculta.Error { msg: "export error: strict STEP export refused: solid is not watertight (watertight=${a.watertight}, nm=${a.non_manifold_edges})" } }
+    if a.faceted_face_count > 0 { fail sculta.Error { msg: "export error: strict STEP export refused: ${a.faceted_face_count} faceted face(s) lack analytic surface definitions" } }
+    sculta.step_brep.write_step_bytes_with_unit(s.mesh, unit) catch { sculta.Error { msg } => fail sculta.Error { msg: "export error: $msg" } }
+}

@@ -1,0 +1,204 @@
+namespace sculta.render
+
+priv fn nice_tick_step(target: f64) -> f64 {
+    if !target.is_finite() || target <= 0.0 { return 1.0 }
+    let pow10 = std.f64.pow(10.0, std.f64.log10(target).floor())
+    let frac = target / pow10
+    pow10 * (if frac <= 1.5 { 1.0 } else if frac <= 3.5 { 2.0 } else if frac <= 7.5 { 5.0 } else { 10.0 })
+}
+
+priv fn fmt_tick(x: f64) -> str {
+    let v = if x.abs() < 1e-9 { 0.0 } else { x }
+    let a = v.abs()
+    let decimals: u64 = if (v - v.round()).abs() < 1e-4 && a < 1e6 { 0 } else if a >= 10.0 { 1 } else if a >= 0.1 { 2 } else { 3 }
+    std.text.fmt_f64_fixed_ties_even(if decimals == 0 { v.round() + 0.0 } else { v }, decimals)
+}
+
+/// Rulers with a grid on straight views, a scale bar on slanted ones, and the size of the part.
+fn Fb.rulers(mut fb: Fb, vp: Rect, f: Fit, straight: bool, size: sculta.math.Vec3, unit: str, show_size: bool) {
+    if !f.scale.is_finite() || f.scale <= 1e-9 { return }
+    let w = vp.x1 - vp.x0
+    let b = f.box_
+    let step = nice_tick_step((b.max.x - b.min.x).max(b.max.y - b.min.y).max(1e-4) / 4.5)
+    if straight && w >= 96 && vp.y1 - vp.y0 >= 96 {
+        let axis_y = vp.y1 - 14
+        let axis_x = vp.x0 + 18
+        fb.rect_in(axis_x, axis_y, vp.x1 - 5, axis_y + 1, RULER, vp)
+        fb.rect_in(axis_x, vp.y0 + 22, axis_x + 1, axis_y + 1, RULER, vp)
+        let last = std.i64.MIN / 2
+        for k in (b.min.x / step).floor().to_i64()..=(b.max.x / step).ceil().to_i64() {
+            let x = (f.cx + (k.to_f64() * step - f.u_mid) * f.scale).round().to_i64()
+            if x <= axis_x + 2 || x >= vp.x1 - 6 { continue }
+            for y in vp.y0 + 22..axis_y { fb.grid(x, y) }
+            fb.rect_in(x, axis_y - 3, x + 1, axis_y + 3, RULER, vp)
+            if x - last >= 26 {
+                let text = fmt_tick(k.to_f64() * step)
+                let half = text.len().to_i64() * 2
+                if x - half > axis_x && x + half < vp.x1 - 2 {
+                    fb.label(x - half, axis_y + 4, text, 1, RULER)
+                    last = x
+                }
+            }
+        }
+        last = std.i64.MAX / 2
+        for k in (b.min.y / step).floor().to_i64()..=(b.max.y / step).ceil().to_i64() {
+            let y = (f.cy - (k.to_f64() * step - f.v_mid) * f.scale).round().to_i64()
+            if y <= vp.y0 + 24 || y >= axis_y - 2 { continue }
+            for x in axis_x + 1..vp.x1 - 6 { fb.grid(x, y) }
+            fb.rect_in(axis_x - 2, y, axis_x + 4, y + 1, RULER, vp)
+            if last - y >= 14 {
+                fb.label(vp.x0 + 2, y - 2, fmt_tick(k.to_f64() * step), 1, RULER)
+                last = y
+            }
+        }
+    } else {
+        let world = nice_tick_step(w.to_f64() * 0.22 / f.scale)
+        let bar = (world * f.scale).round().to_i64()
+        if bar >= 12 && bar <= w / 2 {
+            let x1 = vp.x1 - 10
+            let x0 = x1 - bar
+            let y = vp.y1 - 10
+            fb.rect_in(x0, y - 1, x1 + 1, y + 1, RULER, vp)
+            fb.rect_in(x0, y - 4, x0 + 1, y + 3, RULER, vp)
+            fb.rect_in(x1, y - 4, x1 + 1, y + 3, RULER, vp)
+            let text = "${fmt_tick(world)}$unit"
+            fb.label(x0 + (bar - text.len().to_i64() * 4) / 2, y - 9, text, 1, RULER)
+        }
+    }
+    if show_size && size.x.is_finite() {
+        let text = "${fmt_tick(size.x)}X${fmt_tick(size.y)}X${fmt_tick(size.z)}$unit"
+        let left = vp.x1 - text.len().to_i64() * 4 - 8
+        if left > vp.x0 + 48 { fb.label(left, vp.y0 + 10, text, 1, RULER) }
+    }
+}
+
+/// Grid pixel, behind the part.
+@inline fn Fb.grid(mut fb: Fb, x: i64, y: i64) {
+    if x >= 0 && y >= 0 && x < fb.w.to_i64() && y < fb.h.to_i64() && fb.z[y.to_u64() * fb.w + x.to_u64()] > EMPTY {
+        fb.set(x, y, GRID_LINE)
+    }
+}
+
+const CELLS: u64 = 96
+
+/// Soft shadow on the floor, stronger under parts near it: the footprint is drawn on a small grid of the
+/// floor, blurred, and laid over the backdrop.
+fn Fb.ground_shadow(mut fb: Fb, m: sculta.mesh.PolyMesh, d: Draws, cam: OrthoCam, f: Fit, vp: Rect) {
+    let det = cam.right.x * cam.up.y - cam.right.y * cam.up.x
+    let bb = m.aabb()
+    if det.abs() < 1e-4 || f.scale <= 1e-6 || !bb.is_valid() { return }
+    let size = bb.size()
+    let wide = size.x.max(size.y).max(1e-4)
+    let floor = bb.min.z
+    let height = (size.z * 0.42).max(wide * 0.18).max(1e-4)
+    let pad = wide * 0.28
+    let min_x = bb.min.x - pad
+    let min_y = bb.min.y - pad
+    let max_x = bb.max.x + pad
+    let max_y = bb.max.y + pad
+    let last = (CELLS - 1).to_f64()
+    let kx = last / (max_x - min_x).max(1e-4)
+    let ky = last / (max_y - min_y).max(1e-4)
+    let grid: Vec<f32> = Vec.filled(CELLS * CELLS, 0.0)
+    let solid: Vec<f32> = [mat.color[3] * (1.0 - mat.transmission * 0.65) for mat in m.materials]
+    for t in d.tris {
+        let mat = m.faces[t.face.to_u64()].mat_id.to_u64()
+        let alpha = if mat < solid.len() { solid[mat] } else { 1.0 }
+        if alpha < 0.25 { continue }
+        let a = m.verts[t.v[0].to_u64()]
+        let b = m.verts[t.v[1].to_u64()]
+        let c = m.verts[t.v[2].to_u64()]
+        let hr = ((a.z + b.z + c.z) / 3.0 - floor).max(0.0) / height
+        let strength = (1.0 / (1.0 + hr * hr)).to_f32() * alpha
+        if strength < 0.02 { continue }
+        let ax = (a.x - min_x) * kx
+        let ay = (a.y - min_y) * ky
+        let bx = (b.x - min_x) * kx
+        let by = (b.y - min_y) * ky
+        let cx = (c.x - min_x) * kx
+        let cy = (c.y - min_y) * ky
+        let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+        if area.abs() <= 1e-6 {
+            let at = ay.round().max(0.0).min(last).to_u64() * CELLS + ax.round().max(0.0).min(last).to_u64()
+            grid[at] = grid[at].max(strength)
+            continue
+        }
+        let s = if area > 0.0 { 1.0 } else { -1.0 }
+        for gy in ay.min(by).min(cy).floor().max(0.0).to_u64()..=ay.max(by).max(cy).ceil().min(last).to_u64() {
+            let py = gy.to_f64() + 0.5
+            for gx in ax.min(bx).min(cx).floor().max(0.0).to_u64()..=ax.max(bx).max(cx).ceil().min(last).to_u64() {
+                let px = gx.to_f64() + 0.5
+                if ((bx - ax) * (py - ay) - (by - ay) * (px - ax)) * s >= -0.5
+                    && ((cx - bx) * (py - by) - (cy - by) * (px - bx)) * s >= -0.5
+                    && ((ax - cx) * (py - cy) - (ay - cy) * (px - cx)) * s >= -0.5 {
+                    let at = gy * CELLS + gx
+                    grid[at] = grid[at].max(strength)
+                }
+            }
+        }
+    }
+    let tmp: Vec<f32> = Vec.filled(CELLS * CELLS, 0.0)
+    for _ in 0..3 {
+        blur(grid, mut tmp, 1, CELLS)
+        blur(tmp, mut grid, CELLS, 1)
+    }
+    let sx0 = std.f64.INFINITY
+    let sy0 = std.f64.INFINITY
+    let sx1 = -std.f64.INFINITY
+    let sy1 = -std.f64.INFINITY
+    for i in 0..4 {
+        let q = cam.to_view(sculta.math.v3(if i & 1 == 0 { min_x } else { max_x }, if i < 2 { min_y } else { max_y }, floor))
+        let sx = f.cx + (q.x - f.u_mid) * f.scale
+        let sy = f.cy - (q.y - f.v_mid) * f.scale
+        sx0 = sx0.min(sx)
+        sy0 = sy0.min(sy)
+        sx1 = sx1.max(sx)
+        sy1 = sy1.max(sy)
+    }
+    // Screen to grid is linear.
+    let gx_u = cam.up.y / det / f.scale * kx
+    let gx_v = cam.right.y / det / f.scale * kx
+    let gy_u = -cam.up.x / det / f.scale * ky
+    let gy_v = -cam.right.x / det / f.scale * ky
+    let u0 = (0.5 - f.cx) + (f.u_mid - floor * cam.right.z) * f.scale
+    let v0 = (0.5 - f.cy) - (f.v_mid - floor * cam.up.z) * f.scale
+    let x0 = std.num.max(sx0.floor().to_i64(), vp.x0).to_u64()
+    let x1 = std.num.max(std.num.min(sx1.ceil().to_i64(), vp.x1), 0).to_u64()
+    for y in std.num.max(sy0.floor().to_i64(), vp.y0).to_u64()..std.num.max(std.num.min(sy1.ceil().to_i64(), vp.y1), 0).to_u64() {
+        let v = y.to_f64() + v0
+        let bx = v * gx_v + u0 * gx_u - min_x * kx
+        let by = v * gy_v + u0 * gy_u - min_y * ky
+        for x in x0..x1 {
+            let at = y * fb.w + x
+            if fb.z[at] <= EMPTY { continue }
+            let fx = bx + x.to_f64() * gx_u
+            let fy = by + x.to_f64() * gy_u
+            if !(fx >= 0.0 && fy >= 0.0 && fx < last && fy < last) { continue }
+            let ix = fx.to_u64()
+            let iy = fy.to_u64()
+            let tx = (fx - ix.to_f64()).to_f32()
+            let ty = (fy - iy.to_f64()).to_f32()
+            let g = iy * CELLS + ix
+            let s = (grid[g] * (1.0 - tx) + grid[g + 1] * tx) * (1.0 - ty) + (grid[g + CELLS] * (1.0 - tx) + grid[g + CELLS + 1] * tx) * ty
+            if s > 0.005 {
+                // 0..256
+                let k = ((1.0 - (s * 0.16).min(0.18)) * 256.0).to_u32()
+                let p = fb.px[at]
+                fb.px[at] = rgb(((p & 255) * k) >> 8, (((p >> 8) & 255) * k) >> 8, (((p >> 16) & 255) * k) >> 8)
+            }
+        }
+    }
+}
+
+const TAPS: [f32; 5] = [0.0625, 0.25, 0.375, 0.25, 0.0625]
+
+/// Five-tap Gaussian along `step`, over lines `line` apart.
+priv fn blur(src: [f32], mut dst: [f32], step: u64, line: u64) {
+    for l in 0..CELLS {
+        for i in 0..CELLS {
+            let sum: f32 = 0.0
+            for k in 0..5 { sum += src[l * line + (std.num.clamp(i + k, 2, CELLS + 1) - 2) * step] * TAPS[k] }
+            dst[l * line + i * step] = sum
+        }
+    }
+}

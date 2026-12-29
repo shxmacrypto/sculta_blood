@@ -1,0 +1,234 @@
+/// Files and attached assets a script may read, and where it may read them.
+namespace sculta.scene
+
+const MAX_INCLUDE_BYTES: u64 = 2097152
+
+/// More folders a script may import from, next to `fs_import_root`.
+pub fn Scene.set_fs_import_roots(mut s: Scene, roots: [str]) { s.import_roots = [r.clone() for r in roots] }
+
+pub fn Scene.fs_import_roots(s: Scene) -> [str] { s.import_roots }
+
+/// Folder that relative `include(...)` paths start from.
+pub fn Scene.set_script_dir(mut s: Scene, dir: Option<str>) { s.base_dir = dir.clone() }
+
+pub fn Scene.script_dir(s: Scene) -> Option<str> { s.base_dir.clone() }
+
+/// Attach a file held in memory, for `load("name")` without a disk. At most 32 are kept.
+pub fn Scene.insert_asset(mut s: Scene, name: str, move bytes: Vec<u8>) {
+    if find(s.assets, name).is_none() && s.assets.len() >= 32 { let _ = s.assets.try_remove(0) }
+    let _ = put(mut s.assets, name, bytes)
+}
+
+priv fn err(move msg: str) -> sculta.Error { sculta.Error { msg } }
+
+priv fn ext_of(path: str) -> str {
+    let e = std.path.extension_in(std.path.host_flavor(), path) catch { NotFound { .. } => return "" }
+    std.text.ascii_lower_str(e)
+}
+
+priv fn parent_of(path: str) -> Option<str> {
+    let p = std.path.parent_in(std.path.host_flavor(), path) catch { NotFound { .. } => return .None }
+    if p.is_empty() || p == "." { .None } else { .Some(p) }
+}
+
+/// The path to read for `path`, or why a script may not read it.
+priv fn Scene.resolve_import_path(s: Scene, path: str) -> str needs { std.sys.Fs } fails { sculta.Error } {
+    if !s.allow_fs_import {
+        if sculta.import.step_import_hint(ext_of(path)) is .Some(hint) {
+            fail err("filesystem import disabled in sandboxed mode. $hint, then attach the GLB as an asset or load it with native sculta")
+        }
+        fail err("filesystem import disabled in sandboxed mode; upload '$path' in request assets")
+    }
+    if s.fs_import_root.is_none() && s.import_roots.is_empty() { return path.clone() }
+    let there = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !there { fail err("cannot resolve import path '$path': file not found") }
+    let real = sculta.fs_roots.canonical_path(path) catch { sculta.Error { msg } => fail err("cannot resolve import path '$path': $msg") }
+    if s.fs_import_root is .Some(root) {
+        if !sculta.fs_roots.is_dir(root) { fail err("invalid filesystem import root '$root': not a folder") }
+        if (try sculta.fs_roots.check_inside_roots([sculta.fs_roots.canonical_path(root)?], real, "")).is_ok() { return real }
+        if s.import_roots.is_empty() { fail err("filesystem import path '$path' escapes allowed directory '$root'") }
+    }
+    for root in s.import_roots {
+        if !sculta.fs_roots.is_dir(root) { continue }
+        if (try sculta.fs_roots.check_inside_roots([sculta.fs_roots.canonical_path(root)?], real, "")).is_ok() { return real }
+    }
+    let list: str = if s.fs_import_root is .Some(root) { root.clone() } else { "" }
+    for root in s.import_roots {
+        if !list.is_empty() { list.push(", ") }
+        list.push(root)
+    }
+    fail err("filesystem import path '$path' is outside the allowed --root folder(s): $list")
+}
+
+priv fn read_bounded(path: str, max: u64) -> Vec<u8> needs { std.sys.Fs } fails { sculta.Error } {
+    let real = std.path.resolve(path) catch { std.sys.IoError { kind, .. } => fail err("read $path: $kind") }
+    let st = std.sys.Fs.stat(real) catch { std.sys.IoError { kind, .. } => fail err("read $path: $kind") }
+    if st.len > max { fail err("file '$path' exceeds max size ($max bytes)") }
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail err("read $path: $kind") }
+    if bytes.len() > max { fail err("file '$path' exceeds max size ($max bytes)") }
+    bytes
+}
+
+/// Bytes of an attached asset, or of a file the scene may read.
+pub fn Scene.read_sandboxed_asset_bytes(s: Scene, path_or_key: str) -> Vec<u8> needs { std.sys.Fs } fails { sculta.Error } {
+    let max = sculta.import.max_import_bytes()
+    if find(s.assets, path_or_key) is .Some(i) {
+        if s.assets[i].1.len() > max { fail err("asset '$path_or_key' exceeds max size ($max bytes)") }
+        return s.assets[i].1.clone()
+    }
+    read_bounded(s.resolve_import_path(path_or_key)?, max)?
+}
+
+priv fn include_asset(bytes: [u8], key: str, path: str) -> (str, str, Option<str>) fails { sculta.Error } {
+    if bytes.len() > MAX_INCLUDE_BYTES { fail err("include '$path' exceeds maximum size ($MAX_INCLUDE_BYTES bytes)") }
+    let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail err("include '$path' is not valid UTF-8") }
+    (text, "asset:$key", parent_of(key))
+}
+
+/// Source of an included script: `(text, key that names it, folder its own includes start from)`.
+pub fn Scene.load_include_text(s: Scene, path_or_key: str, base_dir: Option<str>) -> (str, str, Option<str>) needs { std.sys.Fs } fails { sculta.Error } {
+    if find(s.assets, path_or_key) is .Some(i) { return include_asset(s.assets[i].1, path_or_key, path_or_key)? }
+    let dir = if base_dir.is_some() { base_dir.clone() } else { s.base_dir.clone() }
+    let path = path_or_key.clone()
+    if dir is .Some(d) {
+        let flavor = std.path.host_flavor()
+        if !std.path.is_abs_in(flavor, path) { path = std.path.join_in(flavor, d, path) }
+        // Assets are named with forward slashes on every system.
+        let key = std.path.join_in(.Posix, d, path_or_key)
+        if find(s.assets, key) is .Some(i) { return include_asset(s.assets[i].1, key, path_or_key)? }
+    }
+    let real = s.resolve_import_path(path)?
+    let bytes = read_bounded(real, MAX_INCLUDE_BYTES) catch {
+        sculta.Error { msg } => {
+            if msg.contains("exceeds max size") { fail err("include '$path_or_key' exceeds maximum size ($MAX_INCLUDE_BYTES bytes)") }
+            fail err("cannot read include '$path_or_key': $msg")
+        },
+    }
+    let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail err("cannot read include '$path_or_key': not valid UTF-8") }
+    let key = sculta.fs_roots.canonical_path(real)?
+    let next = parent_of(key)
+    (text, key, next)
+}
+
+pub fn Scene.load_asset_mesh(s: Scene, path_or_key: str) -> sculta.mesh.PolyMesh needs { std.sys.Fs } fails { sculta.Error } {
+    s.load_asset_mesh_with_opts(path_or_key, .None)?
+}
+
+pub fn Scene.load_asset_mesh_with_opts(s: Scene, path_or_key: str, yup: Option<bool>) -> sculta.mesh.PolyMesh needs { std.sys.Fs } fails { sculta.Error } {
+    let w = sculta.import.GlbImportWarnings.default()
+    s.load_asset_mesh_with_warnings(path_or_key, yup, mut w)?
+}
+
+/// Load a mesh from an attached asset or a file. `yup` overrides the axis convention of the file.
+/// Formats that declare a unit are scaled to the scene's.
+pub fn Scene.load_asset_mesh_with_warnings(s: Scene, path_or_key: str, yup: Option<bool>, mut warnings: sculta.import.GlbImportWarnings) -> sculta.mesh.PolyMesh needs { std.sys.Fs } fails { sculta.Error } {
+    let ext = ext_of(path_or_key)
+    let asset = find(s.assets, path_or_key)
+    let from: Option<str> = .None
+    let bytes = if asset is .Some(i) { s.assets[i].1.clone() } else {
+        let real = s.resolve_import_path(path_or_key)?
+        from = parent_of(real)
+        read_bounded(real, std.num.max(sculta.import.max_import_bytes() * 2, 1))?
+    }
+    if ext.is_empty() && asset.is_some() { ext = "glb" }
+    let unit: Option<sculta.units.Unit> = .Some(.Meter)
+    let m = match ext {
+        "glb" => sculta.import.read_glb_with_warnings(bytes, yup, mut warnings)?,
+        "gltf" => sculta.import.read_gltf_with_warnings(bytes, from, yup, mut warnings)?,
+        "3mf" => {
+            let (u, parts) = sculta.import.read_3mf_parts(bytes)?
+            if parts.is_empty() { fail err("3MF archive contained no valid triangle meshes") }
+            unit = .Some(u)
+            let all = sculta.mesh.PolyMesh.new()
+            for i in 0..parts.len() { if i == 0 { all = parts[0].1.clone() } else { all.append_mesh(parts[i].1) } }
+            all
+        },
+        _ => {
+            unit = .None
+            sculta.import.import_mesh_bytes_with_opts(bytes, ext, yup)?
+        },
+    }
+    if unit is .Some(u) {
+        let k = u.meters_per_unit() / s.now.unit.meters_per_unit()
+        if (k - 1.0).abs() > 1e-12 { m.scale(sculta.math.v3(k, k, k)) }
+    }
+    m
+}
+
+/// Named static parts of a GLB, in the scene's unit.
+pub fn Scene.load_glb_parts(s: Scene, path_or_key: str, yup: Option<bool>) -> Vec<(str, sculta.mesh.PolyMesh)> needs { std.sys.Fs } fails { sculta.Error } {
+    let w = sculta.import.GlbImportWarnings.default()
+    s.load_glb_parts_with_warnings(path_or_key, yup, mut w)?
+}
+
+pub fn Scene.load_glb_parts_with_warnings(s: Scene, path_or_key: str, yup: Option<bool>, mut warnings: sculta.import.GlbImportWarnings) -> Vec<(str, sculta.mesh.PolyMesh)> needs { std.sys.Fs } fails { sculta.Error } {
+    let frames: Vec<(str, sculta.instancing.Trs)> = []
+    let out: Vec<(str, sculta.mesh.PolyMesh)> = []
+    for p in s.read_scene_parts(path_or_key, yup, false, mut frames, mut warnings)? { out.push((p.0.clone(), p.2.clone())) }
+    out
+}
+
+/// `load_glb_parts` with the group path of each part: `(name, group, mesh)`.
+pub fn Scene.load_glb_parts_with_groups(s: Scene, path_or_key: str, yup: Option<bool>) -> Vec<(str, str, sculta.mesh.PolyMesh)> needs { std.sys.Fs } fails { sculta.Error } {
+    let w = sculta.import.GlbImportWarnings.default()
+    let frames: Vec<(str, sculta.instancing.Trs)> = []
+    s.read_scene_parts(path_or_key, yup, false, mut frames, mut w)?
+}
+
+/// Parts of a GLB as `(name, group, mesh)`. The frames of its groups are read only when wanted, since
+/// that refuses files whose parent nodes have no name or are not rigid.
+priv fn Scene.read_scene_parts(s: Scene, path: str, yup: Option<bool>, want_frames: bool, mut frames: Vec<(str, sculta.instancing.Trs)>, mut warnings: sculta.import.GlbImportWarnings) -> Vec<(str, str, sculta.mesh.PolyMesh)> needs { std.sys.Fs } fails { sculta.Error } {
+    let bytes = s.read_sandboxed_asset_bytes(path)?
+    let parts = if want_frames {
+        sculta.import.read_glb_geometry(bytes, yup, true, mut frames, mut warnings)?
+    } else {
+        sculta.import.read_glb_geometry_unframed(bytes, yup, true, mut warnings)?
+    }
+    let k = 1.0 / s.now.unit.meters_per_unit()
+    if k != 1.0 { for i in 0..parts.len() { parts[i].2.scale(sculta.math.v3(k, k, k)) } }
+    parts
+}
+
+/// Add every part of a GLB, all or none. `keep_frames` keeps the rigid frames of its named parent
+/// nodes for a later export. Returns the part names.
+pub fn Scene.import_glb_scene(mut s: Scene, path: str, yup: Option<bool>, keep_frames: bool) -> Vec<str> needs { std.sys.Fs } fails { SceneError } {
+    let w = sculta.import.GlbImportWarnings.default()
+    s.import_glb_scene_with_warnings(path, yup, keep_frames, mut w)?
+}
+
+pub fn Scene.import_glb_scene_with_warnings(mut s: Scene, path: str, yup: Option<bool>, keep_frames: bool, mut warnings: sculta.import.GlbImportWarnings) -> Vec<str> needs { std.sys.Fs } fails { SceneError } {
+    let frames: Vec<(str, sculta.instancing.Trs)> = []
+    let parts = s.read_scene_parts(path, yup, keep_frames, mut frames, mut warnings) catch { sculta.Error { msg } => fail SceneError.OpFailed { msg } }
+    let mpu = s.now.unit.meters_per_unit()
+    for i in 0..frames.len() {
+        for k in 0..3 { frames[i].1.translation[k] = frames[i].1.translation[k] / mpu }
+        if find(s.now.group_frames, frames[i].0) is .Some(old) && s.now.group_frames[old].1 != frames[i].1 {
+            fail SceneError.OpFailed { msg: "conflicting group frame '${frames[i].0}'" }
+        }
+    }
+    s.place_parts(parts, frames, keep_frames)?
+}
+
+/// Store imported parts. On a failure the scene is as before.
+pub fn Scene.place_parts(mut s: Scene, move parts: Vec<(str, str, sculta.mesh.PolyMesh)>, frames: [(str, sculta.instancing.Trs)], keep_frames: bool) -> Vec<str> fails { SceneError } {
+    let tx = s.begin_transaction()
+    errdefer { s.abort_transaction(tx) }
+    let names: Vec<str> = []
+    for i in 0..parts.len() {
+        let name = parts[i].0.clone()
+        let group = parts[i].1.clone()
+        let _ = s.set_part(name, std.mem.replace(mut parts[i].2, sculta.mesh.PolyMesh.new()))?
+        if !group.is_empty() || s.part_group(name).is_some() { s.set_part_group(name, group)? }
+        // A baked reload owns its group paths: forget frames an earlier import kept for them.
+        if !keep_frames {
+            while !group.is_empty() {
+                if drop_key(mut s.now.group_frames, group) { let _ = drop_key(mut s.now.group_pivots, group) }
+                group = if rfind(group, '/') is .Some(cut) { group[..cut].clone() } else { "" }
+            }
+        }
+        names.push(name)
+    }
+    for f in frames { let _ = put(mut s.now.group_frames, f.0, f.1) }
+    s.drop_transaction(tx)
+    names
+}

@@ -1,0 +1,197 @@
+namespace sculta.render
+
+// Small meshes and image helpers shared by the tests of this folder.
+
+fn test_quad(mut m: sculta.mesh.PolyMesh, a: u32, b: u32, c: u32, d: u32) {
+    let l: [u32; 4] = [a, b, c, d]
+    let _ = m.add_face(l, 0)
+}
+
+/// A box of size `s` centred at `c`, as six quads wound outward.
+fn test_box(s: [f64; 3], c: [f64; 3]) -> sculta.mesh.PolyMesh {
+    let m = sculta.mesh.PolyMesh.new()
+    for z in 0..2 { for y in 0..2 { for x in 0..2 {
+        let _ = m.add_vert(sculta.math.v3(c[0] + s[0] * (x.to_f64() - 0.5), c[1] + s[1] * (y.to_f64() - 0.5), c[2] + s[2] * (z.to_f64() - 0.5)))
+    } } }
+    test_quad(mut m, 0, 2, 3, 1)
+    test_quad(mut m, 4, 5, 7, 6)
+    test_quad(mut m, 0, 1, 5, 4)
+    test_quad(mut m, 1, 3, 7, 5)
+    test_quad(mut m, 3, 2, 6, 7)
+    test_quad(mut m, 2, 0, 4, 6)
+    m
+}
+
+fn test_sphere(r: f64, u: u64, v: u64) -> sculta.mesh.PolyMesh {
+    let m = sculta.mesh.PolyMesh.new()
+    let _ = m.add_vert(sculta.math.v3(0.0, 0.0, -r))
+    for j in 1..v {
+        let (sp, cp) = std.f64.sin_cos(std.f64.PI * j.to_f64() / v.to_f64())
+        for i in 0..u {
+            let (s, c) = std.f64.sin_cos(2.0 * std.f64.PI * i.to_f64() / u.to_f64())
+            let _ = m.add_vert(sculta.math.v3(r * sp * c, r * sp * s, -r * cp))
+        }
+    }
+    let top = m.add_vert(sculta.math.v3(0.0, 0.0, r))
+    for i in 0..u {
+        let a = i.to_u32() + 1
+        let b = ((i + 1) % u).to_u32() + 1
+        let low: [u32; 3] = [0, b, a]
+        let _ = m.add_face(low, 0)
+        for j in 0..v - 2 {
+            let k = (j * u).to_u32()
+            test_quad(mut m, a + k, b + k, b + k + u.to_u32(), a + k + u.to_u32())
+        }
+        let k = ((v - 2) * u).to_u32()
+        let high: [u32; 3] = [a + k, b + k, top]
+        let _ = m.add_face(high, 0)
+    }
+    m
+}
+
+fn test_cylinder(r: f64, h: f64, n: u64) -> sculta.mesh.PolyMesh {
+    let m = sculta.mesh.PolyMesh.new()
+    let low: Vec<u32> = []
+    let high: Vec<u32> = []
+    for i in 0..n {
+        let (s, c) = std.f64.sin_cos(2.0 * std.f64.PI * i.to_f64() / n.to_f64())
+        low.push(m.add_vert(sculta.math.v3(r * c, r * s, -0.5 * h)))
+        high.push(m.add_vert(sculta.math.v3(r * c, r * s, 0.5 * h)))
+    }
+    let down: Vec<u32> = [low[n - 1 - i] for i in 0..n]
+    let _ = m.add_face(down, 0)
+    let _ = m.add_face(high, 0)
+    for i in 0..n { test_quad(mut m, low[i], low[(i + 1) % n], high[(i + 1) % n], high[i]) }
+    m
+}
+
+/// Add `p` to `m`, painted with `mat`.
+fn test_add(mut m: sculta.mesh.PolyMesh, p: sculta.mesh.PolyMesh, move mat: sculta.mesh.Material) {
+    let v = m.verts.len().to_u32()
+    let c = m.corners.len().to_u32()
+    for x in p.verts { m.verts.push(x) }
+    for x in p.corners { m.corners.push(x + v) }
+    for f in p.faces { m.faces.push(sculta.mesh.Face { start: f.start + c, mat_id: m.materials.len().to_u16(), ..f }) }
+    m.materials.push(mat)
+}
+
+fn test_color(r: f32, g: f32, b: f32, a: f32) -> sculta.mesh.Material {
+    let m = sculta.mesh.Material.default()
+    m.color = [r, g, b, a]
+    m
+}
+
+/// Both rims of a cylinder around `(u, 0)`, turned by `k` quarters. Returns its first vertex.
+fn test_ring(mut m: sculta.mesh.PolyMesh, u: f64, r: f64, n: u64, k: u64) -> u32 {
+    let (s, c) = std.f64.sin_cos(std.f64.PI * 0.5 * k.to_f64())
+    let first = m.verts.len().to_u32()
+    for z in 0..2 { for i in 0..n {
+        let (t, d) = std.f64.sin_cos(2.0 * std.f64.PI * i.to_f64() / n.to_f64())
+        let x = u + r * d
+        let y = r * t
+        let _ = m.add_vert(sculta.math.v3(c * x - s * y, s * x + c * y, if z == 0 { -4.0 } else { 4.0 }))
+    } }
+    first
+}
+
+/// The vertex above `x` in the flange below.
+fn test_top(x: u32) -> u32 { x + (if x < 96 { 48 } else if x < 160 { 32 } else { 24 }) }
+
+/// The flange of the callout tests: radius 24, a bore of diameter 20 and four of 5 on a circle of 36.
+fn test_flange() -> sculta.mesh.PolyMesh {
+    let m = sculta.mesh.PolyMesh.new()
+    let outer = test_ring(mut m, 0.0, 24.0, 48, 0)
+    let inner = test_ring(mut m, 0.0, 10.0, 32, 0)
+    for i: u32 in 0..48 { test_quad(mut m, outer + i, outer + (i + 1) % 48, outer + 48 + (i + 1) % 48, outer + 48 + i) }
+    for i: u32 in 0..32 { test_quad(mut m, inner + (i + 1) % 32, inner + i, inner + 32 + i, inner + 32 + (i + 1) % 32) }
+    for k: u32 in 0..4 {
+        let hole = test_ring(mut m, 18.0, 2.5, 24, k.to_u64())
+        for i: u32 in 0..24 { test_quad(mut m, hole + (i + 1) % 24, hole + i, hole + 24 + i, hole + 24 + (i + 1) % 24) }
+        // The quarter around the hole, as a ring of triangles between its outline and the hole.
+        let edge: Vec<u32> = []
+        let at: Vec<f64> = []
+        for i: u32 in 0..13 { edge.push(outer + (k * 12 + 42 + i) % 48) }
+        for i: u32 in 0..9 { edge.push(inner + (k * 8 + 36 - i) % 32) }
+        edge.push(edge[0])
+        let (s, c) = std.f64.sin_cos(std.f64.PI * 0.5 * k.to_f64())
+        for e in edge {
+            let p = m.verts[e.to_u64()]
+            let a = std.f64.atan2(c * p.y - s * p.x, c * p.x + s * p.y - 18.0)
+            while at.len() > 0 && a < at[at.len() - 1] { a += 2.0 * std.f64.PI }
+            at.push(a)
+        }
+        let step = 2.0 * std.f64.PI / 24.0
+        let j0 = (at[0] / step).ceil().to_i64()
+        let i: u64 = 0
+        let j: u32 = 0
+        while i + 1 < edge.len() || j < 24 {
+            let h = hole + ((j0 + 48).to_u32() + j) % 24
+            let next = hole + ((j0 + 49).to_u32() + j) % 24
+            let grow = j == 24 || (i + 1 < edge.len() && at[i + 1] < (j0.to_f64() + j.to_f64() + 1.0) * step)
+            let far = if grow { edge[i + 1] } else { next }
+            let low: [u32; 3] = [edge[i], h, far]
+            let high: [u32; 3] = [test_top(edge[i]), test_top(far), test_top(h)]
+            let _ = m.add_face(low, 0)
+            let _ = m.add_face(high, 0)
+            if grow { i += 1 } else { j += 1 }
+        }
+    }
+    m
+}
+
+@inline fn red(c: u32) -> i64 { (c & 255).to_i64() }
+@inline fn green(c: u32) -> i64 { ((c >> 8) & 255).to_i64() }
+@inline fn blue(c: u32) -> i64 { ((c >> 16) & 255).to_i64() }
+
+fn count_of(text: str, part: str) -> u64 { text.split(part).len() - 1 }
+
+fn drawn(fb: Fb) -> u64 {
+    let n: u64 = 0
+    for i in 0..fb.w * fb.h { if fb.z[i] < 2.0 { n += 1 } }
+    n
+}
+
+/// Background pixels whose four neighbours are all drawn: holes in a convex solid.
+fn pinholes(fb: Fb) -> u64 {
+    let n: u64 = 0
+    for y in 1..fb.h - 1 { for x in 1..fb.w - 1 {
+        let i = y * fb.w + x
+        if fb.z[i] >= 2.0 && fb.z[i - 1] < 2.0 && fb.z[i + 1] < 2.0 && fb.z[i - fb.w] < 2.0 && fb.z[i + fb.w] < 2.0 { n += 1 }
+    } }
+    n
+}
+
+fn be32(png: [u8], at: u64) -> u64 { (png[at].to_u64() << 24) | (png[at + 1].to_u64() << 16) | (png[at + 2].to_u64() << 8) | png[at + 3].to_u64() }
+
+struct Image { w: u64, h: u64, bpp: u64, data: Vec<u8> }
+
+/// Decode a PNG written here, checking the signature, chunk order and every checksum.
+fn decode_png(png: [u8]) -> Image {
+    assert png[0..8] == b"\x89PNG\r\n\x1a\n"
+    let at: u64 = 8
+    let order = ""
+    let body: Vec<u8> = []
+    while at < png.len() {
+        let n = be32(png, at)
+        order.push(std.text.from_utf8_slice(png[at + 4..at + 8]) ?? "?")
+        assert std.hash.crc32(png[at + 4..at + 8 + n]).to_u64() == be32(png, at + 8 + n)
+        if order == "IHDRIDAT" { body = png[at + 8..at + 8 + n].to_vec() }
+        at += 12 + n
+    }
+    assert order == "IHDRIDATIEND"
+    let w = be32(png, 16)
+    let h = be32(png, 20)
+    let bpp: u64 = if png[25] == 6 { 4 } else { 3 }
+    let raw = std.compress.deflate.inflate_zlib(body, std.compress.deflate.Options.default()) catch { _ => [] }
+    assert raw.len() == h * (1 + w * bpp)
+    let data: Vec<u8> = Vec.with_capacity(h * w * bpp)
+    for y in 0..h {
+        let row = y * (1 + w * bpp)
+        assert raw[row] == 1
+        for i in 0..w * bpp {
+            let left = if i >= bpp { data[data.len() - bpp].to_u64() } else { 0 }
+            data.push(((raw[row + 1 + i].to_u64() + left) % 256).to_u8())
+        }
+    }
+    Image { w, h, bpp, data }
+}

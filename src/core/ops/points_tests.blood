@@ -1,0 +1,181 @@
+namespace sculta.ops
+
+/// The summary line of the reference program: counts, holes and volume, then the tags.
+pub fn summary(m: sculta.mesh.PolyMesh) -> str {
+    let i = sculta.invariants.MeshInvariants.compute(m)
+    let head = "V=${i.verts} F=${i.faces} g=${i.genus} vol=${fixed(i.signed_volume, 3)} ${tags(m)}"
+    if i.is_valid_solid() { head } else { "BAD $head" }
+}
+
+/// Corners, holes, volume and tag names of a boolean result. How many pieces a boolean leaves a
+/// flat side in is its own affair.
+pub fn solid(m: sculta.mesh.PolyMesh) -> str {
+    let i = sculta.invariants.MeshInvariants.compute(m)
+    let out = if i.is_valid_solid() { "" } else { "BAD " }
+    out.push("V=${i.verts} g=${i.genus} vol=${fixed(i.signed_volume, 3)}")
+    let names: Vec<str> = [t.0.clone() for t in m.tag_histogram()]
+    names.sort()
+    for n in names { out.push(" $n") }
+    out
+}
+
+priv fn v(x: f64, y: f64, z: f64) -> sculta.math.Vec3 { sculta.math.v3(x, y, z) }
+
+priv fn moved(m: sculta.mesh.PolyMesh, x: f64, y: f64, z: f64) -> sculta.mesh.PolyMesh {
+    let r = m.clone()
+    r.translate(v(x, y, z))
+    r
+}
+
+pub fn corner_block() -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    sculta.primitives.make_extrude_2d([(0.0f64, 0.0f64), (4.0, 0.0), (4.0, 2.0), (2.0, 2.0), (2.0, 4.0), (0.0, 4.0)], 0.0, 2.0, 1)?
+}
+
+test "scattered points are those of the reference" {
+    let bend = scatter_points(corner_block()?, 60, 5, .None)?
+    assert summary(convex_hull_points(bend, 2)?) == "V=44 F=84 g=0 vol=23.740 hull(84)"
+    // The two diagonals of a ball's quads are equally long, so the last bit of a sine picks one.
+    let ball = convex_hull_points(scatter_points(sculta.primitives.make_sphere(2.0, 32, 16, 1), 20, 7, .None)?, 2)?
+    assert counts(ball).starts_with("V=20 ") && near(ball.signed_volume(), 18.284, 0.05)
+    let box = sculta.primitives.make_box(4.0, 3.0, 2.0, 1)
+    let top = scatter_points(box, 12, 0, .Some(.Top))?
+    for p in top { assert near(p.z, 1.0, 1e-12) }
+    top.push(sculta.math.ZERO)
+    assert summary(convex_hull_points(top, 2)?) == "V=6 F=8 g=0 vol=2.167 hull(8)"
+    let all = scatter_points(box, 200, 123456789, .None)?
+    assert summary(convex_hull_points(all, 2)?) == "V=94 F=184 g=0 vol=23.143 hull(184)"
+    assert scatter_points(box, 0, 1, .None)?.len() == 0
+}
+
+test "scatter refuses what has no area" {
+    assert (try scatter_points(sculta.mesh.PolyMesh.new(), 3, 0, .None)).is_err()
+    let flat = sculta.primitives.make_box(1.0, 1.0, 1.0, 1)
+    for i in 0..flat.verts.len() { flat.verts[i] = sculta.math.ZERO }
+    assert (try scatter_points(flat, 3, 0, .None)).is_err()
+    assert (try scatter_points(flat, 3, 0, .Some(.Tag("nope")))).is_err()
+}
+
+test "hull of points and parts matches the reference" {
+    let tetra = [v(0.0, 0.0, 0.0), v(2.0, 0.0, 0.0), v(0.0, 2.0, 0.0), v(0.0, 0.0, 2.0), v(0.5, 0.5, 0.5)]
+    let t = convex_hull_points(tetra, 1)?
+    assert summary(t) == "V=4 F=4 g=0 vol=1.333 hull(4)"
+    assert near(t.signed_volume(), 8.0 / 6.0, 1e-12)
+    let one = sculta.primitives.make_box(1.0, 1.0, 1.0, 1)
+    let pts: Vec<sculta.math.Vec3> = one.verts.clone()
+    for p in moved(one, 0.4, 0.2, 0.3).verts { pts.push(p) }
+    assert summary(convex_hull_points(pts, 1)?) == "V=14 F=24 g=0 vol=1.900 hull(24)"
+    // Two round discs: a slot.
+    let disc = sculta.primitives.make_cylinder(0.5, 1.0, 24, 1)
+    let ends: Vec<sculta.math.Vec3> = moved(disc, -1.5, 0.0, 0.0).verts.clone()
+    for p in moved(disc, 1.5, 0.0, 0.0).verts { ends.push(p) }
+    let slot = convex_hull_points(ends, 1)?
+    assert counts(slot).contains("g=0") && !counts(slot).contains("BAD")
+    assert near(slot.signed_volume(), 3.0 + disc.signed_volume(), 1e-9)
+}
+
+test "hull keeps every point of a round cloud, at any scale" {
+    for size in [1e-4f64, 1.0, 1e5] {
+        let s: f64 = size
+        let pts: Vec<sculta.math.Vec3> = []
+        for i in 0..30 {
+            let z = i.to_f64() / 14.5 - 1.0
+            let r = (1.05 - z * z).sqrt()
+            let (sn, cs) = std.f64.sin_cos(i.to_f64() * 2.4)
+            pts.push(v(s * r * cs, s * r * sn, s * z))
+        }
+        let h = convex_hull_points(pts, 1)?
+        // Below a size of 1 the tolerance stays that of a unit part.
+        if s >= 1.0 { assert h.faces.len() == 56 }
+        assert !counts(h).contains("BAD")
+        assert convex_hull_points(pts, 1)?.corners == h.corners
+    }
+}
+
+test "hull refuses flat and broken input" {
+    assert refusal(try convex_hull_points([v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0), v(2.0, 0.0, 0.0), v(3.0, 0.0, 0.0)], 1)) == "hull: input points are collinear (zero volume)"
+    assert refusal(try convex_hull_points([v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0), v(1.0, 1.0, 0.0)], 1)) == "hull: input points are coplanar (zero volume)"
+    assert refusal(try convex_hull_points([v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)], 1)) == "hull: requires at least 4 non-coplanar 3D points"
+    assert refusal(try convex_hull_points([v(0.0, 0.0, 0.0), v(0.0, 0.0, 0.0), v(0.0, 1.0, 0.0), v(1.0, 1.0, 0.0)], 1)) == "hull: requires at least 4 distinct non-coplanar points"
+    assert refusal(try convex_hull_points([v(0.0, 0.0, 0.0), v(std.f64.NAN, 0.0, 0.0), v(0.0, 1.0, 0.0), v(1.0, 1.0, 0.0)], 1)) == "hull: input contains non-finite vertex coordinates"
+}
+
+test "offset matches the reference" {
+    let box = sculta.primitives.make_box(4.0, 3.0, 2.0, 1)
+    let sides = "back(1) bottom(1) front(1) left(1) right(1) top(1)"
+    assert summary(offset_mesh(box, 0.2, 2)?) == "V=8 F=6 g=0 vol=30.714 $sides"
+    assert summary(offset_mesh(box, -0.2, 2)?) == "V=8 F=6 g=0 vol=18.199 $sides"
+    assert summary(offset_mesh(sculta.primitives.make_sphere(1.0, 16, 8, 1), 0.1, 2)?) == "V=114 F=128 g=0 vol=5.227 surface(128)"
+    assert summary(offset_mesh(sculta.primitives.make_cylinder(1.0, 2.0, 16, 1), 0.1, 2)?) == "V=32 F=18 g=0 vol=7.281 bottom(1) side(16) top(1)"
+    assert refusal(try offset_mesh(box, std.f64.NAN, 2)) == "offset: distance must be finite (got NaN)"
+    assert refusal(try offset_mesh(sculta.mesh.PolyMesh.new(), 0.1, 2)) == "offset: empty mesh"
+}
+
+test "conform lays a profile onto a ball" {
+    let ball = sculta.primitives.make_sphere(2.0, 32, 16, 1)
+    let down = v(0.0, 0.0, -1.0)
+    let square = [(-0.5f64, -0.5f64), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)]
+    assert summary(conform_profile_onto_mesh(square, ball, down, 0.1, 0.0, 2)?) == "V=8 F=8 g=0 vol=0.100 bottom(2) side(4) top(2)"
+    assert refusal(try conform_profile_onto_mesh([(5.0f64, 5.0f64), (6.0, 5.0), (6.0, 6.0)], ball, down, 0.1, 0.0, 2)) == "conform: profile point (5.000, 5.000) missed target surface along projection ray"
+    assert refusal(try conform_profile_onto_mesh([(0.0f64, 0.0f64), (1.0, 0.0)], ball, down, 0.1, 0.0, 2)) == "conform: 2D profile requires at least 3 points"
+    assert refusal(try conform_profile_onto_mesh(square, ball, down, 0.0, 0.0, 2)) == "conform: thickness must be finite and > 0 (got 0)"
+    assert refusal(try conform_profile_onto_mesh(square, ball, down, 0.1, std.f64.INFINITY, 2)) == "conform: offset must be finite (got inf)"
+}
+
+test "shell matches the reference" {
+    let box = sculta.primitives.make_box(4.0, 3.0, 2.0, 1)
+    let cyl = sculta.primitives.make_cylinder(2.0, 3.0, 32, 1)
+    let closed = shell_solid(box, 0.2, false, 2)?
+    assert solid(closed) == "V=16 g=0 vol=9.024 back bool:cavity bottom front left right side top"
+    assert near(closed.signed_volume(), 24.0 - 3.6 * 2.6 * 1.6, 1e-9)
+    let open = shell_solid(box, 0.2, true, 2)?
+    assert solid(open) == "V=16 g=0 vol=7.152 back bool:cavity bottom front left right side top"
+    assert solid(shell_solid(cyl, 0.25, true, 2)?) == "V=128 g=0 vol=11.169 bool:cavity bottom side top"
+    assert solid(shell_solid(cyl, 0.25, false, 2)?) == "V=128 g=0 vol=13.559 bool:cavity bottom side top"
+    assert solid(shell_solid(corner_block()?, 0.2, true, 2)?) == "V=24 g=0 vol=7.872 bool:cavity bottom side top"
+    assert solid(shell_solid(corner_block()?, 0.2, false, 2)?) == "V=24 g=0 vol=9.664 bool:cavity bottom side top"
+    assert summary(shell_solid(sculta.primitives.make_sphere(2.0, 24, 12, 1), 0.2, false, 2)?) == "V=532 F=576 g=0 vol=8.941 cavity(288) outer(288) surface(288)"
+    let round = bevel_edges(box, .Vertical, 0.4, 4, 2)?
+    assert solid(shell_solid(round, 0.2, true, 3)?) == "V=80 g=0 vol=6.919 bevel bool:cavity bottom side top"
+    let rim = bevel_edges(sculta.primitives.make_cylinder(1.0, 1.0, 16, 1), .TopRim, 0.2, 1, 2)?
+    assert summary(shell_solid(rim, 0.1, true, 3)?) == "V=96 F=82 g=0 vol=0.867 bevel(16) bottom(1) cavity(33) outer(33) rim(16) side(16)"
+}
+
+test "shell refuses walls that do not fit" {
+    let box = sculta.primitives.make_box(4.0, 3.0, 2.0, 1)
+    assert refusal(try shell_solid(box, 1.6, true, 2)) == "shell thickness exceeds part dimensions"
+    assert refusal(try shell_solid(box, 1.2, false, 2)) == "shell thickness exceeds part height"
+    assert refusal(try shell_solid(box, -1.0, true, 2)) == "shell thickness must be positive"
+    assert refusal(try shell_solid(box, std.f64.NAN, true, 2)) == "shell thickness must be positive"
+    assert refusal(try shell_solid(corner_block()?, 1.1, true, 2)) == "shell thickness exceeds wall or notch width"
+    assert refusal(try shell_solid(sculta.primitives.make_sphere(2.0, 24, 12, 1), 0.2, true, 2)) == "open_top=true found no flat top face to open (cut a flat top first or pass open_top=false)"
+}
+
+test "a row of copies apart, touching and overlapping" {
+    let one = sculta.primitives.make_box(1.0, 1.0, 1.0, 1)
+    assert summary(array_linear(one, 3, v(2.0, 0.0, 0.0), true, 2)?) == "V=24 F=18 g=0 vol=3.000 back(3) bottom(3) front(3) left(3) right(3) top(3)"
+    let row = array_linear(one, 3, v(1.0, 0.0, 0.0), true, 2)?
+    assert near(row.signed_volume(), 3.0, 1e-9) && !counts(row).contains("BAD")
+    let lap = array_linear(one, 3, v(0.5, 0.0, 0.0), true, 2)?
+    assert near(lap.signed_volume(), 2.0, 1e-9) && !counts(lap).contains("BAD")
+}
+
+test "overlapping mirrored boxes become one part" {
+    let two = mirror_mesh(moved(sculta.primitives.make_box(1.0, 1.0, 1.0, 1), 0.3, 0.0, 0.0), 'x', true, 2)?
+    assert near(two.signed_volume(), 1.6, 1e-9) && !counts(two).contains("BAD")
+}
+
+test "overlapping mirrored drums become one part" {
+    let drum = moved(sculta.primitives.make_cylinder(1.0, 2.0, 16, 1), 0.5, 0.0, 0.0)
+    let drums = mirror_mesh(drum, 'x', true, 2)?
+    assert fixed(drums.signed_volume(), 3) == "9.898" && !counts(drums).contains("BAD")
+}
+
+test "overlapping boxes in a ring become one part with a hole" {
+    let ring = array_radial(moved(sculta.primitives.make_box(1.0, 1.0, 1.0, 1), 1.0, 0.0, 0.0), 6, true, 2)?
+    assert fixed(ring.signed_volume(), 3) == "5.536" && counts(ring).ends_with("g=1")
+}
+
+test "an inward extrude cuts a pocket" {
+    let box = sculta.primitives.make_box(4.0, 3.0, 2.0, 1)
+    assert solid(extrude_faces(box, .Top, -0.5, .None, 2)?) == "V=8 g=0 vol=18.000 back bool:extrude bottom cap front left right"
+}

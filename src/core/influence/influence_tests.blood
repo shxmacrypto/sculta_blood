@@ -1,0 +1,41 @@
+namespace sculta.influence
+
+priv fn quad_with_apex() -> sculta.mesh.PolyMesh {
+    let m = sculta.mesh.PolyMesh.new()
+    let xs: [f64; 5] = [0.0, 1.0, 1.0, 0.0, 0.0]
+    let ys: [f64; 5] = [0.0, 0.0, 1.0, 1.0, 0.0]
+    for i in 0..5 { m.verts.push(sculta.math.v3(xs[i], ys[i], if i == 4 { 1.0 } else { 0.0 })) }
+    let _ = m.add_face([0, 1, 2, 3], 1)
+    m
+}
+
+priv fn weights(seeds: [u64], radius: f64, mode: Distance) -> Vec<f64> {
+    try { soft_weights(quad_with_apex(), seeds, radius, mode)? } catch { sculta.Error { .. } => [] }
+}
+
+priv fn error_of(seeds: [u64], radius: f64) -> str {
+    try {
+        let _ = soft_weights(quad_with_apex(), seeds, radius, .Edges)?
+        ""
+    } catch { sculta.Error { msg } => msg }
+}
+
+test "weights follow edges or space" {
+    let one: [u64; 1] = [0]
+    let two: [u64; 2] = [0, 4]
+    let edges = weights(one, 2.0, .Edges)
+    assert edges[0] == 1.0 && edges[1] == 0.5 && edges[2] == 0.0 && edges[3] == 0.5 && edges[4] == 0.0
+    let space = weights(one, 2.0, .Volume)
+    assert space[4] == 0.5 && space[2] > 0.0
+    assert weights(two, 2.0, .Edges)[4] == 1.0
+    let none: Vec<u64> = []
+    for w in weights(none.view_of(), 2.0, .Edges) { assert w == 0.0 }
+}
+
+test "bad seeds and radii are refused" {
+    let out_of_range: [u64; 1] = [5]
+    let one: [u64; 1] = [0]
+    assert error_of(out_of_range, 2.0) == "soft_weights: seed index 5 out of range (verts=5)"
+    assert error_of(one, 0.0) == "soft_weights: radius must be finite and positive (got 0)"
+    assert error_of(one, std.f64.NAN) != ""
+}

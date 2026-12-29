@@ -1,0 +1,1050 @@
+namespace sculta.formats
+
+// ASCII STL writer, DXF 3DFACE writer, Z cross-sections to DXF/SVG, and DXF/SVG outlines extruded to solids.
+
+// Limits for hostile 2D input: points of all contours, containment work, and segment chaining work.
+priv const MAX_2D_POINTS: u64 = 200000
+priv const MAX_2D_WORK: u64 = 200000000
+
+// ---- ASCII STL ----
+
+pub fn write_stl_ascii_bytes(m: sculta.mesh.PolyMesh, name: str) -> Vec<u8> fails { sculta.Error } {
+    if m.verts.len() == 0 || m.faces.len() == 0 { fail sculta.Error { msg: "cannot export empty mesh to ASCII STL" } }
+    let solid = ident(name)
+    if solid.is_empty() { solid = "sculta" }
+    let out = std.bytes.Bytes.with_capacity(m.faces.len() * 240 + 64)
+    line(mut out, "solid $solid")
+    for fi in 0..m.faces.len() {
+        let n = m.face_normal(fi)
+        let head = "  facet normal ${fixed(n.x, 6)} ${fixed(n.y, 6)} ${fixed(n.z, 6)}"
+        for t in m.triangulate_face(fi) {
+            line(mut out, head)
+            line(mut out, "    outer loop")
+            for k in 0..3 {
+                out.push_str("      vertex ")
+                push_point(mut out, m.verts[t[k].to_u64()], " ")
+                out.push_byte(10)
+            }
+            line(mut out, "    endloop")
+            line(mut out, "  endfacet")
+        }
+    }
+    line(mut out, "endsolid $solid")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---- DXF 3DFACE ----
+
+priv fn dxf_3dface(mut out: std.bytes.Bytes, layer: str, p: [sculta.math.Vec3; 4]) {
+    line(mut out, "0\n3DFACE\n8\n$layer")
+    for i in 0..4 {
+        out.push_u64(10 + i)
+        out.push_byte(10)
+        line(mut out, fmt_coord(p[i].x))
+        out.push_u64(20 + i)
+        out.push_byte(10)
+        line(mut out, fmt_coord(p[i].y))
+        out.push_u64(30 + i)
+        out.push_byte(10)
+        line(mut out, fmt_coord(p[i].z))
+    }
+}
+
+/// ASCII R12 DXF with one layer per part.
+pub fn write_dxf_mesh_bytes(parts: [(str, view sculta.mesh.PolyMesh)]) -> Vec<u8> fails { sculta.Error } {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    line(mut out, "0\nSECTION\n2\nHEADER\n9\n$$ACADVER\n1\nAC1009\n0\nENDSEC")
+    line(mut out, "0\nSECTION\n2\nENTITIES")
+    let any = false
+    for pi in 0..parts.len() {
+        if parts[pi].1.verts.len() == 0 || parts[pi].1.faces.len() == 0 { continue }
+        any = true
+        let layer = ident(parts[pi].0)
+        if layer.is_empty() { layer = "0" }
+        for fi in 0..parts[pi].1.faces.len() {
+            if parts[pi].1.faces[fi].n == 4 {
+                let l = parts[pi].1.loop_of(fi)
+                dxf_3dface(mut out, layer, [
+                    parts[pi].1.verts[l[0].to_u64()],
+                    parts[pi].1.verts[l[1].to_u64()],
+                    parts[pi].1.verts[l[2].to_u64()],
+                    parts[pi].1.verts[l[3].to_u64()],
+                ])
+            } else {
+                for t in parts[pi].1.triangulate_face(fi) {
+                    let c = parts[pi].1.verts[t[2].to_u64()]
+                    dxf_3dface(mut out, layer, [parts[pi].1.verts[t[0].to_u64()], parts[pi].1.verts[t[1].to_u64()], c, c])
+                }
+            }
+        }
+    }
+    if !any { fail sculta.Error { msg: "cannot export empty scene to DXF" } }
+    line(mut out, "0\nENDSEC\n0\nEOF")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---- cross-section ----
+
+@derive(Copy)
+priv struct Seg2 { a: (f64, f64), b: (f64, f64) }
+
+@inline priv fn dist2(p: (f64, f64), q: (f64, f64)) -> f64 {
+    let dx = p.0 - q.0
+    let dy = p.1 - q.1
+    dx * dx + dy * dy
+}
+
+@inline priv fn dist(p: (f64, f64), q: (f64, f64)) -> f64 { std.f64.hypot(p.0 - q.0, p.1 - q.1) }
+
+/// Segment ends sorted by x, so a neighbour search only visits one x window.
+@derive(Copy)
+priv struct SegEnd { x: f64, seg: u64, end: u64 }
+
+priv fn sorted_ends(segs: [Seg2], both: bool) -> Vec<SegEnd> {
+    let ends: Vec<SegEnd> = Vec.with_capacity(segs.len() * 2)
+    for i in 0..segs.len() {
+        if segs[i].a.0.is_finite() { ends.push(SegEnd { x: segs[i].a.0, seg: i, end: 0 }) }
+        if both && segs[i].b.0.is_finite() { ends.push(SegEnd { x: segs[i].b.0, seg: i, end: 1 }) }
+    }
+    ends.sort_by({ p, q => if p.x < q.x { .Less } else if p.x > q.x { .Greater } else { p.seg.cmp(q.seg) } })
+    ends
+}
+
+priv fn first_at_least(ends: [SegEnd], x: f64) -> u64 {
+    let lo: u64 = 0
+    let hi = ends.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if ends[mid].x < x { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn section_loops(m: sculta.mesh.PolyMesh, z: f64) -> Vec<Vec<(f64, f64)>> fails { sculta.Error } {
+    let bb = m.aabb()
+    let scale = if bb.is_valid() { std.f64.hypot(bb.max.x - bb.min.x, bb.max.y - bb.min.y).max(1.0e-12) } else { 1.0 }
+    let min_seg = (scale * 1.0e-9).max(std.f64.EPSILON * 1000.0)
+    let segs: Vec<Seg2> = []
+    let lo_x = std.f64.INFINITY
+    let lo_y = std.f64.INFINITY
+    let hi_x = -std.f64.INFINITY
+    let hi_y = -std.f64.INFINITY
+    for fi in 0..m.faces.len() {
+        for t in m.triangulate_face(fi) {
+            let v = [m.verts[t[0].to_u64()], m.verts[t[1].to_u64()], m.verts[t[2].to_u64()]]
+            let d = [v[0].z - z, v[1].z - z, v[2].z - z]
+            let above = [d[0] >= 0.0, d[1] >= 0.0, d[2] >= 0.0]
+            if above[0] == above[1] && above[1] == above[2] { continue }
+            let p: [(f64, f64); 2] = [(0.0, 0.0), (0.0, 0.0)]
+            let k: u64 = 0
+            for i in 0..3 {
+                let j = (i + 1) % 3
+                if above[i] != above[j] && k < 2 {
+                    let u = d[i] / (d[i] - d[j])
+                    p[k] = (v[i].x + (v[j].x - v[i].x) * u, v[i].y + (v[j].y - v[i].y) * u)
+                    k += 1
+                }
+            }
+            if k != 2 || !(dist(p[1], p[0]) > min_seg) { continue }
+            let n = v[1].sub(v[0]).cross(v[2].sub(v[0]))
+            let dx = p[1].0 - p[0].0
+            let dy = p[1].1 - p[0].1
+            let s = if dy * n.x - dx * n.y >= 0.0 { Seg2 { a: p[0], b: p[1] } } else { Seg2 { a: p[1], b: p[0] } }
+            for q in [s.a, s.b] {
+                lo_x = lo_x.min(q.0)
+                lo_y = lo_y.min(q.1)
+                hi_x = hi_x.max(q.0)
+                hi_y = hi_y.max(q.1)
+            }
+            segs.push(s)
+        }
+    }
+    let loops: Vec<Vec<(f64, f64)>> = []
+    if segs.len() == 0 { return loops }
+    let diag = std.f64.hypot(hi_x - lo_x, hi_y - lo_y).max(scale)
+    let min_len = std.f64.INFINITY
+    for s in segs { min_len = min_len.min(dist(s.b, s.a)) }
+    let close_tol = (diag * 1.0e-5).min(min_len * 0.25).max(diag * 1.0e-9)
+    let tol2 = close_tol * close_tol
+    let match_tol = (diag * 1.0e-4).max(close_tol * 4.0)
+    let match_tol2 = match_tol * match_tol
+
+    let ends = sorted_ends(segs, false)
+    let used: Vec<bool> = Vec.filled(segs.len(), false)
+    let work: u64 = 0
+    for start in 0..segs.len() {
+        if used[start] { continue }
+        used[start] = true
+        let origin = segs[start].a
+        let cur = segs[start].b
+        let pts: Vec<(f64, f64)> = [origin, cur]
+        for _ in 0..segs.len() {
+            if pts.len() >= 3 && dist2(cur, origin) < tol2 {
+                drop_last(mut pts)
+                break
+            }
+            let found = false
+            let next: u64 = 0
+            let best = match_tol2
+            let e = first_at_least(ends, cur.0 - match_tol)
+            while e < ends.len() && ends[e].x <= cur.0 + match_tol {
+                let j = ends[e].seg
+                e += 1
+                work += 1
+                if used[j] { continue }
+                let d2 = dist2(segs[j].a, cur)
+                if d2 < best || found && d2 == best && j < next {
+                    best = d2
+                    next = j
+                    found = true
+                }
+            }
+            if work > MAX_2D_WORK { fail sculta.Error { msg: "cross-section is too complex to chain" } }
+            if !found { break }
+            used[next] = true
+            cur = segs[next].b
+            pts.push(cur)
+        }
+        if pts.len() >= 3 { loops.push(move pts) }
+    }
+    loops
+}
+
+priv fn checked_section(m: sculta.mesh.PolyMesh, z: f64) -> Vec<Vec<(f64, f64)>> fails { sculta.Error } {
+    if !z.is_finite() { fail sculta.Error { msg: "section elevation z must be finite" } }
+    let loops = section_loops(m, z)?
+    if loops.len() == 0 { fail sculta.Error { msg: "no 2D cross-section loops found at z=${num(z)}" } }
+    loops
+}
+
+/// Slice at `Z = z` into closed DXF `LWPOLYLINE` contours.
+pub fn write_dxf_section_bytes(m: sculta.mesh.PolyMesh, z: f64) -> Vec<u8> fails { sculta.Error } {
+    let loops = checked_section(m, z)?
+    let out = std.bytes.Bytes.with_capacity(2048)
+    line(mut out, "0\nSECTION\n2\nHEADER\n9\n$$ACADVER\n1\nAC1015\n0\nENDSEC")
+    line(mut out, "0\nSECTION\n2\nENTITIES")
+    for i in 0..loops.len() {
+        line(mut out, "0\nLWPOLYLINE\n8\nSECTION\n90\n${loops[i].len()}\n70\n1")
+        for p in loops[i] {
+            line(mut out, "10")
+            line(mut out, fmt_coord(p.0))
+            line(mut out, "20")
+            line(mut out, fmt_coord(p.1))
+        }
+    }
+    line(mut out, "0\nENDSEC\n0\nEOF")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Slice at `Z = z` into SVG cut paths, Y flipped.
+pub fn write_svg_section_bytes(m: sculta.mesh.PolyMesh, z: f64) -> Vec<u8> fails { sculta.Error } {
+    let loops = checked_section(m, z)?
+    let lo_x = std.f64.INFINITY
+    let lo_y = std.f64.INFINITY
+    let hi_x = -std.f64.INFINITY
+    let hi_y = -std.f64.INFINITY
+    for i in 0..loops.len() {
+        for p in loops[i] {
+            lo_x = lo_x.min(p.0)
+            lo_y = lo_y.min(p.1)
+            hi_x = hi_x.max(p.0)
+            hi_y = hi_y.max(p.1)
+        }
+    }
+    let w = (hi_x - lo_x).max(1.0e-6)
+    let h = (hi_y - lo_y).max(1.0e-6)
+    let pad = w.max(h) * 0.05
+    let out = std.bytes.Bytes.with_capacity(2048)
+    line(mut out, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"")
+    out.push_str("${fmt_coord(lo_x - pad)} ${fmt_coord(-(hi_y + pad))} ${fmt_coord(w + 2.0 * pad)} ${fmt_coord(h + 2.0 * pad)}")
+    line(mut out, "\">")
+    line(mut out, "  <g fill=\"none\" stroke=\"black\" stroke-width=\"${fixed(w.max(h) * 0.004, 6)}\">")
+    for i in 0..loops.len() {
+        out.push_str("    <path d=\"")
+        for k in 0..loops[i].len() {
+            let p = loops[i][k]
+            out.push_byte(if k == 0 { 'M' } else { 'L' })
+            out.push_str(fmt_coord(p.0))
+            out.push_byte(' ')
+            out.push_str(fmt_coord(-p.1))
+            out.push_byte(' ')
+        }
+        line(mut out, "Z\"/>")
+    }
+    line(mut out, "  </g>")
+    line(mut out, "</svg>")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---- 2D loops -> extruded solid with hole nesting ----
+
+priv fn signed_area(p: [(f64, f64)]) -> f64 {
+    let a2 = 0.0
+    for i in 0..p.len() {
+        let q = p[(i + 1) % p.len()]
+        a2 += p[i].0 * q.1 - q.0 * p[i].1
+    }
+    0.5 * a2
+}
+
+priv fn inside_loop(p: (f64, f64), poly: [(f64, f64)]) -> bool {
+    let inside = false
+    if poly.len() == 0 { return false }
+    let j = poly.len() - 1
+    for i in 0..poly.len() {
+        let a = poly[i]
+        let b = poly[j]
+        if (a.1 > p.1) != (b.1 > p.1) && p.0 < (b.0 - a.0) * (p.1 - a.1) / (b.1 - a.1) + a.0 { inside = !inside }
+        j = i
+    }
+    inside
+}
+
+priv fn dedup_loop(pts: [(f64, f64)]) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = Vec.with_capacity(pts.len())
+    for p in pts {
+        if !p.0.is_finite() || !p.1.is_finite() { continue }
+        if out.len() > 0 && dist(p, out[out.len() - 1]) < 1.0e-9 { continue }
+        out.push(p)
+    }
+    while out.len() >= 2 && dist(out[0], out[out.len() - 1]) < 1.0e-9 {
+        drop_last(mut out)
+    }
+    out
+}
+
+@inline priv fn drop_last(mut v: Vec<(f64, f64)>) {
+    let _ = v.pop() catch { std.NotFound => return }
+}
+
+priv fn oriented(p: [(f64, f64)], ccw: bool) -> Vec<(f64, f64)> {
+    let area = signed_area(p)
+    let flip = if ccw { area < 0.0 } else { area > 0.0 }
+    let out: Vec<(f64, f64)> = Vec.with_capacity(p.len())
+    for i in 0..p.len() { out.push(p[if flip { p.len() - 1 - i } else { i }]) }
+    out
+}
+
+priv fn extrude_loops(loops: [Vec<(f64, f64)>], depth: f64) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if !depth.is_finite() || depth.abs() <= 1.0e-9 {
+        fail sculta.Error { msg: "extrude depth must be non-zero finite (got ${num(depth)})" }
+    }
+    let clean: Vec<Vec<(f64, f64)>> = []
+    let areas: Vec<f64> = []
+    let total: u64 = 0
+    for i in 0..loops.len() {
+        let l = dedup_loop(loops[i])
+        if l.len() < 3 { continue }
+        let area = signed_area(l).abs()
+        if !(area > 1.0e-10) { continue }
+        total += l.len()
+        clean.push(move l)
+        areas.push(area)
+    }
+    let n = clean.len()
+    if n == 0 { fail sculta.Error { msg: "no closed non-degenerate 2D contours found to extrude" } }
+    if total > MAX_2D_POINTS || n > 100000 || n * (n + total) > MAX_2D_WORK * 4 {
+        fail sculta.Error { msg: "2D input has too many contour points to extrude ($total points in $n contours)" }
+    }
+
+    // The parent of a loop is the smallest larger loop that contains it; even nesting depth is solid.
+    let parent: Vec<u64> = Vec.filled(n, n)
+    let work: u64 = 0
+    for i in 0..n {
+        let probe = clean[i][0]
+        let best = std.f64.INFINITY
+        for j in 0..n {
+            if i == j || !(areas[j] > areas[i]) || !(areas[j] < best) { continue }
+            work += clean[j].len()
+            if work > MAX_2D_WORK { fail sculta.Error { msg: "2D input has too many nested contours" } }
+            if inside_loop(probe, clean[j]) {
+                best = areas[j]
+                parent[i] = j
+            }
+        }
+    }
+
+    // Children of each loop, in index order, as linked lists.
+    let head: Vec<u64> = Vec.filled(n, n)
+    let next: Vec<u64> = Vec.filled(n, n)
+    for k in 0..n {
+        let i = n - 1 - k
+        let p = parent[i]
+        if p < n {
+            next[i] = head[p]
+            head[p] = i
+        }
+    }
+    // Parents are strictly larger, so visiting by falling area gives each depth in one pass.
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { if parent[i] == n { order.push(i) } }
+    let odd: Vec<bool> = Vec.filled(n, false)
+    let at: u64 = 0
+    while at < order.len() {
+        let p = order[at]
+        at += 1
+        let c = head[p]
+        while c < n {
+            odd[c] = !odd[p]
+            order.push(c)
+            c = next[c]
+        }
+    }
+
+    let z0 = if depth > 0.0 { 0.0 } else { depth }
+    let z1 = if depth > 0.0 { depth } else { 0.0 }
+    let out = sculta.mesh.PolyMesh.new()
+    let any = false
+    for i in 0..n {
+        if odd[i] { continue }
+        let outer = oriented(clean[i], true)
+        let holes: Vec<Vec<(f64, f64)>> = []
+        let c = head[i]
+        while c < n {
+            holes.push(oriented(clean[c], false))
+            c = next[c]
+        }
+        let op = (i + 1).to_u32()
+        let solid = if holes.len() == 0 {
+            sculta.primitives.make_extrude_2d(outer, z0, z1, op)?
+        } else {
+            sculta.curves.make_extrude_2d_with_holes(outer, holes, z0, z1, op)?
+        }
+        if any {
+            out.append_mesh(solid)
+        } else {
+            out = move solid
+            any = true
+        }
+    }
+    if !any { fail sculta.Error { msg: "no valid outer 2D contours found to extrude" } }
+    out
+}
+
+// ---- DXF outlines ----
+
+@derive(Copy)
+priv struct BulgeVert { p: (f64, f64), bulge: f64 }
+
+priv fn bulge_segment(mut out: Vec<(f64, f64)>, p0: (f64, f64), p1: (f64, f64), bulge: f64) {
+    if !bulge.is_finite() || bulge.abs() < 1.0e-6 {
+        out.push(p1)
+        return
+    }
+    let dx = p1.0 - p0.0
+    let dy = p1.1 - p0.1
+    let chord = std.f64.hypot(dx, dy)
+    if chord < 1.0e-12 { return }
+    let theta = 4.0 * std.f64.atan(bulge)
+    let r = chord * (1.0 + bulge * bulge) / (4.0 * bulge.abs())
+    let d = chord * (1.0 - bulge * bulge) / (4.0 * bulge)
+    let cx = 0.5 * (p0.0 + p1.0) + -dy / chord * d
+    let cy = 0.5 * (p0.1 + p1.1) + dx / chord * d
+    let a0 = std.f64.atan2(p0.1 - cy, p0.0 - cx)
+    let steps = arc_steps(theta.abs() * (180.0 / std.f64.PI), 2, 48)
+    for k in 1..steps {
+        let a = a0 + theta * k.to_f64() / steps.to_f64()
+        out.push((cx + r * std.f64.cos(a), cy + r * std.f64.sin(a)))
+    }
+    out.push(p1)
+}
+
+/// `ceil(degrees / 10)` steps, clamped; safe for NaN and huge values.
+priv fn arc_steps(degrees: f64, lo: u64, hi: u64) -> u64 {
+    let v = (degrees / 10.0).ceil()
+    if !(v > lo.to_f64()) { return lo }
+    if v >= hi.to_f64() { return hi }
+    v.to_u64()
+}
+
+priv fn add_dxf_polyline(verts: [BulgeVert], closed: bool, ring: bool, mut loops: Vec<Vec<(f64, f64)>>, mut segs: Vec<Seg2>, mut total: u64) fails { sculta.Error } {
+    if verts.len() == 0 { return }
+    let pts: Vec<(f64, f64)> = Vec.with_capacity(verts.len() * 2)
+    pts.push(verts[0].p)
+    for i in 0..verts.len() - 1 {
+        bulge_segment(mut pts, verts[i].p, verts[i + 1].p, verts[i].bulge)
+        check_points(total + pts.len())?
+    }
+    if closed && verts.len() >= 2 {
+        let last = verts[verts.len() - 1]
+        bulge_segment(mut pts, last.p, verts[0].p, last.bulge)
+    }
+    total += pts.len()
+    if ring && pts.len() >= 3 {
+        loops.push(move pts)
+    } else {
+        for i in 1..pts.len() { segs.push(Seg2 { a: pts[i - 1], b: pts[i] }) }
+    }
+    check_points(total)?
+}
+
+@inline priv fn check_points(n: u64) fails { sculta.Error } {
+    if n > MAX_2D_POINTS { fail sculta.Error { msg: "2D input has too many contour points (limit $MAX_2D_POINTS)" } }
+}
+
+priv fn chain_loops(segs: [Seg2], mut loops: Vec<Vec<(f64, f64)>>) fails { sculta.Error } {
+    if segs.len() == 0 { return }
+    let tol = 1.0e-4
+    let tol2 = tol * tol
+    let ends = sorted_ends(segs, true)
+    let used: Vec<bool> = Vec.filled(segs.len(), false)
+    let work: u64 = 0
+    for start in 0..segs.len() {
+        if used[start] { continue }
+        used[start] = true
+        let origin = segs[start].a
+        let cur = segs[start].b
+        let pts: Vec<(f64, f64)> = [origin, cur]
+        for _ in 0..segs.len() {
+            if pts.len() >= 3 && dist2(cur, origin) <= tol2 {
+                drop_last(mut pts)
+                loops.push(move pts)
+                pts = []
+                break
+            }
+            // The lowest segment index with an end at `cur`, its start preferred.
+            let j = segs.len()
+            let end: u64 = 0
+            let e = first_at_least(ends, cur.0 - tol)
+            while e < ends.len() && ends[e].x <= cur.0 + tol {
+                let c = ends[e]
+                e += 1
+                work += 1
+                if used[c.seg] || c.seg > j || c.seg == j && c.end > end { continue }
+                let p = if c.end == 0 { segs[c.seg].a } else { segs[c.seg].b }
+                if dist2(p, cur) <= tol2 {
+                    j = c.seg
+                    end = c.end
+                }
+            }
+            if work > MAX_2D_WORK { fail sculta.Error { msg: "2D input has too many open segments to chain" } }
+            if j == segs.len() { break }
+            used[j] = true
+            cur = if end == 0 { segs[j].b } else { segs[j].a }
+            pts.push(cur)
+        }
+    }
+}
+
+priv struct Dxf {
+    src: [u8],
+    codes: Vec<i64>,
+    vals: Vec<(u64, u64)>,
+}
+
+priv fn Dxf.value(d: Dxf, i: u64) -> [u8] { d.src[d.vals[i].0..d.vals[i].1] }
+
+/// Group code / value pairs: a line that is not an integer is skipped on its own.
+priv fn dxf_pairs(src: [u8]) -> Dxf {
+    let d = Dxf { src: src, codes: [], vals: [] }
+    let at: u64 = 0
+    let have = false
+    let code: i64 = 0
+    while at < src.len() {
+        let (end, next) = line_at(src, at, false)
+        let (a, b) = trimmed(src, at, end)
+        at = next
+        if have {
+            d.codes.push(code)
+            d.vals.push((a, b))
+            have = false
+        } else if parse_i64(src[a..b]) is .Some(c) {
+            if c >= -2147483648 && c <= 2147483647 {
+                code = c
+                have = true
+            }
+        }
+    }
+    d
+}
+
+/// Read `LINE`, `LWPOLYLINE`, `POLYLINE`, `CIRCLE` and `ARC` entities and extrude the closed contours.
+pub fn read_dxf_extruded(bytes: [u8], depth: f64) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if bytes.len() > MAX_IMPORT_BYTES { fail sculta.Error { msg: "DXF exceeds max size ($MAX_IMPORT_BYTES bytes)" } }
+    let _ = utf8(bytes, "DXF")?
+    let d = dxf_pairs(bytes)
+    let count = d.codes.len()
+    let loops: Vec<Vec<(f64, f64)>> = []
+    let segs: Vec<Seg2> = []
+    let total: u64 = 0
+    let in_entities = false
+    let idx: u64 = 0
+    while idx < count {
+        let code = d.codes[idx]
+        let val = d.value(idx)
+        idx += 1
+        if code == 2 && eq_nocase(val, "entities") {
+            in_entities = true
+            continue
+        }
+        if code == 0 && eq_nocase(val, "endsec") {
+            in_entities = false
+            continue
+        }
+        if !in_entities || code != 0 { continue }
+        let start = idx
+        while idx < count && d.codes[idx] != 0 { idx += 1 }
+
+        if eq_nocase(val, "line") {
+            let p: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+            for i in start..idx {
+                let f = parse_f64(d.value(i)) ?? continue
+                let c = d.codes[i]
+                if c == 10 { p[0] = f } else if c == 20 { p[1] = f } else if c == 11 { p[2] = f } else if c == 21 { p[3] = f }
+            }
+            segs.push(Seg2 { a: (p[0], p[1]), b: (p[2], p[3]) })
+            total += 2
+            check_points(total)?
+        } else if eq_nocase(val, "lwpolyline") {
+            let verts: Vec<BulgeVert> = []
+            let px: Option<f64> = .None
+            let closed = false
+            for i in start..idx {
+                let c = d.codes[i]
+                if c == 70 {
+                    if parse_i64(d.value(i)) is .Some(flags) { closed = (flags & 1) != 0 }
+                } else if c == 10 {
+                    if parse_f64(d.value(i)) is .Some(x) { px = .Some(x) }
+                } else if c == 20 {
+                    let x = px ?? continue
+                    px = .None
+                    let y = parse_f64(d.value(i)) ?? continue
+                    verts.push(BulgeVert { p: (x, y), bulge: 0.0 })
+                    check_points(total + verts.len())?
+                } else if c == 42 && verts.len() > 0 {
+                    let v = parse_finite(d.value(i)) ?? continue
+                    verts[verts.len() - 1].bulge = v
+                }
+            }
+            let ring = closed || verts.len() >= 4 && dist(verts[0].p, verts[verts.len() - 1].p) < 1.0e-4
+            add_dxf_polyline(verts, closed, ring, mut loops, mut segs, mut total)?
+        } else if eq_nocase(val, "polyline") {
+            let closed = false
+            for i in start..idx {
+                if d.codes[i] == 70 {
+                    if parse_i64(d.value(i)) is .Some(flags) { closed = (flags & 1) != 0 }
+                }
+            }
+            let verts: Vec<BulgeVert> = []
+            while idx < count && d.codes[idx] == 0 {
+                if eq_nocase(d.value(idx), "seqend") {
+                    idx += 1
+                    break
+                }
+                if !eq_nocase(d.value(idx), "vertex") { break }
+                idx += 1
+                let v = BulgeVert { p: (0.0, 0.0), bulge: 0.0 }
+                while idx < count && d.codes[idx] != 0 {
+                    let c = d.codes[idx]
+                    let at = idx
+                    idx += 1
+                    let f = parse_f64(d.value(at)) ?? continue
+                    if c == 10 { v.p.0 = f } else if c == 20 { v.p.1 = f } else if c == 42 && f.is_finite() { v.bulge = f }
+                }
+                verts.push(v)
+                check_points(total + verts.len())?
+            }
+            add_dxf_polyline(verts, closed, closed, mut loops, mut segs, mut total)?
+        } else if eq_nocase(val, "circle") || eq_nocase(val, "arc") {
+            let arc = eq_nocase(val, "arc")
+            let cx = 0.0
+            let cy = 0.0
+            let r = 0.0
+            let a0 = 0.0
+            let a1 = 0.0
+            for i in start..idx {
+                let f = parse_f64(d.value(i)) ?? continue
+                let c = d.codes[i]
+                if c == 10 { cx = f } else if c == 20 { cy = f } else if c == 40 { r = f } else if c == 50 { a0 = f } else if c == 51 { a1 = f }
+            }
+            if !r.is_finite() || !(r > 1.0e-9) { continue }
+            if arc {
+                let span = a1 - a0
+                if span <= 0.0 { span += 360.0 }
+                let steps = arc_steps(span, 4, 64)
+                let prev = on_circle(cx, cy, r, sculta.math.to_radians(a0))
+                for k in 1..=steps {
+                    let next = on_circle(cx, cy, r, sculta.math.to_radians(a0 + span * k.to_f64() / steps.to_f64()))
+                    segs.push(Seg2 { a: prev, b: next })
+                    prev = next
+                }
+                total += steps + 1
+            } else {
+                let pts: Vec<(f64, f64)> = Vec.with_capacity(32)
+                for k in 0..32 { pts.push(on_circle(cx, cy, r, 2.0 * std.f64.PI * k.to_f64() / 32.0)) }
+                loops.push(move pts)
+                total += 32
+            }
+            check_points(total)?
+        }
+    }
+    chain_loops(segs, mut loops)?
+    extrude_loops(loops, depth)?
+}
+
+@inline priv fn on_circle(cx: f64, cy: f64, r: f64, a: f64) -> (f64, f64) { (cx + r * std.f64.cos(a), cy + r * std.f64.sin(a)) }
+
+// ---- SVG outlines ----
+
+priv fn is_svg_sep(c: u8) -> bool { c == ',' || c == ' ' || c == 9 || c == 10 || c == 12 || c == 13 }
+
+priv fn is_alpha(c: u8) -> bool { c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' }
+
+/// End of the number that starts at `i`: sign, digits with one dot, exponent.
+priv fn number_end(s: [u8], from: u64) -> u64 {
+    let i = from
+    if i < s.len() && (s[i] == '+' || s[i] == '-') { i += 1 }
+    let dot = false
+    while i < s.len() && (s[i] >= '0' && s[i] <= '9' || s[i] == '.' && !dot) {
+        if s[i] == '.' { dot = true }
+        i += 1
+    }
+    if i < s.len() && (s[i] == 'e' || s[i] == 'E') {
+        i += 1
+        if i < s.len() && (s[i] == '+' || s[i] == '-') { i += 1 }
+        while i < s.len() && s[i] >= '0' && s[i] <= '9' { i += 1 }
+    }
+    i
+}
+
+priv fn svg_numbers(s: [u8]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let i: u64 = 0
+    while i < s.len() {
+        while i < s.len() && is_svg_sep(s[i]) { i += 1 }
+        if i >= s.len() { break }
+        let end = number_end(s, i)
+        if end > i {
+            if parse_finite(s[i..end]) is .Some(v) { out.push(v) }
+            i = end
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+priv const SVG_ID: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+
+priv fn xf_mul(a: [f64; 6], b: [f64; 6]) -> [f64; 6] {
+    [
+        a[0] * b[0] + a[2] * b[1],
+        a[1] * b[0] + a[3] * b[1],
+        a[0] * b[2] + a[2] * b[3],
+        a[1] * b[2] + a[3] * b[3],
+        a[0] * b[4] + a[2] * b[5] + a[4],
+        a[1] * b[4] + a[3] * b[5] + a[5],
+    ]
+}
+
+/// Apply, then flip SVG's Y-down to Y-up.
+@inline priv fn xf_apply(m: [f64; 6], x: f64, y: f64) -> (f64, f64) {
+    (m[0] * x + m[2] * y + m[4], -(m[1] * x + m[3] * y + m[5]))
+}
+
+priv fn svg_transform(attr: str) -> [f64; 6] {
+    let s = std.bytes.of_str(attr)
+    let xf = SVG_ID
+    let from: u64 = 0
+    loop {
+        let lp = from
+        while lp < s.len() && s[lp] != '(' { lp += 1 }
+        let rp = lp + 1
+        while rp < s.len() && s[rp] != ')' { rp += 1 }
+        if rp >= s.len() { break xf }
+        let (a, b) = trimmed(s, from, lp)
+        while a < b && s[a] == ',' { a += 1 }
+        let (c, d) = trimmed(s, a, b)
+        let name = s[c..d]
+        let args = svg_numbers(s[lp + 1..rp])
+        let n = args.len()
+        let step = SVG_ID
+        if eq_nocase(name, "translate") && n > 0 {
+            step = [1.0, 0.0, 0.0, 1.0, args[0], if n > 1 { args[1] } else { 0.0 }]
+        } else if eq_nocase(name, "scale") && n > 0 {
+            step = [args[0], 0.0, 0.0, if n > 1 { args[1] } else { args[0] }, 0.0, 0.0]
+        } else if eq_nocase(name, "rotate") && n > 0 {
+            let (sn, cs) = std.f64.sin_cos(sculta.math.to_radians(args[0]))
+            step = [cs, sn, -sn, cs, 0.0, 0.0]
+            if n >= 3 {
+                step = xf_mul([1.0, 0.0, 0.0, 1.0, args[1], args[2]], xf_mul(step, [1.0, 0.0, 0.0, 1.0, -args[1], -args[2]]))
+            }
+        } else if eq_nocase(name, "matrix") && n >= 6 {
+            step = [args[0], args[1], args[2], args[3], args[4], args[5]]
+        }
+        xf = xf_mul(xf, step)
+        from = rp + 1
+        continue()
+    }
+}
+
+priv fn vec_angle(ux: f64, uy: f64, vx: f64, vy: f64) -> f64 {
+    let len = (ux * ux + uy * uy).sqrt() * (vx * vx + vy * vy).sqrt()
+    if len < 1.0e-18 { return 0.0 }
+    let a = std.f64.acos(((ux * vx + uy * vy) / len).max(-1.0).min(1.0))
+    if ux * vy - uy * vx < 0.0 { -a } else { a }
+}
+
+/// Endpoint-parameterised elliptical arc; `v` is rx, ry, rotation in degrees.
+priv fn svg_arc(p0: (f64, f64), p1: (f64, f64), v: [f64; 3], large: bool, sweep: bool, xf: [f64; 6], mut out: Vec<(f64, f64)>) {
+    let rx = v[0].abs()
+    let ry = v[1].abs()
+    if rx < 1.0e-9 || ry < 1.0e-9 || dist(p1, p0) < 1.0e-9 {
+        out.push(xf_apply(xf, p1.0, p1.1))
+        return
+    }
+    let (sp, cp) = std.f64.sin_cos(sculta.math.to_radians(v[2]))
+    let dx = 0.5 * (p0.0 - p1.0)
+    let dy = 0.5 * (p0.1 - p1.1)
+    let x1 = cp * dx + sp * dy
+    let y1 = -sp * dx + cp * dy
+    let lam = x1 * x1 / (rx * rx) + y1 * y1 / (ry * ry)
+    if lam > 1.0 {
+        let s = lam.sqrt()
+        rx *= s
+        ry *= s
+    }
+    let rx2 = rx * rx
+    let ry2 = ry * ry
+    let top = (rx2 * ry2 - rx2 * y1 * y1 - ry2 * x1 * x1).max(0.0)
+    let den = (rx2 * y1 * y1 + ry2 * x1 * x1).max(1.0e-18)
+    let coef = (if large == sweep { -1.0 } else { 1.0 }) * (top / den).sqrt()
+    let cxp = coef * (rx * y1 / ry)
+    let cyp = coef * -(ry * x1 / rx)
+    let cx = cp * cxp - sp * cyp + 0.5 * (p0.0 + p1.0)
+    let cy = sp * cxp + cp * cyp + 0.5 * (p0.1 + p1.1)
+    let ux = (x1 - cxp) / rx
+    let uy = (y1 - cyp) / ry
+    let theta = vec_angle(1.0, 0.0, ux, uy)
+    let delta = vec_angle(ux, uy, (-x1 - cxp) / rx, (-y1 - cyp) / ry)
+    if !sweep && delta > 0.0 {
+        delta -= 2.0 * std.f64.PI
+    } else if sweep && delta < 0.0 {
+        delta += 2.0 * std.f64.PI
+    }
+    let steps = arc_steps(delta.abs() * (180.0 / std.f64.PI), 4, 64)
+    for k in 1..=steps {
+        let (st, ct) = std.f64.sin_cos(theta + delta * k.to_f64() / steps.to_f64())
+        out.push(xf_apply(xf, cp * rx * ct - sp * ry * st + cx, sp * rx * ct + cp * ry * st + cy))
+    }
+}
+
+priv fn path_number(s: [u8], mut i: u64) -> Option<f64> {
+    while i < s.len() && is_svg_sep(s[i]) { i += 1 }
+    if i >= s.len() || is_alpha(s[i]) { return .None }
+    let start = i
+    i = number_end(s, i)
+    if i == start { return .None }
+    parse_finite(s[start..i])
+}
+
+/// Read `n` numbers into `out`; false when one is missing.
+priv fn path_numbers(s: [u8], mut i: u64, n: u64, mut out: [f64; 7]) -> bool {
+    for k in 0..n {
+        out[k] = path_number(s, mut i) ?? return false
+    }
+    true
+}
+
+priv fn path_flag(s: [u8], mut i: u64) -> Option<bool> {
+    while i < s.len() && is_svg_sep(s[i]) { i += 1 }
+    if i >= s.len() || s[i] != '0' && s[i] != '1' { return .None }
+    let v = s[i] == '1'
+    i += 1
+    .Some(v)
+}
+
+priv fn close_loop(mut cur: Vec<(f64, f64)>, mut loops: Vec<Vec<(f64, f64)>>, mut total: u64) {
+    if cur.len() >= 3 {
+        total += cur.len()
+        loops.push(move cur)
+        cur = []
+    } else {
+        cur.clear()
+    }
+}
+
+priv fn cubic(mut out: Vec<(f64, f64)>, xf: [f64; 6], p0: (f64, f64), p1: (f64, f64), p2: (f64, f64), p3: (f64, f64)) {
+    for s in 1..=12 {
+        let t = s.to_f64() / 12.0
+        let u = 1.0 - t
+        let a = u * u * u
+        let b = 3.0 * u * u * t
+        let c = 3.0 * u * t * t
+        let d = t * t * t
+        out.push(xf_apply(xf, a * p0.0 + b * p1.0 + c * p2.0 + d * p3.0, a * p0.1 + b * p1.1 + c * p2.1 + d * p3.1))
+    }
+}
+
+priv fn quadratic(mut out: Vec<(f64, f64)>, xf: [f64; 6], p0: (f64, f64), p1: (f64, f64), p2: (f64, f64)) {
+    for s in 1..=10 {
+        let t = s.to_f64() / 10.0
+        let u = 1.0 - t
+        out.push(xf_apply(xf, u * u * p0.0 + 2.0 * u * t * p1.0 + t * t * p2.0, u * u * p0.1 + 2.0 * u * t * p1.1 + t * t * p2.1))
+    }
+}
+
+/// Path data `M L H V C S Q T A Z`, absolute and relative.
+priv fn svg_path(d: str, xf: [f64; 6], mut loops: Vec<Vec<(f64, f64)>>, mut total: u64) fails { sculta.Error } {
+    let s = std.bytes.of_str(d)
+    let pts: Vec<(f64, f64)> = []
+    let cur: (f64, f64) = (0.0, 0.0)
+    let start: (f64, f64) = (0.0, 0.0)
+    let cubic_ctrl: Option<(f64, f64)> = .None
+    let quad_ctrl: Option<(f64, f64)> = .None
+    let cmd: u8 = 'M'
+    let i: u64 = 0
+    let v: [f64; 7] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    while i < s.len() {
+        while i < s.len() && is_svg_sep(s[i]) { i += 1 }
+        if i >= s.len() { break }
+        if is_alpha(s[i]) {
+            cmd = s[i]
+            i += 1
+        }
+        let rel = cmd >= 'a'
+        let op = if rel { cmd - 32 } else { cmd }
+        let base: (f64, f64) = if rel { cur } else { (0.0, 0.0) }
+        let next_cubic: Option<(f64, f64)> = .None
+        let next_quad: Option<(f64, f64)> = .None
+        if op == 'M' {
+            if !path_numbers(s, mut i, 2, mut v) { break }
+            close_loop(mut pts, mut loops, mut total)
+            cur = (base.0 + v[0], base.1 + v[1])
+            start = cur
+            pts.push(xf_apply(xf, cur.0, cur.1))
+            cmd = if rel { 'l' } else { 'L' }
+        } else if op == 'L' {
+            if !path_numbers(s, mut i, 2, mut v) { break }
+            cur = (base.0 + v[0], base.1 + v[1])
+            pts.push(xf_apply(xf, cur.0, cur.1))
+        } else if op == 'H' || op == 'V' {
+            if !path_numbers(s, mut i, 1, mut v) { break }
+            if op == 'H' { cur.0 = base.0 + v[0] } else { cur.1 = base.1 + v[0] }
+            pts.push(xf_apply(xf, cur.0, cur.1))
+        } else if op == 'C' {
+            if !path_numbers(s, mut i, 6, mut v) { break }
+            let p1 = (base.0 + v[0], base.1 + v[1])
+            let p2 = (base.0 + v[2], base.1 + v[3])
+            let p3 = (base.0 + v[4], base.1 + v[5])
+            cubic(mut pts, xf, cur, p1, p2, p3)
+            next_cubic = .Some(p2)
+            cur = p3
+        } else if op == 'S' {
+            if !path_numbers(s, mut i, 4, mut v) { break }
+            let p1 = match cubic_ctrl {
+                .Some(c) => (2.0 * cur.0 - c.0, 2.0 * cur.1 - c.1),
+                .None => cur,
+            }
+            let p2 = (base.0 + v[0], base.1 + v[1])
+            let p3 = (base.0 + v[2], base.1 + v[3])
+            cubic(mut pts, xf, cur, p1, p2, p3)
+            next_cubic = .Some(p2)
+            cur = p3
+        } else if op == 'Q' {
+            if !path_numbers(s, mut i, 4, mut v) { break }
+            let p1 = (base.0 + v[0], base.1 + v[1])
+            let p2 = (base.0 + v[2], base.1 + v[3])
+            quadratic(mut pts, xf, cur, p1, p2)
+            next_quad = .Some(p1)
+            cur = p2
+        } else if op == 'T' {
+            if !path_numbers(s, mut i, 2, mut v) { break }
+            let p1 = match quad_ctrl {
+                .Some(c) => (2.0 * cur.0 - c.0, 2.0 * cur.1 - c.1),
+                .None => cur,
+            }
+            let p2 = (base.0 + v[0], base.1 + v[1])
+            quadratic(mut pts, xf, cur, p1, p2)
+            next_quad = .Some(p1)
+            cur = p2
+        } else if op == 'A' {
+            if !path_numbers(s, mut i, 3, mut v) { break }
+            let large = path_flag(s, mut i) ?? break
+            let sweep = path_flag(s, mut i) ?? break
+            let x = path_number(s, mut i) ?? break
+            let y = path_number(s, mut i) ?? break
+            let p1 = (base.0 + x, base.1 + y)
+            svg_arc(cur, p1, [v[0], v[1], v[2]], large, sweep, xf, mut pts)
+            cur = p1
+        } else if op == 'Z' {
+            cur = start
+            close_loop(mut pts, mut loops, mut total)
+        } else {
+            while i < s.len() && !is_alpha(s[i]) { i += 1 }
+        }
+        cubic_ctrl = next_cubic
+        quad_ctrl = next_quad
+        check_points(total + pts.len())?
+    }
+    close_loop(mut pts, mut loops, mut total)
+    check_points(total)?
+}
+
+priv fn svg_attr(x: Xml, key: str) -> f64 {
+    let v = x.attr(key) ?? return 0.0
+    parse_f64(std.bytes.of_str(v)) ?? 0.0
+}
+
+/// Read `rect`, `circle`, `ellipse`, `polygon`, `polyline` and `path` (with `g` transforms) and extrude them.
+pub fn read_svg_extruded(bytes: [u8], depth: f64) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if bytes.len() > MAX_IMPORT_BYTES { fail sculta.Error { msg: "SVG exceeds max size ($MAX_IMPORT_BYTES bytes)" } }
+    let _ = utf8(bytes, "SVG")?
+    let x = Xml.new()
+    let stack: Vec<[f64; 6]> = [SVG_ID]
+    let loops: Vec<Vec<(f64, f64)>> = []
+    let total: u64 = 0
+    while x.next_tag(bytes)? {
+        let tag = x.local()
+        if x.is_end {
+            if (tag == "g" || tag == "svg") && stack.len() > 1 {
+                let _ = stack.pop() catch { std.NotFound => SVG_ID }
+            }
+            continue
+        }
+        let xf = stack[stack.len() - 1]
+        if x.attr("transform") is .Some(t) { xf = xf_mul(xf, svg_transform(t)) }
+        if tag == "g" || tag == "svg" {
+            if !x.self_closing { stack.push(xf) }
+        } else if tag == "rect" {
+            let px = svg_attr(x, "x")
+            let py = svg_attr(x, "y")
+            let w = svg_attr(x, "width")
+            let h = svg_attr(x, "height")
+            if w > 1.0e-9 && h > 1.0e-9 && px.is_finite() && py.is_finite() {
+                loops.push([xf_apply(xf, px, py + h), xf_apply(xf, px + w, py + h), xf_apply(xf, px + w, py), xf_apply(xf, px, py)])
+                total += 4
+            }
+        } else if tag == "circle" || tag == "ellipse" {
+            let cx = svg_attr(x, "cx")
+            let cy = svg_attr(x, "cy")
+            let circle = tag == "circle"
+            let rx = svg_attr(x, if circle { "r" } else { "rx" })
+            let ry = if circle { rx } else { svg_attr(x, "ry") }
+            if rx > 1.0e-9 && ry > 1.0e-9 && cx.is_finite() && cy.is_finite() {
+                let pts: Vec<(f64, f64)> = Vec.with_capacity(32)
+                for k in 0..32 {
+                    let a = 2.0 * std.f64.PI * k.to_f64() / 32.0
+                    pts.push(xf_apply(xf, cx + rx * std.f64.cos(a), cy - ry * std.f64.sin(a)))
+                }
+                loops.push(move pts)
+                total += 32
+            }
+        } else if tag == "polygon" || tag == "polyline" {
+            if x.attr("points") is .Some(list) {
+                let nums = svg_numbers(std.bytes.of_str(list))
+                let pts: Vec<(f64, f64)> = Vec.with_capacity(nums.len() / 2)
+                for k in 0..nums.len() / 2 { pts.push(xf_apply(xf, nums[2 * k], nums[2 * k + 1])) }
+                if pts.len() >= 3 {
+                    total += pts.len()
+                    loops.push(move pts)
+                }
+            }
+        } else if tag == "path" {
+            if x.attr("d") is .Some(data) { svg_path(data, xf, mut loops, mut total)? }
+        }
+        check_points(total)?
+    }
+    extrude_loops(loops, depth)?
+}

@@ -1,0 +1,211 @@
+namespace sculta.ops
+
+priv fn whole(m: sculta.mesh.PolyMesh) -> bool {
+    let i = sculta.invariants.MeshInvariants.compute(m)
+    i.watertight && i.consistent_winding && i.non_manifold_edges == 0 && i.boundary_edges == 0 && i.signed_volume > 0.0
+}
+
+test "shell says when the inner wall turns inside out" {
+    let cone = sculta.primitives.make_cone(0.16, 0.72, 1.9, 32, 1)
+    assert refusal(try shell_solid(cone, 0.28, true, 2)).contains("inside out")
+    let rod = joined(sculta.primitives.make_cylinder(0.22, 1.06, 32, 1), at(sculta.primitives.make_torus(0.53, 0.32, 32, 16, 2), -0.56, 1.03, -1.68))?
+    assert refusal(try shell_solid(rod, 0.21, true, 4)).contains("inside out")
+    assert is_solid(joined(shell_solid(cone, 0.1, true, 2)?, at(sculta.primitives.make_box(0.5, 0.5, 0.5, 5), 0.0, 0.0, 0.1))?)
+    assert is_solid(shell_solid(sculta.primitives.make_cylinder(1.0, 2.0, 32, 1), 0.1, true, 2)?)
+    assert is_solid(shell_solid(sculta.primitives.make_sphere(1.0, 32, 16, 1), 0.1, false, 2)?)
+    assert is_solid(shell_solid(sculta.primitives.make_gear(12, 0.5, 0.5, 20.0, 0.0, 1)?, 0.1, true, 2)?)
+}
+
+/// Volume of an open tray with right-angled walls.
+priv fn tray(area: f64, perimeter: f64, wall: f64, height: f64) -> f64 {
+    area * height - (area - perimeter * wall + 4.0 * wall * wall) * (height - wall)
+}
+
+test "shell keeps its walls at notches and holes" {
+    let step = sculta.primitives.make_extrude_2d([(0.0f64, 0.0f64), (5.0, 0.0), (5.0, 1.2), (2.0, 1.2), (2.0, 3.0), (0.0, 3.0)], 0.0, 0.8, 1)?
+    let a = shell_solid(step, 0.15, true, 2)?
+    assert is_solid(a) && near(a.signed_volume(), tray(9.6, 16.0, 0.15, 0.8), 1e-6)
+    let tee = sculta.primitives.make_extrude_2d([(1.1f64, -2.2f64), (2.6, -2.2), (2.6, 0.0), (6.0, 0.0), (6.0, 1.4), (0.0, 1.4), (0.0, 0.0), (1.1, 0.0)], 0.0, 0.9, 1)?
+    let b = shell_solid(tee, 0.15, true, 2)?
+    assert is_solid(b) && near(b.signed_volume(), tray(11.7, 19.2, 0.15, 0.9), 1e-6)
+    let block = sculta.primitives.make_box(4.0, 4.0, 1.0, 1)
+    let c = shell_solid(cut(block, sculta.primitives.make_cylinder(0.5, 3.0, 32, 2))?, 0.1, true, 4)?
+    assert is_solid(c) && counts(c).ends_with("g=1") && near(c.signed_volume(), 3.231, 0.01)
+    assert near(shell_solid(block, 0.1, true, 2)?.signed_volume(), 3.004, 1e-9)
+}
+
+test "shell refuses walls that meet between holes" {
+    let h = sculta.primitives.make_cylinder(0.4, 2.0, 24, 2)
+    let block = cut(cut(sculta.primitives.make_box(4.0, 4.0, 1.0, 1), at(h, -0.5, 0.0, 0.0))?, at(h, 0.5, 0.0, 0.0))?
+    assert refusal(try shell_solid(block, 0.15, true, 4)).contains("between adjacent holes")
+    let flat = sculta.primitives.make_box(2.0, 2.0, 0.4, 1)
+    assert (try shell_solid(flat, 0.25, false, 2)).is_err()
+    assert (try shell_solid(flat, 0.45, true, 2)).is_err()
+}
+
+test "an open shell needs a flat top" {
+    let ball = sculta.primitives.make_sphere(1.0, 24, 16, 1)
+    assert refusal(try shell_solid(ball, 0.1, true, 2)).contains("open_top=true")
+    let lying = sculta.primitives.make_cylinder(1.0, 3.0, 24, 4)
+    lying.rotate_deg(0.0, 90.0, 0.0)
+    assert (try shell_solid(lying, 0.1, true, 5)).is_err()
+    let closed = shell_solid(ball, 0.1, false, 6)?
+    assert is_solid(closed) && sculta.invariants.MeshInvariants.compute(closed).components == 2
+}
+
+test "shells of slanted parts do not vary" {
+    let cone = sculta.primitives.make_cone(0.6, 1.6, 2.4, 32, 1)
+    let low: Vec<(f64, f64)> = [(0.0f64, 0.0f64), (2.0, 0.0), (2.0, 2.0)]
+    let high: Vec<(f64, f64)> = [(-1.0f64, -1.0f64), (1.0, -1.0), (1.0, 1.0)]
+    let loft = sculta.primitives.make_loft([(0.0f64, low), (2.0, high)], 16, 2)?
+    for m in [cone, loft] {
+        for open in [true, false] {
+            let a = shell_solid(m, 0.08, open, 3)?
+            let b = shell_solid(m, 0.08, open, 3)?
+            assert whole(a) && a.corners == b.corners && a.verts == b.verts
+        }
+    }
+}
+
+test "gear cups are closed for many walls" {
+    let gear = sculta.primitives.make_gear(26, 0.81, 0.27, 20.0, 0.0, 1)?
+    for t in [0.07f64, 0.08, 0.09, 0.10, 0.105, 0.11, 0.115, 0.12, 0.13, 0.14, 0.15] { assert whole(shell_solid(gear, t, true, 2)?) }
+    for z in [12u64, 20, 21, 30, 40] {
+        let g = sculta.primitives.make_gear(z, 0.81, 0.27, 20.0, 0.0, 1)?
+        assert whole(shell_solid(g, 0.11, true, 2)?) && whole(shell_solid(g, 0.11, false, 2)?)
+    }
+}
+
+test "gear shells with narrow necks stay solid" {
+    for g in [(20u64, 0.3f64, 0.074f64, 0.088f64), (8, 0.5, 0.089, 0.097), (12, 0.5, 0.095, 0.103)] {
+        let gear = sculta.primitives.make_gear(g.0, 0.1, g.1, 20.0, 0.0, 1)?
+        let full = gear.signed_volume()
+        for open in [true, false] {
+            let last: f64 = 0.0
+            for i in 0..7 {
+                let m = shell_solid(gear, g.2 + (g.3 - g.2) * i.to_f64() / 6.0, open, 2)?
+                let left = m.signed_volume()
+                assert whole(m) && left < full
+                if open {
+                    assert left >= last
+                    last = left
+                }
+            }
+        }
+    }
+}
+
+test "a negative extrude takes material from any side" {
+    let block = sculta.primitives.make_box(3.0, 2.0, 1.5, 1)
+    let sides: Vec<(sculta.selector.FaceSelector, f64)> = [(.Top, 1.5), (.Bottom, 1.5), (.Left, 3.0), (.Back, 2.0)]
+    for s in sides {
+        for share in [0.125f64, 0.5, 0.9] {
+            let m = extrude_faces(block, s.0, -share * s.1, .None, 2)?
+            assert is_solid(m) && near(m.signed_volume(), 9.0 * (1.0 - share), 1e-9)
+            assert !sculta.boolean.has_self_intersections(m)
+        }
+        for d in [s.1, 2.0 * s.1] {
+            let why = refusal(try extrude_faces(block, s.0, -d, .None, 2))
+            assert why.contains("extrude") && why.contains("-${fmt_num(d)}")
+        }
+    }
+    let recess = inset_faces(block, .Top, 0.25, 0.0, 2)?
+    let pocket = extrude_faces(recess, .Tag("inner"), -0.75, .None, 3)?
+    assert near(recess.signed_volume() - pocket.signed_volume(), 2.5 * 1.5 * 0.75, 1e-9)
+    assert near(pocket.aabb().max.z, 0.75, 1e-12)
+}
+
+priv fn tagged(m: sculta.mesh.PolyMesh, tag: str) -> u64 {
+    let n: u64 = 0
+    for f in 0..m.faces.len() { if m.has_tag(f, tag) { n += 1 } }
+    n
+}
+
+test "inset treats a split side as one" {
+    let base = cut(sculta.primitives.make_box(2.0, 2.0, 1.0, 1), sculta.primitives.make_cylinder(0.3, 2.0, 32, 2))?
+    for c in [(0.05f64, -0.05f64, 3.545f64), (0.005, -0.05, 3.534), (0.05, 0.0, 3.719)] {
+        let m = inset_faces(base, .Top, c.0, c.1, 4)?
+        assert whole(m) && counts(m).ends_with("g=1") && near(m.signed_volume(), c.2, 0.01)
+        assert tagged(m, "rim") == 36
+    }
+    assert refusal(try inset_faces(base, .Top, 0.9, -0.05, 4)).contains("offset hole reaches outer border")
+    let half = sculta.remesh.bisect_mesh(sculta.primitives.make_box(2.0, 2.0, 1.0, 1), sculta.math.X, 0.0, false, 2)?
+    let h = inset_faces(half, .Top, 0.05, -0.05, 3)?
+    assert whole(h) && near(h.signed_volume(), 1.907, 0.01) && tagged(h, "rim") == 4 && tagged(h, "inner") == 1
+    let bend = cut(sculta.primitives.make_box(2.0, 2.0, 1.0, 1), at(sculta.primitives.make_box(1.0, 1.0, 2.0, 2), 0.5, 0.5, 0.0))?
+    let l = inset_faces(bend, .Top, 0.05, -0.05, 4)?
+    assert whole(l) && tagged(l, "rim") == 6
+}
+
+test "rings and rows of separate parts" {
+    let rivet = sculta.primitives.make_box(0.06, 0.04, 0.04, 2)
+    let x = array_radial_ex(rivet, 80, 0.95, 'x', true, 3)?
+    assert is_solid(x) && sculta.invariants.MeshInvariants.compute(x).components == 80
+    let sx = x.aabb().size()
+    assert near(sx.x, 0.06, 1e-9) && sx.y > 1.8 && sx.z > 1.8
+    let y = array_radial_ex(rivet, 12, 1.0, 'y', true, 4)?
+    assert is_solid(y) && sculta.invariants.MeshInvariants.compute(y).components == 12
+    let sy = y.aabb().size()
+    assert near(sy.y, 0.04, 1e-9) && sy.x > 1.8 && sy.z > 1.8
+    let deck = array_linear(sculta.primitives.make_box(0.05, 1.0, 0.02, 5), 100, sculta.math.v3(0.1, 0.0, 0.0), true, 6)?
+    assert is_solid(deck) && sculta.invariants.MeshInvariants.compute(deck).components == 100
+}
+
+test "rims are the same in metres and millimetres" {
+    let mm = joined(at(sculta.primitives.make_box(10.0, 10.0, 2.0, 1), 0.0, 0.0, 1.0), at(sculta.primitives.make_box(5.0, 10.0, 0.5, 2), 2.5, 0.0, 2.0))?
+    let m = joined(at(sculta.primitives.make_box(0.01, 0.01, 0.002, 1), 0.0, 0.0, 0.001), at(sculta.primitives.make_box(0.005, 0.01, 0.0005, 2), 0.0025, 0.0, 0.002))?
+    let rim: sculta.selector.EdgeSelector = .TopRim
+    let low: sculta.selector.EdgeSelector = .BottomRim
+    assert rim.select(m).len() == 4 && rim.select(mm).len() == 4
+    assert low.select(m).len() == low.select(mm).len()
+}
+
+test "decimated parts stay closed" {
+    let ball = sculta.primitives.make_sphere(1.0, 24, 16, 6)
+    let d = decimate_mesh(ball, 0.3, .None, 7)?
+    assert is_solid(d) && tris(d) < tris(ball) / 2
+    let plate = cut(at(sculta.primitives.make_box(2.0, 2.0, 1.0, 3), 0.0, 0.0, 0.5), sculta.primitives.make_cylinder(0.3, 2.0, 16, 8))?
+    assert is_solid(decimate_mesh(plate, 0.5, .None, 10)?)
+}
+
+test "faces that look every way have no direction to extrude in" {
+    let bored = cut(sculta.primitives.make_box(4.0, 3.0, 2.0, 1), sculta.primitives.make_cylinder(0.5, 3.0, 24, 2))?
+    for m in [bored, sculta.primitives.make_cylinder(1.5, 2.0, 24, 1), sculta.primitives.make_gear(12, 0.3, 0.5, 20.0, 0.0, 1)?] {
+        assert refusal(try extrude_faces(m, .Sides, 0.1, .None, 5)) == "extrude: selected faces have zero average normal"
+    }
+}
+
+/// A rounded triangle that turns over between the levels.
+priv fn twisted(r: f64, sub: u64) -> Vec<(f64, Vec<(f64, f64)>)> {
+    let out: Vec<(f64, Vec<(f64, f64)>)> = []
+    let steps = 3 * sub
+    for k in 0..=steps {
+        let (level, part) = (k / sub, (k % sub).to_f64() / sub.to_f64())
+        let w = 0.5 - 0.5 * (std.f64.PI * part).cos()
+        let blend = if level % 2 == 0 { 1.0 - 2.0 * w } else { 2.0 * w - 1.0 }
+        let ring: Vec<(f64, f64)> = Vec.from_fn(48) { i =>
+            let phi = 2.0 * std.f64.PI * i.to_f64() / 48.0
+            let rho = r * (1.0 + 0.22 * (3.0 * phi).cos() * blend)
+            let (s, c) = std.f64.sin_cos(phi)
+            (rho * c, rho * s)
+        }
+        out.push((0.1 * (level.to_f64() + part), ring))
+    }
+    out
+}
+
+test "twisted lofts shell cleanly" {
+    for sub in [1u64, 2] {
+        let loft = sculta.primitives.make_loft(twisted(0.065, sub), 48, 10)?
+        let m = shell_solid(loft, 0.01, true, 11)?
+        assert is_solid(m) && counts(m).ends_with("g=0")
+    }
+}
+
+test "smoothing settings survive subdivision and decimation" {
+    let ball = sculta.primitives.make_sphere(1.0, 24, 16, 1)
+    assert ball.smooth_angle_deg.is_some()
+    assert subsurf_catmull_clark_creased(ball, 1, .Some(35.0), 7).smooth_angle_deg == ball.smooth_angle_deg
+    assert decimate_mesh(ball, 0.5, .None, 7)?.smooth_angle_deg == ball.smooth_angle_deg
+    assert decimate_mesh(ball, 0.5, .None, 7)?.weighted_normals == ball.weighted_normals
+}

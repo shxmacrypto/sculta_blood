@@ -1,0 +1,550 @@
+namespace sculta.formats
+
+priv fn dae_header(mut out: std.bytes.Bytes, unit: sculta.units.Unit, yup: bool) {
+    line(mut out, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+    line(mut out, "<COLLADA xmlns=\"http://www.collada.org/2005/11/COLLADASchema\" version=\"1.4.1\">")
+    line(mut out, "  <asset>")
+    line(mut out, "    <contributor><authoring_tool>sculta-core ${sculta.VERSION}</authoring_tool></contributor>")
+    line(mut out, "    <unit name=\"${unit.threemf_name()}\" meter=\"${meters_text(unit)}\"/>")
+    line(mut out, "    <up_axis>${if yup { "Y_UP" } else { "Z_UP" }}</up_axis>")
+    line(mut out, "  </asset>")
+    line(mut out, "  <library_effects>")
+}
+
+priv fn dae_effect(mut out: std.bytes.Bytes, idx: u64, m: sculta.mesh.PolyMesh) {
+    let c = representative_color(m)
+    line(mut out, "    <effect id=\"eff_$idx\">")
+    line(mut out, "      <profile_COMMON><technique sid=\"common\"><lambert>")
+    line(mut out, "        <diffuse><color>${fixed32(c[0], 5)} ${fixed32(c[1], 5)} ${fixed32(c[2], 5)} ${fixed32(c[3], 5)}</color></diffuse>")
+    line(mut out, "      </lambert></technique></profile_COMMON>")
+    line(mut out, "    </effect>")
+}
+
+priv fn dae_materials(mut out: std.bytes.Bytes, count: u64) {
+    line(mut out, "  </library_effects>")
+    line(mut out, "  <library_materials>")
+    for idx in 0..count {
+        line(mut out, "    <material id=\"mat_$idx\" name=\"mat_$idx\"><instance_effect url=\"#eff_$idx\"/></material>")
+    }
+    line(mut out, "  </library_materials>")
+    line(mut out, "  <library_geometries>")
+}
+
+priv fn dae_geometry(mut out: std.bytes.Bytes, idx: u64, name: str, m: sculta.mesh.PolyMesh, yup: bool) {
+    let tris: Vec<[u32; 3]> = []
+    for fi in 0..m.faces.len() {
+        for t in m.triangulate_face(fi) { tris.push(t) }
+    }
+    line(mut out, "    <geometry id=\"geo_$idx\" name=\"${xml_escape(name)}\"><mesh>")
+    out.push_str("      <source id=\"pos_$idx\"><float_array id=\"pos_arr_$idx\" count=\"${m.verts.len() * 3}\">")
+    for vi in 0..m.verts.len() {
+        if vi > 0 { out.push_byte(' ') }
+        let v = m.verts[vi]
+        push_point(mut out, if yup { zup_to_yup(v) } else { v }, " ")
+    }
+    line(mut out, "</float_array>")
+    line(mut out, "        <technique_common><accessor source=\"#pos_arr_$idx\" count=\"${m.verts.len()}\" stride=\"3\"><param name=\"X\" type=\"float\"/><param name=\"Y\" type=\"float\"/><param name=\"Z\" type=\"float\"/></accessor></technique_common></source>")
+    line(mut out, "      <vertices id=\"verts_$idx\"><input semantic=\"POSITION\" source=\"#pos_$idx\"/></vertices>")
+    out.push_str("      <triangles material=\"mat_$idx\" count=\"${tris.len()}\"><input semantic=\"VERTEX\" source=\"#verts_$idx\" offset=\"0\"/><p>")
+    for ti in 0..tris.len() {
+        if ti > 0 { out.push_byte(' ') }
+        out.push_u64(tris[ti][0].to_u64())
+        out.push_byte(' ')
+        out.push_u64(tris[ti][1].to_u64())
+        out.push_byte(' ')
+        out.push_u64(tris[ti][2].to_u64())
+    }
+    line(mut out, "</p></triangles>")
+    line(mut out, "    </mesh></geometry>")
+}
+
+priv fn dae_scene_start(mut out: std.bytes.Bytes) {
+    line(mut out, "  </library_geometries>")
+    line(mut out, "  <library_visual_scenes>")
+    line(mut out, "    <visual_scene id=\"Scene\" name=\"Scene\">")
+}
+
+priv fn dae_node(mut out: std.bytes.Bytes, idx: u64, name: str) {
+    line(mut out, "      <node id=\"node_$idx\" name=\"${xml_escape(name)}\"><instance_geometry url=\"#geo_$idx\"><bind_material><technique_common><instance_material symbol=\"mat_$idx\" target=\"#mat_$idx\"/></technique_common></bind_material></instance_geometry></node>")
+}
+
+priv fn dae_end(mut out: std.bytes.Bytes) {
+    line(mut out, "    </visual_scene>")
+    line(mut out, "  </library_visual_scenes>")
+    line(mut out, "  <scene><instance_visual_scene url=\"#Scene\"/></scene>")
+    line(mut out, "</COLLADA>")
+}
+
+/// COLLADA 1.4.1 of the parts that have geometry.
+pub fn write_scene_dae_bytes_with_unit(parts: [(str, view sculta.mesh.PolyMesh)], unit: sculta.units.Unit, yup: bool) -> Vec<u8> fails { sculta.Error } {
+    let keep = keep_parts(parts)
+    if keep.len() == 0 { fail sculta.Error { msg: "cannot export empty scene to DAE" } }
+    let out = std.bytes.Bytes.with_capacity(4096)
+    dae_header(mut out, unit, yup)
+    for k in 0..keep.len() { dae_effect(mut out, k, parts[keep[k]].1) }
+    dae_materials(mut out, keep.len())
+    for k in 0..keep.len() { dae_geometry(mut out, k, parts[keep[k]].0, parts[keep[k]].1, yup) }
+    dae_scene_start(mut out)
+    for k in 0..keep.len() { dae_node(mut out, k, parts[keep[k]].0) }
+    dae_end(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn write_dae_bytes_with_unit(m: sculta.mesh.PolyMesh, unit: sculta.units.Unit, yup: bool) -> Vec<u8> fails { sculta.Error } {
+    if !has_geometry(m) { fail sculta.Error { msg: "cannot export empty scene to DAE" } }
+    let out = std.bytes.Bytes.with_capacity(4096)
+    dae_header(mut out, unit, yup)
+    dae_effect(mut out, 0, m)
+    dae_materials(mut out, 1)
+    dae_geometry(mut out, 0, "mesh", m, yup)
+    dae_scene_start(mut out)
+    dae_node(mut out, 0, "mesh")
+    dae_end(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---- reader ----
+
+priv struct DaeGeometry {
+    name: str
+    positions: Vec<sculta.math.Vec3>
+    /// Corner indices of all faces, and the corner count of each.
+    index: Vec<u64>
+    lens: Vec<u32>
+    material: Option<str>
+}
+
+priv struct Instance {
+    name: str
+    geometry: str
+    xf: [[f64; 4]; 4]
+    material: Option<str> = .None
+}
+
+priv struct NodeFrame {
+    name: str
+    xf: [[f64; 4]; 4]
+}
+
+priv struct Dae {
+    unit: sculta.units.Unit = .Meter
+    up_axis: str = "Y_UP"
+    effect_colors: Map<str, [f32; 4]> = Map.new()
+    material_effect: Map<str, str> = Map.new()
+    effect: Option<str> = .None
+    in_diffuse: bool = false
+    material: Option<str> = .None
+    geometry_of: Map<str, u64> = Map.new()
+    geometries: Vec<DaeGeometry> = []
+    order: Vec<str> = []
+    geom_id: Option<str> = .None
+    geom_name: str = ""
+    geom_material: Option<str> = .None
+    source_of: Map<str, u64> = Map.new()
+    sources: Vec<Vec<f64>> = []
+    source_id: Option<str> = .None
+    in_floats: bool = false
+    vertex_source: Map<str, str> = Map.new()
+    vertices_id: Option<str> = .None
+    /// 0 none, 1 triangles, 2 polylist, 3 polygons.
+    prim: u64 = 0
+    offset: u64 = 0
+    max_offset: u64 = 0
+    vcounts: Vec<u64> = []
+    chunks: Vec<Vec<u64>> = []
+    index: Vec<u64> = []
+    lens: Vec<u32> = []
+    position_source: Option<str> = .None
+    in_scene: bool = false
+    nodes: Vec<NodeFrame> = []
+    instances: Vec<Instance> = []
+    text_tag: str = ""
+    text: std.bytes.Bytes = std.bytes.Bytes.new()
+    faces: u64 = 0
+    work: u64 = 0
+}
+
+priv fn face_budget(mut d: Dae) fails { sculta.Error } {
+    if d.faces >= MAX_IMPORT_FACES { fail sculta.Error { msg: "DAE exceeds max face budget ($MAX_IMPORT_FACES)" } }
+    d.faces += 1
+}
+
+priv fn dae_spend(mut d: Dae, n: u64) fails { sculta.Error } {
+    d.work += n
+    if d.work > 20000000 { fail sculta.Error { msg: "DAE exceeds max face budget ($MAX_IMPORT_FACES)" } }
+}
+
+priv fn capture(mut d: Dae, tag: str) {
+    d.text_tag = tag.clone()
+    d.text.clear()
+}
+
+/// Turn the `<p>` lists of one primitive element into faces.
+priv fn end_primitive(mut d: Dae) fails { sculta.Error } {
+    if d.prim == 0 { return }
+    let stride = d.max_offset + 1
+    let at = d.offset
+    for c in 0..d.chunks.len() {
+        let p: [u64] = d.chunks[c]
+        let len = p.len()
+        if d.prim == 1 {
+            if stride > len / 3 { continue }
+            for t in 0..len / (stride * 3) {
+                face_budget(mut d)?
+                for k in 0..3 { d.index.push(p[t * stride * 3 + k * stride + at]) }
+                d.lens.push(3)
+            }
+        } else if d.prim == 2 {
+            let cursor: u64 = 0
+            dae_spend(mut d, d.vcounts.len())?
+            for vc in d.vcounts {
+                if vc > (len - cursor) / stride { break }
+                if vc >= 3 {
+                    face_budget(mut d)?
+                    for k in 0..vc { d.index.push(p[cursor + k * stride + at]) }
+                    d.lens.push(vc.to_u32())
+                }
+                cursor += vc * stride
+            }
+        } else {
+            let vc = len / stride
+            if vc >= 3 {
+                face_budget(mut d)?
+                for k in 0..vc { d.index.push(p[k * stride + at]) }
+                d.lens.push(vc.to_u32())
+            }
+        }
+    }
+    d.prim = 0
+    d.chunks.clear()
+    d.vcounts.clear()
+}
+
+priv fn end_geometry(mut d: Dae) fails { sculta.Error } {
+    if d.geom_id.clone() is .Some(id) {
+        let at: Option<u64> = if d.position_source is .Some(s) { d.source_of.lookup(s) } else { .None }
+        // Without a position source, the first float array of the geometry is used.
+        if at.is_none() && d.sources.len() > 0 { at = .Some(0) }
+        if at is .Some(i) {
+            let n = d.sources[i].len() / 3
+            if n > 0 && d.lens.len() > 0 {
+                dae_spend(mut d, n)?
+                let positions: Vec<sculta.math.Vec3> = Vec.with_capacity(n)
+                for k in 0..n { positions.push(sculta.math.v3(d.sources[i][k * 3], d.sources[i][k * 3 + 1], d.sources[i][k * 3 + 2])) }
+                let g = DaeGeometry {
+                    name: std.mem.replace(mut d.geom_name, ""),
+                    positions: positions,
+                    index: std.mem.replace(mut d.index, []),
+                    lens: std.mem.replace(mut d.lens, []),
+                    material: std.mem.replace(mut d.geom_material, .None),
+                }
+                d.geometry_of.insert(id.clone(), d.geometries.len())
+                d.geometries.push(g)
+                d.order.push(id)
+            }
+        }
+    }
+    d.geom_id = .None
+    reset_geometry(mut d)
+}
+
+priv fn reset_geometry(mut d: Dae) {
+    d.source_of = Map.new()
+    d.sources.clear()
+    d.vertex_source = Map.new()
+    d.index.clear()
+    d.lens.clear()
+    d.position_source = .None
+}
+
+priv fn node_transform(mut d: Dae, local: str, txt: [u8]) {
+    if d.nodes.len() == 0 { return }
+    let v = f64_list(txt)
+    let step = IDENTITY
+    if local == "matrix" {
+        if v.len() != 16 { return }
+        for r in 0..4 {
+            for c in 0..4 { step[r][c] = v[r * 4 + c] }
+        }
+    } else if local == "rotate" {
+        if v.len() < 4 { return }
+        step = mat4_axis_angle(sculta.math.v3(v[0], v[1], v[2]), sculta.math.to_radians(v[3]))
+    } else {
+        if v.len() < 3 { return }
+        let p = sculta.math.v3(v[0], v[1], v[2])
+        step = if local == "translate" { mat4_translate(p) } else { mat4_scale(p) }
+    }
+    let top = d.nodes.len() - 1
+    d.nodes[top].xf = mat4_mul(d.nodes[top].xf, step)
+}
+
+priv fn end_tag(mut d: Dae, local: str) fails { sculta.Error } {
+    let captured = !d.text_tag.is_empty() && d.text_tag == local
+    if captured { d.text_tag = "" }
+    let txt: [u8] = d.text.view_of()
+    match local.clone() {
+        "up_axis" => {
+            if captured {
+                let (a, b) = trimmed(txt, 0, txt.len())
+                let upper = std.bytes.Bytes.with_capacity(b - a)
+                for c in txt[a..b] { upper.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c }) }
+                d.up_axis = text_of(upper.view_of())
+            }
+        },
+        "color" => {
+            if d.in_diffuse && captured && d.effect.is_some() {
+                let v = f64_list(txt)
+                if v.len() >= 3 {
+                    let a = if v.len() > 3 { v[3] } else { 1.0 }
+                    let eid: str = d.effect.clone() ?? ""
+                    d.effect_colors.insert(eid, [
+                        v[0].max(0.0).min(1.0).to_f32(),
+                        v[1].max(0.0).min(1.0).to_f32(),
+                        v[2].max(0.0).min(1.0).to_f32(),
+                        a.max(0.0).min(1.0).to_f32(),
+                    ])
+                }
+            }
+        },
+        "diffuse" => { d.in_diffuse = false },
+        "effect" => {
+            d.effect = .None
+            d.in_diffuse = false
+        },
+        "material" => { d.material = .None },
+        "float_array" => {
+            if d.in_floats {
+                d.in_floats = false
+                if captured && d.source_id.is_some() {
+                    let v = f64_list(txt)
+                    if v.len() / 3 > MAX_IMPORT_VERTS { fail sculta.Error { msg: "DAE exceeds max vertex budget ($MAX_IMPORT_VERTS)" } }
+                    dae_spend(mut d, v.len() / 3)?
+                    let sid: str = d.source_id.clone() ?? ""
+                    if d.source_of.lookup(sid) is .Some(i) {
+                        d.sources[i] = v
+                    } else {
+                        d.source_of.insert(sid, d.sources.len())
+                        d.sources.push(v)
+                    }
+                }
+            }
+        },
+        "source" => { d.source_id = .None },
+        "vertices" => { d.vertices_id = .None },
+        "vcount" => {
+            if captured { d.vcounts = u64_list(txt) }
+        },
+        "p" => {
+            if captured { d.chunks.push(u64_list(txt)) }
+        },
+        "triangles" | "polylist" | "polygons" => { end_primitive(mut d)? },
+        "geometry" => { end_geometry(mut d)? },
+        "matrix" | "translate" | "scale" | "rotate" => {
+            if captured { node_transform(mut d, local, txt) }
+        },
+        "node" => {
+            if d.in_scene && d.nodes.len() > 0 { d.nodes.truncate(d.nodes.len() - 1) }
+        },
+        "visual_scene" => { d.in_scene = false },
+        _ => {},
+    }
+    if captured { d.text.clear() }
+}
+
+priv fn without_hash(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) == '#' { i += 1 }
+    s[i..].clone()
+}
+
+priv fn input_tag(mut d: Dae, x: Xml) {
+    let semantic = std.bytes.of_str(x.attr_or("semantic", ""))
+    let source = without_hash(x.attr_or("source", ""))
+    if d.vertices_id is .Some(vid) {
+        if eq_nocase(semantic, "position") { d.vertex_source.insert(vid.clone(), source) }
+        return
+    }
+    if d.prim == 0 { return }
+    let off = std.num.min(x.attr_u64("offset") ?? 0, 1048576)
+    if off > d.max_offset { d.max_offset = off }
+    if eq_nocase(semantic, "vertex") {
+        d.offset = off
+        if d.vertex_source.lookup(source) is .Some(s) { d.position_source = .Some(s) }
+    } else if eq_nocase(semantic, "position") {
+        d.offset = off
+        d.position_source = .Some(source)
+    }
+}
+
+priv fn start_tag(mut d: Dae, x: Xml, local: str) fails { sculta.Error } {
+    let open = !x.self_closing
+    match local.clone() {
+        "unit" => {
+            let m = x.attr_f64("meter") ?? return
+            if m.is_finite() && m > 0.0 { d.unit = unit_from_meters(m) }
+        },
+        "up_axis" => {
+            if open { capture(mut d, local) }
+        },
+        "effect" => {
+            if open { d.effect = x.attr("id") }
+        },
+        "diffuse" => {
+            if open && d.effect.is_some() { d.in_diffuse = true }
+        },
+        "color" => {
+            if open && d.in_diffuse { capture(mut d, local) }
+        },
+        "material" => {
+            if open { d.material = x.attr("id") }
+        },
+        "instance_effect" => {
+            if d.material is .Some(mid) {
+                let url = x.attr("url") ?? return
+                d.material_effect.insert(mid.clone(), without_hash(url))
+            }
+        },
+        "geometry" => {
+            d.geom_id = x.attr("id")
+            d.geom_name = x.attr("name") ?? x.attr("id") ?? "mesh"
+            d.geom_material = .None
+            reset_geometry(mut d)
+        },
+        "source" => { d.source_id = x.attr("id") },
+        "float_array" => {
+            if open {
+                d.in_floats = true
+                capture(mut d, local)
+            }
+        },
+        "vertices" => { d.vertices_id = x.attr("id") },
+        "input" => { input_tag(mut d, x) },
+        "triangles" | "polylist" | "polygons" => {
+            if open {
+                d.prim = if local == "triangles" { 1 } else if local == "polylist" { 2 } else { 3 }
+                if d.geom_material.is_none() { d.geom_material = x.attr("material") }
+                d.offset = 0
+                d.max_offset = 0
+                d.vcounts.clear()
+                d.chunks.clear()
+            }
+        },
+        "vcount" | "p" => {
+            if open { capture(mut d, local) }
+        },
+        "visual_scene" => { d.in_scene = true },
+        "node" => {
+            if d.in_scene && open {
+                if d.nodes.len() >= 1024 { fail sculta.Error { msg: "DAE node hierarchy exceeds max nesting depth" } }
+                let parent = IDENTITY
+                if d.nodes.len() > 0 { parent = d.nodes[d.nodes.len() - 1].xf }
+                d.nodes.push(NodeFrame { name: x.attr("name") ?? x.attr("id") ?? "node", xf: parent })
+            }
+        },
+        "matrix" | "translate" | "scale" | "rotate" => {
+            if d.in_scene && open { capture(mut d, local) }
+        },
+        "instance_geometry" => {
+            if d.in_scene {
+                let url = x.attr("url") ?? return
+                if d.instances.len() >= 4096 { fail sculta.Error { msg: "DAE exceeds max mesh instance budget (4096)" } }
+                let name: str = "mesh"
+                let xf = IDENTITY
+                if d.nodes.len() > 0 {
+                    name = d.nodes[d.nodes.len() - 1].name.clone()
+                    xf = d.nodes[d.nodes.len() - 1].xf
+                }
+                d.instances.push(Instance { name: name, geometry: without_hash(url), xf: xf })
+            }
+        },
+        "instance_material" => {
+            if d.in_scene && d.instances.len() > 0 {
+                let target = x.attr("target") ?? return
+                let last = d.instances.len() - 1
+                if d.instances[last].material.is_none() { d.instances[last].material = .Some(without_hash(target)) }
+            }
+        },
+        _ => {},
+    }
+}
+
+/// COLLADA: its unit, whether it is Y-up, and its meshes, turned Z-up.
+pub fn read_dae_parts(bytes: [u8]) -> (sculta.units.Unit, bool, Vec<(str, sculta.mesh.PolyMesh)>) fails { sculta.Error } {
+    if bytes.len() > MAX_IMPORT_BYTES { fail sculta.Error { msg: "DAE exceeds max size ($MAX_IMPORT_BYTES bytes)" } }
+    let _ = utf8(bytes, "DAE")?
+    let d = Dae {}
+    let x = Xml.new()
+    loop {
+        let kind = x.next(bytes)?
+        if kind == XML_EOF { break }
+        if kind == XML_TEXT {
+            if !d.text_tag.is_empty() {
+                if d.text.len() > 0 { d.text.push_byte(' ') }
+                d.text.push_str(x.text)
+            }
+        } else if x.is_end {
+            end_tag(mut d, x.local().clone())?
+        } else {
+            start_tag(mut d, x, x.local().clone())?
+        }
+        continue()
+    }
+
+    let up: u64 = if d.up_axis == "Y_UP" { 1 } else if d.up_axis == "X_UP" { 0 } else { 2 }
+    if d.instances.len() == 0 {
+        for id in d.order {
+            let i = d.geometry_of.lookup(id) ?? continue
+            d.instances.push(Instance { name: d.geometries[i].name.clone(), geometry: id.clone(), xf: IDENTITY, material: d.geometries[i].material.clone() })
+        }
+    }
+    let parts: Vec<(str, sculta.mesh.PolyMesh)> = []
+    let used: Set<str> = Set.new()
+    for n in 0..d.instances.len() {
+        let gi = d.geometry_of.lookup(d.instances[n].geometry) ?? continue
+        dae_spend(mut d, d.geometries[gi].positions.len() + d.geometries[gi].index.len())?
+        let m = build_instance(d, n, gi, up)?
+        if m.faces.len() > 0 { parts.push((push_unique_name(d.instances[n].name, mut used), m)) }
+    }
+    if parts.len() == 0 { fail sculta.Error { msg: "DAE contained no valid geometry" } }
+    (d.unit, up == 1, parts)
+}
+
+priv fn build_instance(d: Dae, n: u64, gi: u64, up: u64) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let xf = d.instances[n].xf
+    let flip = mat4_det3(xf) < 0.0
+    let m = sculta.mesh.PolyMesh.new()
+    let key: Option<str> = d.instances[n].material.clone()
+    if key.is_none() { key = d.geometries[gi].material.clone() }
+    if key is .Some(k) {
+        let color: Option<[f32; 4]> = .None
+        if d.material_effect.lookup(k) is .Some(eid) { color = d.effect_colors.lookup(eid) }
+        if color.is_none() { color = d.effect_colors.lookup(k) }
+        if color is .Some(c) { add_material(mut m, k, c) }
+    }
+    let tags = imported_tags(mut m)
+    let positions: [sculta.math.Vec3] = d.geometries[gi].positions
+    let index: [u64] = d.geometries[gi].index
+    let lens: [u32] = d.geometries[gi].lens
+    let weld = Weld.new(positions.len())
+    let ring: Vec<u32> = []
+    let k: u64 = 0
+    for len in lens {
+        ring.clear()
+        for j in 0..len.to_u64() {
+            let vi = index[k + j]
+            if vi >= positions.len() { fail sculta.Error { msg: "DAE face vertex index out of bounds" } }
+            ring_push(mut ring, weld.vertex(mut m, doc_point(xf, positions[vi], up)))
+        }
+        k += len.to_u64()
+        ring_close(mut ring)
+        if flip { reverse(mut ring) }
+        if ring.len() >= 3 { let _ = push_face(mut m, ring, tags) }
+    }
+    if m.faces.len() > 0 { ensure_outward(mut m) }
+    m
+}
+
+pub fn read_dae_bytes(bytes: [u8]) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let (_, _, parts) = read_dae_parts(bytes)?
+    merge_parts(move parts, "DAE contained no valid geometry")?
+}

@@ -1,0 +1,126 @@
+namespace sculta.ops
+
+/// A square plate with a round hole, its caps made of triangles.
+pub fn holed_plate(half: f64, r: f64, segs: u64) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let ring: Vec<(f64, f64)> = Vec.from_fn(segs) { i =>
+        let (s, c) = std.f64.sin_cos(6.283185307179586 * i.to_f64() / segs.to_f64())
+        (r * c, r * s)
+    }
+    sculta.curves.make_extrude_2d_with_holes([(-half, -half), (half, -half), (half, half), (-half, half)], [ring], -0.5, 0.5, 1)?
+}
+
+test "inset cap matches the reference" {
+    let b = sculta.primitives.make_box(2.0, 2.0, 1.0, 1)
+    let e = inset_faces(b, .Top, 0.3, -0.25, 2)?
+    assert counts(e) == "V=12 E=20 F=10 T=20 g=0"
+    assert tags(e) == "back(1) bottom(1) front(1) inner(1) left(1) right(1) rim(4) top(1)"
+    assert near(e.signed_volume(), 3.27, 1e-12)
+}
+
+test "inset border is exactly as wide as asked on every side" {
+    for sides in [3u64, 4, 6] {
+        let n: u64 = sides
+        let prism = sculta.primitives.make_cylinder(1.5, 1.0, n, 1)
+        let turn = 6.283185307179586 / n.to_f64()
+        let area = 0.5 * n.to_f64() * 2.25 * std.f64.sin_cos(turn).0
+        let perimeter = 3.0 * n.to_f64() * std.f64.sin_cos(0.5 * turn).0
+        let corners = n.to_f64() * (0.5 * turn).tan()
+        for c in [(0.3f64, -0.5f64), (0.125, 0.25), (1e-4, 0.0)] {
+            let (width, depth): (f64, f64) = c
+            let e = inset_faces(prism, .Top, width, depth, 2)?
+            let step = depth * (area - perimeter * width / 2.0 + corners * width * width / 3.0)
+            assert near(e.signed_volume(), area + step, 1e-9)
+            for fi in 0..e.faces.len() {
+                if e.has_tag(fi, "inner") {
+                    assert e.faces[fi].n.to_u64() == n
+                    assert near(e.face_area(fi), area - perimeter * width + corners * width * width, 1e-12)
+                    for v in e.loop_of(fi) { assert near(e.verts[v.to_u64()].z, 0.5 + depth, 1e-12) }
+                }
+            }
+        }
+    }
+}
+
+test "inset refuses what cannot fit" {
+    let bar = sculta.primitives.make_box(4.0, 1.0, 1.0, 1)
+    assert refusal(try inset_faces(bar, .Top, 0.5, 0.0, 2)) == "inset: amount 0.5 does not fit face 0 (a uniform border on it must be narrower than 0.500000)"
+    assert refusal(try inset_faces(bar, .Top, 0.49, 0.0, 2)) == "accepted"
+    assert refusal(try inset_faces(bar, .Top, 0.0, 0.0, 2)) == "inset: amount must be a finite distance > 0 (got 0)"
+    assert refusal(try inset_faces(bar, .Top, -0.1, 0.0, 2)) == "inset: amount must be a finite distance > 0 (got -0.1)"
+    assert refusal(try inset_faces(bar, .Top, std.f64.NAN, 0.0, 2)) == "inset: amount must be a finite distance > 0 (got NaN)"
+    assert refusal(try inset_faces(bar, .Top, std.f64.INFINITY, 0.0, 2)) == "inset: amount must be a finite distance > 0 (got inf)"
+    assert refusal(try inset_faces(bar, .Top, 0.1, std.f64.NAN, 2)) == "inset: depth must be finite (got NaN)"
+    assert refusal(try inset_faces(bar, .Tag("nope"), 0.1, 0.0, 2)) == "inset: face selector matched 0 faces"
+    assert refusal(try inset_faces(sculta.mesh.PolyMesh.new(), .All, 0.1, 0.0, 2)) == "inset: face selector matched 0 faces"
+    assert refusal(try inset_individual_faces(bar, .Tag("nope"), 0.1, 0.0, 2)) == "inset_individual_faces: face selector matched 0 faces"
+}
+
+test "inset merges a triangulated cap into one patch" {
+    let plate = holed_plate(1.0, 0.3, 32)?
+    for c in [(0.05f64, -0.05f64, 3.545f64), (0.005, -0.05, 3.534), (0.05, 0.0, 3.719)] {
+        let (width, depth, vol): (f64, f64, f64) = c
+        let e = inset_faces(plate, .Top, width, depth, 4)?
+        let i = sculta.invariants.MeshInvariants.compute(e)
+        assert i.is_valid_solid()
+        assert i.genus == 1
+        assert near(i.volume, vol, 0.01)
+        let rims: u64 = 0
+        for fi in 0..e.faces.len() { if e.has_tag(fi, "rim") { rims += 1 } }
+        assert rims == 36
+    }
+    assert refusal(try inset_faces(plate, .Top, 0.9, -0.05, 4)).contains("offset hole reaches outer border")
+}
+
+test "inset merges the triangles of a concave cap" {
+    let l = sculta.primitives.make_extrude_2d([(-1.0, -1.0), (1.0, -1.0), (1.0, 0.0), (0.0, 0.0), (0.0, 1.0), (-1.0, 1.0)], 0.0, 1.0, 1)?
+    let plate = l.triangulated()
+    let e = inset_faces(plate, .Top, 0.05, -0.05, 4)?
+    assert sculta.invariants.MeshInvariants.compute(e).is_valid_solid()
+    let rims: u64 = 0
+    for fi in 0..e.faces.len() { if e.has_tag(fi, "rim") { rims += 1 } }
+    assert rims == 6
+    // One face at a time leaves a rim round every triangle.
+    let each = inset_individual_faces(plate, .Top, 0.01, 0.0, 4)?
+    assert sculta.invariants.MeshInvariants.compute(each).is_valid_solid()
+    assert near(each.signed_volume(), 3.0, 1e-12)
+}
+
+test "inset keeps the corner attributes of other faces" {
+    let b = sculta.primitives.make_box(2.0, 2.0, 1.0, 1)
+    b.uvs = Vec.from_fn(b.corners.len()) { i => [i.to_f32(), 0.5] }
+    let e = inset_individual_faces(b, .Top, 0.1, 0.1, 2)?
+    assert e.uvs.len() == e.corners.len()
+    let bottom = e.faces[e.faces.len() - 5]
+    assert has_uv(e, bottom)
+    assert e.uvs[bottom.start.to_u64()][0] == 4.0
+    assert !has_uv(e, e.faces[0])
+}
+
+test "extrude raises a cap" {
+    let b = sculta.primitives.make_box(2.0, 2.0, 1.0, 1)
+    let e = extrude_faces(b, .Top, 0.5, .None, 2)?
+    assert counts(e) == "V=12 E=20 F=10 T=20 g=0"
+    assert tags(e) == "back(1) bottom(1) cap(1) front(1) left(1) right(1) top(1) wall(4)"
+    assert near(e.signed_volume(), 6.0, 1e-12)
+    // The cap carries its plane along.
+    let cap = e.faces[0]
+    assert e.surfaces[cap.surf.to_u64()].origin.z == 1.0
+    let slanted = extrude_faces(b, .Top, 1.0, .Some(sculta.math.v3(1.0, 0.0, 1.0)), 2)?
+    assert near(slanted.signed_volume(), 4.0 + 4.0 * 0.7071067811865476, 1e-12)
+}
+
+test "extrude moves a curved patch as one" {
+    let ball = sculta.primitives.make_sphere(1.0, 24, 16, 1)
+    let e = extrude_faces(ball, .Normal { dir: sculta.math.Z, tol_deg: 45.0 }, 0.3, .None, 4)?
+    assert sculta.invariants.MeshInvariants.compute(e).is_valid_solid()
+    assert e.signed_volume() > ball.signed_volume()
+}
+
+test "extrude refusals" {
+    let b = sculta.primitives.make_box(2.0, 2.0, 1.0, 1)
+    assert refusal(try extrude_faces(b, .Tag("x"), 1.0, .None, 2)) == "extrude: face selector matched 0 faces"
+    assert refusal(try extrude_faces(b, .All, 1.0, .None, 2)) == "extrude: selected faces have zero average normal"
+    assert refusal(try extrude_faces(b, .Top, 0.0, .None, 2)) == "extrude: distance must be non-zero (got 0)"
+    assert refusal(try extrude_faces(b, .Top, -0.0, .None, 2)) == "extrude: distance must be non-zero (got -0)"
+    assert refusal(try extrude_faces(b, .Top, std.f64.NAN, .None, 2)) == "extrude: distance must be finite (got NaN)"
+}

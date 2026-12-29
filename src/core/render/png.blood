@@ -1,0 +1,46 @@
+namespace sculta.render
+
+priv fn chunk(mut out: std.bytes.Bytes, tag: str, data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    let from = out.len()
+    out.push_str(tag)
+    out.push_bytes(data)
+    out.push_u32_be(std.hash.crc32(out.view_of()[from..]))
+}
+
+/// RGB, or RGBA when `alpha`. Each row is stored as the difference to the pixel on the left, which
+/// turns the backdrop and flat faces into runs of zeros.
+@overflow(wrap)
+priv fn encode_png(fb: Fb, alpha: bool) -> Vec<u8> {
+    let bpp: u64 = if alpha { 4 } else { 3 }
+    let raw: Vec<u8> = Vec.filled(fb.h * (1 + fb.w * bpp), 0)
+    let dst = raw.items.slice_mut(0, raw.len())
+    let px: [u32] = fb.px
+    let at: u64 = 0
+    for y in 0..fb.h {
+        dst[at] = 1
+        at += 1
+        let left: u32 = 0
+        for p in px[y * fb.w..(y + 1) * fb.w] {
+            if p != left {
+                dst[at] = (p - left).to_u8()
+                dst[at + 1] = ((p >> 8).to_u8() - (left >> 8).to_u8())
+                dst[at + 2] = ((p >> 16).to_u8() - (left >> 16).to_u8())
+                if alpha { dst[at + 3] = ((p >> 24).to_u8() - (left >> 24).to_u8()) }
+                left = p
+            }
+            at += bpp
+        }
+    }
+    let body = std.compress.deflate.deflate_zlib_level(raw, 1)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 64)
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be(fb.w.to_u32())
+    head.push_u32_be(fb.h.to_u32())
+    head.push_bytes([8, if alpha { 6 } else { 2 }, 0, 0, 0])
+    chunk(mut out, "IHDR", head)
+    chunk(mut out, "IDAT", body)
+    chunk(mut out, "IEND", [])
+    std.bytes.Bytes.into_vec(move out)
+}

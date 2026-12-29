@@ -1,0 +1,424 @@
+namespace sculta.boolean
+
+@inline priv fn seg_box(a: sculta.math.Vec3, b: sculta.math.Vec3) -> sculta.math.Aabb { sculta.math.Aabb { min: a.min(b), max: a.max(b) } }
+
+/// `p` is inside facet `f`, seen along the dropped axis. Exact, except on the outline itself.
+pub fn Arr.in_facet(k: Arr, f: Facet, p: sculta.math.Vec3) -> bool {
+    let q = flat(f.axis, f.swap, p)
+    let half = k.half.view_of()
+    let turns: i64 = 0
+    for h in f.h0..f.h1 {
+        let e = half[h.to_u64()]
+        let a = k.flat_of(f, e.org)
+        let b = k.flat_of(f, e.dst)
+        if (a[1] <= q[1]) != (b[1] <= q[1]) {
+            let o = sculta.cdt.orient2d(a, b, q)
+            if a[1] <= q[1] {
+                if o > 0.0 { turns += 1 }
+            } else if o < 0.0 { turns -= 1 }
+        }
+    }
+    turns > 0
+}
+
+/// `p` is inside facet `f` or on its outline.
+pub fn Arr.in_closed_facet(k: Arr, f: Facet, p: sculta.math.Vec3) -> bool {
+    if k.in_facet(f, p) { return true }
+    let limit = 4.0 * k.eps * k.eps
+    for h in f.h0..f.h1 {
+        let e = k.half[h.to_u64()]
+        if seg_dist_sq(p, k.point(e.org), k.point(e.dst)) <= limit { return true }
+    }
+    false
+}
+
+/// First half-edge of the ones that touch a vertex or an edge.
+@inline pub fn Arr.first_half(k: Arr, kind: Host, i: u32) -> u32 { if kind == .Vert { k.v_half[i.to_u64()] } else { k.edges[i.to_u64()].h } }
+@inline pub fn HalfEdge.next_of(h: HalfEdge, kind: Host) -> u32 { if kind == .Vert { h.next_v } else { h.next_e } }
+
+/// The feature lies on the outline of facet `f`, or is `f`.
+pub fn Arr.touches(k: Arr, kind: Host, i: u32, f: u32) -> bool {
+    if kind == .Facet { return i == f }
+    let h = k.first_half(kind, i)
+    while h != NONE {
+        let e = k.half[h.to_u64()]
+        if e.facet == f { return true }
+        h = e.next_of(kind)
+    }
+    false
+}
+
+/// Some contact of a feature of one operand (list head `c`) already lies on facet `f` of the other.
+pub fn Arr.meets(k: Arr, c: u32, on_a: bool, f: u32) -> bool {
+    let i = c
+    while i != NONE {
+        let t = k.contacts[i.to_u64()]
+        if on_a {
+            if k.touches(t.kb, t.b, f) { return true }
+            i = t.next_a
+        } else {
+            if k.touches(t.ka, t.a, f) { return true }
+            i = t.next_b
+        }
+    }
+    false
+}
+
+pub fn Arr.add_pair_point(mut k: Arr, fa: u32, fb: u32, p: u32) {
+    let i = k.pairs.add((fa.to_u64() << 32) | fb.to_u64()).to_u64()
+    if i == k.pair_points.len() { k.pair_points.push(NONE) }
+    k.links.push(Link { v: p, w: 0, next: k.pair_points[i] })
+    k.pair_points[i] = (k.links.len() - 1).to_u32()
+}
+
+/// Record that point `p` lies on feature `a` of the first operand and `b` of the second.
+pub fn Arr.add_contact(mut k: Arr, p: u32, ka: Host, a: u32, kb: Host, b: u32) {
+    let id = k.contacts.len().to_u32()
+    let c = Contact { p, ka, a, kb, b, next_a: NONE, next_b: NONE }
+    if ka == .Vert {
+        c.next_a = k.v_contact[a.to_u64()]
+        k.v_contact[a.to_u64()] = id
+    } else if ka == .Edge {
+        c.next_a = k.edges[a.to_u64()].contact
+        k.edges[a.to_u64()].contact = id
+    }
+    if kb == .Vert {
+        c.next_b = k.v_contact[b.to_u64()]
+        k.v_contact[b.to_u64()] = id
+    } else if kb == .Edge {
+        c.next_b = k.edges[b.to_u64()].contact
+        k.edges[b.to_u64()].contact = id
+    }
+    k.contacts.push(c)
+    // Every facet around `a` meets every facet around `b` there.
+    if ka == .Facet {
+        k.add_pairs_around(a, kb, b, p)
+        return
+    }
+    let h = k.first_half(ka, a)
+    while h != NONE {
+        let e = k.half[h.to_u64()]
+        k.add_pairs_around(e.facet, kb, b, p)
+        h = e.next_of(ka)
+    }
+}
+
+priv fn Arr.add_pairs_around(mut k: Arr, fa: u32, kb: Host, b: u32, p: u32) {
+    if kb == .Facet {
+        k.add_pair_point(fa, b, p)
+        return
+    }
+    let h = k.first_half(kb, b)
+    while h != NONE {
+        let e = k.half[h.to_u64()]
+        k.add_pair_point(fa, e.facet, p)
+        h = e.next_of(kb)
+    }
+}
+
+pub fn Arr.new_point(mut k: Arr, p: sculta.math.Vec3) -> u32 {
+    k.pos.push(p)
+    (k.pos.len() - 1).to_u32()
+}
+
+/// Where the edges cross in their insides, when they come within the tolerance.
+pub fn Arr.edge_crossing(k: Arr, ea: Edge, eb: Edge) -> Option<sculta.math.Vec3> {
+    let a1 = k.point(ea.a)
+    let b1 = k.point(ea.b)
+    let a2 = k.point(eb.a)
+    let b2 = k.point(eb.b)
+    let d1 = b1.sub(a1)
+    let d2 = b2.sub(a2)
+    let r = a1.sub(a2)
+    let a = d1.len_sq()
+    let e = d2.len_sq()
+    let b = d1.dot(d2)
+    let den = a * e - b * b
+    if !(den > 1e-20 * a * e) { return .None }
+    let c = d1.dot(r)
+    let f = d2.dot(r)
+    let s = (b * f - c * e) / den
+    let t = (a * f - b * c) / den
+    if !(s > 0.0 && s < 1.0 && t > 0.0 && t < 1.0) { return .None }
+    let p = a1.add_scaled(d1, s)
+    let lim = k.eps * k.eps
+    if !(p.sub(a2.add_scaled(d2, t)).len_sq() <= lim) { return .None }
+    // An end on the other edge is a contact of its own.
+    if seg_dist_sq(a1, a2, b2) <= lim || seg_dist_sq(b1, a2, b2) <= lim || seg_dist_sq(a2, a1, b1) <= lim || seg_dist_sq(b2, a1, b1) <= lim { return .None }
+    // Keep coordinates that are constant along either edge exact.
+    if a2.x == b2.x { p.x = a2.x }
+    if a2.y == b2.y { p.y = a2.y }
+    if a2.z == b2.z { p.z = a2.z }
+    if a1.x == b1.x { p.x = a1.x }
+    if a1.y == b1.y { p.y = a1.y }
+    if a1.z == b1.z { p.z = a1.z }
+    .Some(p)
+}
+
+/// Where edge `e` passes through the inside of facet `f`.
+pub fn Arr.edge_piercing(k: Arr, e: Edge, on_a: bool, fi: u32) -> Option<sculta.math.Vec3> {
+    let f = k.facets[fi.to_u64()]
+    if !f.solid { return .None }
+    let a = k.point(e.a)
+    let b = k.point(e.b)
+    let da = a.dot(f.n) - f.d
+    let db = b.dot(f.n) - f.d
+    if !((da > k.eps && db < -k.eps) || (da < -k.eps && db > k.eps)) { return .None }
+    let p = a.add_scaled(b.sub(a), da / (da - db))
+    if f.n.x.abs() == 1.0 { p.x = f.d * f.n.x }
+    if f.n.y.abs() == 1.0 { p.y = f.d * f.n.y }
+    if f.n.z.abs() == 1.0 { p.z = f.d * f.n.z }
+    if e.contact != NONE && k.meets(e.contact, on_a, fi) { return .None }
+    if k.in_facet(f, p) { .Some(p) } else { .None }
+}
+
+/// Find all contacts. `verts` are the vertices in use on each side.
+pub fn Arr.find_contacts(mut k: Arr, verts_a: [u32], verts_b: [u32]) {
+    let eps = k.eps
+    let lim = eps * eps
+    let ea = k.edge_b.to_u64()
+    let fa = k.facet_b.to_u64()
+    let boxes = Vec.with_capacity<sculta.math.Aabb>(k.edges.len())
+    for e in k.edges { boxes.push(seg_box(k.point(e.a), k.point(e.b))) }
+    let fbox = Vec.with_capacity<sculta.math.Aabb>(k.facets.len())
+    for f in k.facets {
+        let bb = sculta.math.Aabb.empty()
+        for h in f.h0..f.h1 { bb.include(k.point(k.half[h.to_u64()].org)) }
+        fbox.push(bb)
+    }
+    let edges_a = sculta.bvh4.Bvh4.from_boxes(boxes[0..ea])
+    let edges_b = sculta.bvh4.Bvh4.from_boxes(boxes[ea..boxes.len()])
+    let facets_a = sculta.bvh4.Bvh4.from_boxes(fbox[0..fa])
+    let facets_b = sculta.bvh4.Bvh4.from_boxes(fbox[fa..fbox.len()])
+    let near: Vec<u32> = []
+    // Vertices of `a` against vertices and edges of `b`.
+    for va in verts_a {
+        let p = k.point(va)
+        let q = sculta.math.Aabb { min: p, max: p }
+        edges_b.query_aabb(q, eps, mut near)
+        let best = lim
+        let best_v = NONE
+        for j in near {
+            let ei = j + ea.to_u32()
+            if !boxes[ei.to_u64()].overlaps(q, eps) { continue }
+            let e = k.edges[ei.to_u64()]
+            let d0 = k.point(e.a).sub(p).len_sq()
+            let d1 = k.point(e.b).sub(p).len_sq()
+            if d0 <= lim || d1 <= lim {
+                if d0 <= best && (d0 < best || e.a < best_v) {
+                    best = d0
+                    best_v = e.a
+                }
+                if d1 <= best && (d1 < best || e.b < best_v) {
+                    best = d1
+                    best_v = e.b
+                }
+            } else if seg_dist_sq(p, k.point(e.a), k.point(e.b)) <= lim {
+                k.add_contact(va, .Vert, va, .Edge, ei)
+            }
+        }
+        if best_v != NONE && k.weld[best_v.to_u64()] == best_v {
+            k.weld[best_v.to_u64()] = va
+            k.add_contact(va, .Vert, va, .Vert, best_v)
+        }
+    }
+    // Vertices of `b` against edges of `a`.
+    for vb in verts_b {
+        let at = k.weld[vb.to_u64()]
+        let p = k.point(at)
+        let q = sculta.math.Aabb { min: p, max: p }
+        edges_a.query_aabb(q, eps, mut near)
+        for ei in near {
+            if !boxes[ei.to_u64()].overlaps(q, eps) { continue }
+            let e = k.edges[ei.to_u64()]
+            let a = k.point(e.a)
+            let b = k.point(e.b)
+            if a.sub(p).len_sq() > lim && b.sub(p).len_sq() > lim && seg_dist_sq(p, a, b) <= lim { k.add_contact(at, .Edge, ei, .Vert, vb) }
+        }
+    }
+    // Edges against edges.
+    for j in ea..k.edges.len() {
+        edges_a.query_aabb(boxes[j], eps, mut near)
+        for i in near {
+            if boxes[i.to_u64()].overlaps(boxes[j], eps) {
+                if k.edge_crossing(k.edges[i.to_u64()], k.edges[j]) is .Some(p) {
+                    let id = k.new_point(p)
+                    k.add_contact(id, .Edge, i, .Edge, j.to_u32())
+                }
+            }
+        }
+    }
+    // Vertices on facets.
+    for va in verts_a {
+        let p = k.point(va)
+        let q = sculta.math.Aabb { min: p, max: p }
+        facets_b.query_aabb(q, eps, mut near)
+        for j in near {
+            let fi = j + fa.to_u32()
+            if fbox[fi.to_u64()].overlaps(q, eps) && k.rests_on(p, k.v_contact[va.to_u64()], true, fi) { k.add_contact(va, .Vert, va, .Facet, fi) }
+        }
+    }
+    for vb in verts_b {
+        let at = k.weld[vb.to_u64()]
+        let p = k.point(at)
+        let q = sculta.math.Aabb { min: p, max: p }
+        facets_a.query_aabb(q, eps, mut near)
+        for fi in near {
+            if fbox[fi.to_u64()].overlaps(q, eps) && k.rests_on(p, k.v_contact[vb.to_u64()], false, fi) { k.add_contact(at, .Facet, fi, .Vert, vb) }
+        }
+    }
+    // Edges through facets.
+    for i in 0..ea {
+        facets_b.query_aabb(boxes[i], eps, mut near)
+        for j in near {
+            let fi = j + fa.to_u32()
+            if fbox[fi.to_u64()].overlaps(boxes[i], eps) {
+                if k.edge_piercing(k.edges[i], true, fi) is .Some(p) {
+                    let id = k.new_point(p)
+                    k.add_contact(id, .Edge, i.to_u32(), .Facet, fi)
+                }
+            }
+        }
+    }
+    for j in ea..k.edges.len() {
+        facets_a.query_aabb(boxes[j], eps, mut near)
+        for fi in near {
+            if fbox[fi.to_u64()].overlaps(boxes[j], eps) {
+                if k.edge_piercing(k.edges[j], false, fi) is .Some(p) {
+                    let id = k.new_point(p)
+                    k.add_contact(id, .Facet, fi, .Edge, j.to_u32())
+                }
+            }
+        }
+    }
+}
+
+/// `p` lies on the inside of facet `fi`, and not already on its outline.
+pub fn Arr.rests_on(k: Arr, p: sculta.math.Vec3, contact: u32, on_a: bool, fi: u32) -> bool {
+    let f = k.facets[fi.to_u64()]
+    f.solid && (p.dot(f.n) - f.d).abs() <= k.eps && !k.meets(contact, on_a, fi) && k.in_facet(f, p)
+}
+
+/// Sort the points on every edge from its first end to its last.
+pub fn Arr.build_chains(mut k: Arr) {
+    let on: Vec<(f64, u32)> = []
+    for i in 0..k.edges.len() {
+        let e = k.edges[i]
+        k.edges[i].p0 = k.chain.len().to_u32()
+        if e.contact != NONE {
+            on.clear()
+            let o = k.point(e.a)
+            let d = k.point(e.b).sub(o)
+            let c = e.contact
+            while c != NONE {
+                let t = k.contacts[c.to_u64()]
+                let seen = false
+                for x in on { if x.1 == t.p { seen = true } }
+                if !seen { on.push((k.point(t.p).sub(o).dot(d), t.p)) }
+                c = if i < k.edge_b.to_u64() { t.next_a } else { t.next_b }
+            }
+            if on.len() > 1 { on.sort_by { x, y => if x.0 < y.0 || (x.0 == y.0 && x.1 < y.1) { .Less } else if x.1 == y.1 { .Equal } else { .Greater } } }
+            for x in on { k.chain.push(x.1) }
+        }
+        k.edges[i].p1 = k.chain.len().to_u32()
+    }
+}
+
+pub fn Arr.add_seam(mut k: Arr, fa: u32, fb: u32, p: u32, q: u32) {
+    if p == q { return }
+    let _ = k.seams.add(edge_key(p, q))
+    for f in [fa, fb] {
+        k.links.push(Link { v: p, w: q, next: k.facets[f.to_u64()].seams })
+        k.facets[f.to_u64()].seams = (k.links.len() - 1).to_u32()
+    }
+}
+
+/// Turn the points shared by each pair of facets into seam segments. Returns `false` when the points
+/// make no sense at this tolerance.
+pub fn Arr.build_seams(mut k: Arr) -> bool {
+    let mark = Vec.filled<u32>(k.pos.len(), NONE)
+    let pts: Vec<u32> = []
+    let along: Vec<(f64, u32)> = []
+    for i in 0..k.pairs.keys.len() {
+        pts.clear()
+        let l = k.pair_points[i]
+        while l != NONE {
+            let p = k.links[l.to_u64()].v
+            if mark[p.to_u64()] != i.to_u32() {
+                mark[p.to_u64()] = i.to_u32()
+                pts.push(p)
+            }
+            l = k.links[l.to_u64()].next
+        }
+        if pts.len() < 2 { continue }
+        let ai = (k.pairs.keys[i] >> 32).to_u32()
+        let bi = (k.pairs.keys[i] & 0xFFFF_FFFF).to_u32()
+        let fa = k.facets[ai.to_u64()]
+        let fb = k.facets[bi.to_u64()]
+        let o = k.point(pts[0])
+        let u = fa.n.cross(fb.n)
+        let sine = u.len()
+        let slack = 4.0 * k.eps
+        if fa.solid && fb.solid && sine > 1e-6 {
+            u = u.div(sine)
+            slack += 4.0 * k.eps / sine
+        } else {
+            let far: f64 = 0.0
+            for p in pts {
+                let d = k.point(p).sub(o)
+                if d.len_sq() > far {
+                    far = d.len_sq()
+                    u = d
+                }
+            }
+            u = u.normalized()
+            sine = 0.0
+        }
+        let off: f64 = 0.0
+        along.clear()
+        for p in pts {
+            let d = k.point(p).sub(o)
+            let t = d.dot(u)
+            off = off.max(d.sub(u.mul(t)).len_sq())
+            along.push((t, p))
+        }
+        if off <= slack * slack {
+            if along.len() > 2 { along.sort_by { x, y => if x.0 < y.0 || (x.0 == y.0 && x.1 < y.1) { .Less } else if x.1 == y.1 { .Equal } else { .Greater } } }
+            for j in 1..along.len() {
+                let p = along[j - 1].1
+                let q = along[j].1
+                let mid = k.point(p).add(k.point(q)).mul(0.5)
+                if (fa.convex || k.in_closed_facet(fa, mid)) && (fb.convex || k.in_closed_facet(fb, mid)) { k.add_seam(ai, bi, p, q) }
+            }
+        } else {
+            if sine != 0.0 || !fa.solid || !fb.solid { return false }
+            k.links.push(Link { v: bi, w: 0, next: fa.coplanar })
+            k.facets[ai.to_u64()].coplanar = (k.links.len() - 1).to_u32()
+            k.links.push(Link { v: ai, w: 0, next: fb.coplanar })
+            k.facets[bi.to_u64()].coplanar = (k.links.len() - 1).to_u32()
+            k.outline_seams(ai, bi, ai, bi, mark, i.to_u32())
+            k.outline_seams(bi, ai, ai, bi, mark, i.to_u32())
+        }
+    }
+    true
+}
+
+/// Seams along the outline of facet `f` where it runs over the coplanar facet `g`.
+pub fn Arr.outline_seams(mut k: Arr, f: u32, g: u32, ai: u32, bi: u32, mark: [u32], stamp: u32) {
+    let ff = k.facets[f.to_u64()]
+    let fg = k.facets[g.to_u64()]
+    for h in ff.h0..ff.h1 {
+        let e = k.edges[k.half[h.to_u64()].edge.to_u64()]
+        let last = NONE
+        let n = e.p1 - e.p0 + 2
+        for j in 0..n {
+            let p = if j == 0 { k.weld[e.a.to_u64()] } else if j == n - 1 { k.weld[e.b.to_u64()] } else { k.chain[(e.p0 + j - 1).to_u64()] }
+            if mark[p.to_u64()] == stamp {
+                if last != NONE && (fg.convex || k.in_closed_facet(fg, k.point(last).add(k.point(p)).mul(0.5))) { k.add_seam(ai, bi, last, p) }
+                last = p
+            } else {
+                last = NONE
+            }
+        }
+    }
+}

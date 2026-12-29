@@ -1,0 +1,718 @@
+namespace sculta.convert
+
+// Universal converter: format detection, units, up axis, merge and repair, export and report.
+
+@derive(Copy, Eq)
+pub enum Format { Glb, Gltf, Obj, Stl, ThreeMf, Ply, Off, Usda, Usdz, Dae, Amf, X3d, Wrl, Fbx, Vox, Dxf, Step, Svg, Png, Blend }
+
+pub const IMPORT_EXTENSIONS: str = ".glb, .gltf, .obj, .stl, .3mf, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .fbx, .vox, .dxf, .svg, .blend"
+pub const EXPORT_EXTENSIONS: str = ".glb, .gltf, .obj, .stl, .3mf, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .vox, .dxf, .step, .stp, .svg, .png, .blend, .fbx"
+
+/// Parse an extension, with or without its dot, ignoring case.
+pub fn Format.from_extension(ext: str) -> Format fails { sculta.Error } {
+    let t = ext.trim()
+    let at: u64 = 0
+    while at < t.len() && t.byte(at) == '.' { at += 1 }
+    let clean = sculta.formats.lower_str(t[at..])
+    match clean {
+        "glb" => .Glb,
+        "gltf" => .Gltf,
+        "obj" => .Obj,
+        "stl" => .Stl,
+        "3mf" => .ThreeMf,
+        "ply" => .Ply,
+        "off" => .Off,
+        "usda" => .Usda,
+        "usdz" => .Usdz,
+        "dae" => .Dae,
+        "amf" => .Amf,
+        "x3d" => .X3d,
+        "wrl" | "vrml" => .Wrl,
+        "fbx" => .Fbx,
+        "vox" => .Vox,
+        "dxf" => .Dxf,
+        "step" | "stp" => .Step,
+        "svg" => .Svg,
+        "png" => .Png,
+        "blend" => .Blend,
+        _ => fail sculta.Error { msg: "unsupported format '.$clean' (import: $IMPORT_EXTENSIONS; export: $EXPORT_EXTENSIONS)" },
+    }
+}
+
+pub fn Format.from_path(path: str) -> Format fails { sculta.Error } {
+    Format.from_extension(sculta.import.file_extension(path))?
+}
+
+/// The canonical extension, without a dot.
+pub fn Format.extension(f: Format) -> str {
+    match f {
+        .Glb => "glb",
+        .Gltf => "gltf",
+        .Obj => "obj",
+        .Stl => "stl",
+        .ThreeMf => "3mf",
+        .Ply => "ply",
+        .Off => "off",
+        .Usda => "usda",
+        .Usdz => "usdz",
+        .Dae => "dae",
+        .Amf => "amf",
+        .X3d => "x3d",
+        .Wrl => "wrl",
+        .Fbx => "fbx",
+        .Vox => "vox",
+        .Dxf => "dxf",
+        .Step => "step",
+        .Svg => "svg",
+        .Png => "png",
+        .Blend => "blend",
+    }
+}
+
+pub fn Format.can_import(f: Format) -> bool {
+    match f {
+        .Step | .Png => false,
+        _ => true,
+    }
+}
+
+pub fn Format.can_export(f: Format) -> bool { true }
+
+pub fn Format.is_yup_by_default(f: Format) -> bool {
+    match f {
+        .Glb | .Gltf | .Blend | .Usda | .Usdz | .X3d | .Wrl | .Fbx => true,
+        _ => false,
+    }
+}
+
+pub fn Format.supports_multi_part(f: Format) -> bool {
+    match f {
+        .Stl | .Ply | .Off | .Vox => false,
+        _ => true,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum UpAxis { Auto, YUp, ZUp }
+
+pub fn UpAxis.parse(s: str) -> UpAxis fails { sculta.Error } {
+    let v = sculta.formats.lower_str(s.trim())
+    match v {
+        "auto" => .Auto,
+        "y" | "yup" | "y-up" | "y_up" => .YUp,
+        "z" | "zup" | "z-up" | "z_up" => .ZUp,
+        _ => fail sculta.Error { msg: "invalid conversion option: unknown up-axis '$v' (valid: auto, y, z)" },
+    }
+}
+
+/// True for Y-up once `Auto` follows the format.
+pub fn UpAxis.resolves_yup(u: UpAxis, f: Format) -> bool {
+    match u {
+        .Auto => f.is_yup_by_default(),
+        .YUp => true,
+        .ZUp => false,
+    }
+}
+
+pub fn UpAxis.resolved_label(u: UpAxis, f: Format) -> str { if u.resolves_yup(f) { "y" } else { "z" } }
+
+pub fn UpAxis.name(u: UpAxis) -> str {
+    match u {
+        .Auto => "auto",
+        .YUp => "y",
+        .ZUp => "z",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum PartMode { Preserve, Merge }
+
+/// Encoding of `.stl` and `.ply`; both are binary by default.
+@derive(Copy, Eq)
+pub enum Encoding { Auto, Binary, Ascii }
+
+pub struct ConvertOptions {
+    pub from_unit: Option<sculta.units.Unit> = .None
+    pub to_unit: Option<sculta.units.Unit> = .None
+    pub from_up: UpAxis = .Auto
+    pub to_up: UpAxis = .Auto
+    pub parts: PartMode = .Preserve
+    pub repair: bool = false
+    pub encoding: Encoding = .Auto
+    /// Z thickness for `.dxf` / `.svg` outlines.
+    pub extrude_depth: f64 = 1.0
+    /// Cross-section height for `.dxf` / `.svg` output.
+    pub section_z: Option<f64> = .None
+    pub voxel_res: u64 = 32
+    pub export_settings: sculta.export_opts.ExportSettings
+    pub render_size: u64 = 512
+    pub render_view: str = "quad"
+}
+
+pub fn ConvertOptions.default() -> ConvertOptions {
+    ConvertOptions { export_settings: sculta.export_opts.ExportSettings.default() }
+}
+
+pub fn ConvertOptions.new() -> ConvertOptions { ConvertOptions.default() }
+
+@derive(std.Json)
+pub struct ConvertReport {
+    pub input_format: str
+    pub output_format: str
+    pub source_unit: str
+    pub target_unit: str
+    pub source_up: str
+    pub target_up: str
+    pub parts: u64
+    pub part_names: Vec<str>
+    pub verts: u64
+    pub faces: u64
+    pub tris: u64
+    pub watertight: bool
+    pub non_manifold_edges: u64
+    pub boundary_edges: u64
+    pub size: Vec<f64>
+    pub bytes_written: u64
+    pub warnings: Vec<str>
+}
+
+/// A loaded scene with its resolved unit and axis and the non-fatal import warnings.
+pub struct LoadedConversion {
+    pub scene: sculta.scene.Scene
+    pub input_format_label: str
+    pub source_unit: sculta.units.Unit
+    pub target_unit: sculta.units.Unit
+    pub source_up: str
+    pub warnings: Vec<str>
+}
+
+priv struct Part {
+    name: str
+    group: str
+    mesh: sculta.mesh.PolyMesh
+}
+
+@cold priv fn empty_scene() -> sculta.Error { sculta.Error { msg: "input produced no geometry" } }
+@cold priv fn import_failed(why: str) -> sculta.Error { sculta.Error { msg: "import failed: $why" } }
+@cold priv fn export_failed(why: str) -> sculta.Error { sculta.Error { msg: "export failed: $why" } }
+
+priv fn named(move v: Vec<(str, sculta.mesh.PolyMesh)>) -> Vec<Part> {
+    let out: Vec<Part> = Vec.with_capacity(v.len())
+    for item in move v {
+        let (name, mesh) = item
+        out.push(Part { name: name, group: "", mesh: mesh })
+    }
+    out
+}
+
+priv fn single(name: str, move mesh: sculta.mesh.PolyMesh) -> Vec<Part> {
+    let out: Vec<Part> = []
+    out.push(Part { name: name.clone(), group: "", mesh: mesh })
+    out
+}
+
+priv fn turn(mut parts: Vec<Part>, to_zup: bool) {
+    for i in 0..parts.len() {
+        for k in 0..parts[i].mesh.verts.len() {
+            let v = parts[i].mesh.verts[k]
+            parts[i].mesh.verts[k] = if to_zup { sculta.formats.yup_to_zup(v) } else { sculta.formats.zup_to_yup(v) }
+        }
+    }
+}
+
+/// Undo a reader's Y-up conversion when `z` is forced, or apply it when `y` is forced on a Z-up file.
+priv fn override_axis(mut parts: Vec<Part>, converted: bool, from_up: UpAxis) {
+    if converted && from_up == .ZUp {
+        turn(mut parts, false)
+    } else if !converted && from_up == .YUp {
+        turn(mut parts, true)
+    }
+}
+
+priv fn merge(mut parts: Vec<Part>, default_name: str) {
+    if parts.len() < 2 { return }
+    parts.reverse()
+    let first = parts.pop() catch { std.NotFound => return }
+    loop {
+        let next = parts.pop() catch { std.NotFound => break }
+        first.mesh.append_mesh(next.mesh)
+        continue()
+    }
+    if first.name.trim().is_empty() { first.name = default_name.clone() }
+    first.group = ""
+    parts.push(move first)
+}
+
+priv fn rescale(mut parts: Vec<Part>, from: sculta.units.Unit, to: sculta.units.Unit) {
+    let k = from.meters_per_unit() / to.meters_per_unit()
+    if (k - 1.0).abs() <= 1.0e-12 { return }
+    for i in 0..parts.len() { parts[i].mesh.scale(sculta.math.v3(k, k, k)) }
+}
+
+priv fn repair_parts(mut parts: Vec<Part>, mut warnings: Vec<str>) {
+    let ropts = sculta.repair.RepairOptions.default()
+    for i in 0..parts.len() {
+        let (mesh, rep) = sculta.repair.repair_mesh(parts[i].mesh, ropts)
+        parts[i].mesh = mesh
+        if !rep.watertight_after { warnings.push(rep.summary(parts[i].name)) }
+    }
+}
+
+/// Put the parts into a scene under unique names.
+priv fn to_scene(move parts: Vec<Part>, unit: sculta.units.Unit, default_name: str) -> sculta.scene.Scene fails { sculta.Error } {
+    let scene = sculta.scene.Scene.new()
+    scene.strict_manifold = false
+    scene.max_faces_per_part = 0
+    scene.now.unit = unit
+    let used: Set<str> = Set.new()
+    let idx: u64 = 0
+    for p in move parts {
+        let base = p.name.clone()
+        if base.trim().is_empty() {
+            base = if idx == 0 && !default_name.is_empty() { default_name.clone() } else { "part_${idx + 1}" }
+        }
+        let name = base.clone()
+        let suffix: u64 = 2
+        while !used.insert(name.clone()) {
+            name = "${base}_$suffix"
+            suffix += 1
+        }
+        let mesh = std.mem.replace(mut p.mesh, sculta.mesh.PolyMesh.new())
+        scene.set_part(name, move mesh) catch { e => fail import_failed(e.text()) }
+        if !p.group.is_empty() {
+            scene.set_part_group(name, p.group) catch { e => fail import_failed(e.text()) }
+        }
+        idx += 1
+    }
+    scene
+}
+
+priv fn default_settings(s: sculta.export_opts.ExportSettings) -> bool {
+    let d = sculta.export_opts.ExportSettings.default()
+    s.pivot == d.pivot && s.smooth_deg == d.smooth_deg
+}
+
+/// Wrap a scene from a script or a STEP import so that it can be normalized and exported.
+pub fn LoadedConversion.from_scene(scene: sculta.scene.Scene, input_format_label: str, opts: ConvertOptions) -> LoadedConversion fails { sculta.Error } {
+    let parts: Vec<Part> = []
+    let nodes = scene.placed_nodes()
+    for i in 0..nodes.len() {
+        parts.push(Part { name: nodes[i].name.clone(), group: nodes[i].group.clone() ?? "", mesh: nodes[i].world_mesh() })
+    }
+    if parts.len() == 0 { fail empty_scene() }
+    if opts.from_up == .YUp { turn(mut parts, true) }
+    let source_unit = opts.from_unit ?? scene.now.unit
+    let target_unit = opts.to_unit ?? source_unit
+    rescale(mut parts, source_unit, target_unit)
+    if opts.parts == .Merge && parts.len() > 1 {
+        // The first name is kept as it is; a blank one is named later.
+        merge(mut parts, "")
+    }
+    let warnings: Vec<str> = []
+    if opts.repair { repair_parts(mut parts, mut warnings) }
+    let out = to_scene(move parts, target_unit, "")?
+    out.now.export_settings = if default_settings(opts.export_settings) { scene.now.export_settings.clone() } else { opts.export_settings.clone() }
+    LoadedConversion {
+        scene: out,
+        input_format_label: input_format_label.clone(),
+        source_unit: source_unit,
+        target_unit: target_unit,
+        source_up: if opts.from_up == .YUp { "y" } else { "z" },
+        warnings: warnings,
+    }
+}
+
+priv fn ensure_can_import(f: Format) fails { sculta.Error } {
+    if f.can_import() { return }
+    let hint: str = ""
+    if sculta.import.step_import_hint(f.extension()) is .Some(h) { hint = ". $h or run `sculta-cad convert`" }
+    fail sculta.Error { msg: "format '.${f.extension()}' is export-only (supported inputs: $IMPORT_EXTENSIONS)$hint" }
+}
+
+/// Where the files a `.gltf` refers to come from.
+priv struct Externals {
+    has_dir: bool = false
+    files: Vec<(str, Vec<u8>)> = []
+}
+
+priv fn gltf_parts(input: [u8], format: Format, ext: Externals, opts: ConvertOptions, separate: bool) -> sculta.import.GlbImport fails { sculta.Error } {
+    let yup: Option<bool> = if opts.from_up == .Auto { .None } else { .Some(opts.from_up == .YUp) }
+    let o = sculta.import.GltfOptions { yup: yup, separate_parts: separate, has_dir: ext.has_dir }
+    if format == .Glb { sculta.import.read_glb(input, o)? } else { sculta.import.read_gltf(input, o, ext.files)? }
+}
+
+priv fn read_parts(
+    input: [u8],
+    format: Format,
+    ext: Externals,
+    default_name: str,
+    opts: ConvertOptions,
+    mut unit: Option<sculta.units.Unit>,
+    mut detected_up: str,
+    mut warnings: Vec<str>,
+) -> Vec<Part> fails { sculta.Error } {
+    let preserve = opts.parts == .Preserve
+    let from_up = opts.from_up
+    match format {
+        .Glb | .Gltf => {
+            let loaded = if preserve {
+                gltf_parts(input, format, ext, opts, true) catch {
+                    sculta.Error { msg } => gltf_parts(input, format, ext, opts, false)?,
+                }
+            } else {
+                gltf_parts(input, format, ext, opts, false)?
+            }
+            if sculta.import.glb_warning(loaded.lost) is .Some(w) { warnings.push(w) }
+            unit = .Some(.Meter)
+            let out: Vec<Part> = Vec.with_capacity(loaded.parts.len())
+            for p in move loaded.parts {
+                let mesh = std.mem.replace(mut p.mesh, sculta.mesh.PolyMesh.new())
+                out.push(Part { name: p.name.clone(), group: p.group.clone(), mesh: mesh })
+            }
+            out
+        },
+        .ThreeMf => {
+            let (u, items) = sculta.formats.read_3mf_parts(input)?
+            unit = .Some(u)
+            let out = named(move items)
+            override_axis(mut out, false, from_up)
+            out
+        },
+        .Amf => {
+            let (u, items) = sculta.formats.read_amf_parts(input)?
+            unit = .Some(u)
+            let out = named(move items)
+            override_axis(mut out, false, from_up)
+            out
+        },
+        .Usda => {
+            let (u, yup, items) = sculta.formats.read_usda_parts(input)?
+            upright(move items, u, yup, from_up, mut unit, mut detected_up)
+        },
+        .Usdz => {
+            let (u, yup, items) = sculta.formats.read_usdz_parts(input)?
+            upright(move items, u, yup, from_up, mut unit, mut detected_up)
+        },
+        .Dae => {
+            let (u, yup, items) = sculta.formats.read_dae_parts(input)?
+            upright(move items, u, yup, from_up, mut unit, mut detected_up)
+        },
+        .Fbx => {
+            let (u, yup, items) = sculta.formats.read_fbx_parts(input)?
+            upright(move items, u, yup, from_up, mut unit, mut detected_up)
+        },
+        .X3d => {
+            let items = sculta.formats.read_x3d_parts(input, from_up.resolves_yup(.X3d))?
+            named(move items)
+        },
+        .Wrl => {
+            let items = sculta.formats.read_wrl_parts(input, from_up.resolves_yup(.Wrl))?
+            named(move items)
+        },
+        .Vox => {
+            let items = sculta.formats.read_vox_parts(input)?
+            let out = named(move items)
+            override_axis(mut out, false, from_up)
+            out
+        },
+        .Obj => {
+            let out: Vec<Part> = []
+            if preserve {
+                let items = sculta.formats.read_obj_parts(input, .None)?
+                out = named(move items)
+            } else {
+                out = single(default_name, sculta.import.read_obj_bytes(input)?)
+            }
+            override_axis(mut out, false, from_up)
+            out
+        },
+        .Dxf => flat(default_name, sculta.formats.read_dxf_extruded(input, opts.extrude_depth)?, from_up),
+        .Svg => flat(default_name, sculta.formats.read_svg_extruded(input, opts.extrude_depth)?, from_up),
+        .Stl => flat(default_name, sculta.import.read_stl_bytes(input)?, from_up),
+        .Ply => flat(default_name, sculta.formats.read_ply_bytes(input)?, from_up),
+        .Off => flat(default_name, sculta.formats.read_off_bytes(input)?, from_up),
+        .Blend => fail sculta.Error { msg: ".blend import requires a filesystem path (use convert_file or load_scene_from_file)" },
+        .Step | .Png => [],
+    }
+}
+
+priv fn upright(
+    move items: Vec<(str, sculta.mesh.PolyMesh)>,
+    u: sculta.units.Unit,
+    yup: bool,
+    from_up: UpAxis,
+    mut unit: Option<sculta.units.Unit>,
+    mut detected_up: str,
+) -> Vec<Part> {
+    unit = .Some(u)
+    detected_up = if yup { "y" } else { "z" }
+    let out = named(move items)
+    override_axis(mut out, yup, from_up)
+    out
+}
+
+priv fn flat(name: str, move mesh: sculta.mesh.PolyMesh, from_up: UpAxis) -> Vec<Part> {
+    let out = single(name, move mesh)
+    if from_up == .YUp { turn(mut out, true) }
+    out
+}
+
+priv fn load_internal(input: [u8], format: Format, ext: Externals, default_name: str, opts: ConvertOptions) -> LoadedConversion fails { sculta.Error } {
+    ensure_can_import(format)?
+    let warnings: Vec<str> = []
+    let intrinsic: Option<sculta.units.Unit> = .None
+    let detected_up: str = ""
+    let parts = read_parts(input, format, ext, default_name, opts, mut intrinsic, mut detected_up, mut warnings) catch {
+        sculta.Error { msg } => fail import_failed(msg),
+    }
+    if parts.len() == 0 { fail empty_scene() }
+    if opts.parts == .Merge { merge(mut parts, default_name) }
+
+    let source_unit: sculta.units.Unit = .Meter
+    let target_unit: sculta.units.Unit = .Meter
+    if opts.from_unit is .Some(src) {
+        source_unit = src
+        target_unit = opts.to_unit ?? src
+    } else if opts.to_unit is .Some(dst) {
+        source_unit = intrinsic ?? dst
+        target_unit = dst
+    } else {
+        source_unit = intrinsic ?? .Meter
+        target_unit = source_unit
+    }
+    rescale(mut parts, source_unit, target_unit)
+    if opts.repair { repair_parts(mut parts, mut warnings) }
+
+    let scene = to_scene(move parts, target_unit, default_name)?
+    scene.now.export_settings = opts.export_settings.clone()
+    let source_up = if opts.from_up == .Auto && !detected_up.is_empty() { detected_up.clone() } else { opts.from_up.resolved_label(format) }
+    LoadedConversion {
+        scene: scene,
+        input_format_label: format.extension(),
+        source_unit: source_unit,
+        target_unit: target_unit,
+        source_up: source_up,
+        warnings: warnings,
+    }
+}
+
+/// Load bytes into a scene ready for export.
+pub fn load_scene_from_bytes(input: [u8], format: Format, opts: ConvertOptions) -> LoadedConversion fails { sculta.Error } {
+    load_internal(input, format, Externals {}, "mesh", opts)?
+}
+
+@cold priv fn io_error(path: str, why: str) -> sculta.Error { sculta.Error { msg: "I/O error on '$path': $why" } }
+
+/// Load a file. External `.gltf` buffers are read from its directory; `.blend` goes through Blender.
+pub fn load_scene_from_file(input: str, format_override: Option<Format>, opts: ConvertOptions) -> LoadedConversion needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { sculta.Error } {
+    let format: Format = .Glb
+    if format_override is .Some(f) { format = f } else { format = Format.from_path(input)? }
+    ensure_can_import(format)?
+    let stem = sculta.import.file_stem(input)
+    if stem.trim().is_empty() { stem = "mesh" }
+    if format == .Blend {
+        let glb = sculta.export.read_blend_to_glb_bytes(input) catch { sculta.Error { msg } => fail import_failed(msg) }
+        let loaded = load_internal(glb, .Glb, Externals {}, stem, opts)?
+        loaded.input_format_label = "blend"
+        return loaded
+    }
+    let bytes = try { std.sys.Fs.read(input)? } catch { e => fail io_error(input, "$e") }
+    let ext = Externals {}
+    if format == .Gltf && bytes.len() <= sculta.import.max_import_bytes() * 2 {
+        ext.has_dir = true
+        ext.files = sculta.import.load_gltf_externals(bytes, sculta.import.parent_dir(input), sculta.import.Limits {}) catch {
+            sculta.Error { msg } => fail import_failed(msg),
+        }
+    }
+    load_internal(bytes, format, ext, stem, opts)?
+}
+
+// ---- export ----
+
+/// Parts and instances as independent meshes in world space.
+priv fn world_parts(scene: sculta.scene.Scene) -> Vec<(str, sculta.mesh.PolyMesh)> fails { sculta.Error } {
+    let out: Vec<(str, sculta.mesh.PolyMesh)> = []
+    for n in scene.placed_nodes() { out.push((n.name.clone(), n.world_mesh())) }
+    if out.len() == 0 { fail empty_scene() }
+    out
+}
+
+priv fn borrowed(parts: Vec<(str, sculta.mesh.PolyMesh)>) -> Vec<(str, view sculta.mesh.PolyMesh)> from { parts } {
+    let out: Vec<(str, view sculta.mesh.PolyMesh)> = Vec.with_capacity(parts.len())
+    for i in 0..parts.len() { out.push((parts[i].0.clone(), parts[i].1)) }
+    out
+}
+
+priv fn merged_of(scene: sculta.scene.Scene) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    scene.merged_scene_mesh() catch { e => fail export_failed(e.text()) }
+}
+
+priv fn glb_of(scene: sculta.scene.Scene, yup: bool) -> Vec<u8> fails { sculta.Error } {
+    scene.export_scene_glb_bytes_with_options(sculta.instancing.GlbSceneOptions { yup: yup }) catch { e => fail export_failed(e.text()) }
+}
+
+priv fn yup_scene(scene: sculta.scene.Scene) -> sculta.scene.Scene {
+    let out = scene.map_world_vertices({ v => sculta.formats.zup_to_yup(v) })
+    out.now.export_settings = scene.now.export_settings.clone()
+    out
+}
+
+/// The formats written from one mesh: STL, PLY and VOX.
+priv fn merged_bytes(scene: sculta.scene.Scene, format: Format, opts: ConvertOptions) -> Vec<u8> fails { sculta.Error } {
+    let mesh = merged_of(scene)?
+    let ascii = opts.encoding == .Ascii
+    match format {
+        .Stl => if ascii {
+            sculta.formats.write_stl_ascii_bytes(mesh, scene.last_part_name() ?? "sculta")?
+        } else {
+            sculta.export.write_stl_binary_bytes(mesh)?
+        },
+        .Ply => if ascii { sculta.formats.write_ply_ascii_bytes(mesh)? } else { sculta.formats.write_ply_bytes(mesh)? },
+        _ => sculta.formats.write_vox_bytes(mesh, opts.voxel_res)?,
+    }
+}
+
+/// Formats the scene writes itself (OBJ, 3MF, OFF, AMF, STEP, DXF, SVG) and the PNG preview.
+priv fn scene_bytes(scene: sculta.scene.Scene, format: Format, opts: ConvertOptions) -> Vec<u8> fails { sculta.Error } {
+    if format == .Png {
+        return scene.render_preview_scene_view_bytes(opts.render_size, opts.render_view) catch { e => fail export_failed(e.text()) }
+    }
+    scene.export_scene_bytes(format.extension()) catch { e => fail export_failed(e.text()) }
+}
+
+priv fn export_raw(scene: sculta.scene.Scene, format: Format, opts: ConvertOptions) -> Vec<u8> fails { sculta.Error } {
+    let yup = opts.to_up.resolves_yup(format)
+    let unit = scene.now.unit
+    match format {
+        .Glb => glb_of(scene, yup)?,
+        .Gltf => sculta.formats.glb_to_gltf_bytes(glb_of(scene, yup)?)?,
+        .Usda => {
+            let parts = world_parts(scene)?
+            sculta.formats.write_scene_usda_bytes_with_unit(borrowed(parts), unit, yup)?
+        },
+        .Usdz => {
+            let parts = world_parts(scene)?
+            sculta.formats.write_scene_usdz_bytes_with_unit(borrowed(parts), unit, yup)?
+        },
+        .Dae => {
+            let parts = world_parts(scene)?
+            sculta.formats.write_scene_dae_bytes_with_unit(borrowed(parts), unit, yup)?
+        },
+        .X3d => {
+            let parts = world_parts(scene)?
+            sculta.formats.write_scene_x3d_bytes(borrowed(parts), yup)?
+        },
+        .Wrl => {
+            let parts = world_parts(scene)?
+            sculta.formats.write_scene_wrl_bytes(borrowed(parts), yup)?
+        },
+        .Blend | .Fbx => fail export_failed(".${format.extension()} export requires an output file path via local Blender bridge (use convert_file or export_loaded_to_file)"),
+        .Stl | .Ply | .Vox => if yup {
+            merged_bytes(yup_scene(scene), format, opts)?
+        } else {
+            merged_bytes(scene, format, opts)?
+        },
+        .Dxf | .Svg => {
+            if opts.section_z is .Some(z) {
+                let mesh = merged_of(scene)?
+                if format == .Dxf {
+                    sculta.formats.write_dxf_section_bytes(mesh, z)?
+                } else {
+                    sculta.formats.write_svg_section_bytes(mesh, z)?
+                }
+            } else if yup {
+                scene_bytes(yup_scene(scene), format, opts)?
+            } else {
+                scene_bytes(scene, format, opts)?
+            }
+        },
+        .Png | .Obj | .ThreeMf | .Off | .Amf | .Step => if yup {
+            scene_bytes(yup_scene(scene), format, opts)?
+        } else {
+            scene_bytes(scene, format, opts)?
+        },
+    }
+}
+
+/// Writer errors become `export failed: ...`; errors that already say so pass through.
+priv fn export_bytes(scene: sculta.scene.Scene, format: Format, opts: ConvertOptions) -> Vec<u8> fails { sculta.Error } {
+    export_raw(scene, format, opts) catch {
+        sculta.Error { msg } => {
+            if msg.starts_with("export failed: ") || msg == "input produced no geometry" { fail sculta.Error { msg: msg.clone() } }
+            fail export_failed(msg)
+        },
+    }
+}
+
+priv fn build_report(loaded: LoadedConversion, format: Format, opts: ConvertOptions, bytes_written: u64) -> ConvertReport fails { sculta.Error } {
+    let mesh = merged_of(loaded.scene)?
+    let inv = sculta.invariants.MeshInvariants.compute(mesh)
+    let names = loaded.scene.part_names()
+    ConvertReport {
+        input_format: loaded.input_format_label.clone(),
+        output_format: format.extension(),
+        source_unit: loaded.source_unit.symbol(),
+        target_unit: loaded.target_unit.symbol(),
+        source_up: loaded.source_up.clone(),
+        target_up: opts.to_up.resolved_label(format),
+        parts: names.len(),
+        part_names: names,
+        verts: inv.verts,
+        faces: inv.faces,
+        tris: inv.tris,
+        watertight: inv.watertight,
+        non_manifold_edges: inv.non_manifold_edges,
+        boundary_edges: inv.boundary_edges,
+        size: [inv.size[0], inv.size[1], inv.size[2]],
+        bytes_written: bytes_written,
+        warnings: loaded.warnings.clone(),
+    }
+}
+
+pub struct Converted {
+    pub bytes: Vec<u8>
+    pub report: ConvertReport
+}
+
+pub fn export_loaded_to_bytes(loaded: LoadedConversion, format: Format, opts: ConvertOptions) -> Converted fails { sculta.Error } {
+    let bytes = export_bytes(loaded.scene, format, opts)?
+    let report = build_report(loaded, format, opts, bytes.len())?
+    Converted { bytes: bytes, report: report }
+}
+
+pub fn export_loaded_to_file(loaded: LoadedConversion, output: str, format_override: Option<Format>, opts: ConvertOptions) -> ConvertReport needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { sculta.Error } {
+    let format: Format = .Glb
+    if format_override is .Some(f) { format = f } else { format = Format.from_path(output)? }
+    let written: u64 = 0
+    if format == .Blend || format == .Fbx {
+        let glb = glb_of(loaded.scene, opts.to_up.resolves_yup(format))?
+        if format == .Blend {
+            sculta.export.write_blend_from_glb_bytes(glb, output) catch { sculta.Error { msg } => fail export_failed(msg) }
+        } else {
+            sculta.export.write_fbx_from_glb_bytes(glb, output) catch { sculta.Error { msg } => fail export_failed(msg) }
+        }
+        written = try { std.sys.Fs.lstat(output)?.len } catch { std.sys.IoError => 0 }
+    } else {
+        let bytes = export_bytes(loaded.scene, format, opts)?
+        written = bytes.len()
+        let parent = sculta.import.parent_dir(output)
+        if !parent.is_empty() {
+            try { std.sys.Fs.make_dir_all(parent)? } catch { e => fail io_error(parent, "$e") }
+        }
+        try { std.sys.Fs.write(output, bytes)? } catch { e => fail io_error(output, "$e") }
+    }
+    build_report(loaded, format, opts, written)?
+}
+
+/// Convert bytes from one format to another.
+pub fn convert_bytes(input: [u8], from: Format, to: Format, opts: ConvertOptions) -> Converted fails { sculta.Error } {
+    let loaded = load_scene_from_bytes(input, from, opts)?
+    export_loaded_to_bytes(loaded, to, opts)?
+}
+
+/// Convert a file, with both formats taken from the extensions.
+pub fn convert_file(input: str, output: str, opts: ConvertOptions) -> ConvertReport needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { sculta.Error } {
+    let to = Format.from_path(output)?
+    let loaded = load_scene_from_file(input, .None, opts)?
+    export_loaded_to_file(loaded, output, .Some(to), opts)?
+}

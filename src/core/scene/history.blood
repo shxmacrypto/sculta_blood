@@ -1,0 +1,322 @@
+/// Mesh store, checkpoints, undo and evaluation transactions. History frames hold ids of stored
+/// meshes, so saving or restoring one copies names and numbers, never geometry.
+namespace sculta.scene
+
+/// Undo frames and checkpoints kept.
+const MAX_HISTORY: u64 = 64
+/// Bytes of replaced meshes after which the store is swept in the middle of an evaluation.
+const SWEEP_BYTES: u64 = 16777216
+
+pub fn Scene.new() -> Scene {
+    Scene {
+        entries: [], free: [], now: State.new(), frames: [], free_frames: [], undo_stack: [], checkpoints: [],
+        open: [], import_roots: [], max_faces_per_part: sculta.import.max_import_faces(), assets: [],
+        query_notes: [], eval_warnings: [], subsurf_seam_warnings: [], section_reports: [],
+        cache: sculta.op_cache.OpCache.off(),
+    }
+}
+
+pub fn Scene.default() -> Scene { Scene.new() }
+
+/// Rough heap size of a mesh.
+pub fn mesh_bytes(m: sculta.mesh.PolyMesh) -> u64 {
+    m.verts.len() * 24 + m.corners.len() * 4 + m.faces.len() * 40 + m.uvs.len() * 8 + m.colors.len() * 16
+        + m.surfaces.len() * 96
+}
+
+/// Store a checked mesh and return its id.
+pub fn Scene.keep(mut s: Scene, move e: Entry) -> u32 {
+    let id = s.free.pop() catch { NotFound { .. } => std.u32.MAX }
+    if id != std.u32.MAX {
+        s.entries[id.to_u64()] = e
+        return id
+    }
+    s.entries.push(e)
+    (s.entries.len() - 1).to_u32()
+}
+
+priv fn mark_state(mut seen: Vec<bool>, st: State) {
+    for p in st.parts { seen[p.1.to_u64()] = true }
+    for set in st.instances {
+        for inst in set.1 { seen[inst.mesh.to_u64()] = true }
+    }
+}
+
+/// Free the history frames nothing refers to and the meshes no frame, part or instance uses.
+pub fn Scene.sweep(mut s: Scene) {
+    s.garbage = 0
+    let used: Vec<bool> = Vec.filled(s.frames.len(), false)
+    for f in s.undo_stack { used[f.to_u64()] = true }
+    for c in s.checkpoints { used[c.1.frame.to_u64()] = true }
+    for t in s.open {
+        used[t.pre.to_u64()] = true
+        for f in t.undo { used[f.to_u64()] = true }
+        for c in t.checkpoints { used[c.1.frame.to_u64()] = true }
+    }
+    let seen: Vec<bool> = Vec.filled(s.entries.len(), false)
+    mark_state(mut seen, s.now)
+    for f in s.free_frames { used[f.to_u64()] = true }
+    for i in 0..s.frames.len() {
+        if used[i] {
+            mark_state(mut seen, s.frames[i])
+        } else {
+            s.frames[i] = State.new()
+            s.free_frames.push(i.to_u32())
+        }
+    }
+    for i in 0..s.entries.len() {
+        if !seen[i] && s.entries[i].live {
+            s.entries[i] = Entry.empty()
+            s.free.push(i.to_u32())
+        }
+    }
+}
+
+pub fn Entry.empty() -> Entry {
+    Entry {
+        mesh: sculta.mesh.PolyMesh.new(), inv: sculta.invariants.MeshInvariants.compute(sculta.mesh.PolyMesh.new()),
+        certs: (false, false), checks: std.cell.Cell.new(Checks {}), sealed: std.cell.Cell.new(Option<u64>.None), live: false,
+    }
+}
+
+/// Save the present state as a frame and return its index.
+priv fn Scene.capture(mut s: Scene) -> u32 {
+    let st = s.now.clone()
+    let id = s.free_frames.pop() catch { NotFound { .. } => std.u32.MAX }
+    if id != std.u32.MAX {
+        s.frames[id.to_u64()] = st
+        return id
+    }
+    s.frames.push(st)
+    (s.frames.len() - 1).to_u32()
+}
+
+priv fn Scene.restore(mut s: Scene, frame: u32) { s.now = s.frames[frame.to_u64()].clone() }
+
+/// Forget what the last evaluation said: it described another state.
+priv fn Scene.clear_messages(mut s: Scene) {
+    s.query_notes.clear()
+    s.section_reports.clear()
+    s.eval_warnings.clear()
+    s.subsurf_seam_warnings.clear()
+}
+
+/// Run `f` in an isolated transaction: commits on success, restores everything when it fails.
+pub fn Scene.with_transaction<T, E>(mut s: Scene, f: (mut Scene) -> T fails E) -> T fails E {
+    let tx = s.begin_transaction()
+    errdefer { s.abort_transaction(tx) }
+    let out = f(mut s)?
+    s.commit_transaction(tx)
+    out
+}
+
+/// Like `with_transaction`, also returning the parts as they were before, for
+/// `observe_with_pre_snapshot`.
+pub fn Scene.with_transaction_observe<T, E>(mut s: Scene, f: (mut Scene) -> T fails E) -> (T, Vec<(str, PartObserveSnap)>) fails E {
+    let pre = s.observe_snapshot()
+    let out = s.with_transaction<T, E>(f)?
+    (out, pre)
+}
+
+pub fn Scene.begin_transaction(mut s: Scene) -> SceneTransaction {
+    let pre = s.capture()
+    s.open.push(OpenTx {
+        pre, revision: s.rev, notes: s.query_notes.clone(), warnings: s.eval_warnings.clone(),
+        sections: s.section_reports.clone(), undo: s.undo_stack.clone(), checkpoints: s.checkpoints.clone(),
+    })
+    SceneTransaction { depth: s.open.len() }
+}
+
+/// Close transaction `tx` and the ones left open inside it.
+priv fn Scene.close_tx(mut s: Scene, tx: SceneTransaction) -> Option<OpenTx> {
+    if tx.depth == 0 { return .None }
+    while s.open.len() > tx.depth { let _ = try s.open.pop() }
+    if s.open.len() < tx.depth { return .None }
+    (try s.open.pop()).ok()
+}
+
+/// Forget a transaction and keep what was done, without making it an undo step.
+pub fn Scene.drop_transaction(mut s: Scene, tx: SceneTransaction) {
+    let _ = s.close_tx(tx)
+    s.sweep()
+}
+
+pub fn Scene.commit_transaction(mut s: Scene, tx: SceneTransaction) {
+    let .Some(t) = s.close_tx(tx) else { return }
+    // Each undo pops a frame and advances the revision. Compare with the last state restored by
+    // undo, or with the starting state of a plain evaluation.
+    let remaining = s.undo_stack.len()
+    let popped = if t.undo.len() > remaining { t.undo.len() - remaining } else { 0 }
+    let base = (if popped > 0 { t.undo[remaining] } else { t.pre }).to_u64()
+    let settings_changed = s.now.unit != s.frames[base].unit || !same_settings(s.now.export_settings, s.frames[base].export_settings)
+    let edits = s.rev - t.revision > popped || settings_changed || !same_scalars(s.now.scalars, s.frames[base].scalars)
+    if s.rev > t.revision || settings_changed { s.rev = t.revision + 1 }
+    // Queries and lone undo calls leave no new frame. A scripted rollback may have pushed some:
+    // the whole evaluation still counts as one edit.
+    if edits {
+        s.undo_stack = t.undo
+        s.push_frame(t.pre)
+    }
+    s.sweep()
+}
+
+priv fn same_scalars(a: [(str, f64)], b: [(str, f64)]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].0 != b[i].0 || a[i].1 != b[i].1 { return false } }
+    true
+}
+
+pub fn Scene.abort_transaction(mut s: Scene, tx: SceneTransaction) {
+    let .Some(t) = s.close_tx(tx) else { return }
+    s.restore(t.pre)
+    s.rev = t.revision
+    s.undo_stack = t.undo
+    s.checkpoints = t.checkpoints
+    s.query_notes = t.notes
+    s.section_reports = t.sections
+    s.eval_warnings = t.warnings
+    s.sweep()
+}
+
+priv fn Scene.push_frame(mut s: Scene, frame: u32) {
+    s.undo_stack.push(frame)
+    if s.undo_stack.len() > MAX_HISTORY { let _ = s.undo_stack.try_remove(0) }
+}
+
+pub fn Scene.push_undo(mut s: Scene) {
+    let f = s.capture()
+    s.push_frame(f)
+}
+
+/// Save the present state under `name`. The oldest checkpoint goes when there are too many.
+pub fn Scene.checkpoint(mut s: Scene, name: str) {
+    if find(s.checkpoints, name).is_none() && s.checkpoints.len() >= MAX_HISTORY {
+        let oldest: u64 = 0
+        for i in 1..s.checkpoints.len() {
+            if s.checkpoints[i].1.seq < s.checkpoints[oldest].1.seq { oldest = i }
+        }
+        let _ = s.checkpoints.try_remove(oldest)
+    }
+    let seq: u64 = 0
+    for c in s.checkpoints { if c.1.seq > seq { seq = c.1.seq } }
+    let frame = s.capture()
+    let _ = put(mut s.checkpoints, name, Checkpoint { frame, seq: seq + 1 })
+    s.sweep()
+}
+
+/// Tag of the most recently saved checkpoint.
+pub fn Scene.latest_checkpoint_tag(s: Scene) -> Option<str> {
+    if s.checkpoints.is_empty() { return .None }
+    let best: u64 = 0
+    for i in 1..s.checkpoints.len() {
+        if s.checkpoints[i].1.seq >= s.checkpoints[best].1.seq { best = i }
+    }
+    .Some(s.checkpoints[best].0.clone())
+}
+
+/// Roll back to the most recently saved checkpoint and return its tag.
+pub fn Scene.rollback_latest(mut s: Scene) -> str fails { SceneError } {
+    let .Some(tag) = s.latest_checkpoint_tag() else { fail SceneError.NoCheckpoints }
+    s.rollback(tag)?
+    tag
+}
+
+pub fn Scene.rollback(mut s: Scene, name: str) fails { SceneError } {
+    let .Some(i) = find(s.checkpoints, name) else {
+        let have = ""
+        if !s.checkpoints.is_empty() {
+            have.push(" (existing checkpoints: ")
+            for k in 0..s.checkpoints.len() {
+                if k > 0 { have.push(", ") }
+                have.push(s.checkpoints[k].0)
+            }
+            have.push(")")
+        }
+        fail SceneError.UnknownCheckpoint { name: name.clone(), existing: have }
+    }
+    let frame = s.checkpoints[i].1.frame
+    s.push_undo()
+    s.restore(frame)
+    s.rev += 1
+    s.clear_messages()
+    s.sweep()
+}
+
+pub fn Scene.undo(mut s: Scene) fails { SceneError } {
+    let f = s.undo_stack.pop() catch { NotFound { .. } => fail SceneError.NothingToUndo }
+    s.restore(f)
+    s.rev += 1
+    s.clear_messages()
+    s.sweep()
+}
+
+/// A fresh operation id.
+pub fn Scene.next_op(mut s: Scene) -> u32 {
+    s.now.op_counter += 1
+    s.now.op_counter
+}
+
+/// Grows with every change of geometry, unit or history position.
+pub fn Scene.revision(s: Scene) -> u64 { s.rev }
+
+/// Change the model unit as an edit of its own that undo reverts.
+pub fn Scene.set_unit(mut s: Scene, unit: sculta.units.Unit) {
+    if s.now.unit == unit { return }
+    s.push_undo()
+    s.now.unit = unit
+    s.rev += 1
+}
+
+pub fn Scene.unit(s: Scene) -> sculta.units.Unit { s.now.unit }
+
+pub fn Scene.mark_rendered(mut s: Scene) { s.last_rendered_rev = s.rev }
+pub fn Scene.mark_exported(mut s: Scene) { s.last_exported_rev = s.rev }
+
+pub fn Scene.last_rendered_revision(s: Scene) -> Option<u64> {
+    if s.last_rendered_rev == std.u64.MAX { .None } else { .Some(s.last_rendered_rev) }
+}
+
+pub fn Scene.last_exported_revision(s: Scene) -> Option<u64> {
+    if s.last_exported_rev == std.u64.MAX { .None } else { .Some(s.last_exported_rev) }
+}
+
+/// Something was rendered and the scene changed since.
+pub fn Scene.is_stale_since_render(s: Scene) -> bool {
+    s.last_rendered_rev != std.u64.MAX && s.last_rendered_rev < s.rev
+}
+
+pub fn Scene.is_stale_since_export(s: Scene) -> bool {
+    s.last_exported_rev != std.u64.MAX && s.last_exported_rev < s.rev
+}
+
+/// Whether the last render and export still show the scene. With `only_if_stale`, nothing unless
+/// one of them does not.
+pub fn Scene.sync_status(s: Scene, only_if_stale: bool) -> Option<str> {
+    if only_if_stale && !s.is_stale_since_render() && !s.is_stale_since_export() { return .None }
+    let out = "sync: rev=r${s.rev} render="
+    push_slot(mut out, s.last_rendered_rev, s.rev)
+    out.push(" export=")
+    push_slot(mut out, s.last_exported_rev, s.rev)
+    .Some(out)
+}
+
+priv fn push_slot(mut out: str, at: u64, rev: u64) {
+    if at == std.u64.MAX { out.push("none") } else if at == rev { out.push("r$at(ok)") } else { out.push("r$at(stale)") }
+}
+
+/// Keep a number between evaluations. Undo and rollback cover it.
+pub fn Scene.set_scalar(mut s: Scene, name: str, val: f64) { let _ = put(mut s.now.scalars, name, val) }
+
+pub fn Scene.get_scalar(s: Scene, name: str) -> Option<f64> {
+    let .Some(i) = find(s.now.scalars, name) else { return .None }
+    .Some(s.now.scalars[i].1)
+}
+
+/// Every kept number, sorted by name.
+pub fn Scene.scalars(s: Scene) -> [(str, f64)] { s.now.scalars }
+
+pub fn Scene.clear_scalars(mut s: Scene) { s.now.scalars.clear() }
+
+priv fn same_settings(a: sculta.export_opts.ExportSettings, b: sculta.export_opts.ExportSettings) -> bool {
+    a.pivot == b.pivot && a.smooth_deg == b.smooth_deg
+}

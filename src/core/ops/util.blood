@@ -1,0 +1,156 @@
+namespace sculta.ops
+
+pub const NONE: u32 = 0xFFFF_FFFF
+
+/// An empty mesh with the materials, tags, surfaces and smoothing policy of `m`.
+/// Tag and surface ids of `m` keep their meaning in it.
+pub fn shell_of(m: sculta.mesh.PolyMesh) -> sculta.mesh.PolyMesh {
+    let out = sculta.mesh.PolyMesh.new()
+    out.tagsets = m.tagsets.clone()
+    out.materials = m.materials.clone()
+    out.surfaces = m.surfaces.clone()
+    out.smooth_angle_deg = m.smooth_angle_deg
+    out.weighted_normals = m.weighted_normals
+    out
+}
+
+/// Append face `f` of `m`, with its corner attributes. `out` must share the tag and surface ids of `m`.
+pub fn copy_face(mut out: sculta.mesh.PolyMesh, m: sculta.mesh.PolyMesh, f: sculta.mesh.Face) {
+    let s = f.start.to_u64()
+    let e = s + f.n.to_u64()
+    let at = out.corners.len()
+    for c in s..e { out.corners.push(m.corners[c]) }
+    if m.uvs.len() > 0 {
+        sculta.mesh.pad_uvs(mut out.uvs, at)
+        for c in s..e { out.uvs.push(m.uvs[c]) }
+    }
+    if m.colors.len() > 0 {
+        sculta.mesh.pad_colors(mut out.colors, at)
+        for c in s..e { out.colors.push(m.colors[c]) }
+    }
+    let g = f
+    g.start = at.to_u32()
+    out.faces.push(g)
+}
+
+/// Append a face with the corners `verts` and everything else from `like`. Returns its index.
+pub fn push_face(mut out: sculta.mesh.PolyMesh, verts: [u32], like: sculta.mesh.Face) -> u64 {
+    let f = like
+    f.start = out.corners.len().to_u32()
+    f.n = verts.len().to_u32()
+    for v in verts { out.corners.push(v) }
+    out.faces.push(f)
+    out.faces.len() - 1
+}
+
+/// Append a new face of operation `op_id` with tag set `tags`.
+pub fn new_face(mut out: sculta.mesh.PolyMesh, verts: [u32], op_id: u32, tags: u32) -> u64 {
+    let lineage = out.alloc_lineage()
+    push_face(mut out, verts, sculta.mesh.Face { start: 0, n: 0, tags, op_id, lineage })
+}
+
+/// Make the corner attributes cover every corner again.
+pub fn pad_corners(mut m: sculta.mesh.PolyMesh) {
+    let n = m.corners.len()
+    if m.uvs.len() > 0 { sculta.mesh.pad_uvs(mut m.uvs, n) }
+    if m.colors.len() > 0 { sculta.mesh.pad_colors(mut m.colors, n) }
+}
+
+/// The id of tag set `set` with `tag` added.
+pub fn tags_plus(mut m: sculta.mesh.PolyMesh, set: u32, tag: str) -> u32 {
+    let have = m.tagsets[set.to_u64()].names
+    if have.contains(tag) { return set }
+    let names = have.clone()
+    names.push(tag.clone())
+    m.intern_tags(names)
+}
+
+/// `ids[t]` is tag set `t` of `m` with `tag` added, for every tag set of `m`.
+pub fn tags_plus_all(mut m: sculta.mesh.PolyMesh, tag: str) -> Vec<u32> {
+    let n = m.tagsets.len()
+    let ids: Vec<u32> = Vec.with_capacity(n)
+    for t in 0..n { ids.push(tags_plus(mut m, t.to_u32(), tag)) }
+    ids
+}
+
+/// The face's own surface, when it names one that exists.
+pub fn surf_of(m: sculta.mesh.PolyMesh, f: sculta.mesh.Face) -> Option<sculta.analytic.Surface> {
+    if f.surf.to_u64() < m.surfaces.len() { .Some(m.surfaces[f.surf.to_u64()]) } else { .None }
+}
+
+/// Whether corner attribute values are present (NaN marks a missing one).
+@inline pub fn has_uv(m: sculta.mesh.PolyMesh, f: sculta.mesh.Face) -> bool {
+    m.uvs.len() > 0 && f.n > 0 && !m.uvs[f.start.to_u64()][0].is_nan()
+}
+@inline pub fn has_color(m: sculta.mesh.PolyMesh, f: sculta.mesh.Face) -> bool {
+    m.colors.len() > 0 && f.n > 0 && !m.colors[f.start.to_u64()][0].is_nan()
+}
+
+/// Two indices as one sortable key.
+@inline pub fn pack(a: u32, b: u32) -> u64 { a.to_u64() << 32 | b.to_u64() }
+@inline pub fn key_hi(k: u64) -> u32 { (k >> 32).to_u32() }
+@inline pub fn key_lo(k: u64) -> u32 { (k & 0xFFFF_FFFF).to_u32() }
+/// The same for every direction of an edge.
+@inline pub fn edge_key(a: u32, b: u32) -> u64 { if a < b { pack(a, b) } else { pack(b, a) } }
+
+/// Position of `x` in a sorted array.
+pub fn find(xs: [u64], x: u64) -> Option<u64> {
+    let i = lower(xs, x)
+    if i < xs.len() && xs[i] == x { .Some(i) } else { .None }
+}
+
+/// Number of entries of a sorted array below `x`.
+pub fn lower(xs: [u64], x: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if xs[mid] < x { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Drop repeats from a sorted array.
+pub fn dedup(mut xs: Vec<u64>) {
+    let n: u64 = 0
+    for i in 0..xs.len() {
+        if n == 0 || xs[n - 1] != xs[i] {
+            xs[n] = xs[i]
+            n += 1
+        }
+    }
+    xs.truncate(n)
+}
+
+/// Directed edges of `faces` whose reverse is not among them, sorted, once each.
+pub fn rim_edges(m: sculta.mesh.PolyMesh, faces: [u64]) -> Vec<u64> {
+    let keys: Vec<u64> = []
+    for fi in faces {
+        let l = m.loop_of(fi)
+        for i in 0..l.len() {
+            let b = l[if i + 1 < l.len() { i + 1 } else { 0 }]
+            if l[i] != b { keys.push(pack(l[i], b)) }
+        }
+    }
+    keys.sort()
+    dedup(mut keys)
+    let rim: Vec<u64> = []
+    for k in keys {
+        if find(keys, pack(key_lo(k), key_hi(k))).is_none() { rim.push(k) }
+    }
+    rim
+}
+
+priv fn refuse(move msg: str) -> sculta.Error { sculta.Error { msg } }
+
+/// Every use of the edge between `a` and `b`, in face order.
+pub fn uses_of(t: sculta.selector.EdgeTable, a: u32, b: u32) -> [sculta.selector.EdgeUse] {
+    let u = std.num.min(a, b).to_u64()
+    let v = std.num.max(a, b)
+    let i: u64 = if u == 0 { 0 } else { t.ends[u - 1].to_u64() }
+    let end = t.ends[u].to_u64()
+    while i < end && t.uses[i].v < v { i += 1 }
+    let j = i
+    while j < end && t.uses[j].v == v { j += 1 }
+    t.uses[i..j]
+}

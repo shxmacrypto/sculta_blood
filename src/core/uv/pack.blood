@@ -1,0 +1,237 @@
+namespace sculta.uv
+
+// MaxRects atlas packer over several sort orders and placement rules.
+
+@derive(Copy)
+pub struct Rect { pub x: f64, pub y: f64, pub w: f64, pub h: f64, pub x1: f64, pub y1: f64 }
+
+@inline priv fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect { Rect { x, y, w, h, x1: x + w, y1: y + h } }
+
+/// A placed rectangle: its corner and whether it was turned a quarter.
+@derive(Copy)
+pub struct Spot { pub x: f64, pub y: f64, pub rot: bool }
+
+/// Work lists kept between attempts.
+priv struct Scratch { free: Vec<Rect>, next: Vec<Rect>, is_new: Vec<bool>, used: Vec<Rect> }
+
+/// Placement rules: best short side, best long side, best area, bottom-left, contact point.
+const BSSF: u8 = 0
+const BLSF: u8 = 1
+const BAF: u8 = 2
+const BL: u8 = 3
+const CP: u8 = 4
+
+priv fn contact_of(used: [Rect], fr: Rect, w: f64, h: f64, bin: f64) -> f64 {
+    let contact = 0.0
+    let cx1 = fr.x + w
+    let cy1 = fr.y + h
+    if fr.x < 1e-6 || (cx1 - bin).abs() < 1e-6 { contact += h }
+    if fr.y < 1e-6 || (cy1 - bin).abs() < 1e-6 { contact += w }
+    for u in used {
+        if (u.x - cx1).abs() < 1e-5 || (u.x1 - fr.x).abs() < 1e-5 {
+            let ov = std.f64.min(u.y1, cy1) - std.f64.max(u.y, fr.y)
+            if ov > 0.0 { contact += ov }
+        }
+        if (u.y - cy1).abs() < 1e-5 || (u.y1 - fr.y).abs() < 1e-5 {
+            let ov = std.f64.min(u.x1, cx1) - std.f64.max(u.x, fr.x)
+            if ov > 0.0 { contact += ov }
+        }
+    }
+    contact
+}
+
+priv fn keep(mut s: Scratch, r: Rect, fresh: bool) {
+    s.next.push(r)
+    s.is_new.push(fresh)
+}
+
+/// Remove the placed box from the free rectangles and drop the new ones another one covers.
+priv fn split_free(mut s: Scratch, px: f64, py: f64, px1: f64, py1: f64) {
+    s.next.clear()
+    s.is_new.clear()
+    for k in 0..s.free.len() {
+        let fr = s.free[k]
+        if px >= fr.x1 - 1e-9 || px1 <= fr.x + 1e-9 || py >= fr.y1 - 1e-9 || py1 <= fr.y + 1e-9 {
+            keep(mut s, fr, false)
+            continue
+        }
+        if px > fr.x + 1e-9 {
+            let w = px - fr.x
+            if w >= 1e-6 && fr.h >= 1e-6 { keep(mut s, rect(fr.x, fr.y, w, fr.h), true) }
+        }
+        if px1 < fr.x1 - 1e-9 {
+            let w = fr.x1 - px1
+            if w >= 1e-6 && fr.h >= 1e-6 { keep(mut s, rect(px1, fr.y, w, fr.h), true) }
+        }
+        if py > fr.y + 1e-9 {
+            let h = py - fr.y
+            if fr.w >= 1e-6 && h >= 1e-6 { keep(mut s, rect(fr.x, fr.y, fr.w, h), true) }
+        }
+        if py1 < fr.y1 - 1e-9 {
+            let h = fr.y1 - py1
+            if fr.w >= 1e-6 && h >= 1e-6 { keep(mut s, rect(fr.x, py1, fr.w, h), true) }
+        }
+    }
+    // Rectangles that were not split cannot be covered by a smaller new one.
+    s.free.clear()
+    let all: [Rect] = s.next
+    for i in 0..all.len() {
+        let a = all[i]
+        if !s.is_new[i] || !covered(all, i) { s.free.push(a) }
+    }
+}
+
+priv fn covered(all: [Rect], i: u64) -> bool {
+    let a = all[i]
+    let x0 = a.x + 1e-9
+    let y0 = a.y + 1e-9
+    let x1 = a.x1 - 1e-9
+    let y1 = a.y1 - 1e-9
+    for j in 0..all.len() {
+        let b = all[j]
+        if i != j && b.x <= x0 && b.y <= y0 && b.x1 >= x1 && b.y1 >= y1 { return true }
+    }
+    false
+}
+
+/// Place the rectangles in `order` with one rule. `.None` as soon as one does not fit.
+priv fn pack_single(sizes: [(f64, f64)], order: [u64], rule: u8, bin: f64, pad: f64, mut s: Scratch) -> Option<Vec<Spot>> {
+    s.free.clear()
+    s.free.push(rect(0.0, 0.0, bin, bin))
+    s.used.clear()
+    let placed: Vec<Spot> = Vec.filled(sizes.len(), Spot { x: 0.0, y: 0.0, rot: false })
+    for idx in order {
+        let rw = sizes[idx].0 + pad
+        let rh = sizes[idx].1 + pad
+        let best1 = std.f64.INFINITY
+        let best2 = std.f64.INFINITY
+        let found = false
+        let best = rect(0.0, 0.0, 0.0, 0.0)
+        let best_rot = false
+        for k in 0..s.free.len() {
+            let fr = s.free[k]
+            for turn in 0..2 {
+                let w = if turn == 0 { rw } else { rh }
+                let h = if turn == 0 { rh } else { rw }
+                if !(w <= fr.w + 1e-9 && h <= fr.h + 1e-9) { continue }
+                let dw = fr.w - w
+                let dh = fr.h - h
+                let short = std.f64.min(dw, dh)
+                let long = std.f64.max(dw, dh)
+                let (p1, p2) = if rule == BSSF {
+                    (short, long)
+                } else if rule == BLSF {
+                    (long, short)
+                } else if rule == BAF {
+                    (fr.w * fr.h - w * h, short)
+                } else if rule == BL {
+                    (fr.y + h, fr.x)
+                } else {
+                    (-contact_of(s.used.view_of(), fr, w, h, bin), short)
+                }
+                if p1 < best1 - 1e-9 || ((p1 - best1).abs() <= 1e-9 && p2 < best2) {
+                    best1 = p1
+                    best2 = p2
+                    best = rect(fr.x, fr.y, w, h)
+                    best_rot = turn == 1
+                    found = true
+                }
+            }
+        }
+        if !found { return .None }
+        placed[idx] = Spot { x: best.x + pad * 0.5, y: best.y + pad * 0.5, rot: best_rot }
+        if rule == CP { s.used.push(best) }
+        split_free(mut s, best.x, best.y, best.x1, best.y1)
+    }
+    .Some(placed)
+}
+
+@derive(Copy)
+priv struct Keyed { a: f64, b: f64, id: u64 }
+
+/// Rectangle indices by descending key pair; ties keep their order.
+priv fn order_by(sizes: [(f64, f64)], kind: u64) -> Vec<u64> {
+    let keys: Vec<Keyed> = Vec.with_capacity(sizes.len())
+    for i in 0..sizes.len() {
+        let (w, h) = sizes[i]
+        let long = std.f64.max(w, h)
+        let short = std.f64.min(w, h)
+        let (a, b): (f64, f64) = if kind == 0 {
+            (long, w * h)
+        } else if kind == 1 {
+            (w * h, 0.0)
+        } else if kind == 2 {
+            (w + h, 0.0)
+        } else if kind == 3 {
+            ((w - h).abs(), w * h)
+        } else if kind == 4 {
+            (short, long)
+        } else {
+            (long / std.f64.max(short, 1e-6), w * h)
+        }
+        keys.push(Keyed { a, b, id: i })
+    }
+    keys.sort_by { x, y => cmp_f64(y.a, x.a).then(cmp_f64(y.b, x.b)) }
+    let out: Vec<u64> = Vec.with_capacity(sizes.len())
+    for k in keys { out.push(k.id) }
+    out
+}
+
+/// Try the policy's sort and rule first, then six orders by four rules, contact point for small
+/// sets, and finally a fixed series of pair swaps.
+pub fn pack_maxrects(sizes: [(f64, f64)], bin: f64, pad: f64, policy: sculta.uv_policy.UvPolicy) -> Option<Vec<Spot>> {
+    let n = sizes.len()
+    let s = Scratch { free: Vec.with_capacity(n * 4 + 16), next: Vec.with_capacity(n * 4 + 16), is_new: Vec.with_capacity(n * 4 + 16), used: Vec.with_capacity(n) }
+    let orders: Vec<Vec<u64>> = Vec.with_capacity(6)
+    for kind in 0..6 { orders.push(order_by(sizes, kind)) }
+    let p_sort = if policy.primary_sort.to_u64() < 5 { policy.primary_sort.to_u64() } else { 5 }
+    let p_rule = if policy.primary_heur < CP { policy.primary_heur } else { CP }
+    if p_rule != CP || n <= 36 {
+        if pack_single(sizes, orders[p_sort].view_of(), p_rule, bin, pad, mut s) is .Some(p) { return .Some(p) }
+    }
+    let fast: [u8; 4] = [BSSF, BLSF, BAF, BL]
+    for oi in 0..6 {
+        for rule in fast {
+            if oi == p_sort && rule == policy.primary_heur { continue }
+            if pack_single(sizes, orders[oi].view_of(), rule, bin, pad, mut s) is .Some(p) { return .Some(p) }
+        }
+    }
+    if n <= 36 {
+        let tries: [u64; 3] = [1, 0, 2]
+        for oi in tries {
+            if oi == p_sort && p_rule == CP { continue }
+            if pack_single(sizes, orders[oi].view_of(), CP, bin, pad, mut s) is .Some(p) { return .Some(p) }
+        }
+    }
+    if n >= 4 && n <= 28 && policy.perm_trials > 0 {
+        swap_search(sizes, orders[1].clone(), policy.perm_trials, bin, pad, mut s)
+    } else {
+        .None
+    }
+}
+
+@overflow(wrap)
+priv fn next_seed(seed: u64) -> u64 { seed * 6364136223846793005 + 1442695040888963407 }
+
+priv fn swap(mut v: Vec<u64>, i: u64, j: u64) {
+    let t = v[i]
+    v[i] = v[j]
+    v[j] = t
+}
+
+priv fn swap_search(sizes: [(f64, f64)], move order: Vec<u64>, trials: u64, bin: f64, pad: f64, mut s: Scratch) -> Option<Vec<Spot>> {
+    let n = sizes.len()
+    let seed: u64 = 0x9E37_79B9_7F4A_7C15 ^ n
+    for _ in 0..trials {
+        seed = next_seed(seed)
+        let i = (seed >> 33) % n
+        seed = next_seed(seed)
+        let j = (seed >> 33) % n
+        if i == j { continue }
+        swap(mut order, i, j)
+        if pack_single(sizes, order.view_of(), BSSF, bin, pad, mut s) is .Some(p) { return .Some(p) }
+        if pack_single(sizes, order.view_of(), BAF, bin, pad, mut s) is .Some(p) { return .Some(p) }
+        swap(mut order, i, j)
+    }
+    .None
+}

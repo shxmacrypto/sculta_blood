@@ -1,0 +1,117 @@
+namespace sculta.boolean
+
+@derive(Copy, Eq, Show)
+pub enum BoolOp { Union, Difference, Intersect }
+
+/// The operand and face an output face came from.
+@derive(Copy, Eq, Show)
+pub enum BooleanSource { Base(u64), Tool(u64) }
+
+/// Position of an output corner as weights of three corners of its source face.
+@derive(Copy, Eq, Show)
+pub struct CornerSample { pub indices: [u64; 3], pub weights: [f64; 3] }
+
+/// How a retry with a shifted tool led to the result a boolean returned.
+@derive(Copy, Eq, Show)
+pub enum ToolNudgeKind {
+    /// A shifted tool succeeded on the local patch.
+    Localized
+    /// A shifted tool succeeded on the whole mesh.
+    Global
+    /// A shifted union was clean but joined no shells, and no other shift did better.
+    Detached
+    /// No attempt was clean; the least bad one used a shifted tool.
+    BestEffort
+    /// A shifted cut or intersection left only a sliver, discarded as empty.
+    ThinResultSuppressed
+}
+
+/// Whether the returned geometry was computed from the shifted tool.
+pub fn ToolNudgeKind.perturbs_result(k: ToolNudgeKind) -> bool { k != .ThinResultSuppressed }
+
+/// One boolean whose result depended on a shifted tool.
+@derive(Copy, Eq)
+pub struct ToolNudge {
+    pub op_id: u32
+    /// Index of the shift that was used.
+    pub attempt: u64
+    pub kind: ToolNudgeKind
+    /// Largest distance a tool vertex moved, in model units.
+    pub displacement: Option<f64>
+    /// Approximate centre of the seam that failed before the shift.
+    pub failure_centroid: Option<[f64; 3]>
+    /// Axis letter and coordinate of a plane both operands share.
+    pub coplanar_plane: Option<(u8, f64)>
+    /// How far to extend the cutter or the overlap to clear the seam.
+    pub suggested_delta: Option<f64>
+    pub op: Option<BoolOp>
+}
+
+const NONE: u32 = 0xFFFF_FFFF
+
+/// Dense numbering of `u64` keys in first-come order.
+pub struct KeyMap { keys: Vec<u64>, slots: Vec<u32>, shift: u32 }
+
+pub fn KeyMap.new(expected: u64) -> KeyMap {
+    let bits: u32 = 4
+    while (1u64 << bits) < 2 * expected { bits += 1 }
+    KeyMap { keys: Vec.with_capacity<u64>(expected), slots: Vec.filled<u32>(1u64 << bits, NONE), shift: 64 - bits }
+}
+
+@inline pub fn KeyMap.slot_of(m: KeyMap, key: u64) -> u64 {
+    let mask = m.slots.len() - 1
+    let i = key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> m.shift
+    let slots = m.slots.view_of()
+    let keys = m.keys.view_of()
+    loop {
+        let s = slots[i]
+        if s == NONE || keys[s.to_u64()] == key { return i }
+        i = (i + 1) & mask
+    }
+}
+
+/// Number of `key`, or `NONE`.
+@inline pub fn KeyMap.find(m: KeyMap, key: u64) -> u32 { m.slots[m.slot_of(key)] }
+
+/// Number of `key`, added when missing. A new key gets the number `keys.len()` had before.
+@inline pub fn KeyMap.add(mut m: KeyMap, key: u64) -> u32 {
+    if 2 * (m.keys.len() + 1) > m.slots.len() { m.grow() }
+    let i = m.slot_of(key)
+    let s = m.slots[i]
+    if s != NONE { return s }
+    let id = m.keys.len().to_u32()
+    m.slots[i] = id
+    m.keys.push(key)
+    id
+}
+
+@cold pub fn KeyMap.grow(mut m: KeyMap) {
+    m.slots = Vec.filled<u32>(2 * m.slots.len(), NONE)
+    m.shift -= 1
+    for k in 0..m.keys.len() {
+        let i = m.slot_of(m.keys[k])
+        m.slots[i] = k.to_u32()
+    }
+}
+
+@inline priv fn edge_key(a: u32, b: u32) -> u64 {
+    if a < b { (a.to_u64() << 32) | b.to_u64() } else { (b.to_u64() << 32) | a.to_u64() }
+}
+
+/// Root of `i` in the disjoint sets `parent`, halving the path on the way.
+@inline priv fn find_root(mut parent: Vec<u32>, i: u32) -> u32 {
+    let x = i
+    while parent[x.to_u64()] != x {
+        let up = parent[parent[x.to_u64()].to_u64()]
+        parent[x.to_u64()] = up
+        x = up
+    }
+    x
+}
+
+/// Join two sets. The smaller number becomes the root.
+@inline priv fn join_sets(mut parent: Vec<u32>, a: u32, b: u32) {
+    let ra = find_root(mut parent, a)
+    let rb = find_root(mut parent, b)
+    if ra < rb { parent[rb.to_u64()] = ra } else { parent[ra.to_u64()] = rb }
+}

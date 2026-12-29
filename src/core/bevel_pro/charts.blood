@@ -1,0 +1,594 @@
+namespace sculta.bevel_pro
+
+/// UVs closer than this in both coordinates belong to one island.
+const UV_SEAM_TOL: f64 = 0.0001001
+
+/// Affine maps from the plane of one face to its UVs and colours.
+priv struct FaceChart {
+    origin: sculta.math.Vec3
+    normal: sculta.math.Vec3
+    e1: sculta.math.Vec3
+    e2: sculta.math.Vec3
+    /// `[c0, cx, cy]` for u and v, then for the four colour channels.
+    uv: Option<[[f64; 3]; 2]>
+    color: Option<[[f64; 3]; 4]>
+    uv_area: f64
+    /// Its triangles in `VertexCapCharts.tris`.
+    first_tri: u32
+    last_tri: u32
+}
+
+/// Samples the UVs and colours of a mesh at any point near its faces, for the new faces of a bevel.
+/// It never mixes UV islands.
+pub struct VertexCapCharts {
+    mesh: sculta.mesh.PolyMesh
+    charts: Vec<FaceChart>
+    /// Face-local corners of every triangle.
+    tris: Vec<[u32; 3]>
+    edges: sculta.selector.EdgeTable
+    has_uvs: bool
+    has_colors: bool
+    scale: f64
+}
+
+priv fn bad(move msg: str) -> sculta.Error { sculta.Error { msg } }
+
+/// Fails if a UV or colour layer covers only part of the mesh or is not finite.
+pub fn VertexCapCharts.new(m: sculta.mesh.PolyMesh) -> VertexCapCharts fails { sculta.Error } {
+    if m.faces.len() == 0 || m.verts.len() == 0 { fail bad("bevel charts: empty mesh") }
+    let (has_uvs, has_colors) = (false, false)
+    for f in m.faces {
+        has_uvs = has_uvs || sculta.ops.has_uv(m, f)
+        has_colors = has_colors || sculta.ops.has_color(m, f)
+    }
+    let charts: Vec<FaceChart> = Vec.with_capacity(m.faces.len())
+    let tris: Vec<[u32; 3]> = []
+    let xy: Vec<(f64, f64)> = []
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        if f.n < 3 { fail bad("bevel charts: degenerate face $fi") }
+        let (start, n) = (f.start.to_u64(), f.n.to_u64())
+        if has_uvs {
+            if !sculta.ops.has_uv(m, f) { fail bad("bevel charts: incomplete UV layer on face $fi (0 for $n verts)") }
+            for k in start..start + n {
+                if !m.uvs[k][0].is_finite() || !m.uvs[k][1].is_finite() { fail bad("bevel charts: non-finite UV on face $fi") }
+            }
+        }
+        if has_colors {
+            if !sculta.ops.has_color(m, f) { fail bad("bevel charts: incomplete color layer on face $fi (0 for $n verts)") }
+            for k in start..start + n {
+                for c in 0..4 {
+                    if !m.colors[k][c].is_finite() { fail bad("bevel charts: non-finite color on face $fi") }
+                }
+            }
+        }
+        let first = tris.len()
+        m.triangulate_face_corners_into(fi, mut tris)
+        charts.push(chart_of(m, fi, has_uvs, has_colors, tris, first, mut xy))
+    }
+    VertexCapCharts { mesh: m.clone(), charts, tris, edges: sculta.selector.EdgeTable.of(m, .None), has_uvs, has_colors, scale: m.aabb().size().len().max(1.0) }
+}
+
+priv fn chart_of(m: sculta.mesh.PolyMesh, fi: u64, uvs: bool, colors: bool, tris: [[u32; 3]], first: u64, mut xy: Vec<(f64, f64)>) -> FaceChart {
+    let l = m.loop_of(fi)
+    let start = m.faces[fi].start.to_u64()
+    let origin = m.verts[l[0].to_u64()]
+    let normal = m.face_normal(fi)
+    if normal.len_sq() < 0.5 { normal = sculta.math.Z }
+    let e1 = sculta.math.ZERO
+    for k in 1..l.len() {
+        let d = m.verts[l[k].to_u64()].sub(origin)
+        let flat = d.sub(normal.mul(d.dot(normal)))
+        if flat.len_sq() > 1e-18 {
+            e1 = flat.normalized()
+            break
+        }
+    }
+    if e1.len_sq() < 0.5 { e1 = normal.cross(if normal.x.abs() < 0.9 { sculta.math.X } else { sculta.math.Y }).normalized() }
+    let e2 = normal.cross(e1).normalized()
+    xy.clear()
+    for v in l {
+        let rel = m.verts[v.to_u64()].sub(origin)
+        xy.push((rel.dot(e1), rel.dot(e2)))
+    }
+    let c = FaceChart { origin, normal, e1, e2, uv: .None, color: .None, uv_area: 0.0, first_tri: first.to_u32(), last_tri: tris.len().to_u32() }
+    if uvs {
+        for t in first..tris.len() {
+            let a = m.uvs[start + tris[t][0].to_u64()]
+            let b = m.uvs[start + tris[t][1].to_u64()]
+            let d = m.uvs[start + tris[t][2].to_u64()]
+            let (ux, uy) = (b[0].to_f64() - a[0].to_f64(), b[1].to_f64() - a[1].to_f64())
+            let (vx, vy) = (d[0].to_f64() - a[0].to_f64(), d[1].to_f64() - a[1].to_f64())
+            c.uv_area += 0.5 * (ux * vy - uy * vx).abs()
+        }
+        let us = fit(xy) { i => m.uvs[start + i][0].to_f64() }
+        let vs = fit(xy) { i => m.uvs[start + i][1].to_f64() }
+        if us is .Some(u) {
+            if vs is .Some(v) { c.uv = .Some([u, v]) }
+        }
+    }
+    if colors {
+        let all: [[f64; 3]; 4] = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+        let good = true
+        for ch in 0..4 {
+            let line = fit(xy) { i => m.colors[start + i][ch].to_f64() }
+            if line is .Some(k) { all[ch] = k } else { good = false }
+        }
+        if good { c.color = .Some(all) }
+    }
+    c
+}
+
+/// Least-squares fit of `c0 + cx * x + cy * y` to a value per point.
+priv fn fit(xy: [(f64, f64)], value: (u64) -> f64) -> Option<[f64; 3]> {
+    let a: [[f64; 4]; 3] = [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]
+    for p in 0..xy.len() {
+        let r: [f64; 4] = [1.0, xy[p].0, xy[p].1, value(p)]
+        for i in 0..3 {
+            for j in 0..4 { a[i][j] += r[i] * r[j] }
+        }
+    }
+    for col in 0..3 {
+        let pivot = col
+        for row in col + 1..3 {
+            if a[row][col].abs() > a[pivot][col].abs() { pivot = row }
+        }
+        if !(a[pivot][col].abs() > 1e-18) { return .None }
+        let top = a[pivot]
+        a[pivot] = a[col]
+        a[col] = top
+        let inv = 1.0 / top[col]
+        for row in col + 1..3 {
+            let f = a[row][col] * inv
+            for k in col..4 { a[row][k] -= f * top[k] }
+        }
+    }
+    let x: [f64; 3] = [0.0, 0.0, 0.0]
+    x[2] = a[2][3] / a[2][2]
+    x[1] = (a[1][3] - a[1][2] * x[2]) / a[1][1]
+    x[0] = (a[0][3] - a[0][1] * x[1] - a[0][2] * x[2]) / a[0][0]
+    if x[0].is_finite() && x[1].is_finite() && x[2].is_finite() { .Some(x) } else { .None }
+}
+
+/// The corners of face `fi` nearest to `p` with their weights when `p`, seen along the normal, lies
+/// on the face, and its place in the plane.
+priv fn locate(c: VertexCapCharts, fi: u64, p: sculta.math.Vec3) -> (Option<([u64; 3], [f64; 3])>, f64, f64) {
+    let ch = c.charts[fi]
+    let q = p.sub(ch.normal.mul(p.sub(ch.origin).dot(ch.normal)))
+    let start = c.mesh.faces[fi].start.to_u64()
+    let best = std.f64.INFINITY
+    let hit: ([u64; 3], [f64; 3]) = ([0, 0, 0], [0.0, 0.0, 0.0])
+    for t in ch.first_tri.to_u64()..ch.last_tri.to_u64() {
+        let k: [u64; 3] = [start + c.tris[t][0].to_u64(), start + c.tris[t][1].to_u64(), start + c.tris[t][2].to_u64()]
+        let corners = [c.mesh.verts[c.mesh.corners[k[0]].to_u64()], c.mesh.verts[c.mesh.corners[k[1]].to_u64()], c.mesh.verts[c.mesh.corners[k[2]].to_u64()]]
+        if sculta.spatial.closest_barycentric_on_tri(q, corners) is .Some(h) {
+            if h.0 < best {
+                best = h.0
+                hit = (k, h.1)
+            }
+        }
+    }
+    let rel = q.sub(ch.origin)
+    let reach = 1e-6 * c.scale
+    (if best <= reach * reach { .Some(hit) } else { .None }, rel.dot(ch.e1), rel.dot(ch.e2))
+}
+
+/// The UV of face `fi` at `p`.
+pub fn VertexCapCharts.sample_uv(c: VertexCapCharts, fi: u64, p: sculta.math.Vec3) -> [f32; 2] {
+    let out: [f32; 2] = [0.0, 0.0]
+    if !c.has_uvs { return out }
+    let (hit, x, y) = locate(c, fi, p)
+    if hit is .Some(h) {
+        let (k, w) = h
+        for i in 0..2 { out[i] = (w[0] * c.mesh.uvs[k[0]][i].to_f64() + w[1] * c.mesh.uvs[k[1]][i].to_f64() + w[2] * c.mesh.uvs[k[2]][i].to_f64()).to_f32() }
+        return out
+    }
+    let .Some(a) = c.charts[fi].uv else { return c.mesh.uvs[c.mesh.faces[fi].start.to_u64()] }
+    for i in 0..2 { out[i] = (a[i][0] + a[i][1] * x + a[i][2] * y).to_f32() }
+    out
+}
+
+/// The colour of face `fi` at `p`.
+pub fn VertexCapCharts.sample_color(c: VertexCapCharts, fi: u64, p: sculta.math.Vec3) -> [f32; 4] {
+    let out: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+    if !c.has_colors { return out }
+    let (hit, x, y) = locate(c, fi, p)
+    if hit is .Some(h) {
+        let (k, w) = h
+        for i in 0..4 { out[i] = (w[0] * c.mesh.colors[k[0]][i].to_f64() + w[1] * c.mesh.colors[k[1]][i].to_f64() + w[2] * c.mesh.colors[k[2]][i].to_f64()).to_f32() }
+        return out
+    }
+    let .Some(a) = c.charts[fi].color else { return c.mesh.colors[c.mesh.faces[fi].start.to_u64()] }
+    for i in 0..4 { out[i] = (a[i][0] + a[i][1] * x + a[i][2] * y).to_f32() }
+    out
+}
+
+/// UV of vertex `v` in face `fi`.
+priv fn corner_uv(c: VertexCapCharts, fi: u64, v: u32) -> Option<[f32; 2]> {
+    if !c.has_uvs { return .None }
+    let l = c.mesh.loop_of(fi)
+    for i in 0..l.len() {
+        if l[i] == v { return .Some(c.mesh.uvs[c.mesh.faces[fi].start.to_u64() + i]) }
+    }
+    .None
+}
+
+priv fn uvs_match(a: [f32; 2], b: [f32; 2]) -> bool {
+    (a[0].to_f64() - b[0].to_f64()).abs() <= UV_SEAM_TOL && (a[1].to_f64() - b[1].to_f64()).abs() <= UV_SEAM_TOL
+}
+
+/// Whether the two faces at an edge have the same UVs along it.
+pub fn VertexCapCharts.edge_is_uv_continuous(c: VertexCapCharts, u: u64, v: u64) -> bool {
+    if !c.has_uvs { return true }
+    let uses = sculta.ops.uses_of(c.edges, u.to_u32(), v.to_u32())
+    if uses.len() != 2 { return false }
+    for w in [u.to_u32(), v.to_u32()] {
+        let .Some(a) = corner_uv(c, uses[0].face.to_u64(), w) else { return false }
+        let .Some(b) = corner_uv(c, uses[1].face.to_u64(), w) else { return false }
+        if !uvs_match(a, b) { return false }
+    }
+    true
+}
+
+/// Whether all `faces` have the same UV at vertex `v`.
+pub fn VertexCapCharts.vertex_is_uv_continuous(c: VertexCapCharts, v: u64, faces: [u64]) -> bool {
+    if !c.has_uvs || faces.len() <= 1 { return true }
+    let .Some(first) = corner_uv(c, faces[0], v.to_u32()) else { return true }
+    for i in 1..faces.len() {
+        let .Some(uv) = corner_uv(c, faces[i], v.to_u32()) else { return false }
+        if !uvs_match(first, uv) { return false }
+    }
+    true
+}
+
+/// The face with the largest area in the UV map, or the lowest index.
+pub fn VertexCapCharts.pick_representative_face(c: VertexCapCharts, faces: [u64]) -> u64 {
+    if faces.len() == 0 { return 0 }
+    let best = faces[0]
+    if !c.has_uvs { return best }
+    for i in 1..faces.len() {
+        let gain = c.charts[faces[i]].uv_area - c.charts[best].uv_area
+        if gain > 1e-9 || (gain.abs() <= 1e-9 && faces[i] < best) { best = faces[i] }
+    }
+    best
+}
+
+/// The face that colours the middle of the patch at `v`.
+priv fn middle_face(c: VertexCapCharts, v: u64, faces: [u64]) -> u64 {
+    if c.vertex_is_uv_continuous(v, faces) { lowest(faces) } else { c.pick_representative_face(faces) }
+}
+
+priv fn lowest(faces: [u64]) -> u64 {
+    let out = faces[0]
+    for f in faces { out = std.num.min(out, f) }
+    out
+}
+
+/// UVs and colours at `(face, point)` places.
+priv fn sample_all(c: VertexCapCharts, face: u64, places: [(u64, sculta.math.Vec3)]) -> JunctionSample {
+    JunctionSample {
+        face,
+        uvs: if c.has_uvs { [c.sample_uv(p.0, p.1) for p in places] } else { [] },
+        colors: if c.has_colors { [c.sample_color(p.0, p.1) for p in places] } else { [] },
+    }
+}
+
+/// Direction in the plane of face `fi` from its edge `(u, v)` into the face.
+priv fn inward(c: VertexCapCharts, fi: u64, u: u64, v: u64) -> sculta.math.Vec3 {
+    let l = c.mesh.loop_of(fi)
+    let edge = c.mesh.verts[v].sub(c.mesh.verts[u]).normalized()
+    let forward = false
+    for i in 0..l.len() { forward = forward || (l[i].to_u64() == u && l[if i + 1 < l.len() { i + 1 } else { 0 }].to_u64() == v) }
+    c.charts[fi].normal.cross(if forward { edge } else { edge.neg() })
+}
+
+priv fn nearest_on_segment(p: sculta.math.Vec3, a: sculta.math.Vec3, b: sculta.math.Vec3) -> sculta.math.Vec3 {
+    let along = b.sub(a)
+    let len2 = along.len_sq()
+    a.add_scaled(along, if len2 > 0.0 { (p.sub(a).dot(along) / len2).clamp(0.0, 1.0) } else { 0.0 })
+}
+
+/// Whether two consecutive quads share the long side where a strip leaves the first through its
+/// corners 0 and 3 (`out` 0) or 1 and 2 (`out` 1).
+priv fn joined(p: [sculta.math.Vec3; 4], q: [sculta.math.Vec3; 4], out: u64, tol: f64) -> bool {
+    let (a, b, c, d): (u64, u64, u64, u64) = if out == 0 { (0, 3, 1, 2) } else { (1, 2, 0, 3) }
+    p[a].sub(q[c]).len() <= tol && p[b].sub(q[d]).len() <= tol
+}
+
+/// UVs and colours for the quads across one bevelled edge `(u, v)`.
+///
+/// `quads` lists them in order across the strip, from either side. Corners 0 and 3 of a quad lie on
+/// one long side, corners 1 and 2 on the other, and neighbours share a long side.
+///
+/// The half of the strip nearer to a face takes that face as its source; the middle quad of an odd
+/// count takes the lower-numbered one. Across a continuous edge the middle quad samples each long
+/// side from the face on that side. At a UV seam every quad samples its own source only, and the
+/// long sides where the source changes sample the old edge, where both charts end.
+pub fn VertexCapCharts.strip_samples(c: VertexCapCharts, u: u64, v: u64, quads: [[sculta.math.Vec3; 4]]) -> Vec<StripSample> fails { sculta.Error } {
+    let uses = if u < c.mesh.verts.len() && v < c.mesh.verts.len() && u != v { sculta.ops.uses_of(c.edges, u.to_u32(), v.to_u32()).len() } else { 0 }
+    if uses != 2 { fail bad("strip_samples: edge ($u, $v) does not have two faces") }
+    let pair = sculta.ops.uses_of(c.edges, u.to_u32(), v.to_u32())
+    let (f0, f1) = (pair[0].face.to_u64(), pair[1].face.to_u64())
+    let count = quads.len()
+    if count == 0 { fail bad("strip_samples: no quads") }
+    for q in quads {
+        for p in q {
+            if !p.is_finite() { fail bad("strip_samples: a quad corner is not finite") }
+        }
+    }
+    let (pu, pv) = (c.mesh.verts[u], c.mesh.verts[v])
+    let tol = 1e-6 * pv.sub(pu).len()
+    let far: u64 = 2
+    for side in [1u64, 0u64] {
+        let all = far == 2
+        for i in 1..count { all = all && joined(quads[i - 1], quads[i], side, tol) }
+        if all { far = side }
+    }
+    if far == 2 { fail bad("strip_samples: consecutive quads do not share a long side") }
+
+    // Going from the strip's start to its end leads away from the face it starts beside.
+    let (first, last) = (quads[0], quads[count - 1])
+    let entry = if far == 1 { first[0].add(first[3]) } else { first[1].add(first[2]) }
+    let exit = if far == 1 { last[1].add(last[2]) } else { last[0].add(last[3]) }
+    let at_f0 = entry.sub(exit).dot(inward(c, f0, u, v).sub(inward(c, f1, u, v))) >= 0.0
+    let (start, end) = if at_f0 { (f0, f1) } else { (f1, f0) }
+    let seam = !c.edge_is_uv_continuous(u, v)
+    let out: Vec<StripSample> = Vec.with_capacity(count)
+    for s in 0..count {
+        let face = source_of(s, count, start, end)
+        let before = if s == 0 { start } else { source_of(s - 1, count, start, end) }
+        let after = if s + 1 == count { end } else { source_of(s + 1, count, start, end) }
+        let places: Vec<(u64, sculta.math.Vec3)> = []
+        for corner in 0..4 {
+            let near = (corner == 0 || corner == 3) == (far == 1)
+            let p = quads[s][corner]
+            places.push(
+                if seam && (if near { before } else { after }) != face {
+                    (face, nearest_on_segment(p, pu, pv))
+                } else if !seam && 2 * s + 1 == count {
+                    (if near { start } else { end }, p)
+                } else {
+                    (face, p)
+                },
+            )
+        }
+        let got = sample_all(c, face, places)
+        out.push(StripSample { face, uvs: got.uvs.clone(), colors: got.colors.clone() })
+    }
+    out
+}
+
+/// The face that quad `s` of `count` across a strip belongs to.
+priv fn source_of(s: u64, count: u64, start: u64, end: u64) -> u64 {
+    if 2 * s + 1 < count { start } else if 2 * s + 1 > count { end } else { std.num.min(start, end) }
+}
+
+/// Which selected edges are UV seams, and which belong to a connected selection that touches one.
+pub fn VertexCapCharts.strip_layer_mask(c: VertexCapCharts, edges: [(u64, u64)]) -> StripLayerMask fails { sculta.Error } {
+    let seams: Vec<bool> = []
+    let seen: Set<u64> = Set.new()
+    let nv = c.mesh.verts.len()
+    for e in edges {
+        let (u, v) = e
+        if u == v { fail bad("strip_layer_mask: degenerate edge ($u, $v)") }
+        let there = u < nv && v < nv
+        if there && !seen.insert(sculta.ops.edge_key(u.to_u32(), v.to_u32())) { fail bad("strip_layer_mask: duplicate edge ($u, $v)") }
+        let n = if there { sculta.ops.uses_of(c.edges, u.to_u32(), v.to_u32()).len() } else { 0 }
+        if n == 0 { fail bad("strip_layer_mask: missing edge ($u, $v)") }
+        if n != 2 { fail bad("strip_layer_mask: non-manifold edge ($u, $v)") }
+        seams.push(!c.edge_is_uv_continuous(u, v))
+    }
+    // Vertices of selections that touch a seam, spread along the edges until nothing changes.
+    let marked: Vec<bool> = Vec.filled(nv, false)
+    for i in 0..edges.len() {
+        if seams[i] {
+            marked[edges[i].0] = true
+            marked[edges[i].1] = true
+        }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for e in edges {
+            if marked[e.0] != marked[e.1] {
+                marked[e.0] = true
+                marked[e.1] = true
+                changed = true
+            }
+        }
+    }
+    StripLayerMask { seams, independent_samples: [marked[e.0] for e in edges] }
+}
+
+/// Give corners that share an output vertex one UV where they come from one island.
+///
+/// In input order, every corner joins the first group of its output vertex whose first member had
+/// the same UV in the source mesh, or starts a new one. Each group gets its mean. Nothing changes
+/// when a corner is invalid.
+pub fn VertexCapCharts.merge_corner_uvs(c: VertexCapCharts, mut corners: [BevelUvCorner]) fails { sculta.Error } {
+    // Per output vertex its first group; per group its first corner, sums, size and next group.
+    let first_group: Map<u64, u64> = Map.new()
+    let head: Vec<u64> = []
+    let sums: Vec<(f64, f64)> = []
+    let sizes: Vec<u64> = []
+    let next: Vec<Option<u64>> = []
+    let group_of: Vec<u64> = []
+    for i in 0..corners.len() {
+        let k = corners[i]
+        if !k.uv[0].is_finite() || !k.uv[1].is_finite() { fail bad("merge_corner_uvs: corner $i has a non-finite UV") }
+        if k.src_face >= c.mesh.faces.len() { fail bad("merge_corner_uvs: source face ${k.src_face} does not exist") }
+        let found = false
+        for v in c.mesh.loop_of(k.src_face) { found = found || v.to_u64() == k.src_vert }
+        if !found { fail bad("merge_corner_uvs: source face ${k.src_face} does not contain vertex ${k.src_vert}") }
+        let group = first_group.lookup(k.out_vert)
+        let last: Option<u64> = .None
+        while group is .Some(g) {
+            let h = corners[head[g]]
+            if last.is_none() && h.src_vert != k.src_vert {
+                fail bad("merge_corner_uvs: output vertex ${k.out_vert} comes from both vertex ${h.src_vert} and ${k.src_vert}")
+            }
+            if same_island(c, h, k) { break }
+            last = group
+            group = next[g]
+        }
+        let g = group ?? head.len()
+        if group.is_none() {
+            head.push(i)
+            sums.push((0.0, 0.0))
+            sizes.push(0)
+            next.push(.None)
+            if last is .Some(l) { next[l] = .Some(g) } else { first_group.insert(k.out_vert, g) }
+        }
+        group_of.push(g)
+        sums[g] = (sums[g].0 + k.uv[0].to_f64(), sums[g].1 + k.uv[1].to_f64())
+        sizes[g] += 1
+    }
+    for i in 0..corners.len() {
+        let g = group_of[i]
+        let n = sizes[g].to_f64()
+        if sizes[g] > 1 { corners[i].uv = [(sums[g].0 / n).to_f32(), (sums[g].1 / n).to_f32()] }
+    }
+}
+
+priv fn same_island(c: VertexCapCharts, a: BevelUvCorner, b: BevelUvCorner) -> bool {
+    let .Some(x) = corner_uv(c, a.src_face, a.src_vert.to_u32()) else { return true }
+    let .Some(y) = corner_uv(c, b.src_face, b.src_vert.to_u32()) else { return true }
+    uvs_match(x, y)
+}
+
+/// UVs and colours for the corner patch at vertex `v`, where every edge is bevelled.
+///
+/// `spokes` are the neighbours of `v` in cyclic order: the face between two consecutive spokes runs
+/// from the second, through `v`, to the first. `grid` holds the patch polygons as the bevel makes
+/// them: sector by sector, then the central polygon of an odd `segments`.
+///
+/// Blocks sample the face of their sector. A quad that joins two sectors samples the lower-numbered
+/// of their faces, at the edge between them if that edge is a seam. The central polygon takes the
+/// lowest-numbered face, or at a seam one representative face. The single polygon of a one-segment
+/// bevel samples each corner from the nearest face plane if UVs are continuous around `v`.
+pub fn VertexCapCharts.junction_samples(c: VertexCapCharts, v: u64, spokes: [u64], segments: u64, grid: [Vec<sculta.math.Vec3>]) -> Vec<JunctionSample> fails { sculta.Error } {
+    let faces = faces_between(c, v, spokes)?
+    let m = spokes.len()
+    check_patch(grid, m, segments)?
+    let continuous = c.vertex_is_uv_continuous(v, faces)
+    let central = middle_face(c, v, faces)
+    let out: Vec<JunctionSample> = Vec.with_capacity(grid.len())
+    if segments == 1 {
+        let places: Vec<(u64, sculta.math.Vec3)> = []
+        for p in grid[0] {
+            let best = if continuous { faces[0] } else { central }
+            if continuous {
+                for f in faces {
+                    if height(c, f, p) < height(c, best, p) { best = f }
+                }
+            }
+            places.push((best, p))
+        }
+        out.push(sample_all(c, central, places))
+        return out
+    }
+    let half = segments / 2
+    let joins = if segments % 2 == 0 { 0 } else { half }
+    let per_sector = half * half + joins
+    let beside = match_sectors(c, v, faces, spokes, grid, per_sector)
+    for k in 0..m {
+        let (here, before) = (beside[k], beside[(k + m - 1) % m])
+        // Faces i and i + 1 meet at spoke i + 1.
+        let spoke = spokes[if (before + 1) % m == here { here } else { before }]
+        let seam = !c.edge_is_uv_continuous(v, spoke)
+        let joint = std.num.min(faces[here], faces[before])
+        for i in 0..per_sector {
+            let polygon = grid[k * per_sector + i]
+            let face = if i < half * half { faces[here] } else { joint }
+            let snap = seam && i >= half * half
+            out.push(sample_all(c, face, [(face, if snap { nearest_on_segment(p, c.mesh.verts[v], c.mesh.verts[spoke]) } else { p }) for p in polygon]))
+        }
+    }
+    if joins > 0 { out.push(sample_all(c, central, [(central, p) for p in grid[m * per_sector]])) }
+    out
+}
+
+/// Distance of `p` from the plane of face `f`.
+priv fn height(c: VertexCapCharts, f: u64, p: sculta.math.Vec3) -> f64 { p.sub(c.charts[f].origin).dot(c.charts[f].normal).abs() }
+
+/// The faces around `v`, where entry `i` lies between spokes `i` and `i + 1`.
+priv fn faces_between(c: VertexCapCharts, v: u64, spokes: [u64]) -> Vec<u64> fails { sculta.Error } {
+    let m = spokes.len()
+    if v >= c.mesh.verts.len() { fail bad("junction_samples: vertex $v does not exist") }
+    if m < 3 { fail bad("junction_samples: at least three spokes are needed") }
+    for i in 0..m {
+        let s = spokes[i]
+        let repeated = s == v
+        for j in 0..i { repeated = repeated || spokes[j] == s }
+        if repeated { fail bad("junction_samples: spoke $s is repeated or is the vertex itself") }
+    }
+    let faces: Vec<u64> = []
+    for i in 0..m {
+        let (spoke, next) = (spokes[i], spokes[(i + 1) % m])
+        let there = spoke < c.mesh.verts.len()
+        if !there || sculta.ops.uses_of(c.edges, v.to_u32(), spoke.to_u32()).len() == 0 { fail bad("junction_samples: ($v, $spoke) is not an edge") }
+        let face: Option<u64> = .None
+        for e in sculta.ops.uses_of(c.edges, v.to_u32(), spoke.to_u32()) {
+            let l = c.mesh.loop_of(e.face.to_u64())
+            let n = l.len()
+            for k in 0..n {
+                if face.is_none() && l[k].to_u64() == v && l[(k + n - 1) % n].to_u64() == next && l[(k + 1) % n].to_u64() == spoke { face = .Some(e.face.to_u64()) }
+            }
+        }
+        let .Some(f) = face else { fail bad("junction_samples: no face runs from $next through $v to $spoke; list the spokes in the other direction") }
+        faces.push(f)
+    }
+    let around: u64 = 0
+    for fi in 0..c.mesh.faces.len() {
+        let here = false
+        for w in c.mesh.loop_of(fi) { here = here || w.to_u64() == v }
+        if here { around += 1 }
+    }
+    if around != m { fail bad("junction_samples: the spokes do not cover every face at $v") }
+    faces
+}
+
+/// Check that `grid` has the polygons of a patch with `m` sectors.
+priv fn check_patch(grid: [Vec<sculta.math.Vec3>], m: u64, segments: u64) fails { sculta.Error } {
+    if segments == 0 { fail bad("junction_samples: at least one segment is needed") }
+    let half = segments / 2
+    let odd = segments % 2
+    // More segments than polygons cannot fit, and could overflow the product.
+    let quads = if half > grid.len() { std.u64.MAX } else { half * (half + odd) * m }
+    if grid.len() < odd || grid.len() - odd != quads { fail bad("junction_samples: ${grid.len()} polygons do not make a patch of $m sectors and $segments segments") }
+    for i in 0..grid.len() {
+        let corners = if i < quads { 4 } else { m }
+        if grid[i].len() != corners { fail bad("junction_samples: polygon $i must have $corners corners") }
+        for p in grid[i] {
+            if !p.is_finite() { fail bad("junction_samples: polygon $i has a non-finite corner") }
+        }
+    }
+}
+
+/// Pair the sectors of a patch with the faces around `v`, both cyclic. Of all rotations in both
+/// directions, take the one where each sector's first polygon lies best in the angle its face spans
+/// at `v`; on a tie, the first one tried.
+priv fn match_sectors(c: VertexCapCharts, v: u64, faces: [u64], spokes: [u64], grid: [Vec<sculta.math.Vec3>], per_sector: u64) -> Vec<u64> {
+    let m = faces.len()
+    let origin = c.mesh.verts[v]
+    let score: Vec<f64> = Vec.filled(m * m, -1.0)
+    for i in 0..m {
+        let axis = inward(c, faces[i], v, spokes[i]).add(inward(c, faces[i], v, spokes[(i + 1) % m])).normalized()
+        for k in 0..m {
+            for p in grid[k * per_sector] { score[i * m + k] = score[i * m + k].max(p.sub(origin).normalized().dot(axis)) }
+        }
+    }
+    let best = -std.f64.INFINITY
+    let out: Vec<u64> = [k for k in 0..m]
+    for step in [1u64, m - 1] {
+        for start in 0..m {
+            let sum: f64 = 0.0
+            for k in 0..m { sum += score[(start + k * step) % m * m + k] }
+            if sum > best + 1e-9 {
+                best = sum
+                for k in 0..m { out[k] = (start + k * step) % m }
+            }
+        }
+    }
+    out
+}

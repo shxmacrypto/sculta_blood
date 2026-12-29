@@ -1,0 +1,100 @@
+namespace sculta.boolean
+
+/// What one pass over the operands gave. `bad` counts the edges left open; `NEVER` means that the
+/// surfaces could not even be cut.
+pub struct Pass { mesh: sculta.mesh.PolyMesh, bad: u64, spot: sculta.math.Aabb, copied: u64, foreign: bool }
+
+const NEVER: u64 = 0xFFFF_FFFF
+
+priv fn near_faces(m: sculta.mesh.PolyMesh, s: Solid, box: sculta.math.Aabb, pad: f64, mut near: Vec<bool>, mut list: Vec<u32>) {
+    near.clear()
+    list.clear()
+    for fi in 0..m.faces.len() {
+        let hit = s.boxes[fi].overlaps(box, pad)
+        near.push(hit)
+        if hit { list.push(fi.to_u32()) }
+    }
+}
+
+/// Give vertices of the near faces that lie at the same place one number, in `weld`. Solids that touch
+/// along an edge keep their own copies of its points, and the other operand must meet them once.
+/// All faces around such points join the near ones. Returns whether there are any.
+priv fn weld_copies(m: sculta.mesh.PolyMesh, base: u32, mut weld: Vec<u32>, mut near: Vec<bool>, mut list: Vec<u32>) -> bool {
+    let places = KeyMap.new(2 * list.len() + 8)
+    let first: Vec<u32> = []
+    let shared: Vec<bool> = []
+    for fi in list {
+        for v in m.loop_of(fi.to_u64()) {
+            let p = m.verts[v.to_u64()].add(sculta.math.ZERO)
+            let key = p.x.to_bits().wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            key = (key ^ (key >> 32) ^ p.y.to_bits()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            key = (key ^ (key >> 32) ^ p.z.to_bits()).wrapping_mul(0x94D0_49BB_1331_11EB)
+            let i = places.add(key).to_u64()
+            if i == first.len() {
+                first.push(v)
+            } else if first[i] != v && m.verts[first[i].to_u64()] == m.verts[v.to_u64()] {
+                if shared.len() == 0 { shared = Vec.filled<bool>(m.verts.len(), false) }
+                shared[v.to_u64()] = true
+                shared[first[i].to_u64()] = true
+                weld[(base + v).to_u64()] = base + first[i]
+            }
+        }
+    }
+    if shared.len() == 0 { return false }
+    list.clear()
+    for fi in 0..m.faces.len() {
+        if !near[fi] { for v in m.loop_of(fi) { if shared[v.to_u64()] { near[fi] = true } } }
+        if near[fi] { list.push(fi.to_u32()) }
+    }
+    true
+}
+
+/// Combine `a` and `b`, treating points within `eps` as the same.
+priv fn run_pass(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, mut solid_a: Solid, mut solid_b: Solid, box_a: sculta.math.Aabb, box_b: sculta.math.Aabb, op: BoolOp, b_name: Option<str>, op_id: u32, eps: f64) -> Pass {
+    let near_a: Vec<bool> = []
+    let near_b: Vec<bool> = []
+    let list_a: Vec<u32> = []
+    let list_b: Vec<u32> = []
+    near_faces(a, solid_a, box_b, 4.0 * eps, mut near_a, mut list_a)
+    near_faces(b, solid_b, box_a, 4.0 * eps, mut near_b, mut list_b)
+    let nv = a.verts.len() + b.verts.len()
+    let pos = Vec.with_capacity<sculta.math.Vec3>(nv + nv / 4 + 64)
+    pos.append_copy(a.verts)
+    pos.append_copy(b.verts)
+    let weld = Vec.with_capacity<u32>(nv)
+    for i in 0..nv { weld.push(i.to_u32()) }
+    let nb0 = a.verts.len().to_u32()
+    let copies = weld_copies(a, 0, mut weld, mut near_a, mut list_a)
+    if weld_copies(b, nb0, mut weld, mut near_b, mut list_b) { copies = true }
+    let k = Arr {
+        eps, pos, weld, nb0, corners: [], prims: [], facets: [], half: [], edges: [], prim_b: 0, facet_b: 0, edge_b: 0,
+        v_half: Vec.filled<u32>(nv, NONE), v_contact: Vec.filled<u32>(nv, NONE), contacts: [], pairs: KeyMap.new(64), pair_points: [],
+        seams: KeyMap.new(64), links: [], chain: [], pieces: [],
+    }
+    k.add_mesh(a, 0, 0, list_a, a.uvs.len() == 0 && a.colors.len() == 0)
+    k.prim_b = k.prims.len().to_u32()
+    k.facet_b = k.facets.len().to_u32()
+    k.edge_b = k.edges.len().to_u32()
+    k.add_mesh(b, 1, k.nb0, list_b, b.uvs.len() == 0 && b.colors.len() == 0)
+    let verts_a: Vec<u32> = []
+    let verts_b: Vec<u32> = []
+    for v in 0..nv {
+        if k.v_half[v] != NONE {
+            if v < a.verts.len() { verts_a.push(v.to_u32()) } else { verts_b.push(v.to_u32()) }
+        }
+    }
+    let failed = Pass { mesh: sculta.mesh.PolyMesh.new(), bad: NEVER, spot: sculta.math.Aabb.empty(), copied: 0, foreign: false }
+    k.find_contacts(verts_a, verts_b)
+    if copies { for v in 0..nv { k.weld[v] = k.weld[k.weld[v].to_u64()] } }
+    let r = Region.new(k.pos.len())
+    if !k.cut_all(mut r) { return failed }
+    let place = k.place_parts(a, b, mut solid_a, mut solid_b, box_a, box_b)
+    let pinned = Vec.filled<bool>(k.pos.len(), false)
+    let lone = k.lone_edges(mut pinned)
+    let built = Built { faces: [], corners: [], kept: 0 }
+    if !k.collect(a, b, op, place, true, pinned, mut r, mut built) { let _ = k.collect(a, b, op, place, false, pinned, mut r, mut built) }
+    let spot = sculta.math.Aabb.empty()
+    let bad = k.close_up(mut built, lone, mut pinned, mut spot)
+    let (mesh, copied) = k.write(a, b, near_a, near_b, op != .Intersect, op == .Union, built, b_name, op_id, op == .Difference)
+    Pass { mesh, bad, spot, copied, foreign: op == .Union && list_b.len() < b.faces.len() }
+}
