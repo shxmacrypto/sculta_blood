@@ -71,13 +71,13 @@ priv fn draw_views(m: sculta.mesh.PolyMesh, width: u64, height: u64, views: [Vie
         if late.len() > 0 {
             let depth = pane_depths(m, glass, screen)
             // Far patches first; a patch stays together even when several have one depth.
-            late.sort_by { a, b =>
+            sculta.sort.by(mut late, { a, b =>
                 let ga = glass[draws.tris[a.to_u64()].slot.to_u64()].group
                 let gb = glass[draws.tris[b.to_u64()].slot.to_u64()].group
                 let za = depth[ga.to_u64()].to_f32()
                 let zb = depth[gb.to_u64()].to_f32()
                 if za > zb { .Less } else if za < zb { .Greater } else if ga != gb { ga.cmp(gb) } else { a.cmp(b) }
-            }
+            })
             for ti in late { shader.draw_tri(mut fb, m, draws, screen, srgb, frame, ti.to_u64()) }
         }
     }

@@ -58,7 +58,7 @@ pub fn split_edge_fans(m: sculta.mesh.PolyMesh, edges: [(u64, u64)]) -> EdgeFanS
         marked[u] = true
         marked[v] = true
     }
-    chosen.sort_by { a, b => if a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) { std.Ordering.Less } else { std.Ordering.Greater } }
+    sculta.sort.by(mut chosen, { a, b => if a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) { std.Ordering.Less } else { std.Ordering.Greater } })
     let ring: Vec<Corner> = []
     for face in 0..m.faces.len() {
         let l = m.loop_of(face)
@@ -77,7 +77,7 @@ pub fn split_edge_fans(m: sculta.mesh.PolyMesh, edges: [(u64, u64)]) -> EdgeFanS
         }
     }
     // By vertex; face order within a vertex is kept.
-    ring.sort_by { a, b => if a.v < b.v || (a.v == b.v && a.face < b.face) { std.Ordering.Less } else { std.Ordering.Greater } }
+    sculta.sort.by(mut ring, { a, b => if a.v < b.v || (a.v == b.v && a.face < b.face) { std.Ordering.Less } else { std.Ordering.Greater } })
 
     let out = m.clone()
     out.clear_certs()
@@ -149,7 +149,7 @@ priv fn groups_around(ring: [Corner], chosen: [(u64, u64)], v: u64) -> Vec<Vec<u
         groups[groups.len() - 1].push(ring[at].face)
         at = entering.lookup(ring[at].to) ?? start
     }
-    groups.sort_by { a, b => lowest(a).cmp(lowest(b)) }
+    sculta.sort.by(mut groups, { a, b => lowest(a).cmp(lowest(b)) })
     groups
 }
 

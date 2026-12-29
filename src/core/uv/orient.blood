@@ -22,7 +22,7 @@ priv fn chain(pts: [[f64; 2]], backward: bool, mut hull: Vec<[f64; 2]>) {
 priv fn convex_hull(uvs: [[f64; 2]]) -> Vec<[f64; 2]> {
     let pts: Vec<[f64; 2]> = Vec.with_capacity(uvs.len())
     for p in uvs { pts.push(p) }
-    pts.sort_by { a, b => cmp_f64(a[0], b[0]).then(cmp_f64(a[1], b[1])) }
+    sculta.sort.by(mut pts, { a, b => cmp_f64(a[0], b[0]).then(cmp_f64(a[1], b[1])) })
     let kept: Vec<[f64; 2]> = Vec.with_capacity(pts.len())
     for p in pts {
         if !kept.is_empty() {

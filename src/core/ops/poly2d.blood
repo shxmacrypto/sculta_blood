@@ -197,9 +197,9 @@ priv fn loops_between_crossings(poly: [(f64, f64)]) -> Option<Vec<Vec<(f64, f64)
             points.push((a.0 + abx * t, a.1 + aby * t))
         }
     }
-    stops.sort_by { x, y =>
+    sculta.sort.by(mut stops, { x, y =>
         if x.0 != y.0 { x.0.cmp(y.0) } else if x.1 != y.1 { if x.1 < y.1 { .Less } else { .Greater } } else { x.2.cmp(y.2) }
-    }
+    })
     // Walk the polygon. When a crossing comes up for the second time, everything walked since the
     // first time is a closed loop: cut it off and go on from the crossing.
     let loops: Vec<Vec<(f64, f64)>> = []

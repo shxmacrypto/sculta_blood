@@ -61,7 +61,7 @@ pub fn PolyMesh.tag_histogram(m: PolyMesh) -> Vec<(str, u64)> {
             pairs.push((name.clone(), per_set[i]))
         }
     }
-    pairs.sort_by { a, b => a.0.cmp(b.0) }
+    sculta.sort.by(mut pairs, { a, b => a.0.cmp(b.0) })
     let out: Vec<(str, u64)> = []
     for p in pairs {
         let n = out.len()

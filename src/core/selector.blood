@@ -274,7 +274,7 @@ pub fn EdgeTable.of(m: sculta.mesh.PolyMesh, faces: Option<[u64]>) -> EdgeTable 
 
 priv fn sort_star(mut star: [EdgeUse]) {
     if star.len() > 24 {
-        star.sort_by { a, b => (a.v.to_u64() << 32 | a.corner.to_u64()).cmp(b.v.to_u64() << 32 | b.corner.to_u64()) }
+        sculta.sort.by(mut star, { a, b => (a.v.to_u64() << 32 | a.corner.to_u64()).cmp(b.v.to_u64() << 32 | b.corner.to_u64()) })
         return
     }
     for i in 1..star.len() {

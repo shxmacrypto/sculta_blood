@@ -144,7 +144,7 @@ priv fn split_t_junctions(mut m: sculta.mesh.PolyMesh, tol: f64, mut rep: Repair
                 if t <= 1e-5 || t >= 1.0 - 1e-5 { continue }
                 if p.sub(pa.add_scaled(ab, t)).len() <= tol { splits.push((t, v)) }
             }
-            splits.sort_by { x, y => if x.0 < y.0 || (x.0 == y.0 && x.1 < y.1) { std.Ordering.Less } else { std.Ordering.Greater } }
+            sculta.sort.by(mut splits, { x, y => if x.0 < y.0 || (x.0 == y.0 && x.1 < y.1) { std.Ordering.Less } else { std.Ordering.Greater } })
             for sp in splits {
                 if updated[updated.len() - 1] != sp.1 {
                     updated.push(sp.1)

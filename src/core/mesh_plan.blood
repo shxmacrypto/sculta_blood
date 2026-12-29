@@ -107,7 +107,7 @@ pub fn PolyMesh.planar_triangle_joins(m: PolyMesh, faces: [u64], max_angle_rad: 
         found.push(Candidate { angle, f0, f1, verts: quad.0, corners: quad.1 })
     }
     let order: Vec<(f64, u64, u64, u64)> = [(found[i].angle, found[i].f0, found[i].f1, i) for i in 0..found.len()]
-    order.sort_by { a, b => candidate_before(a, b) }
+    sculta.sort.by(mut order, { a, b => candidate_before(a, b) })
     let used: Vec<bool> = Vec.filled(nf, false)
     for o in order {
         let i = o.3
@@ -206,7 +206,7 @@ priv fn merge_around(quads: [[u32; 4]], class: [u8]) -> Vec<[u32; 4]> fails { sc
         }
     }
     // Stable by removed vertex: quad order within a vertex is kept.
-    steps.sort_by { a, b => a.0.cmp(b.0) }
+    sculta.sort.by(mut steps, { a, b => a.0.cmp(b.0) })
     let merged: Vec<[u32; 4]> = Vec.with_capacity(steps.len() / 4)
     let from: u64 = 0
     while from < steps.len() {

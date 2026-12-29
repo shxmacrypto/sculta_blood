@@ -27,7 +27,7 @@ pub fn inset_faces(m: sculta.mesh.PolyMesh, sel: sculta.selector.FaceSelector, a
         let l = m.loop_of(fi)
         for i in 0..l.len() { edges.push((pack(l[i], l[(i + 1) % l.len()]), fi)) }
     }
-    edges.sort_by { a, b => a.0.cmp(b.0) }
+    sculta.sort.by(mut edges, { a, b => a.0.cmp(b.0) })
     let keys: Vec<u64> = [e.0 for e in edges]
     let plane_eps = 1e-5 * m.aabb().size().len().max(1e-6)
     let inner = tags_plus_all(mut out, "inner")

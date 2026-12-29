@@ -266,7 +266,7 @@ pub fn write_vox_bytes(m: sculta.mesh.PolyMesh, max_axis: u64) -> Vec<u8> fails 
                 if py < a.y.min(b.y).min(c.y) || py > a.y.max(b.y).max(c.y) { continue }
                 if ray_z_hit(px, py, a, b, c) is .Some(z) { hits.push((z, tri_color[t.to_u64()])) }
             }
-            hits.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+            sculta.sort.by(mut hits, { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } })
             let below: u64 = 0
             for iz in 0..nz {
                 let pz = bb.min.z + (iz.to_f64() + 0.5) * step

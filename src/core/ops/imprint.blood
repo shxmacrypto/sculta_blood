@@ -94,7 +94,7 @@ pub fn imprint_curves_on_faces(m: sculta.mesh.PolyMesh, curves: [ImprintCurve], 
     if splits.len() == 0 { return out }
 
     // Give the new vertices to the faces across the split edges, from start to end of the edge there.
-    splits.sort_by { a, b => if a.edge != b.edge { a.edge.cmp(b.edge) } else if a.t > b.t { .Less } else if a.t < b.t { .Greater } else { a.w.cmp(b.w) } }
+    sculta.sort.by(mut splits, { a, b => if a.edge != b.edge { a.edge.cmp(b.edge) } else if a.t > b.t { .Less } else if a.t < b.t { .Greater } else { a.w.cmp(b.w) } })
     let old = out.clone()
     out.faces.clear()
     out.corners.clear()
@@ -206,7 +206,7 @@ priv fn crossing(s: ((f64, f64), (f64, f64)), c: (f64, f64), d: (f64, f64)) -> O
     .Some(((x * cy - y * cx) / den, (x * ay - y * ax) / den))
 }
 
-priv fn sort_floats(mut xs: Vec<f64>) { xs.sort_by { a, b => sculta.invariants.total_cmp(a, b) } }
+priv fn sort_floats(mut xs: Vec<f64>) { sculta.sort.by(mut xs, { a, b => sculta.invariants.total_cmp(a, b) }) }
 
 /// The parts of the segments inside `poly` or on its edge.
 priv fn inside_parts(segs: [((f64, f64), (f64, f64))], poly: [(f64, f64)], tol: f64) -> Vec<((f64, f64), (f64, f64))> {

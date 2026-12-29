@@ -12,7 +12,7 @@ pub fn segment_charts(m: sculta.mesh.PolyMesh, prep: Prep, claimed: [bool], angl
     for fi in 0..nf {
         if !is_claimed(claimed, fi) { order.push(fi) }
     }
-    order.sort_by { a, b => cmp_f64(prep.face_a[b], prep.face_a[a]).then(a.cmp(b)) }
+    sculta.sort.by(mut order, { a, b => cmp_f64(prep.face_a[b], prep.face_a[a]).then(a.cmp(b)) })
 
     let face_chart: Vec<u64> = Vec.filled(nf, NONE)
     let raw: Vec<Vec<u64>> = []
