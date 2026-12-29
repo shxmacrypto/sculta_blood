@@ -1,0 +1,239 @@
+namespace sculta.lang
+
+/// Formal grammar for constrained decoding (llama.cpp, XGrammar, vLLM).
+pub const SPEC_PIPE_GBNF: str = r##"# Formal GBNF (llama.cpp / XGrammar / vLLM) Constrained-Decoding Grammar for Sculta-Pipe
+# Constrains Sculta-Pipe syntax. The evaluator checks names, arguments and geometry.
+
+root       ::= ws-nl (stmt (nl stmt)*)? ws-nl ("#" [^\n]*)?
+stmt       ::= def-stmt | ident ws "=" ws expr | expr
+def-stmt   ::= "def" [ \t]+ ident ws "(" ws-nl param-list? ws-nl ")" ws "=" ws expr
+param-list ::= param (ws-nl "," ws-nl param)* (ws-nl ",")?
+param      ::= ident (ws "=" ws expr)?
+expr       ::= pipe-expr ([ \t\r\n]+ "if" [ \t\r\n]+ or-expr [ \t\r\n]+ "else" [ \t\r\n]+ expr)?
+pipe-expr  ::= or-expr (ws-nl "|" ws pipe-call)*
+pipe-call  ::= pipe-op "(" ws-nl arg-list? ws-nl ")"
+
+or-expr    ::= and-expr ([ \t\r\n]+ "or" [ \t\r\n]+ and-expr)*
+and-expr   ::= not-expr ([ \t\r\n]+ "and" [ \t\r\n]+ not-expr)*
+not-expr   ::= "not" ([ \t\r\n]+ not-expr | "(" ws-nl expr ws-nl ")") | cmp-expr
+cmp-expr   ::= add-expr (ws ("<=" | ">=" | "==" | "!=" | "<" | ">") ws add-expr)*
+add-expr   ::= mul-expr (ws ("+" | "-") ws mul-expr)*
+mul-expr   ::= unary-expr (ws ("*" | "//" | "/" | "%") ws unary-expr)*
+unary-expr   ::= ("+" | "-") ws unary-expr | postfix-expr
+postfix-expr ::= atom (ws "[" ws-nl expr ws-nl "]")*
+
+atom       ::= call
+             | tuple-or-paren
+             | list-lit
+             | number
+             | string
+             | ident
+
+call       ::= ident "(" ws-nl arg-list? ws-nl ")"
+arg-list   ::= arg (ws-nl "," ws-nl arg)* (ws-nl ",")?
+arg        ::= (ident ws "=" ws)? expr
+
+tuple-or-paren ::= "(" ws-nl (expr (ws-nl "," ws-nl expr)* (ws-nl ",")?)? ws-nl ")"
+list-lit       ::= "[" ws-nl (list-comp | expr (ws-nl "," ws-nl expr)* (ws-nl ",")?)? ws-nl "]"
+list-comp      ::= expr (comp-for)+
+comp-for       ::= [ \t\r\n]+ "for" [ \t\r\n]+ comp-targets [ \t\r\n]+ "in" [ \t\r\n]+ ("range" "(" ws-nl range-args ws-nl ")" | pipe-expr) ([ \t\r\n]+ "if" [ \t\r\n]+ or-expr)*
+comp-targets   ::= ident (ws "," ws ident)* | "(" ws-nl ident (ws-nl "," ws-nl ident)* (ws-nl ",")? ws-nl ")"
+range-args     ::= expr (ws-nl "," ws-nl expr (ws-nl "," ws-nl expr)?)?
+
+pipe-op    ::= "add" | "union" | "cut" | "sub" | "diff" | "intersect"
+             | "bevel" | "shell" | "extrude" | "inset" | "subsurf" | "subdiv"
+             | "move" | "translate" | "rot" | "rotate" | "scale"
+             | "align_z0" | "align" | "on" | "place_on" | "mirror"
+             | "pattern_linear" | "pattern_radial" | "array" | "radial"
+             | "mat" | "material" | "color"
+             | "decimate" | "lod" | "smooth" | "flat" | "solidify" | "deform"
+             | "unwrap" | "uv" | "tangents" | "decal_anchor" | "anchor" | "vcolor" | "bake_color" | "remesh" | "bisect" | "imprint" | "pivot" | "group"
+
+ident      ::= [a-zA-Z_] [a-zA-Z0-9_]*
+number     ::= ([0-9]+ ("." [0-9]*)? | "." [0-9]+) ([eE] [+-]? [0-9]+)?
+string     ::= "\"" [^"]* "\"" | "'" [^']* "'"
+nl         ::= ([ \t]* (("#" [^\n]*)? "\r"? "\n" | ";"))+ [ \t]*
+ws-nl      ::= ([ \t\r\n] | "#" [^\n]* "\n")*
+ws         ::= [ \t]*
+"##
+
+/// Concise reference of Sculta-Pipe. Advanced topics load on demand with `spec_topic`.
+pub const SPEC_PIPE: str = r#"Sculta-Pipe (Z-up, watertight, default m; scalars persist; # comment, // floor-div):
+name = expr | op (multi-line |; _tmp local; del("name"); def f(a=1)=expr; a if c else b; [e for i in range(n) if c], [e for i in xs], [e for (x,z) in pairs]; mesh lists union; [..]+[..]; add/cut/union([..]); len/sum; math +-*/ // % < <= > >= == != and or not sqrt sin cos tan asin acos atan atan2 abs pi; "+" joins str+num; last exports, pass --scene/scene=true for all).
+Prims (at=(x,y,z)|[...], z0=Z, rot=(rx,ry,rz)):
+box(sx,sy,sz) cyl(r,h,segs=32,axis=z) cone(r0,r1,h,segs=32) sphere(r,segs=32,rings=) icosphere(r,subdiv=1) ellipsoid(rx,ry,rz) capsule(r,h) torus(R,r,segs=32,rings=) pipe(r_out,r_in,h)
+revolve([(r,z),...],segs=32) extrude2d([(x,y),...],d0,d1,holes=,plane="xy"|"xz"|"yz") loft([(z,[(x,y),...]),...],t=0) sheet([[(x,y,z),...],...],t=0.02,closed=false) gear(z,m=,h=,bore=)
+arc_tube(center=,rx=,rz=,start=-90,end=90,r=) tube([(x,y,z),...],r=) thread(r0,r1,pitch,turns) text3d("T",height=,depth=)
+Ops (| or op(m,...); add/cut take at=):
+add(b,at=) cut(b,at=) intersect(b) mirror(x|y|z) array(n,step) radial(n,r=,axis=z) shell(t,open_top=true) subsurf(levels=1,crease=false)
+bevel(edges,w,segs=1) [vertical|top_rim|bottom_rim|outer_rim|sharp|seam|between(a,b)|all] extrude(faces,d) inset(faces,amt,depth=0) [top|bottom|sides|all]
+move(x,y,z) rot(rx,ry,rz) scale(sx,sy,sz) align(x|y|z,min|center|max,val) on(base) align_z0(z)
+mat(name,color=(r,g,b[,a]),metallic=0,roughness=0.5,alpha=1,emissive=(r,g,b),transmission=0,double_sided=false) color(r,g,b[,a]) smooth(angle=35) flat() group(path) inst(p,at=,rot=,group=) units("mm") [m|cm|mm|um|in|ft] clearance(a,b) section(part,z) features(part)
+Limits: 4096 stmts, 200k faces/part, 512 range/at/batch, 8192 comp, 16/2048 macro, 256 array (64 overlap); inst() for copies.
+Topics: patterns(multi-part hero props,visual refinement) deform(solidify,deform,map_surface,smooth_add/cut) curves(bezier,nurbs,sweep,rect2d/fillet2d/cut2d) uv(unwrap,tangents,decimate,vcolor) remesh(remesh,repair,bisect,load) scene(group,inst,assert,swing_clear) stdlib(cbore,heatset,snap,gusset,hinge,d_shaft,oring) limits"#
+
+/// Concise reference and EBNF of Sculta-DSL, the compact positional notation.
+pub const SPEC_COMPACT: str = r#"Sculta-DSL, one statement per line, Z-up, default meters.
+# starts a comment.
+EBNF:
+  stmt := 'new' ID prim | ('add'|'sub'|'int') ID (ID|prim) ['@' x y z (',' x y z)*] | mod | tx
+  prim := 'box' sx sy sz [opts] | 'cyl' r h [segs] [ax] [opts] | 'cone' r0 r1 h [segs] [ax] [opts]
+        | 'sph' r [opts] | 'ico' r [subdiv] [opts] | 'tor' R r [opts] | 'rev' segs r0,z0 r1,z1 ...
+        | 'arc' cx cy cz rx rz a0 a1 r [segs] | 'tube' r x0,y0,z0 ... | 'ext2' z0 z1 x0,y0 ...
+  opts := ('@' x y z | 'z0' z | 'ax' x|y|z | 'rot' rx ry rz)*
+  mod  := 'bev' ID vertical|top_rim|bottom_rim|outer_rim|sharp|all w [segs]
+        | 'shl' ID t [open|closed] | 'ext' ID top|bottom|sides d | 'ins' ID top|bottom a [d]
+        | 'subdiv' ID n | 'mov'|'rot'|'scl' ID a b c | 'z0' ID z | 'mir' ID x|y|z
+  tx   := 'del' ID | ('ckpt'|'rb') TAG | 'undo' | 'units' m|cm|mm|um|in|ft
+Notes: centered unless `@ x y z` or `z0 z`. `cyl` 6 segs vertices at k*60deg. Open `rev` profiles close to r=0. Repeat the first r,z pair for a ring. `arc` is XZ ellipse (deg)."#
+
+/// How to call the operations that the main reference only names: (names, usage).
+const USAGE: [(str, str); 38] = [
+    ("solidify", r#"solidify(t, offset=-1.0, open_top=false)"#),
+    ("deform", r#"deform("bend"|"twist"|"taper"|"shear", axis=x|y|z, angle=45, factor=0.5, dir=x|y|z, subdivs=0) | deform("curve", path=[(x,y,z),...], axis=x|y|z) | deform("lattice", corners=[8 pts]) | deform("noise", amount=0.2, scale=1.0, octaves=4, seed=0)"#),
+    ("map_surface", r#"map_surface(target, mode="project"|"wrap"|"radial", dir="top"|(x,y,z), axis=z, offset=0.0, anchor="base"|"center"|"top", angle=0, span=0, subdivs=0)"#),
+    ("bezier", r#"bezier([(x,y,z),...], segs=24)"#),
+    ("nurbs bspline", r#"nurbs([(x,y,z),...], degree=3, segs=32, weights=)"#),
+    ("sweep", r#"sweep(profile2d, path3d, scale_end=1.0, scales=, cap="flat"|"round"|"round_tip", twist=0.0, closed=false, up=)"#),
+    ("unwrap uv", r#"unwrap(angle=45, margin=0.01)"#),
+    ("tangents", r#"tangents(mode="mikk"|"radial", origin=(x,y,z), axis=z)"#),
+    ("decal_anchor anchor", r#"decal_anchor(name, size=(w,h[,d]), at=(x,y,z), normal=(0,0,1), up=(0,1,0), mode=)"#),
+    ("vcolor bake_color", r#"vcolor(color=(r,g,b), low=, high=, ramp=[(pos,(r,g,b)),...], axis=z, sun=(x,y,z), shadow=, ambient=0.35, steps=0, ao=0, faces=, multiply=false)"#),
+    ("decimate lod", r#"decimate(ratio=0.5, faces=)"#),
+    ("remesh", r#"remesh(voxel_size=0.0)"#),
+    ("repair", r#"repair(weld_tol=0.0, fill_holes=true, fix_winding=true)"#),
+    ("smooth_add sadd", r#"smooth_add(other, r, voxel_size=0.0, at=)"#),
+    ("smooth_cut scut", r#"smooth_cut(other, r, voxel_size=0.0, at=)"#),
+    ("smooth_intersect sintersect", r#"smooth_intersect(other, r, voxel_size=0.0, at=)"#),
+    ("rect2d", r#"rect2d(w, h, at=(0,0), r=0, segs=8)"#),
+    ("circle2d", r#"circle2d(r, at=(0,0), segs=32)"#),
+    ("ellipse2d", r#"ellipse2d(rx, ry, at=(0,0), segs=32)"#),
+    ("slot2d", r#"slot2d(length, width, at=(0,0), segs=16)"#),
+    ("regpoly2d", r#"regpoly2d(n, r, at=(0,0), rot=0)"#),
+    ("fillet2d", r#"fillet2d(r, segs=6) or fillet2d([(x,y[,r]),...], r=0, segs=4, closed=true)"#),
+    ("chamfer2d", r#"chamfer2d(d)"#),
+    ("offset2d", r#"offset2d(d, join="miter"|"round", segs=6)"#),
+    ("union2d cut2d intersect2d", r#"cut2d(other_2d_profile)"#),
+    ("swing_clear", r#"swing_clear(moving, obstacle, origin=(0,0,0), axis=z, deg=90, steps=24, tol=0)"#),
+    ("slide_clear", r#"slide_clear(moving, obstacle, dir=x, dist=1.0, steps=24, tol=0)"#),
+    ("grounded", r#"grounded(part, z=0, tol=1e-4)"#),
+    ("connected", r#"connected([part], tol=1e-4)"#),
+    ("bisect", r#"bisect(normal=(0,0,1), offset=0.0, clear_inner=false)"#),
+    ("load_scene", r#"load_scene("path.glb", yup=, frames=)"#),
+    ("load_solid", r#"load_solid("path.glb", yup=)"#),
+    ("load import", r#"load("path.glb|obj|stl", yup=, union=false)"#),
+    ("intent", r#"intent("seated"|"reveal"|"display"|"sheet")"#),
+    ("noise", r#"noise(x, y=0, z=0, seed=0)"#),
+    ("scatter", r#"scatter(part, count, seed=0, faces=)"#),
+    ("group", r#"group("parent/child") or group("parent/child", ["a", "b"])"#),
+    ("inst instance", r#"inst(proto, at=[(x,y,z),...], rot=[(rx,ry,rz),...], scale=, group=, name=)"#),
+]
+
+/// The texts of `spec --topic`: (names, text).
+const TOPICS: [(str, str); 8] = [
+    ("patterns", r#"Sculta-Pipe // Modeling Patterns for Complex Multi-Part & Organic/Mechanical Props:
+1. Silhouette-first contoured bodies: build side/plan profiles with `fillet2d([(x,z,r),...], segs=6)` + `extrude2d(..., -w/2, w/2, plane="xz")` (and `plane="yz"` for end profiles, or `intersect()` two orthogonal profiles for sculpted grips/cases/ergonomic shells) instead of stacking raw boxes.
+2. Conformal curved-surface detailing: wrap/project flat detail meshes (knurling, checkering, ribs, bezels, `text3d`, vents) onto curved bodies with `detail | map_surface(target, mode="project"|"wrap"|"radial", offset=-0.2)` (negative `offset` embeds cleanly for `add`/`cut`).
+3. Functional decomposition & material separation: split real-world assemblies into named sub-parts (body, moving/trim hardware, translucent glass/lenses, fasteners) with distinct `mat(name, color=, metallic=, roughness=)` finishes and `group("sub/part")` hierarchy; use `inst(proto, at=[...], rot=[...])` for repeated screws/pins/ticks.
+4. Clean parametric reuse: define reusable `def` macros, use inline `a if cond else b` and nested/filtered comprehensions `[e for i in range(nx) for j in range(ny) if cond]` for checker grids, serrations, and radial patterns; keep helpers prefixed with `_`.
+5. 2–3 pass visual refinement (targeted patches): render `--strict --critique --profile visual --scene --view quad --size 1024`, inspect the PNG visually, and patch only the lines that need better proportions, bevels, contacts, or secondary/tertiary detail (do not rewrite the whole file). If `--critique` prints no `lint[...]` lines, lint is already clean (`0` findings) — skip any separate `sculta lint` pass."#),
+    ("deform", r#"Sculta-Pipe // Deform, Solidify, Surface Mapping & Smooth SDF Blending:
+- `solidify(t, offset=-1.0, open_top=false)` — true vertex-normal offset shell (safe on concave/curved shapes)
+- `deform("bend"|"twist"|"taper", axis=x|y|z, angle=45, factor=0.5, subdivs=0)` — auto-subdivides & deforms
+- `deform("shear", axis=z, factor=0.5 | angle=15, dir=x|-x|y|-y|z|-z, subdivs=0)` — volume-preserving affine slant/lean anchored at min(axis)
+- `deform("curve", path=[(x,y,z),...], axis=x|y|z)` — parallel-transport curve warp (accepts `bezier()`/`nurbs()`)
+- `deform("lattice", corners=[8 Vec3 points in (x,y,z) bit order: 000,100,010,110,001,101,011,111])` — trilinear 3D FFD cage
+- `deform("noise", amount=0.2, scale=1.0, octaves=4, seed=0)` — deterministic fBM normal displacement (accepts `amp=` alias); pair with `noise(x, y=0, z=0, seed=0)` in expressions and `scatter(part, count, seed=0, faces=)` for terrain/rock scatter
+- `map_surface(target, mode="project"|"wrap"|"radial", dir="top"|"front"|"back"|(x,y,z), axis=z, offset=0.0, anchor="base"|"center"|"top", angle=0, span=0, subdivs=0)` — conformally wrap/project flat 3D detail meshes (knurling, checkering, ribs, `text3d`, vents) onto curved target surfaces along smooth outward normals (`wrap` preserves 1:1 arc length when `span=0`, or spans `span` deg; negative `offset` embeds cleanly for `add`/`cut`)
+- `smooth_add(other, r, voxel_size=0)` (`sadd`), `smooth_cut(other, r, voxel_size=0)` (`scut`), `smooth_intersect(other, r, voxel_size=0)` (`sintersect`) — C¹ polynomial SDF smooth-filleted booleans (guaranteed WT=ok NM=0 B=0; preserves materials)"#),
+    ("curves", r#"Sculta-Pipe // 2D Sketching, 2D Booleans & Curves:
+- 2D primitives (return CCW loop): `rect2d(w, h, at=(0,0), r=0, segs=8)`, `circle2d(r, at=(0,0), segs=32)`, `ellipse2d(rx, ry, at=(0,0), segs=32)`, `slot2d(length, width, at=(0,0), segs=16)`, `regpoly2d(n, r, at=(0,0), rot=0)`
+- 2D ops (pipeable or functional): `fillet2d(r, segs=6)` (or per-corner `fillet2d([(x,y[,r]),...], r=0, segs=4, closed=true)`), `chamfer2d(d)`, `offset2d(d, join="miter"|"round", segs=6)`, `union2d(b)`, `cut2d(b)`, `intersect2d(b)` — e.g. `rect2d(60, 40) | fillet2d(6) | cut2d(slot2d(20, 8)) | extrude2d(0, 5)`
+- `bezier([(x,y,z),...], segs=24)` -> returns 3D path list for `tube()`, `sweep()`, `deform("curve")`
+- `nurbs([(x,y,z),...], degree=3, segs=32, weights=)` -> clamped Cox-de Boor NURBS 3D path
+- `extrude2d(profile_or_region, d0, d1, holes=[[(x,y),...], ...], plane="xy"|"xz"|"yz")` -> watertight extrusion on any coordinate plane with automatic multi-loop hole/island nesting
+- `sweep(profile2d, path3d, scale_end=1.0, scales=, cap="flat"|"round"|"round_tip", twist=0.0, closed=false, up=)` -> tapered/twisted 3D rail sweep (`scale_end=0` or PCHIP `scales=[...]` forms watertight apex; `up=(0,0,1)` keeps upright)"#),
+    ("uv normals", r#"Sculta-Pipe // Smooth Normals, Tangents & LSCM UVs:
+- `smooth(angle=35, weighted=true)` / `flat()` — auto-smooth & area/angle-weighted normals in GLB
+- Bare `smooth(50)` or bare `flat()` (no part) changes the default for every part that never calls `smooth()`/`flat()`
+- `unwrap(angle=45, margin=0.01)` — pure-Rust LSCM conformal UV unwrap + MaxRects atlas pack into [0,1]^2 (auto-emits MikkTSpace glTF `TANGENT`)
+- `tangents(mode="mikk"|"radial", origin=, axis=)` — emit glTF `TANGENT` (`VEC4`); `"radial"` infers revolution axis for spun-metal anisotropy
+- `vcolor(color=, low=, high=, ramp=[(pos, color), ...], axis=z, sun=, shadow=, ambient=0.35, steps=0, ao=0, faces=, multiply=false)` — bake per-corner vertex colors (model-unit height ramps, gradients, directional/toon ramps, base/underside AO) exported as glTF 2.0 `COLOR_0`
+- `decimate(ratio=0.5, faces=)` — Link-Condition QEM LOD reduction keeping WT=ok NM=0"#),
+    ("remesh", r#"Sculta-Pipe // Remesh, Repair, Bisect & Import:
+- `repair(weld_tol=0.0, fill_holes=true, fix_winding=true)` — topology-preserving mesh healing (welds vertices, removes degenerate/duplicate faces, splits boundary T-junctions, prunes non-manifold fins, fixes winding, caps holes while keeping original sharp CAD edges)
+- `remesh(voxel_size=0.0)` — Surface Nets voxel remesh (0 = auto diag/28; heals dirty/multi-shell meshes to watertight)
+- `bisect(normal=(0,0,1), offset=0.0, clear_inner=false)` — plane cut with a planar cap unless an existing opening survives
+- `load("path.glb|obj|stl", union=false)` — import external 3D asset (pass `union=true` to union multi-shell imports into one solid)
+- `features(part)` — compile & cache compact CAD facts (planes, bores/bosses, symmetry, wall thickness)"#),
+    ("scene", r#"Sculta-Pipe // Multi-Object Scene Graph, Contracts & Instancing:
+- `assert <expr> [, "msg"]` — declarative spatial & kinematic contract (supports `== != < <= > >=`; fails with invariant violation + rollback): `grounded(part, z=0, tol=1e-4)`, `connected([part], tol=1e-4)`, `clearance(a, b)`, `swing_clear(moving, obstacle, origin=, axis=, deg=, steps=24, tol=0)`, `slide_clear(moving, obstacle, dir=, dist=, steps=24, tol=0)`, `section_loops(part, z)`, `section_area(part, z)`, `volume(part)`, `size_x/y/z(part)`.
+- `part = expr | group("pavilion/drum")` or `group("pavilion/drum", ["a", "b"])` — build nested glTF parents. Both forms accept pivot="origin" (default), "base", "center" or (x,y,z) in world units. Bounds include all descendants.
+- `inst(proto, at=[(x,y,z),...], rot=[(rx,ry,rz),...], scale=..., group="pavilion/grille", name="bar")` — spawn lightweight instances sharing 1 `Arc<PolyMesh>` prototype (O(1) RAM, 1-line observe summary, shared glTF mesh).
+- `part | decal_anchor("label", size=(w,h[,d]), at=(x,y,z), normal=(0,0,1), up=(0,1,0), mode="foil_sticker")` — attach an OBB decal projection frame (auto-transforms with part & exports in glTF `extras` / `asset.extras.sculta_decals`).
+- For three instances, use `scale=[(sx,sy,sz)]` for a shared scale or `scale=[(s,s,s), ...]` for individual sizes. A flat triple of unequal numbers is ambiguous.
+- Automatic O(V) GLB deduplication also collapses identical/translated/rotated/scaled parts into 1 shared glTF mesh automatically.
+- Engine-ready GLB nodes: bare `pivot("base"|"center"|"origin")` sets every part's origin (geometry is stored relative to it; world placement unchanged); per part `| pivot("base")` or a hinge point `| pivot((x,y,z))` (set last). A scene that uses part pivots keeps one mesh per part (no deduplication).
+- Pass `scene: true` to MCP `export` (or `--scene` in `sculta eval` / `sculta render` / `sculta draw`) to export ALL named parts & instances together (`.glb`/`.blend` hierarchy, `.obj` `o <name>` groups, multi-`<object>` `.3mf`, multi-solid `.step`, combined `.stl`, and full-scene `.png`/`.svg` previews). Without `--scene`, only the last-modified part exports.
+- `part | intent("seated"|"reveal"|"display"|"sheet")` — declare intentional assembly contacts/reveals/thin backdrops so `lint` logs matching findings as `Info` while keeping `clean: true`.
+- Prefix temporary/helper meshes with `_` (e.g. `_bar = ...`) so they stay local and do not appear in `scene.parts` or `scene: true` exports; remove an existing named part or instance set with `del("name")`."#),
+    ("stdlib lib library hardware macros idioms", r#"Sculta-Pipe // Lazy Industrial-Design Standard Library (copy-paste `def` macros; all strict-watertight):
+# 1. Counterbored fastener cutter (extends +/-eps to avoid coplanar caps):
+def cbore_hole(r_thru, r_head, depth_head, h_total, eps=0.5) = cyl(r_thru, h_total + 2*eps, z0=-eps) | add(cyl(r_head, depth_head + 2*eps, z0=h_total - depth_head))
+# 2. Heat-set threaded insert boss (e.g. M3: r_od=4.0, r_insert=2.0, h=8, depth_insert=5.5):
+def heatset_boss(r_od, r_insert, h, depth_insert) = cyl(r_od, h, z0=0) | cut(cyl(r_insert, depth_insert + 1, z0=h - depth_insert))
+# 3. Cantilever snap-fit latch (beam along +X, width w along Y, thickness+barb along +Z):
+def snap_hook(len, w, t, barb, lip=1.5) = extrude2d([(0, 0), (len + lip, 0), (len + lip, t), (len, t + barb), (len, t), (0, t)], -w/2, w/2) | rot(90, 0, 0)
+# 4. Right-triangular structural gusset rib (X=0..len, Z=0..h, thickness t on Y):
+def gusset(len, h, t) = extrude2d([(0, 0), (len, 0), (0, h)], -t/2, t/2) | rot(90, 0, 0)
+# 5. Print-in-place hinge knuckle + leaf (hinge axis along X, radial clearance `gap`):
+def pip_hinge_leaf(r_pin, gap, wall, w_knuckle, l_leaf, t_leaf) = circle2d(r_pin + gap + wall) | union2d(rect2d(l_leaf, t_leaf, at=(r_pin + gap + wall*0.5 + l_leaf/2, 0))) | cut2d(circle2d(r_pin + gap)) | extrude2d(-w_knuckle/2, w_knuckle/2) | rot(0, 90, 0)
+# 6. Living-hinge staggered kerf relief cut array (pass directly to `panel | cut(...)`):
+def living_hinge_cuts(n_cols, pitch, slot_l, slot_w, h) = [box(slot_w, slot_l, h + 2, at=((i - (n_cols - 1)/2) * pitch, ((i % 2) - 0.5) * slot_l * 0.5, h/2)) for i in range(n_cols)]
+# 7. Anti-rotation D-shaft (or D-bore cutter; flat of `flat_depth` cut off +X):
+def d_shaft(r, flat_depth, h) = circle2d(r) | cut2d(rect2d(2*r, 2*r, at=(2*r - flat_depth, 0))) | extrude2d(0, h)
+# 8. O-ring face/radial gland groove cutter (`z0=h - depth` with `depth + eps` for face gland):
+def oring_groove(r_id, width, depth, z0=0) = pipe(r_id + width, r_id, depth, z0=z0)"#),
+    ("limits", r#"Sculta-Pipe // Script, Geometry & Import Limits:
+- Statements per eval: 4,096 default (1,024 in sculta-server); split across eval calls or use comprehensions/at=[]/inst()
+- Faces per part / prototype: 200,000 max (`subsurf` levels capped at 4; `icosphere` subdiv 0..5 = 20..20,480 faces)
+- Lists, `range()`, `at=[...]`, and boolean batches: 512 items max per call (multi-tool boolean: `tools * placements <= 512`); 8,192 total comprehension steps/eval
+- Patterns: `array()` / `radial()` max 256 copies (64 overlapping CSG unions); use `inst(proto, at=[...])` for larger counts
+- Macros & nesting: 16 call depth, 2,048 macro calls/eval, 128 parser levels (~63 nested parens/brackets), 16 MiB string joins/eval
+- Segment ranges: `bevel` segs 1..8; `revolve`/`pipe` segs 3..128; `loft` segs 8..128; `torus` segs 3..96, rings 3..48; `sphere` rings 3..48
+- Imports (`load`/`load_scene`): 32 MB file size, 200,000 faces, 4,096 instances, 16,384 node visits; MCP frame limit 16 MiB"#),
+]
+
+/// Whether `name` is one of the space separated `names`.
+fn has_name(names: str, name: str) -> bool {
+    let i: u64 = 0
+    while i < names.len() {
+        let end = names.find_from(" ", i) catch { _ => names.len() }
+        if end - i == name.len() {
+            let w: view str = names[i..end]
+            if w == name { return true }
+        }
+        i = end + 1
+    }
+    false
+}
+
+priv fn row(table: [(str, str)], name: str) -> Option<str> {
+    if name.is_empty() { return .None }
+    for i in 0..table.len() {
+        if has_name(table[i].0, name) { return .Some(table[i].1.clone()) }
+    }
+    .None
+}
+
+/// One line that shows how to call an operation of an advanced topic. Errors carry it.
+pub fn op_usage_hint(name: str) -> Option<str> { row(USAGE, name) }
+
+/// The reference text of one advanced topic.
+pub fn spec_topic(topic: str) -> str fails { sculta.Error } {
+    let t = lower(topic.trim())
+    let .Some(text) = row(TOPICS, t) else {
+        fail bad("unknown spec topic '$t' (valid: patterns, deform, curves, uv, remesh, scene, stdlib, limits)")
+    }
+    text
+}

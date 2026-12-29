@@ -1,0 +1,517 @@
+namespace sculta.boolean
+
+/// Answer of a check that may run out of its work budget.
+@derive(Copy, Eq, Show)
+pub enum OverlapCheck {
+    /// Proven free of overlap.
+    Clear
+    /// At least one overlap was found.
+    Overlap
+    /// The budget ran out before a decision.
+    Unverified
+}
+
+/// Work budget strict validation gives `check_self_intersections`.
+pub const SELF_INTERSECTION_BUDGET: u64 = 40_000_000
+/// Work one probing pass may spend, in candidate triangles.
+const PROBE_BUDGET: u64 = 6_000_000
+/// Work of the last pass over shells.
+const LAST_BUDGET: u64 = 40_000_000
+/// Meshes up to this many faces are checked from scratch after a boolean.
+const SMALL_FACES: u64 = 1024
+
+// Tolerances relative to the longest side of the mesh.
+const PLANE_EPS: f64 = 1e-7
+const BOX_EPS: f64 = 1e-6
+/// Points this close are the same corner of meshes that were never welded.
+const WELD_SQ: f64 = 1e-10
+
+/// A triangle in the unit frame of a check.
+@derive(Copy)
+pub struct Tri { v: [sculta.math.Vec3; 3], normal: sculta.math.Vec3, w: f64, box: sculta.math.Aabb }
+
+/// `None` when the corners span no area.
+priv fn tri_of(a: sculta.math.Vec3, b: sculta.math.Vec3, c: sculta.math.Vec3) -> Option<Tri> {
+    let e1 = b.sub(a)
+    let e2 = c.sub(a)
+    let size = e1.x.abs().max(e1.y.abs()).max(e1.z.abs()).max(e2.x.abs()).max(e2.y.abs()).max(e2.z.abs())
+    if !(size > 0.0) || !size.is_finite() { return .None }
+    let n = e1.mul(1.0 / size).cross(e2.mul(1.0 / size))
+    let l = n.len()
+    if !(l >= 1e-13) || !l.is_finite() { return .None }
+    let normal = n.div(l)
+    .Some(Tri { v: [a, b, c], normal, w: normal.dot(a), box: sculta.math.Aabb { min: a.min(b).min(c), max: a.max(b).max(c) } })
+}
+
+/// Maps a mesh to unit size, turned by `axes`. Meshes far from the origin are centred first.
+@derive(Copy)
+pub struct Frame { shift: sculta.math.Vec3, inv: f64, axes: [sculta.math.Vec3; 3], turned: bool }
+
+pub fn Frame.of(box: sculta.math.Aabb, turn: Option<[sculta.math.Vec3; 3]>) -> Option<Frame> {
+    let s = box.size()
+    let ext = s.x.max(s.y).max(s.z)
+    if !(ext > 0.0) || !ext.is_finite() { return .None }
+    let c = box.center()
+    let far = c.x.abs().max(c.y.abs()).max(c.z.abs()) > 2.0 * ext
+    let world: [sculta.math.Vec3; 3] = [sculta.math.X, sculta.math.Y, sculta.math.Z]
+    .Some(Frame { shift: if far { c } else { sculta.math.ZERO }, inv: 1.0 / ext, axes: turn ?? world, turned: turn.is_some() })
+}
+
+@inline pub fn Frame.point(f: Frame, p: sculta.math.Vec3) -> sculta.math.Vec3 {
+    let q = p.sub(f.shift).mul(f.inv)
+    if f.turned { sculta.math.v3(q.dot(f.axes[0]), q.dot(f.axes[1]), q.dot(f.axes[2])) } else { q }
+}
+
+/// Triangles of a mesh in a frame, their vertex numbers, and the shell or face each belongs to.
+pub struct Tris { tris: Vec<Tri>, verts: Vec<[u32; 3]>, owner: Vec<u32> }
+
+pub fn Tris.new(n: u64) -> Tris { Tris { tris: Vec.with_capacity(n), verts: Vec.with_capacity(n), owner: Vec.with_capacity(n) } }
+
+pub fn Tris.add_face(mut t: Tris, m: sculta.mesh.PolyMesh, points: [sculta.math.Vec3], fi: u64, owner: u32, mut buf: Vec<[u32; 3]>) {
+    buf.clear()
+    m.triangulate_face_into(fi, mut buf)
+    for v in buf {
+        if tri_of(points[v[0].to_u64()], points[v[1].to_u64()], points[v[2].to_u64()]) is .Some(x) {
+            t.tris.push(x)
+            t.verts.push(v)
+            t.owner.push(owner)
+        }
+    }
+}
+
+pub fn Tris.tree(t: Tris) -> sculta.bvh4.Bvh4 {
+    let tris: [Tri] = t.tris
+    sculta.bvh4.Bvh4.build(tris.len(), { i => tris[i].box }, { i => tris[i].v[0].add(tris[i].v[1]).add(tris[i].v[2]) })
+}
+
+priv fn framed_points(m: sculta.mesh.PolyMesh, f: Frame) -> Vec<sculta.math.Vec3> {
+    let out = Vec.with_capacity<sculta.math.Vec3>(m.verts.len())
+    for p in m.verts { out.push(f.point(p)) }
+    out
+}
+
+@inline priv fn heights(t: Tri, of: Tri) -> [f64; 3] { [t.normal.dot(of.v[0]) - t.w, t.normal.dot(of.v[1]) - t.w, t.normal.dot(of.v[2]) - t.w] }
+@inline priv fn min3(d: [f64; 3]) -> f64 { d[0].min(d[1]).min(d[2]) }
+@inline priv fn max3(d: [f64; 3]) -> f64 { d[0].max(d[1]).max(d[2]) }
+
+/// Two triangles in a unit frame pass through each other or share area. Meeting along their
+/// borders does not count, unless both bound `solids` that would then fill the same wedge.
+priv fn tris_overlap(a: Tri, b: Tri, solids: bool) -> bool {
+    let db = heights(a, b)
+    if min3(db) > PLANE_EPS || max3(db) < -PLANE_EPS { return false }
+    let da = heights(b, a)
+    if min3(da) > PLANE_EPS || max3(da) < -PLANE_EPS { return false }
+    let line = a.normal.cross(b.normal)
+    let l2 = line.len_sq()
+    if l2 < 1e-6 {
+        // The search pads its boxes. A real gap rules out contact even below the tolerance.
+        if !a.box.overlaps(b.box, 0.0) { return false }
+        if min3(da) < -PLANE_EPS || max3(da) > PLANE_EPS || min3(db) < -PLANE_EPS || max3(db) > PLANE_EPS { return false }
+        return shared_area(a, b) > 1e-10
+    }
+    let (na, xa, nb, xb) = (min3(da), max3(da), min3(db), max3(db))
+    if !(na <= 0.0 && xa >= 0.0 && nb <= 0.0 && xb >= 0.0) { return false }
+    let e = 1e-12
+    // Entirely on the outer side of the other plane: it only touches.
+    if (na >= -e && xa > e) || (nb >= -e && xb > e) { return false }
+    if !(xa > e && na < -e) && !(xb > e && nb < -e) && (!solids || !(na < -e && nb < -e)) { return false }
+    let limit = PLANE_EPS * PLANE_EPS * l2
+    let (a0, a1) = line_span(a, da, line, e)
+    let (b0, b1) = line_span(b, db, line, e)
+    let gap = a1.min(b1) - a0.max(b0)
+    gap > 0.0 && gap * gap > limit
+}
+
+/// Where triangle `t` meets the plane its corners have heights `d` over, measured along `line`.
+priv fn line_span(t: Tri, d: [f64; 3], line: sculta.math.Vec3, e: f64) -> (f64, f64) {
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    for k in 0..3 {
+        let n: u64 = if k == 2 { 0 } else { k + 1 }
+        let p = line.dot(t.v[k])
+        if d[k].abs() <= e {
+            lo = lo.min(p)
+            hi = hi.max(p)
+        }
+        if (d[k] > e && d[n] < -e) || (d[k] < -e && d[n] > e) {
+            let x = p + (line.dot(t.v[n]) - p) * (d[k] / (d[k] - d[n]))
+            lo = lo.min(x)
+            hi = hi.max(x)
+        }
+    }
+    (lo, hi)
+}
+
+@inline priv fn main_axis(n: sculta.math.Vec3) -> u64 {
+    let (x, y, z) = (n.x.abs(), n.y.abs(), n.z.abs())
+    if x >= y && x >= z { 0 } else if y >= z { 1 } else { 2 }
+}
+
+/// Area shared by two triangles of one plane, seen along the main axis of its normal.
+priv fn shared_area(a: Tri, b: Tri) -> f64 {
+    let axis = main_axis(a.normal)
+    let pa: [[f64; 2]; 3] = [flat(axis, false, a.v[0]), flat(axis, false, a.v[1]), flat(axis, false, a.v[2])]
+    let pb: [[f64; 2]; 3] = [flat(axis, false, b.v[0]), flat(axis, false, b.v[1]), flat(axis, false, b.v[2])]
+    let flip = side_of(pb[0], pb[1], pb[2]) < 0.0
+    // Clip `a` by the sides of `b`.
+    let poly: Vec<[f64; 2]> = [pa[0], pa[1], pa[2]]
+    let next: Vec<[f64; 2]> = []
+    for i in 0..3 {
+        let s = pb[i]
+        let e = pb[if i == 2 { 0 } else { i + 1 }]
+        next.clear()
+        for k in 0..poly.len() {
+            let p = poly[k]
+            let q = poly[if k + 1 == poly.len() { 0 } else { k + 1 }]
+            let hp = if flip { -side_of(s, e, p) } else { side_of(s, e, p) }
+            let hq = if flip { -side_of(s, e, q) } else { side_of(s, e, q) }
+            if hp >= 0.0 { next.push(p) }
+            if (hp > 0.0 && hq < 0.0) || (hp < 0.0 && hq > 0.0) {
+                let t = hp / (hp - hq)
+                next.push([p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t])
+            }
+        }
+        poly.clear()
+        poly.append_copy(next)
+        if poly.len() < 3 { return 0.0 }
+    }
+    let sum: f64 = 0.0
+    for k in 1..poly.len() - 1 { sum += side_of(poly[0], poly[k], poly[k + 1]) }
+    0.5 * sum.abs()
+}
+
+@inline priv fn side_of(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> f64 { (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]) }
+
+/// Faces that share a corner are neighbours, not intersecting, whether welded or not.
+priv fn pair_crosses(va: [u32; 3], a: Tri, vb: [u32; 3], b: Tri) -> bool {
+    for i in va { if i == vb[0] || i == vb[1] || i == vb[2] { return false } }
+    if !a.box.overlaps(b.box, 2.0 * BOX_EPS) || !tris_overlap(a, b, false) { return false }
+    for p in a.v { for q in b.v { if p.sub(q).len_sq() <= WELD_SQ { return false } } }
+    true
+}
+
+/// First crossing pair of triangles found, in triangle order. `work` runs out at `budget`.
+priv fn first_crossing(t: Tris, budget: u64) -> (OverlapCheck, Option<(u64, u64)>) {
+    let tris: [Tri] = t.tris
+    let verts: [[u32; 3]] = t.verts
+    let n = tris.len()
+    if n < 2 { return (.Clear, .None) }
+    if n <= 48 && n * (n + 1) <= budget {
+        for i in 0..n { for j in i + 1..n { if pair_crosses(verts[i], tris[i], verts[j], tris[j]) { return (.Overlap, .Some((i, j))) } } }
+        return (.Clear, .None)
+    }
+    let tree = t.tree()
+    let work: u64 = 0
+    let pad = sculta.math.Vec3.splat(BOX_EPS)
+    for i in 0..n {
+        let hit = NONE
+        let a = tris[i]
+        let _ = tree.visit_box(a.box.min.sub(pad), a.box.max.add(pad), { leaf =>
+            work += leaf.len()
+            for j in leaf { if j.to_u64() > i && j < hit && pair_crosses(verts[i], a, verts[j.to_u64()], tris[j.to_u64()]) { hit = j } }
+            work <= budget
+        })
+        if hit != NONE { return (.Overlap, .Some((i, hit.to_u64()))) }
+        if work > budget { return (.Unverified, .None) }
+    }
+    (.Clear, .None)
+}
+
+/// Midpoint of the first crossing pair, too.
+priv fn crossing_pass(m: sculta.mesh.PolyMesh, turn: Option<[sculta.math.Vec3; 3]>, budget: u64) -> (OverlapCheck, Option<sculta.math.Vec3>) {
+    if m.faces.len() < 2 { return (.Clear, .None) }
+    let .Some(f) = Frame.of(m.aabb(), turn) else { return (.Clear, .None) }
+    let points = framed_points(m, f)
+    let t = Tris.new(m.corners.len())
+    let buf: Vec<[u32; 3]> = []
+    for fi in 0..m.faces.len() { t.add_face(m, points, fi, fi.to_u32(), mut buf) }
+    let (r, pair) = first_crossing(t, budget)
+    let at: Option<sculta.math.Vec3> = .None
+    if pair is .Some((i, j)) {
+        let sum = sculta.math.ZERO
+        for v in t.verts[i] { sum = sum.add(m.verts[v.to_u64()]) }
+        for v in t.verts[j] { sum = sum.add(m.verts[v.to_u64()]) }
+        at = .Some(sum.div(6.0))
+    }
+    (r, at)
+}
+
+/// Axes along and across the direction most long edges share.
+priv fn edge_frame(m: sculta.mesh.PolyMesh) -> [sculta.math.Vec3; 3] {
+    let cols: [sculta.math.Vec3; 3] = [sculta.math.ZERO, sculta.math.ZERO, sculta.math.ZERO]
+    let buf: Vec<[u32; 3]> = []
+    for fi in 0..m.faces.len() {
+        buf.clear()
+        m.triangulate_face_into(fi, mut buf)
+        for t in buf {
+            let side = sculta.math.ZERO
+            for k in 0..3 {
+                let e = m.verts[t[if k == 2 { 0 } else { k + 1 }].to_u64()].sub(m.verts[t[k].to_u64()])
+                if e.len_sq() > side.len_sq() { side = e }
+            }
+            let l = side.len()
+            if l >= 1e-300 && l.is_finite() {
+                let u = side.div(l)
+                cols[0] = cols[0].add(u.mul(side.x))
+                cols[1] = cols[1].add(u.mul(side.y))
+                cols[2] = cols[2].add(u.mul(side.z))
+            }
+        }
+    }
+    let axis = sculta.math.v3(0.62, 0.55, 0.47).normalized()
+    for _ in 0..64 {
+        let q = cols[0].mul(axis.x).add(cols[1].mul(axis.y)).add(cols[2].mul(axis.z))
+        let l = q.len()
+        if !(l >= 1e-300) || !l.is_finite() { break }
+        axis = q.div(l)
+    }
+    let second = axis.cross(if axis.x.abs() < 0.6 { sculta.math.X } else { sculta.math.Y }).normalized()
+    [axis, second, axis.cross(second)]
+}
+
+/// Frames to try, in order, when boxes along the world axes separate nothing: the edge frame,
+/// then turns of 45 degrees and one in no simple ratio.
+priv fn turned_frame(m: sculta.mesh.PolyMesh, k: u64) -> [sculta.math.Vec3; 3] {
+    let s = std.f64.sqrt(0.5)
+    if k == 1 { return [sculta.math.v3(s, s, 0.0), sculta.math.v3(-s, s, 0.0), sculta.math.Z] }
+    if k == 2 { return [sculta.math.v3(s, 0.0, s), sculta.math.Y, sculta.math.v3(-s, 0.0, s)] }
+    if k == 3 { return [sculta.math.X, sculta.math.v3(0.0, s, s), sculta.math.v3(0.0, -s, s)] }
+    if k == 4 {
+        let phi = 1.618033988749895
+        let g = sculta.math.v3(1.0, phi, 1.0 / phi).normalized()
+        let h = g.cross(sculta.math.v3(-phi, 1.0, 0.0)).normalized()
+        return [g, h, g.cross(h).normalized()]
+    }
+    edge_frame(m)
+}
+
+/// `check_self_intersections`, and the middle of the first crossing pair of triangles.
+pub fn check_self_intersections_with_witness(m: sculta.mesh.PolyMesh, budget: u64) -> (OverlapCheck, Option<sculta.math.Vec3>) {
+    if m.self_intersection_certified() { return (.Clear, .None) }
+    let big = m.faces.len() >= 100_000
+    let probe = if budget < PROBE_BUDGET { budget } else { PROBE_BUDGET }
+    // A short probe always runs dry on a big mesh, so spend everything on the first pass there.
+    let first = crossing_pass(m, .None, if big { budget } else { probe })
+    if first.0 != .Unverified || budget <= PROBE_BUDGET { return first }
+    for k in 0u64..if big { 1 } else { 5 } {
+        let r = crossing_pass(m, .Some(turned_frame(m, k)), probe)
+        if r.0 != .Unverified { return r }
+    }
+    if big { first } else { crossing_pass(m, .Some(edge_frame(m)), budget) }
+}
+
+/// Look for faces without a common corner that pass through each other. Gives up with
+/// `Unverified` after `budget` candidate triangles in each frame it tries.
+pub fn check_self_intersections(m: sculta.mesh.PolyMesh, budget: u64) -> OverlapCheck { check_self_intersections_with_witness(m, budget).0 }
+
+pub fn has_self_intersections(m: sculta.mesh.PolyMesh) -> bool { check_self_intersections(m, std.u64.MAX) == .Overlap }
+
+/// Whether some listed pair of faces passes through each other, judged as in
+/// `check_self_intersections`. Pairs out of range or with a common corner are skipped.
+pub fn face_pairs_self_intersect(m: sculta.mesh.PolyMesh, pairs: [(u64, u64)]) -> bool {
+    if pairs.len() == 0 || m.faces.len() < 2 { return false }
+    let .Some(f) = Frame.of(m.aabb(), .None) else { return false }
+    let points = framed_points(m, f)
+    let buf: Vec<[u32; 3]> = []
+    let nf = m.faces.len()
+    for (p, q) in pairs {
+        if p == q || p >= nf || q >= nf { continue }
+        let t = Tris.new(8)
+        t.add_face(m, points, if p < q { p } else { q }, 0, mut buf)
+        let mid = t.tris.len()
+        t.add_face(m, points, if p < q { q } else { p }, 1, mut buf)
+        for i in 0..mid { for j in mid..t.tris.len() { if pair_crosses(t.verts[i], t.tris[i], t.verts[j], t.tris[j]) { return true } } }
+    }
+    false
+}
+
+/// Whether the faces of `m` from `first` on cross any face. The faces before `first` are known
+/// not to cross each other.
+priv fn new_faces_cross(m: sculta.mesh.PolyMesh, first: u64) -> OverlapCheck {
+    let .Some(f) = Frame.of(m.aabb(), .None) else { return .Unverified }
+    let points = framed_points(m, f)
+    let t = Tris.new(2 * (m.faces.len() - first))
+    let buf: Vec<[u32; 3]> = []
+    for fi in first..m.faces.len() { t.add_face(m, points, fi, fi.to_u32(), mut buf) }
+    let (r, _) = first_crossing(t, LAST_BUDGET)
+    if r != .Clear || t.tris.len() == 0 { return r }
+    let tree = t.tree()
+    let old = Tris.new(4)
+    let pad = sculta.math.Vec3.splat(2.0 * BOX_EPS)
+    for fi in 0..first {
+        let box = sculta.math.Aabb.empty()
+        for v in m.loop_of(fi) { box.include(points[v.to_u64()]) }
+        if !box.overlaps(tree.root_aabb, 2.0 * BOX_EPS) { continue }
+        old.tris.clear()
+        old.verts.clear()
+        old.owner.clear()
+        old.add_face(m, points, fi, 0, mut buf)
+        for i in 0..old.tris.len() {
+            let a = old.tris[i]
+            let va = old.verts[i]
+            let clear = tree.visit_box(a.box.min.sub(pad), a.box.max.add(pad), { leaf =>
+                for j in leaf { if pair_crosses(va, a, t.verts[j.to_u64()], t.tris[j.to_u64()]) { return false } }
+                true
+            })
+            if !clear { return .Overlap }
+        }
+    }
+    .Clear
+}
+
+/// Signed volume of each shell over its area to the power 1.5. Independent of size and position.
+priv fn compactness(m: sculta.mesh.PolyMesh, part: [u32], count: u64) -> Vec<f64> {
+    let boxes = Vec.filled<sculta.math.Aabb>(count, sculta.math.Aabb.empty())
+    for fi in 0..part.len() { for v in m.loop_of(fi) { boxes[part[fi].to_u64()].include(m.verts[v.to_u64()]) } }
+    let vol = Vec.filled<f64>(count, 0.0)
+    let area = Vec.filled<f64>(count, 0.0)
+    let buf: Vec<[u32; 3]> = []
+    for fi in 0..part.len() {
+        let s = part[fi].to_u64()
+        let size = boxes[s].size()
+        let k = 1.0 / size.x.max(size.y).max(size.z)
+        buf.clear()
+        m.triangulate_face_into(fi, mut buf)
+        for t in buf {
+            let a = m.verts[t[0].to_u64()].sub(boxes[s].min).mul(k)
+            let b = m.verts[t[1].to_u64()].sub(boxes[s].min).mul(k)
+            let c = m.verts[t[2].to_u64()].sub(boxes[s].min).mul(k)
+            vol[s] += a.dot(b.cross(c))
+            area[s] += b.sub(a).cross(c.sub(a)).len()
+        }
+    }
+    for s in 0..count {
+        let x = vol[s] / 6.0 / std.f64.pow(0.5 * area[s], 1.5)
+        vol[s] = if x.is_finite() { x } else { 0.0 }
+    }
+    vol
+}
+
+/// Winding number of every shell of `t` around `p`; `t.owner` holds the shells. Adds the visited
+/// triangles to `work`.
+priv fn windings(t: Tris, tree: sculta.bvh4.Bvh4, shells: u64, p: sculta.math.Vec3, mut work: u64) -> Vec<i64> {
+    let sum = Vec.filled<i64>(shells, 0)
+    for k in 0..3 {
+        let axis: u64 = (k + 2) % 3
+        let sure = true
+        for i in 0..shells { sum[i] = 0 }
+        let _ = tree.traverse_axis_ray(p, axis, true, 0.0, { leaf =>
+            work += leaf.len()
+            for i in leaf {
+                let x = t.tris[i.to_u64()]
+                sum[t.owner[i.to_u64()].to_u64()] += ray_crossing(p, axis, x.v[0], x.v[1], x.v[2], 1e-12, mut sure)
+            }
+            true
+        })
+        if sure { break }
+    }
+    sum
+}
+
+/// Shells crossing, sharing area or holding one another, with boxes along the axes of `turn`.
+/// `None` when the budget ran out.
+priv fn overlap_pass(m: sculta.mesh.PolyMesh, part: [u32], solid: [f64], turn: Option<[sculta.math.Vec3; 3]>, budget: u64) -> Option<OverlapCheck> {
+    let .Some(f) = Frame.of(m.aabb(), turn) else { return .Some(.Clear) }
+    let points = framed_points(m, f)
+    let t = Tris.new(m.corners.len())
+    let buf: Vec<[u32; 3]> = []
+    for fi in 0..part.len() { t.add_face(m, points, fi, part[fi], mut buf) }
+    let tris: [Tri] = t.tris
+    let owner: [u32] = t.owner
+    let tree = t.tree()
+    let work: u64 = 0
+    let pad = sculta.math.Vec3.splat(BOX_EPS)
+    for i in 0..tris.len() {
+        let a = tris[i]
+        let mine = owner[i]
+        let hit = false
+        let _ = tree.visit_box(a.box.min.sub(pad), a.box.max.add(pad), { leaf =>
+            work += leaf.len()
+            for j in leaf {
+                let k = j.to_u64()
+                if k > i && owner[k] != mine && a.box.overlaps(tris[k].box, BOX_EPS) {
+                    // A cavity may touch the outer wall; two solids may not share area.
+                    if tris_overlap(a, tris[k], solid[mine.to_u64()] > 0.0 && solid[owner[k].to_u64()] > 0.0) { hit = true }
+                }
+            }
+            !hit && work <= budget
+        })
+        if hit { return .Some(.Overlap) }
+        if work > budget { return .None }
+    }
+    // No surfaces meet, so one point of a shell tells whether another solid holds it.
+    let solids: u64 = 0
+    for s in solid { if s > 1e-12 { solids += 1 } }
+    if solids < 2 { return .Some(.Clear) }
+    let seen = Vec.filled<bool>(solid.len(), false)
+    for i in 0..tris.len() {
+        let s = owner[i].to_u64()
+        if seen[s] || !(solid[s] > 1e-12) { continue }
+        seen[s] = true
+        let p = tris[i].v[0].add(tris[i].v[1]).add(tris[i].v[2]).div(3.0)
+        let w = windings(t, tree, solid.len(), p, mut work)
+        if work > budget { return .None }
+        for o in 0..w.len() { if o != s && solid[o] > 1e-12 && w[o] != 0 { return .Some(.Overlap) } }
+    }
+    .Some(.Clear)
+}
+
+/// Decide whether two shells of `m` cross, share area, or hold one another as solids.
+pub fn check_overlapping_components(m: sculta.mesh.PolyMesh) -> OverlapCheck {
+    if m.faces.len() < 2 { return .Clear }
+    let (part, count) = face_parts(m)
+    if count < 2 { return .Clear }
+    let solid = compactness(m, part, count)
+    if overlap_pass(m, part, solid, .None, PROBE_BUDGET) is .Some(r) { return r }
+    for k in 0..5 { if overlap_pass(m, part, solid, .Some(turned_frame(m, k)), PROBE_BUDGET) is .Some(r) { return r } }
+    overlap_pass(m, part, solid, .Some(edge_frame(m)), LAST_BUDGET) ?? .Unverified
+}
+
+pub fn has_overlapping_components(m: sculta.mesh.PolyMesh) -> bool { check_overlapping_components(m) == .Overlap }
+
+/// For every inward-facing shell of `m`: how many of the shells picked by `outer` surround it.
+priv fn surrounded(m: sculta.mesh.PolyMesh, outward_only: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let (part, count) = face_parts(m)
+    if count < 2 { return out }
+    let solid = compactness(m, part, count)
+    let any = false
+    for s in solid { if s < -1e-12 { any = true } }
+    if !any { return out }
+    let .Some(f) = Frame.of(m.aabb(), .None) else { return out }
+    let points = framed_points(m, f)
+    let t = Tris.new(m.corners.len())
+    let buf: Vec<[u32; 3]> = []
+    for fi in 0..part.len() { t.add_face(m, points, fi, part[fi], mut buf) }
+    let tree = t.tree()
+    let seen = Vec.filled<bool>(count, false)
+    let work: u64 = 0
+    for i in 0..t.tris.len() {
+        let s = t.owner[i].to_u64()
+        if seen[s] || solid[s] >= -1e-12 { continue }
+        seen[s] = true
+        let x = t.tris[i]
+        let w = windings(t, tree, count, x.v[0].add(x.v[1]).add(x.v[2]).div(3.0), mut work)
+        let n: i64 = 0
+        for o in 0..count {
+            if o == s { continue }
+            if !outward_only { n += w[o] } else if solid[o] > 1e-12 && w[o] != 0 { n += 1 }
+        }
+        out.push(if n > 0 { n.to_u64() } else { 0 })
+    }
+    out
+}
+
+/// Whether a shell is inside out without being a cavity in other shells.
+pub fn has_inverted_outer_shell(m: sculta.mesh.PolyMesh) -> bool {
+    for n in surrounded(m, true) { if n % 2 == 0 { return true } }
+    false
+}
+
+/// Shells that bound a sealed void inside the material around them, as cutting a small box out of
+/// the middle of a bigger one leaves.
+pub fn count_sealed_cavities(m: sculta.mesh.PolyMesh) -> u64 {
+    let c: u64 = 0
+    for n in surrounded(m, false) { if n > 0 { c += 1 } }
+    c
+}

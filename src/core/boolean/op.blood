@@ -2,7 +2,7 @@ namespace sculta.boolean
 
 /// What one pass over the operands gave. `bad` counts the edges left open; `NEVER` means that the
 /// surfaces could not even be cut.
-pub struct Pass { mesh: sculta.mesh.PolyMesh, bad: u64, spot: sculta.math.Aabb }
+pub struct Pass { mesh: sculta.mesh.PolyMesh, bad: u64, spot: sculta.math.Aabb, copied: u64, foreign: bool }
 
 const NEVER: u64 = 0xFFFF_FFFF
 
@@ -47,7 +47,7 @@ priv fn run_pass(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, mut solid_a: 
             if v < a.verts.len() { verts_a.push(v.to_u32()) } else { verts_b.push(v.to_u32()) }
         }
     }
-    let failed = Pass { mesh: sculta.mesh.PolyMesh.new(), bad: NEVER, spot: sculta.math.Aabb.empty() }
+    let failed = Pass { mesh: sculta.mesh.PolyMesh.new(), bad: NEVER, spot: sculta.math.Aabb.empty(), copied: 0, foreign: false }
     k.find_contacts(verts_a, verts_b)
     k.build_chains()
     if !k.build_seams() { return failed }
@@ -60,6 +60,6 @@ priv fn run_pass(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, mut solid_a: 
     if !k.collect(a, b, op, place, true, pinned, mut r, mut built) { let _ = k.collect(a, b, op, place, false, pinned, mut r, mut built) }
     let spot = sculta.math.Aabb.empty()
     let bad = k.close_up(mut built, lone, mut pinned, mut spot)
-    let mesh = k.write(a, b, near_a, near_b, op != .Intersect, op == .Union, built, b_name, op_id, op == .Difference)
-    Pass { mesh, bad, spot }
+    let (mesh, copied) = k.write(a, b, near_a, near_b, op != .Intersect, op == .Union, built, b_name, op_id, op == .Difference)
+    Pass { mesh, bad, spot, copied, foreign: op == .Union && list_b.len() < b.faces.len() }
 }

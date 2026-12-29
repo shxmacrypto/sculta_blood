@@ -91,3 +91,8 @@ priv fn repeat(m: sculta.mesh.PolyMesh, count: u64, union_all: bool, max_faces: 
     if !union_all { out.placement_count = std.num.max(m.placement_count, 1) * count }
     out
 }
+
+/// Fewer triangles, same shape: see `sculta.remesh.decimate_mesh`.
+pub fn decimate_mesh(m: sculta.mesh.PolyMesh, target_ratio: f64, target_faces: Option<u64>, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    sculta.remesh.decimate_mesh(m, target_ratio, target_faces, op_id)?
+}

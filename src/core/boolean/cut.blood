@@ -205,6 +205,8 @@ pub fn Solid.new(m: sculta.mesh.PolyMesh) -> Solid {
     Solid { boxes, tree: sculta.bvh4.Bvh4.empty() }
 }
 
+pub fn Solid.grow_tree(mut s: Solid) { if s.tree.is_empty() { s.tree = sculta.bvh4.Bvh4.from_boxes(s.boxes) } }
+
 /// Add the crossings of the ray with face `fi` to `sum`.
 @inline priv fn cross_face(b: sculta.math.Aabb, m: sculta.mesh.PolyMesh, fi: u64, p: sculta.math.Vec3, axis: u64, tiny: f64, mut sum: i64, mut sure: bool) {
     let u = if axis == 2 { 0 } else { axis + 1 }
@@ -326,8 +328,8 @@ pub fn Arr.place_parts(mut k: Arr, a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyM
         }
     }
     if open > 8 {
-        if solid_a.boxes.len() > 200 && solid_a.tree.is_empty() { solid_a.tree = sculta.bvh4.Bvh4.from_boxes(solid_a.boxes) }
-        if solid_b.boxes.len() > 200 && solid_b.tree.is_empty() { solid_b.tree = sculta.bvh4.Bvh4.from_boxes(solid_b.boxes) }
+        if solid_a.boxes.len() > 200 { solid_a.grow_tree() }
+        if solid_b.boxes.len() > 200 { solid_b.grow_tree() }
     }
     for r in 0..total {
         if pick[r] == NONE { continue }

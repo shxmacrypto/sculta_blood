@@ -51,7 +51,7 @@ priv fn dxf_3dface(mut out: std.bytes.Bytes, layer: str, p: [sculta.math.Vec3; 4
 }
 
 /// ASCII R12 DXF with one layer per part.
-pub fn write_dxf_mesh_bytes(parts: [(str, sculta.mesh.PolyMesh)]) -> Vec<u8> fails { sculta.Error } {
+pub fn write_dxf_mesh_bytes(parts: [(str, view sculta.mesh.PolyMesh)]) -> Vec<u8> fails { sculta.Error } {
     let out = std.bytes.Bytes.with_capacity(4096)
     line(mut out, "0\nSECTION\n2\nHEADER\n9\n$$ACADVER\n1\nAC1009\n0\nENDSEC")
     line(mut out, "0\nSECTION\n2\nENTITIES")

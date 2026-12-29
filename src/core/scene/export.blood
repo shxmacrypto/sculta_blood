@@ -342,15 +342,17 @@ pub fn Scene.export_scene_bytes(s: Scene, ext: str) -> Vec<u8> fails { SceneErro
         },
         "usda" | "usdz" | "dae" | "amf" | "x3d" | "wrl" | "dxf" => {
             let meshes = s.world_meshes()?
+            let views: Vec<(str, view sculta.mesh.PolyMesh)> = []
+            for i in 0..meshes.len() { views.push((meshes[i].0.clone(), meshes[i].1)) }
             try {
                 match kind {
-                    "usda" => sculta.formats.write_scene_usda_bytes_with_unit(meshes, unit, true)?,
-                    "usdz" => sculta.formats.write_scene_usdz_bytes_with_unit(meshes, unit, true)?,
-                    "dae" => sculta.formats.write_scene_dae_bytes_with_unit(meshes, unit, false)?,
-                    "amf" => sculta.formats.write_scene_amf_bytes_with_unit(meshes, unit)?,
-                    "x3d" => sculta.formats.write_scene_x3d_bytes(meshes, true)?,
-                    "wrl" => sculta.formats.write_scene_wrl_bytes(meshes, true)?,
-                    _ => sculta.formats.write_dxf_mesh_bytes(meshes)?,
+                    "usda" => sculta.formats.write_scene_usda_bytes_with_unit(views, unit, true)?,
+                    "usdz" => sculta.formats.write_scene_usdz_bytes_with_unit(views, unit, true)?,
+                    "dae" => sculta.formats.write_scene_dae_bytes_with_unit(views, unit, false)?,
+                    "amf" => sculta.formats.write_scene_amf_bytes_with_unit(views, unit)?,
+                    "x3d" => sculta.formats.write_scene_x3d_bytes(views, true)?,
+                    "wrl" => sculta.formats.write_scene_wrl_bytes(views, true)?,
+                    _ => sculta.formats.write_dxf_mesh_bytes(views)?,
                 }
             } catch { e => fail failed(e) }
         },

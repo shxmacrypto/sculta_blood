@@ -1,0 +1,805 @@
+namespace sculta.lang
+
+/// What a node of the syntax tree is. The comment says what `a`, `b` and `c` hold.
+@derive(Copy, Eq)
+pub enum K {
+    Num      // num
+    Str      // tok
+    Name     // tok
+    List     // kids[a..a+b]
+    Comp     // kids[a..]: the clauses; b: how many; c: the element
+    Range    // a call: the arguments of `range` after `in`
+    Fn       // a: index in `fns`
+    Call     // tok: the name; kids[a..a+2b]: (keyword token + 1 or 0, value); c: token after the call
+    Pipe     // a: head; kids[b..b+c]: calls
+    Compare  // a: first; kids[b..b+2c]: (operator token, value)
+    Join     // `+` and `-`: a, b
+    Product  // `*`, `/`, `//`, `%`: a, b
+    Power    // a, b
+    Neg      // a
+    Not      // a
+    And      // a, b
+    Or       // a, b
+    If       // a if b else c
+    Index    // a[b]
+    Slice    // a[..]; kids[b..b+3]: start, stop, step or NONE
+}
+
+@derive(Copy)
+pub struct Node {
+    pub k: K
+    pub tok: u32
+    pub a: u32 = 0
+    pub b: u32 = 0
+    pub c: u32 = 0
+    /// The number itself, or for a call how deeply it is nested.
+    pub num: f64 = 0.0
+}
+
+/// A `def` macro or an inline `(p) -> expr` function. A syntax error in its body or in a default
+/// value is kept here and only reported when the function is used.
+pub struct Fn {
+    pub params: Vec<str>
+    pub defaults: Vec<u32>
+    pub default_errors: Vec<str>
+    pub body: u32
+    pub error: str
+    pub levels: u64
+}
+
+/// One parsed statement.
+@derive(Copy)
+pub struct Stmt {
+    pub k: S
+    /// The first token.
+    pub tok: u32
+    /// The token after the last one.
+    pub end: u32
+    pub a: u32 = NONE
+    pub b: u32 = NONE
+    pub op: u32 = NONE
+    pub msg: u32 = NONE
+}
+
+@derive(Copy, Eq)
+pub enum S {
+    /// `def`: a is the index in `fns`
+    Def
+    /// `assert a [op b] [, msg]`
+    Assert
+    /// `name = a`
+    Set
+    /// `a`
+    Expr
+}
+
+pub const NONE: u32 = 0xffff_ffff
+const MAX_PARSE_DEPTH: u64 = 128
+
+/// The tokens and the syntax tree of a script and of everything it includes.
+pub struct Code {
+    pub src: Source
+    pub nodes: Vec<Node>
+    pub kids: Vec<u32>
+    pub fns: Vec<Fn>
+    pub pos: u64
+    depth: u64
+    deepest: u64
+    pending: Vec<u32>
+}
+
+pub fn Code.new(move src: Source) -> Code {
+    let n = src.toks.len()
+    Code {
+        src: move src, nodes: Vec.with_capacity<Node>(n), kids: Vec.with_capacity<u32>(n), fns: [], pos: 0,
+        depth: 0, deepest: 0, pending: [],
+    }
+}
+
+/// Adds the text of an included file and returns the position of its first token.
+pub fn Code.append(mut c: Code, src: Source) -> u64 {
+    let start = c.src.toks.len()
+    let shift = c.src.text.len().to_u32()
+    c.src.text.push(src.text)
+    for t in src.toks {
+        c.src.toks.push(Tok { t: t.t, line: t.line, at: t.at + shift, end: t.end + shift, num: t.num })
+    }
+    start
+}
+
+@inline
+priv fn Code.peek(c: Code) -> T { c.src.toks[c.pos].t }
+
+@inline
+priv fn Code.at_word(c: Code, w: str) -> bool { c.src.is_word(c.pos, w) }
+
+@inline
+priv fn Code.line(c: Code) -> u32 { c.src.toks[c.pos].line }
+
+@inline
+priv fn Code.advance(mut c: Code) {
+    if c.pos + 1 < c.src.toks.len() { c.pos += 1 }
+}
+
+@inline
+priv fn Code.add(mut c: Code, n: Node) -> u32 {
+    c.nodes.push(n)
+    (c.nodes.len() - 1).to_u32()
+}
+
+/// Moves the pending children from `mark` on to the tree and returns where they start.
+priv fn Code.take_pending(mut c: Code, mark: u64) -> u32 {
+    let start = c.kids.len().to_u32()
+    for i in mark..c.pending.len() { c.kids.push(c.pending[i]) }
+    c.pending.truncate(mark)
+    start
+}
+
+priv fn Code.expect(mut c: Code, t: T) fails { sculta.Error } {
+    if c.peek() == t {
+        c.advance()
+        return
+    }
+    fail bad("line ${c.line()}: expected ${describe_kind(t)}, got ${c.src.describe(c.pos)}")
+}
+
+priv fn Code.enter(mut c: Code) fails { sculta.Error } {
+    c.depth += 1
+    if c.depth > c.deepest { c.deepest = c.depth }
+    if c.depth > MAX_PARSE_DEPTH { fail too_deep(c.line()) }
+}
+
+@cold
+fn too_deep(line: u32) -> sculta.Error {
+    // A bracket or call enters two levels (pipe, then unary), and the statement itself takes the first two.
+    bad("line $line: expression nesting exceeds limit ($MAX_PARSE_DEPTH parser levels). Brackets and calls use two levels each, so they can nest about ${MAX_PARSE_DEPTH / 2 - 1} deep; break nested expressions into named _tmp variables")
+}
+
+/// Skips blank lines and says whether a statement follows.
+pub fn Code.more(mut c: Code) -> bool {
+    while c.peek() is .Newline { c.advance() }
+    !(c.peek() is .Eof)
+}
+
+/// Parses the statement at the current position, up to and with the end of its line.
+pub fn Code.statement(mut c: Code) -> Stmt fails { sculta.Error } {
+    let first = c.pos
+    let line = c.line()
+    c.depth = 0
+    c.pending.clear()
+    let assigned = c.src.kind(first + 1) is .Eq
+    let kind: S = if assigned && c.peek() is .Ident { .Set } else if assigned { .Expr } else if c.at_word("def") { .Def } else if c.at_word("assert") { .Assert } else { .Expr }
+    let st = Stmt { k: kind, tok: first.to_u32(), end: 0 }
+    match kind {
+        .Def => { st.a = c.def_statement()? }
+        .Assert => {
+            c.advance()
+            st.a = c.pipe(false)?
+            if is_compare(c.peek()) {
+                st.op = c.pos.to_u32()
+                c.advance()
+                st.b = c.pipe(false)?
+            }
+            if c.peek() is .Comma {
+                c.advance()
+                st.msg = c.expr()?
+            }
+        }
+        .Set => {
+            let name: view str = c.src.word(first)
+            if is_reserved_constant(name) { fail bad("line $line: cannot assign to built-in constant '$name'") }
+            c.advance()
+            c.advance()
+            st.a = c.expr()?
+        }
+        .Expr => {
+            if starts_for_header(c.src, first) { fail bad(statement_for_error(line)) }
+            st.a = c.expr()?
+        }
+    }
+    st.end = c.pos.to_u32()
+    if !(c.peek() is .Newline | .Eof) {
+        fail bad("line ${c.line()}: unexpected ${c.src.describe(c.pos)} after end of statement (one statement per line, or separate with ';')")
+    }
+    st
+}
+
+pub fn is_reserved_constant(name: str) -> bool {
+    name == "true" || name == "True" || name == "false" || name == "False" || name == "pi" || name == "PI"
+}
+
+/// Moves past the tokens of an expression that must be balanced, and says where it stops:
+/// at a comma or `)` outside of brackets, or at the end.
+priv fn Code.skip_default(mut c: Code) {
+    let parens: u64 = 0
+    let brackets: u64 = 0
+    while !(c.peek() is .Eof) {
+        match c.peek() {
+            .Comma => { if parens == 0 && brackets == 0 { return } }
+            .LParen => { parens += 1 }
+            .RParen => {
+                if parens == 0 && brackets == 0 { return }
+                if parens > 0 { parens -= 1 }
+            }
+            .LBracket => { brackets += 1 }
+            .RBracket => { if brackets > 0 { brackets -= 1 } }
+            _ => {}
+        }
+        c.advance()
+    }
+}
+
+/// Parses `c.pos..end` as one expression. An error is returned as text, to be reported on use.
+priv fn Code.deferred(mut c: Code, end: u64, what: str) -> (u32, str) {
+    let mark = c.pending.len()
+    let depth = c.depth
+    let r = try c.expr()
+    let out: (u32, str) = match r {
+        .Ok(n) => if c.pos == end { (n, "") } else { (NONE, "line ${c.line()}: unexpected ${c.src.describe(c.pos)} in $what") }
+        .Err(e) => (NONE, e.msg)
+    }
+    c.pending.truncate(mark)
+    c.depth = depth
+    c.pos = end
+    out
+}
+
+priv fn Code.def_statement(mut c: Code) -> u32 fails { sculta.Error } {
+    let line = c.line()
+    c.advance()
+    let at = c.pos
+    c.advance()
+    if !(c.src.kind(at) is .Ident) { fail bad("line $line: expected macro name after 'def', got ${c.src.describe(at)}") }
+    let name = c.src.word(at)
+    if is_builtin_name(name) { fail bad("line $line: cannot redefine built-in '$name'") }
+    c.expect(.LParen)?
+    let params: Vec<str> = []
+    let defaults: Vec<u32> = []
+    let errors: Vec<str> = []
+    let seen_default = false
+    c.deepest = 0
+    while !(c.peek() is .RParen | .Eof) {
+        let pl = c.line()
+        let p = c.pos
+        c.advance()
+        if !(c.src.kind(p) is .Ident) { fail bad("line $pl: expected parameter name in macro '$name', got ${c.src.describe(p)}") }
+        let pname: str = c.src.word(p).clone()
+        if params.contains(pname) { fail bad("line $pl: duplicate parameter '$pname' in macro '$name'") }
+        let node = NONE
+        let error = ""
+        if c.peek() is .Eq {
+            c.advance()
+            let from = c.pos
+            c.skip_default()
+            let end = c.pos
+            if from == end { fail bad("line $pl: missing default expression for parameter '$pname' in macro '$name'") }
+            seen_default = true
+            c.pos = from
+            let r = c.deferred(end, "default value for parameter '$pname'")
+            node = r.0
+            error = r.1
+        } else if seen_default {
+            fail bad("line $pl: non-default parameter '$pname' follows default parameter in macro '$name'")
+        }
+        params.push(pname)
+        defaults.push(node)
+        errors.push(error)
+        if !(c.peek() is .Comma) { break }
+        c.advance()
+    }
+    c.expect(.RParen)?
+    c.expect(.Eq)?
+    let from = c.pos
+    let parens: u64 = 0
+    let brackets: u64 = 0
+    while !(c.peek() is .Newline | .Eof) {
+        match c.peek() {
+            .LParen => { parens += 1 }
+            .RParen => {
+                if parens == 0 { fail bad("line ${c.line()}: unmatched ')' in macro '$name'") }
+                parens -= 1
+            }
+            .LBracket => { brackets += 1 }
+            .RBracket => {
+                if brackets == 0 { fail bad("line ${c.line()}: unmatched ']' in macro '$name'") }
+                brackets -= 1
+            }
+            _ => {}
+        }
+        c.advance()
+    }
+    if parens != 0 || brackets != 0 { fail bad("line $line: unclosed delimiter in macro '$name'") }
+    let end = c.pos
+    if from == end { fail bad("line $line: macro '$name' requires a body expression after '='") }
+    c.pos = from
+    let body = c.deferred(end, "body of macro '$name'")
+    c.fns.push(Fn {
+        params: move params, defaults: move defaults, default_errors: move errors, body: body.0, error: body.1,
+        levels: c.deepest,
+    })
+    (c.fns.len() - 1).to_u32()
+}
+
+pub fn is_compare(t: T) -> bool { t is .EqEq | .BangEq | .Lt | .Le | .Gt | .Ge }
+
+/// A whole expression, with `a if cond else b`.
+pub fn Code.expr(mut c: Code) -> u32 fails { sculta.Error } {
+    let then = c.or_expr()?
+    if !c.at_word("if") { return then }
+    let tok = c.pos.to_u32()
+    c.enter()?
+    c.advance()
+    let cond = c.or_expr()?
+    if !c.at_word("else") {
+        if c.else_follows() { fail bad("line ${c.line()}: expected 'else' after conditional expression") }
+        fail bad("line ${c.src.line(tok.to_u64())}: conditional expression 'a if cond else b' is missing 'else'")
+    }
+    let line = c.line()
+    c.advance()
+    if c.peek() is .Eof | .Newline | .Comma | .Colon | .RParen | .RBracket || c.at_word("for") {
+        fail bad("line $line: missing expression after 'else'")
+    }
+    let other = c.expr()?
+    c.depth -= 1
+    c.add(Node { k: .If, tok, a: then, b: cond, c: other })
+}
+
+@cold
+priv fn Code.else_follows(c: Code) -> bool {
+    let depth: u64 = 0
+    let i = c.pos
+    while i < c.src.toks.len() {
+        match c.src.kind(i) {
+            .LParen | .LBracket => { depth += 1 }
+            .RParen | .RBracket => {
+                if depth == 0 { return false }
+                depth -= 1
+            }
+            .Comma | .Colon | .Newline | .Eof => { if depth == 0 { return false } }
+            .Ident => {
+                if depth == 0 && c.src.is_word(i, "else") { return true }
+                if depth == 0 && c.src.is_word(i, "for") { return false }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn Code.or_expr(mut c: Code) -> u32 fails { sculta.Error } {
+    let lhs = c.and_expr()?
+    while c.at_word("or") {
+        let tok = c.pos.to_u32()
+        c.advance()
+        let rhs = c.and_expr()?
+        lhs = c.add(Node { k: .Or, tok, a: lhs, b: rhs })
+    }
+    lhs
+}
+
+priv fn Code.and_expr(mut c: Code) -> u32 fails { sculta.Error } {
+    let lhs = c.not_expr()?
+    while c.at_word("and") {
+        let tok = c.pos.to_u32()
+        c.advance()
+        let rhs = c.not_expr()?
+        lhs = c.add(Node { k: .And, tok, a: lhs, b: rhs })
+    }
+    lhs
+}
+
+priv fn Code.not_expr(mut c: Code) -> u32 fails { sculta.Error } {
+    let nots: u64 = 0
+    let tok = c.pos.to_u32()
+    while c.at_word("not") {
+        c.advance()
+        nots += 1
+    }
+    let n = c.pipe(true)?
+    for _i in 0..nots { n = c.add(Node { k: .Not, tok, a: n }) }
+    n
+}
+
+/// `sum | op(..) | op(..)`, and with `compare` also the comparisons that may follow.
+priv fn Code.pipe(mut c: Code, compare: bool) -> u32 fails { sculta.Error } {
+    c.enter()?
+    let tok = c.pos.to_u32()
+    let mark = c.pending.len()
+    let cur = c.sum()?
+    while c.peek() is .Pipe {
+        c.advance()
+        let at = c.pos
+        c.advance()
+        if !(c.src.kind(at) is .Ident) {
+            fail bad("line ${c.src.line(at)}: expected op name after '|', got ${c.src.describe(at)}")
+        }
+        let call = c.call(at, .Call)?
+        c.pending.push(call)
+    }
+    let stages = c.pending.len() - mark
+    if stages > 0 {
+        let b = c.take_pending(mark)
+        cur = c.add(Node { k: .Pipe, tok, a: cur, b, c: stages.to_u32() })
+    }
+    if compare && is_compare(c.peek()) {
+        while is_compare(c.peek()) {
+            let op = c.pos.to_u32()
+            c.advance()
+            let rhs = c.pipe(false)?
+            c.pending.push(op)
+            c.pending.push(rhs)
+        }
+        let n = (c.pending.len() - mark) / 2
+        let b = c.take_pending(mark)
+        cur = c.add(Node { k: .Compare, tok, a: cur, b, c: n.to_u32() })
+    }
+    c.depth -= 1
+    cur
+}
+
+priv fn Code.sum(mut c: Code) -> u32 fails { sculta.Error } {
+    let lhs = c.product()?
+    while c.peek() is .Plus | .Minus {
+        let tok = c.pos.to_u32()
+        c.advance()
+        let rhs = c.product()?
+        lhs = c.add(Node { k: .Join, tok, a: lhs, b: rhs })
+    }
+    lhs
+}
+
+priv fn Code.product(mut c: Code) -> u32 fails { sculta.Error } {
+    let lhs = c.unary()?
+    while c.peek() is .Star | .Slash | .SlashSlash | .Percent {
+        let tok = c.pos.to_u32()
+        c.advance()
+        let rhs = c.unary()?
+        lhs = c.add(Node { k: .Product, tok, a: lhs, b: rhs })
+    }
+    lhs
+}
+
+priv fn Code.unary(mut c: Code) -> u32 fails { sculta.Error } {
+    c.enter()?
+    let tok = c.pos.to_u32()
+    let n: u32 = 0
+    if c.peek() is .Minus {
+        c.advance()
+        let a = c.unary()?
+        let v = c.nodes[a.to_u64()]
+        n = if v.k is .Num { c.add(Node { k: .Num, tok, num: -v.num }) } else { c.add(Node { k: .Neg, tok, a }) }
+    } else if c.peek() is .Plus {
+        c.advance()
+        n = c.unary()?
+    } else {
+        n = c.postfix()?
+        if c.peek() is .StarStar {
+            let op = c.pos.to_u32()
+            c.advance()
+            let b = c.unary()?
+            n = c.add(Node { k: .Power, tok: op, a: n, b })
+        }
+    }
+    c.depth -= 1
+    n
+}
+
+priv fn Code.postfix(mut c: Code) -> u32 fails { sculta.Error } {
+    let val = c.atom()?
+    while c.peek() is .LBracket {
+        let tok = c.pos.to_u32()
+        c.advance()
+        let first = c.slice_part()?
+        if !(c.peek() is .Colon) {
+            c.expect(.RBracket)?
+            if first == NONE { fail bad("line ${c.src.line(tok.to_u64())}: missing list index") }
+            val = c.add(Node { k: .Index, tok, a: val, b: first })
+            continue
+        }
+        c.advance()
+        let stop = c.slice_part()?
+        let step = NONE
+        if c.peek() is .Colon {
+            c.advance()
+            step = c.slice_part()?
+        }
+        c.expect(.RBracket)?
+        let b = c.kids.len().to_u32()
+        c.kids.push(first)
+        c.kids.push(stop)
+        c.kids.push(step)
+        val = c.add(Node { k: .Slice, tok, a: val, b })
+    }
+    val
+}
+
+priv fn Code.slice_part(mut c: Code) -> u32 fails { sculta.Error } {
+    if c.peek() is .Colon | .RBracket { return NONE }
+    c.expr()?
+}
+
+/// Parses the arguments of the call whose name is token `at`.
+priv fn Code.call(mut c: Code, at: u64, k: K) -> u32 fails { sculta.Error } {
+    let level = c.depth.to_f64()
+    c.expect(.LParen)?
+    let mark = c.pending.len()
+    while !(c.peek() is .RParen | .Eof) {
+        let kw: u32 = 0
+        if c.peek() is .Ident && c.src.kind(c.pos + 1) is .Eq {
+            kw = c.pos.to_u32() + 1
+            let name = c.src.word(c.pos)
+            let i = mark
+            while i < c.pending.len() {
+                let seen = c.pending[i]
+                if seen > 0 && c.src.is_word(seen.to_u64() - 1, name) {
+                    fail bad("line ${c.src.line(c.pos + 1)}: duplicate keyword argument '$name'")
+                }
+                i += 2
+            }
+            c.advance()
+            c.advance()
+        }
+        let v = c.expr()?
+        c.pending.push(kw)
+        c.pending.push(v)
+        if !(c.peek() is .Comma) { break }
+        c.advance()
+    }
+    c.expect(.RParen)?
+    let n = (c.pending.len() - mark) / 2
+    let a = c.take_pending(mark)
+    c.add(Node { k, tok: at.to_u32(), a, b: n.to_u32(), c: c.pos.to_u32(), num: level })
+}
+
+priv fn Code.atom(mut c: Code) -> u32 fails { sculta.Error } {
+    let at = c.pos
+    let tok = at.to_u32()
+    let t = c.src.toks[at]
+    c.advance()
+    match t.t {
+        .Num => c.add(Node { k: .Num, tok, num: t.num })
+        .Str => c.add(Node { k: .Str, tok })
+        .Ident => {
+            if c.peek() is .Arrow {
+                c.advance()
+                let name: str = c.src.word(at).clone()
+                return c.inline_fn([name], tok)
+            }
+            if c.peek() is .LParen { return c.call(at, .Call)? }
+            c.add(Node { k: .Name, tok })
+        }
+        .LParen => c.parens(tok)?
+        .LBracket => c.brackets(tok)?
+        _ => { fail bad("line ${t.line}: unexpected ${c.src.describe(at)}") }
+    }
+}
+
+/// The position after `->` if the tokens after `(` are the parameters of an inline function.
+priv fn Code.params_end(c: Code) -> u64 {
+    let p = c.pos
+    loop {
+        if c.src.kind(p) is .RParen { return if c.src.kind(p + 1) is .Arrow { p + 2 } else { 0 } }
+        if !(c.src.kind(p) is .Ident) { return 0 }
+        p += 1
+        if c.src.kind(p) is .Comma { p += 1 } else if !(c.src.kind(p) is .RParen) { return 0 }
+    }
+}
+
+priv fn Code.inline_fn(mut c: Code, move params: Vec<str>, tok: u32) -> u32 {
+    let end = c.pos
+    let depth: u64 = 0
+    while true {
+        match c.src.kind(end) {
+            .LParen | .LBracket => { depth += 1 }
+            .RParen | .RBracket => {
+                if depth == 0 { break }
+                depth -= 1
+            }
+            .Comma | .Pipe | .Newline => { if depth == 0 { break } }
+            .Eof => { break }
+            _ => {}
+        }
+        end += 1
+    }
+    let outer = c.deepest
+    c.deepest = c.depth
+    let body = c.deferred(end, "lambda body")
+    let levels = c.deepest - c.depth
+    if outer > c.deepest { c.deepest = outer }
+    c.fns.push(Fn { params: move params, defaults: [], default_errors: [], body: body.0, error: body.1, levels })
+    let a = (c.fns.len() - 1).to_u32()
+    c.add(Node { k: .Fn, tok, a })
+}
+
+priv fn Code.parens(mut c: Code, tok: u32) -> u32 fails { sculta.Error } {
+    let after = c.params_end()
+    if after > 0 {
+        let params: Vec<str> = []
+        while c.pos + 2 < after {
+            if c.peek() is .Ident { params.push(c.src.word(c.pos).clone()) }
+            c.pos += 1
+        }
+        c.pos = after
+        return c.inline_fn(move params, tok)
+    }
+    let mark = c.pending.len()
+    let tuple = c.peek() is .RParen
+    while !(c.peek() is .RParen) {
+        let v = c.expr()?
+        c.pending.push(v)
+        if !(c.peek() is .Comma) { break }
+        tuple = true
+        c.advance()
+    }
+    c.expect(.RParen)?
+    if !tuple {
+        let v = c.pending[mark]
+        c.pending.truncate(mark)
+        return v
+    }
+    let n = (c.pending.len() - mark).to_u32()
+    let a = c.take_pending(mark)
+    c.add(Node { k: .List, tok, a, b: n })
+}
+
+priv fn Code.brackets(mut c: Code, tok: u32) -> u32 fails { sculta.Error } {
+    let mark = c.pending.len()
+    if c.at_word("for") && c.comp_follows() {
+        fail bad("line ${c.src.line(tok.to_u64())}: list comprehension: missing expression before 'for'")
+    }
+    while !(c.peek() is .RBracket | .Eof) {
+        let v = c.expr()?
+        if c.pending.len() == mark && !(c.peek() is .Comma | .RBracket) {
+            if c.at_word("for") { return c.comprehension(tok, v)? }
+            if c.comp_follows() {
+                fail bad("line ${c.line()}: unexpected ${c.src.describe(c.pos)} before 'for' in list comprehension")
+            }
+        }
+        c.pending.push(v)
+        if !(c.peek() is .Comma) { break }
+        c.advance()
+    }
+    c.expect(.RBracket)?
+    let n = (c.pending.len() - mark).to_u32()
+    let a = c.take_pending(mark)
+    c.add(Node { k: .List, tok, a, b: n })
+}
+
+/// Whether a `for` follows before the next comma or `]` of this list.
+@cold
+priv fn Code.comp_follows(c: Code) -> bool {
+    let depth: u64 = 0
+    let i = c.pos
+    loop {
+        match c.src.kind(i) {
+            .Eof => { return false }
+            .LParen | .LBracket => { depth += 1 }
+            .RParen | .RBracket => {
+                if depth == 0 { return false }
+                depth -= 1
+            }
+            .Comma => { if depth == 0 { return false } }
+            .Ident => { if depth == 0 && c.src.is_word(i, "for") { return true } }
+            _ => {}
+        }
+        i += 1
+    }
+}
+
+/// `for names in list if cond ..` once or more, then `]`. In the tree a clause is: the number of
+/// names, 1 to unpack each element, the name tokens, the list, the number of conditions, the conditions.
+priv fn Code.comprehension(mut c: Code, tok: u32, body: u32) -> u32 fails { sculta.Error } {
+    let ctx = "line ${c.src.line(tok.to_u64())}: list comprehension"
+    let mark = c.pending.len()
+    let clauses: u32 = 0
+    while c.at_word("for") {
+        c.enter()?
+        clauses += 1
+        c.advance()
+        c.loop_names(ctx)?
+        if c.peek() is .RBracket || c.at_word("for") || c.at_word("if") {
+            fail bad("$ctx: missing iterable expression after 'in'")
+        }
+        if !c.closes() { fail bad("$ctx: missing closing ']' in list comprehension") }
+        let at = c.pos
+        let list: u32 = 0
+        if c.at_word("range") && c.src.kind(at + 1) is .LParen {
+            c.advance()
+            list = c.call(at, .Range)?
+        } else {
+            list = c.or_expr()?
+        }
+        if !c.clause_ends() { fail bad("line ${c.line()}: unexpected ${c.src.describe(c.pos)} in list comprehension iterable") }
+        c.pending.push(list)
+        let count = c.pending.len()
+        c.pending.push(0)
+        while c.at_word("if") {
+            let line = c.line()
+            c.advance()
+            if c.clause_ends() { fail bad("line $line: list comprehension: missing condition after 'if'") }
+            let cond = c.or_expr()?
+            if !c.clause_ends() {
+                if c.peek() is .RParen { fail bad("line ${c.line()}: unexpected ')' in list comprehension") }
+                fail bad("line ${c.line()}: unexpected ${c.src.describe(c.pos)} in list comprehension filter")
+            }
+            c.pending.push(cond)
+            c.pending[count] += 1
+        }
+    }
+    c.expect(.RBracket)?
+    c.depth -= clauses.to_u64()
+    let a = c.take_pending(mark)
+    c.add(Node { k: .Comp, tok, a, b: clauses, c: body })
+}
+
+priv fn Code.clause_ends(c: Code) -> bool { c.peek() is .RBracket || c.at_word("for") || c.at_word("if") }
+
+/// Whether the list that contains the current token is closed.
+priv fn Code.closes(c: Code) -> bool {
+    let depth: u64 = 0
+    let i = c.pos
+    loop {
+        match c.src.kind(i) {
+            .Eof => { return false }
+            .LBracket => { depth += 1 }
+            .RBracket => {
+                if depth == 0 { return true }
+                depth -= 1
+            }
+            _ => {}
+        }
+        i += 1
+    }
+}
+
+/// The names between `for` and `in`. A comma asks for unpacking, so `(x,)` unpacks one value
+/// while `x` and `(x)` take the element.
+priv fn Code.loop_names(mut c: Code, ctx: str) fails { sculta.Error } {
+    let parens = c.peek() is .LParen
+    if parens { c.advance() }
+    let mark = c.pending.len()
+    c.pending.push(0)
+    c.pending.push(0)
+    let after = if parens { "'('" } else { "'for'" }
+    while !(parens && c.pending[mark + 1] == 1 && c.peek() is .RParen) {
+        let at = c.pos
+        c.advance()
+        let name = c.src.word(at)
+        if !(c.src.kind(at) is .Ident) || is_keyword(name) {
+            fail bad("$ctx: expected loop variable name after $after, got ${c.src.describe(at)}")
+        }
+        for i in mark + 2..c.pending.len() {
+            if c.src.is_word(c.pending[i].to_u64(), name) { fail bad("$ctx: loop variable '$name' is named twice") }
+        }
+        c.pending.push(at.to_u32())
+        if !(c.peek() is .Comma) { break }
+        c.advance()
+        c.pending[mark + 1] = 1
+        after = "','"
+    }
+    c.pending[mark] = (c.pending.len() - mark - 2).to_u32()
+    let at = c.pos
+    if parens {
+        c.advance()
+        if !(c.src.kind(at) is .RParen) {
+            fail bad("$ctx: expected ',' or ')' after loop variable '${c.loop_name_list(mark)}', got ${c.src.describe(at)}")
+        }
+    }
+    let word = c.pos
+    c.advance()
+    if !c.src.is_word(word, "in") {
+        fail bad("$ctx: expected 'in' after '${c.loop_name_list(mark)}', got ${c.src.describe(word)}")
+    }
+}
+
+@cold
+priv fn Code.loop_name_list(c: Code, mark: u64) -> str {
+    let names: Vec<str> = []
+    for i in mark + 2..c.pending.len() { names.push(c.src.word(c.pending[i].to_u64()).clone()) }
+    std.text.join(names, ", ")
+}
+
+fn is_keyword(w: str) -> bool {
+    w == "for" || w == "in" || w == "def" || w == "if" || w == "else" || w == "and" || w == "or" || w == "not"
+}

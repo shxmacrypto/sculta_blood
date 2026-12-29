@@ -1,0 +1,246 @@
+/// The `sculta-fem` program: command line and stdio MCP server.
+namespace sculta.fem
+
+priv const USAGE: str = "usage: sculta-fem check <mesh.stl|glb|obj> <material> <fixed_plane> <load_plane> <fx> <fy> <fz> [displacement_limit_mm]"
+priv const BRIEF: str = "sculta-fem: materials | check <mesh> <mat> <fixed> <load> <fx> <fy> <fz> [displacement_limit_mm] | mcp\n"
+
+priv const TOOL_LIST: str = """
+[
+{"name":"fem_materials","description":"List built-in isotropic materials (Young's modulus, Poisson's ratio, yield strength, density).","inputSchema":{"type":"object","properties":{}}},
+{"name":"fem_check","description":"Run a static linear-elastic 3D FEM stress/deflection check on a mesh file (.stl/.glb/.obj/.3mf). Passes only if the solve converged and both the safety factor and displacement limits are met.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"material":{"type":"string"},"fixed":{"type":"string"},"load_face":{"type":"string"},"force_n":{"type":"array","items":{"type":"number"}},"max_grid_cells":{"type":"integer","description":"Cells along the longest side, 4 to 48; default 32."},"target_safety_factor":{"type":"number"},"displacement_limit_mm":{"type":"number","description":"Largest displacement that passes; default 1% of the longest side."}},"required":["path","material","fixed","load_face","force_n"]}}
+]
+"""
+
+pub fn FemMaterial.to_json(m: FemMaterial) -> sculta.sheet.json.Node {
+    sculta.sheet.json.obj([
+        sculta.sheet.json.field("id", sculta.sheet.json.text(m.id)),
+        sculta.sheet.json.field("name", sculta.sheet.json.text(m.name)),
+        sculta.sheet.json.field("youngs_modulus_mpa", sculta.sheet.json.num(m.youngs_modulus_mpa)),
+        sculta.sheet.json.field("poissons_ratio", sculta.sheet.json.num(m.poissons_ratio)),
+        sculta.sheet.json.field("yield_strength_mpa", sculta.sheet.json.num(m.yield_strength_mpa)),
+        sculta.sheet.json.field("density_kg_m3", sculta.sheet.json.num(m.density_kg_m3)),
+    ])
+}
+
+pub fn materials_json() -> sculta.sheet.json.Node {
+    let items: Vec<sculta.sheet.json.Node> = []
+    for m in list_materials() { items.push(m.to_json()) }
+    sculta.sheet.json.arr(move items)
+}
+
+pub fn FemReport.to_json(r: FemReport) -> sculta.sheet.json.Node {
+    sculta.sheet.json.obj([
+        sculta.sheet.json.field("material", sculta.sheet.json.text(r.material)),
+        sculta.sheet.json.field("grid_dims", sculta.sheet.json.arr([sculta.sheet.json.int(r.grid_dims[0]), sculta.sheet.json.int(r.grid_dims[1]), sculta.sheet.json.int(r.grid_dims[2])])),
+        sculta.sheet.json.field("active_elements", sculta.sheet.json.int(r.active_elements)),
+        sculta.sheet.json.field("active_nodes", sculta.sheet.json.int(r.active_nodes)),
+        sculta.sheet.json.field("dof_count", sculta.sheet.json.int(r.dof_count)),
+        sculta.sheet.json.field("pcg_iterations", sculta.sheet.json.int(r.pcg_iterations)),
+        sculta.sheet.json.field("relative_residual", sculta.sheet.json.num(r.relative_residual)),
+        sculta.sheet.json.field("converged", sculta.sheet.json.flag(r.converged)),
+        sculta.sheet.json.field("max_displacement_mm", sculta.sheet.json.num(r.max_displacement_mm)),
+        sculta.sheet.json.field("max_displacement_xyz_mm", sculta.sheet.json.nums(r.max_displacement_xyz_mm)),
+        sculta.sheet.json.field("displacement_limit_mm", sculta.sheet.json.num(r.displacement_limit_mm)),
+        sculta.sheet.json.field("max_von_mises_mpa", sculta.sheet.json.num(r.max_von_mises_mpa)),
+        sculta.sheet.json.field("yield_strength_mpa", sculta.sheet.json.num(r.yield_strength_mpa)),
+        sculta.sheet.json.field("safety_factor", sculta.sheet.json.num(r.safety_factor)),
+        sculta.sheet.json.field("target_safety_factor", sculta.sheet.json.num(r.target_safety_factor)),
+        sculta.sheet.json.field("pass", sculta.sheet.json.flag(r.pass)),
+        sculta.sheet.json.field("summary", sculta.sheet.json.text(r.summary)),
+    ])
+}
+
+priv fn plane_of(n: sculta.sheet.json.Node) -> BoundaryPlane fails { sculta.Error } {
+    let .Str(s) = n.v else { fail sculta.sheet.json.wrong_type("", n, "string or map") }
+    if s == "min_x" { return .MinX }
+    if s == "max_x" { return .MaxX }
+    if s == "min_y" { return .MinY }
+    if s == "max_y" { return .MaxY }
+    if s == "min_z" { return .MinZ }
+    if s == "max_z" { return .MaxZ }
+    fail sculta.Error { msg: "unknown variant `$s`, expected one of `min_x`, `max_x`, `min_y`, `max_y`, `min_z`, `max_z`" }
+}
+
+priv fn number_of(n: sculta.sheet.json.Node) -> f64 fails { sculta.Error } {
+    match n.v {
+        .Int(x) => x.to_f64(),
+        .Num(x) => x,
+        _ => { fail sculta.sheet.json.wrong_type("", n, "f64") }
+    }
+}
+
+priv fn count_of(n: sculta.sheet.json.Node) -> u64 fails { sculta.Error } {
+    match n.v {
+        .Int(x) => {
+            if x < 0 { fail sculta.Error { msg: "invalid value: integer `$x`, expected usize" } }
+            x.to_u64()
+        }
+        _ => { fail sculta.sheet.json.wrong_type("", n, "usize") }
+    }
+}
+
+priv fn force_of(n: sculta.sheet.json.Node) -> [f64; 3] fails { sculta.Error } {
+    let .Arr(items) = n.v else { fail sculta.sheet.json.wrong_type("", n, "an array of length 3") }
+    let out: [f64; 3] = [0.0, 0.0, 0.0]
+    for i in 0..3u64 {
+        if i >= items.len() { fail sculta.Error { msg: "invalid length ${items.len()}, expected an array of length 3" } }
+        out[i] = number_of(items[i])?
+    }
+    if items.len() > 3 { fail sculta.Error { msg: "invalid length ${items.len()}, expected fewer elements in array" } }
+    out
+}
+
+/// The options of an MCP call. Bad values are reported in key order, as `serde` reads a map, and
+/// missing ones after.
+pub fn FemOptions.from_json(args: sculta.sheet.json.Node) -> FemOptions fails { sculta.Error } {
+    let o = FemOptions { material: "", fixed: .MinX, load_face: .MinX, force_n: [0.0, 0.0, 0.0] }
+    let seen: [bool; 4] = [false, false, false, false]
+    let .Obj(fields) = args.v else { fail sculta.sheet.json.wrong_type("", args, "struct FemOptions") }
+    let keys = ["displacement_limit_mm", "fixed", "force_n", "load_face", "material", "max_grid_cells", "min_grid_cells", "scale_to_mm", "target_safety_factor"]
+    for key in keys {
+        let .Some(at) = sculta.sheet.json.get(args, key) else { continue }
+        if key == "material" {
+            let .Str(s) = fields[at].node.v else { fail sculta.sheet.json.wrong_type("", fields[at].node, "a string") }
+            o.material = s.clone()
+            seen[0] = true
+        } else if key == "fixed" {
+            o.fixed = plane_of(fields[at].node)?
+            seen[1] = true
+        } else if key == "load_face" {
+            o.load_face = plane_of(fields[at].node)?
+            seen[2] = true
+        } else if key == "force_n" {
+            o.force_n = force_of(fields[at].node)?
+            seen[3] = true
+        } else if key == "max_grid_cells" {
+            o.max_grid_cells = count_of(fields[at].node)?
+        } else if key == "min_grid_cells" {
+            o.min_grid_cells = count_of(fields[at].node)?
+        } else if key == "scale_to_mm" {
+            o.scale_to_mm = number_of(fields[at].node)?
+        } else if key == "target_safety_factor" {
+            o.target_safety_factor = number_of(fields[at].node)?
+        } else if !(fields[at].node.v is .Null) {
+            o.displacement_limit_mm = .Some(number_of(fields[at].node)?)
+        }
+    }
+    let required = ["material", "fixed", "load_face", "force_n"]
+    for i in 0..4u64 {
+        if !seen[i] { fail sculta.Error { msg: "missing field `${required[i]}`" } }
+    }
+    o
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn mesh_at(path: str, bytes: Vec<u8>) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    sculta.import.import_mesh_bytes(bytes, sculta.sheet.extension(path) ?? "stl")?
+}
+
+priv fn number_or(args: [str], i: u64, otherwise: f64) -> f64 {
+    if i >= args.len() { return otherwise }
+    (try std.num.parse_f64(args[i])).ok() ?? otherwise
+}
+
+priv fn cmd_check(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 7 {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let path = args[1].clone()
+    let bytes: Vec<u8> = []
+    try {
+        bytes = std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind } => {
+            std.sys.Stdio.eprintln("failed to read $path: ${sculta.sheet.io_reason(kind, false)}")
+            return 1
+        }
+    }
+    let status: u8 = 1
+    let stage = "failed to import $path: "
+    try {
+        let mesh = mesh_at(path, bytes)?
+        status = 2
+        stage = ""
+        let fixed = BoundaryPlane.parse(args[3])?
+        let load = BoundaryPlane.parse(args[4])?
+        let limit: Option<f64> = .None
+        if args.len() > 8 {
+            if (try std.num.parse_f64(args[8])).ok() is .Some(v) {
+                limit = .Some(v)
+            } else {
+                std.sys.Stdio.eprintln("invalid displacement_limit_mm '${args[8]}'")
+                return 2
+            }
+        }
+        let opts = FemOptions {
+            material: args[2].clone(),
+            fixed,
+            load_face: load,
+            force_n: [number_or(args, 5, 0.0), number_or(args, 6, 0.0), number_or(args, 7, 0.0)],
+            displacement_limit_mm: limit,
+        }
+        status = 1
+        stage = "FEM error: "
+        let report = solve_static_fem(mesh, opts)?
+        say("${sculta.sheet.json.pretty(report.to_json())}\n")
+        return 0
+    } catch {
+        sculta.Error { msg } => std.sys.Stdio.eprintln("$stage$msg")
+    }
+    status
+}
+
+priv fn tool_error(msg: str) -> (sculta.sheet.json.Node, bool) {
+    (sculta.sheet.json.obj([sculta.sheet.json.field("error", sculta.sheet.json.text(msg))]), true)
+}
+
+priv fn run_tool(name: str, args: sculta.sheet.json.Node) -> sculta.sheet.json.Node needs { std.sys.Fs } fails { sculta.Error } {
+    if name == "fem_materials" { return materials_json() }
+    if name != "fem_check" { fail sculta.Error { msg: "unknown tool '$name'" } }
+    let .Some(path) = args.str_of("path") else { fail sculta.Error { msg: "missing path" } }
+    let bytes: Vec<u8> = []
+    try {
+        bytes = std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind } => { fail sculta.Error { msg: sculta.sheet.io_reason(kind, false) } }
+    }
+    let mesh = mesh_at(path, bytes)?
+    let opts = FemOptions.from_json(args)?
+    solve_static_fem(mesh, opts)?.to_json()
+}
+
+/// The answer to one line of the MCP stream, or nothing for a notification.
+pub fn mcp_reply(line: str) -> Option<str> needs { std.sys.Fs } {
+    let listed = sculta.sheet.json.compact((try sculta.sheet.json.parse(TOOL_LIST)).ok() ?? sculta.sheet.json.null())
+    sculta.sheet.json.answer(line, "sculta-fem", "0.1.0", listed) { name, args =>
+        try { (run_tool(name, args)?, false) } catch { sculta.Error { msg } => tool_error(msg) }
+    }
+}
+
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cmd = if args.len() > 0 { args[0].clone() } else { "help" }
+    if cmd == "materials" {
+        say("${sculta.sheet.json.pretty(materials_json())}\n")
+        return 0
+    }
+    if cmd == "check" { return cmd_check(args) }
+    if cmd == "mcp" {
+        return try {
+            sculta.sheet.json.serve() { line => mcp_reply(line) }?
+            0
+        } catch {
+            std.sys.IoError { kind } => { std.sys.Stdio.eprintln("mcp error: ${sculta.sheet.io_reason(kind, false)}"); 1 }
+        }
+    }
+    say(BRIEF)
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    run_cli(args)
+}
