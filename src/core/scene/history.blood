@@ -147,7 +147,7 @@ pub fn Scene.commit_transaction(mut s: Scene, tx: SceneTransaction) {
     let remaining = s.undo_stack.len()
     let popped = if t.undo.len() > remaining { t.undo.len() - remaining } else { 0 }
     let base = (if popped > 0 { t.undo[remaining] } else { t.pre }).to_u64()
-    let settings_changed = s.now.unit != s.frames[base].unit || s.now.export_settings != s.frames[base].export_settings
+    let settings_changed = s.now.unit != s.frames[base].unit || !same_settings(s.now.export_settings, s.frames[base].export_settings)
     let edits = s.rev - t.revision > popped || settings_changed || !same_scalars(s.now.scalars, s.frames[base].scalars)
     if s.rev > t.revision || settings_changed { s.rev = t.revision + 1 }
     // Queries and lone undo calls leave no new frame. A scripted rollback may have pushed some:
@@ -315,3 +315,7 @@ pub fn Scene.get_scalar(s: Scene, name: str) -> Option<f64> {
 pub fn Scene.scalars(s: Scene) -> [(str, f64)] { s.now.scalars }
 
 pub fn Scene.clear_scalars(mut s: Scene) { s.now.scalars.clear() }
+
+priv fn same_settings(a: sculta.export_opts.ExportSettings, b: sculta.export_opts.ExportSettings) -> bool {
+    a.pivot == b.pivot && a.smooth_deg == b.smooth_deg
+}
