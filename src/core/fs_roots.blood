@@ -11,9 +11,39 @@ pub const ROOT_ENV: str = "SCULTA_MCP_ROOT"
 /// Resolve symlinks on the path and its ancestors, then collapse `.` and `..` in the part of the
 /// path that does not exist yet.
 pub fn canonical_path(p: str) -> str needs { std.sys.Fs } fails { sculta.Error } {
-    std.path.resolve(p) catch {
-        std.sys.IoError { kind, path } => fail sculta.Error { msg: "cannot resolve path '$p': $kind" }
+    let path = p.clone()
+    loop {
+        let r = try std.path.resolve(path)
+        if r is .Ok(real) { return real.clone() }
+        // `resolve` refuses `missing/..`, which cancels out.
+        let .Some(shorter) = drop_missing_step(path) else { fail sculta.Error { msg: "cannot resolve path '$p'" } }
+        path = shorter
     }
+}
+
+/// `path` without its first `name/..` where `name` does not exist.
+priv fn drop_missing_step(path: str) -> Option<str> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let start: u64 = 0
+    let name: (u64, u64) = (0, 0)
+    for i in 0..=path.len() {
+        if i < path.len() && !std.path.is_sep_in(flavor, path.byte(i)) { continue }
+        let part = path[start..i]
+        if part == ".." && name.1 > name.0 {
+            let there = std.sys.Fs.exists(path[..name.1]) catch { std.sys.IoError { .. } => true }
+            if !there {
+                let out: str = path[..name.0].clone()
+                out.push(if i < path.len() { path[i + 1..] } else { "." })
+                return .Some(out)
+            }
+            // Climbing out of a real folder: what stands before it is the file system's business.
+            name = (0, 0)
+        } else if !part.is_empty() && part != "." {
+            name = if part == ".." { (0, 0) } else { (start, i) }
+        }
+        start = i + 1
+    }
+    .None
 }
 
 /// Collapse `.` and `..` by text alone.
@@ -48,7 +78,8 @@ pub fn parse_roots_from(args: [str], env_root: Option<str>) -> Vec<str> needs { 
         i += 1
     }
     if env_root is .Some(env) && !env.is_empty() {
-        for piece in std.path.split_paths(env) { raw.push(piece.clone()) }
+        // `std.path.split_paths` leaves out blank pieces, which must be errors here.
+        for piece in env.split(if std.path.host_flavor() == .Windows { ";" } else { ":" }) { raw.push(piece.clone()) }
     }
     let out: Vec<str> = []
     for s in raw {

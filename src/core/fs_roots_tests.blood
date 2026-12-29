@@ -53,10 +53,12 @@ test "fs_roots: a path outside the root is refused" {
         check_inside_roots(roots, inside, "output path")?
         check_inside_roots(roots, std.path.join(inside, "new/part.glb"), "output path")?
         check_inside_roots(roots, std.path.join(inside, "x/../part.glb"), "output path")?
+        check_inside_roots(roots, std.path.join(inside, "x/y/../.."), "output path")?
         // A sibling whose name starts with the root's name is outside.
         assert (try check_inside_roots(roots, std.path.join(base, "in2/a.glb"), "output path")).is_err()
         assert (try check_inside_roots(roots, std.path.join(inside, "../a.glb"), "output path")).is_err()
         assert (try check_inside_roots(roots, std.path.join(inside, "no/../../a.glb"), "output path")).is_err()
+        assert (try check_inside_roots(roots, std.path.join(inside, "a/b/../../../in2/c.glb"), "output path")).is_err()
         let r = try check_inside_roots(roots, "../a.glb", "input path")
         assert r is .Err(e) && e.msg.starts_with("input path '../a.glb' is outside the allowed --root folder(s): ")
     }

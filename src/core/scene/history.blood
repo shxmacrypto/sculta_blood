@@ -134,6 +134,12 @@ priv fn Scene.close_tx(mut s: Scene, tx: SceneTransaction) -> Option<OpenTx> {
     (try s.open.pop()).ok()
 }
 
+/// Forget a transaction and keep what was done, without making it an undo step.
+pub fn Scene.drop_transaction(mut s: Scene, tx: SceneTransaction) {
+    let _ = s.close_tx(tx)
+    s.sweep()
+}
+
 pub fn Scene.commit_transaction(mut s: Scene, tx: SceneTransaction) {
     let .Some(t) = s.close_tx(tx) else { return }
     // Each undo pops a frame and advances the revision. Compare with the last state restored by

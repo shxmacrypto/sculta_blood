@@ -6,7 +6,7 @@ pub fn push_json_f64(mut out: str, x: f64) {
     if std.f64.is_finite(x) { out.push_f64_shortest(x) } else { out.push("null") }
 }
 
-priv fn num(mut out: str, key: str, x: f64) {
+priv fn json_num(mut out: str, key: str, x: f64) {
     out.push(",\"$key\":")
     push_json_f64(mut out, x)
 }
@@ -53,9 +53,9 @@ pub fn push_json_invariants(mut out: str, v: sculta.invariants.MeshInvariants) {
     out.push(",\"watertight\":${v.watertight},\"consistent_winding\":${v.consistent_winding},\"non_manifold_edges\":${v.non_manifold_edges}")
     out.push(",\"non_manifold_verts\":${v.non_manifold_verts},\"boundary_edges\":${v.boundary_edges},\"degenerate_faces\":${v.degenerate_faces}")
     out.push(",\"nan_verts\":${v.nan_verts},\"components\":${v.components}")
-    num(mut out, "signed_volume", v.signed_volume)
-    num(mut out, "volume", v.volume)
-    num(mut out, "surface_area", v.surface_area)
+    json_num(mut out, "signed_volume", v.signed_volume)
+    json_num(mut out, "volume", v.volume)
+    json_num(mut out, "surface_area", v.surface_area)
     list(mut out, "bbox_min", v.bbox_min)
     list(mut out, "bbox_max", v.bbox_max)
     list(mut out, "size", v.size)
@@ -70,7 +70,7 @@ pub fn push_json_invariants(mut out: str, v: sculta.invariants.MeshInvariants) {
 
 pub fn Observation.to_json(o: Observation) -> str {
     let out = "{\"ok\":${o.ok},\"boolean_approximate\":${o.boolean_approximate}"
-    num(mut out, "elapsed_ms", o.elapsed_ms)
+    json_num(mut out, "elapsed_ms", o.elapsed_ms)
     out.push(",\"parts\":{")
     for i in 0..o.parts.len() {
         if i > 0 { out.push(",") }
@@ -90,9 +90,9 @@ pub fn Observation.to_json(o: Observation) -> str {
         out.push(if i == 0 { ",\"sections\":[{\"part\":" } else { ",{\"part\":" })
         let r = o.sections[i].report
         push_json_str(mut out, o.sections[i].part)
-        num(mut out, "z", r.z)
-        num(mut out, "area", r.area)
-        num(mut out, "perimeter", r.perimeter)
+        json_num(mut out, "z", r.z)
+        json_num(mut out, "area", r.area)
+        json_num(mut out, "perimeter", r.perimeter)
         out.push(",\"loops\":${r.loops}")
         list(mut out, "bbox_min", r.bbox_min)
         list(mut out, "bbox_max", r.bbox_max)
@@ -104,9 +104,9 @@ pub fn Observation.to_json(o: Observation) -> str {
         out.push(if i == 0 { ",\"chord_features\":[{\"part\":" } else { ",{\"part\":" })
         push_json_str(mut out, c.part)
         out.push(",\"kind\":\"${c.kind}\"")
-        num(mut out, "radius", c.radius)
-        num(mut out, "target_tol", c.target_tol)
-        num(mut out, "achieved_dev", c.achieved_dev)
+        json_num(mut out, "radius", c.radius)
+        json_num(mut out, "target_tol", c.target_tol)
+        json_num(mut out, "achieved_dev", c.achieved_dev)
         out.push(",\"met\":${c.met}")
         out.push(if i + 1 == o.chord_features.len() { "}]" } else { "}" })
     }
