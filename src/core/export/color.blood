@@ -1,0 +1,22 @@
+namespace sculta.export
+
+/// sRGB channel in `0..=1` to linear light (IEC 61966-2-1).
+pub fn srgb_to_linear(c: f32) -> f32 {
+    let c = c.max(0.0).min(1.0)
+    if c <= 0.04045 { c / 12.92 } else { std.f32.pow((c + 0.055) / 1.055, 2.4) }
+}
+
+/// Linear channel in `0..=1` back to sRGB.
+pub fn linear_to_srgb(c: f32) -> f32 {
+    let c = c.max(0.0).min(1.0)
+    if c <= 0.0031308 { c * 12.92 } else { 1.055 * std.f32.pow(c, 1.0 / 2.4) - 0.055 }
+}
+
+/// sRGB to linear; alpha is already linear.
+pub fn srgb_rgba_to_linear(c: [f32; 4]) -> [f32; 4] {
+    [srgb_to_linear(c[0]), srgb_to_linear(c[1]), srgb_to_linear(c[2]), c[3].max(0.0).min(1.0)]
+}
+
+pub fn linear_rgba_to_srgb(c: [f32; 4]) -> [f32; 4] {
+    [linear_to_srgb(c[0]), linear_to_srgb(c[1]), linear_to_srgb(c[2]), c[3].max(0.0).min(1.0)]
+}
