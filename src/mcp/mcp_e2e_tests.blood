@@ -1,0 +1,259 @@
+namespace sculta.mcp
+
+// The cases of the tests in crates/sculta-mcp/src/main.rs that run scripts.
+
+priv fn tool(mut s: Session, name: str, args: str) -> ToolResult needs { std.sys.Host } {
+    handle_tool_call(mut s, name, json(args))
+}
+
+/// `eval` of one script, with `more` added to the arguments (`""` or `,"k":v`).
+priv fn run_code(mut s: Session, code: str, more: str) -> ToolResult needs { std.sys.Host } {
+    tool(mut s, "eval", "{\"code\":${sculta.cli.quoted(code)}$more}")
+}
+
+priv fn q(text: str) -> str { sculta.cli.quoted(text.replace("\\", "/")) }
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn shifted_booleans() needs { std.sys.Host } {
+    let code = "p=box(2,2,2)|add(box(1,1,1)|rot(0,0,0.0000001),at=(1.499999,1,1.5))"
+    let marker = "SCULTA_BOOLEAN_APPROXIMATE"
+    let s = session()
+    let strict = run_code(mut s, code, "")
+    assert strict.is_error && strict.text.contains(marker)
+    assert s.scene.part_names().is_empty()
+    let permissive = run_code(mut s, code, ",\"strict\":false")
+    assert !permissive.is_error && permissive.text.contains(marker)
+    let next = run_code(mut s, "q=box(1,1,1,at=(9,0,0))", "")
+    assert next.is_error && next.text.contains(marker)
+    assert !s.scene.has_part("q")
+}
+
+priv fn root_confinement(base: str) needs { std.sys.Host } fails { sculta.Error, std.sys.IoError } {
+    let root = "$base/root"
+    let outside = "$base/outside"
+    std.sys.Fs.make_dir_all(root)?
+    std.sys.Fs.make_dir_all(outside)?
+    let obj = "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n"
+    std.sys.write_text("$root/in.obj", obj)?
+    std.sys.write_text("$outside/out.obj", obj)?
+    let roots = sculta.fs_roots.parse_roots_from(["--root", root.clone()], .None)?
+    let s = Session { scene: sculta.scene.Scene.new(), roots: roots.clone() }
+    s.scene.set_fs_import_roots(roots.view_of())
+    let load_outside = "p = load(${q("$outside/out.obj")})"
+    let blocked = run_code(mut s, load_outside, "")
+    assert blocked.is_error && blocked.text.contains("outside the allowed --root")
+    let allowed = run_code(mut s, "p = load(${q("$root/in.obj")})", "")
+    assert !allowed.is_error
+    assert !tool(mut s, "tx", "{\"action\":\"reset\"}").is_error
+    let after = run_code(mut s, load_outside, "")
+    assert after.is_error && after.text.contains("outside the allowed --root")
+}
+
+priv fn schema_and_tools(dir: str) needs { std.sys.Host } {
+    let s = session()
+    let stdlib = tool(mut s, "inspect", "{\"topic\":\"stdlib\"}")
+    assert !stdlib.is_error
+    for def in ["def cbore_hole(", "def heatset_boss(", "def d_shaft("] { assert stdlib.text.contains(def) }
+    assert !run_code(mut s, "a = box(2,2,2)", "").is_error
+    let blank = tool(mut s, "inspect", "{\"topic\":\"   \"}")
+    assert !blank.is_error && blank.text.contains("parts=1")
+    let feats = tool(mut s, "inspect", "{\"part\":\"a\"}")
+    assert !feats.is_error
+    for word in ["features(a):", "planes(6):", "sym=XYZ"] { assert feats.text.contains(word) }
+    let bad = tool(mut s, "nope", "{}")
+    assert bad.is_error && bad.text.contains("eval, inspect, tx, export")
+    for (file, scene) in [("part.png", false), ("scene.png", true)] {
+        let r = tool(mut s, "export", "{\"path\":${q("$dir/$file")},\"size\":128,\"scene\":$scene}")
+        assert !r.is_error && r.images.len() == 1
+        assert content_json(r).contains("\"data\":\"iVBORw")
+    }
+}
+
+priv fn partial_exports(dir: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let first = "$dir/first.glb"
+    let blocked = "$dir/blocked.stl"
+    let last = "$dir/last.PNG"
+    std.sys.Fs.make_dir_all(blocked)?
+    let s = session()
+    let rev = s.scene.revision()
+    s.scene.strict_manifold = true
+    for bad in ["\"view\":\"sideways\"", "\"size\":-1", "\"size\":1.5", "\"size\":4294967296"] {
+        let r = tool(mut s, "eval", "{\"code\":\"extra = box(2,2,2)\",\"strict\":false,\"out\":[${q(first)},${q(last)}],$bad}")
+        assert r.is_error
+        assert s.scene.revision() == rev && s.scene.strict_manifold
+        assert !there(first) && !there(last)
+    }
+    assert !run_code(mut s, "a = box(1,1,1)", "").is_error
+    let bad = tool(mut s, "export", "{\"paths\":[${q(first)},${q(last)}],\"view\":false}")
+    assert bad.is_error && !there(first)
+    let partial = tool(mut s, "export", "{\"paths\":[${q(first)},${q(blocked)},${q(last)}],\"view\":\" HERO \"}")
+    assert partial.is_error && there(first) && !there(last)
+    assert partial.text.contains("OK exported '${first.replace("\\", "/")}'")
+    assert partial.text.contains("ERR: export '${blocked.replace("\\", "/")}' failed")
+    let mesh = tool(mut s, "export", "{\"path\":${q(first)},\"view\":\"unused\",\"size\":-1}")
+    assert !mesh.is_error
+}
+
+priv fn unknown_arguments(dir: str) needs { std.sys.Host } {
+    let s = session()
+    assert !run_code(mut s, "b = box(1, 1, 1)", "").is_error
+    let cam = "$dir/cam.png"
+    let r = tool(mut s, "export", "{\"path\":${q(cam)},\"scene\":true,\"camera\":{\"eye\":[3,-4,2],\"target\":[0,0,0]}}")
+    assert r.is_error
+    assert r.text == "ERR: export: unknown argument 'camera' (valid: inline, mode, part, path, paths, scene, size, view)"
+    assert !there(cam)
+    assert run_code(mut s, "c = box(1, 1, 1)", ",\"stirct\":false").text == "ERR: eval: unknown argument 'stirct' (valid: code, inline, mode, out, part, scene, size, strict, view)"
+    assert s.scene.part_names().len() == 1
+    assert tool(mut s, "inspect", "{\"lnit\":true}").text == "ERR: inspect: unknown argument 'lnit' (valid: lint, part, topic)"
+    assert tool(mut s, "tx", "{\"action\":\"checkpoint\",\"name\":\"v1\"}").text == "ERR: tx: unknown argument 'name' (valid: action, tag)"
+    let png = "$dir/all.png"
+    let calls: [(str, str)] = [
+        ("eval", "{\"code\":\"d = box(1, 1, 1, at=(3, 0, 0))\",\"strict\":true,\"out\":[${q(png)}],\"part\":\"d\",\"scene\":false,\"size\":64,\"view\":\"iso\",\"inline\":false,\"mode\":\"shaded\"}"),
+        ("export", "{\"path\":${q(png)},\"paths\":[${q(png)}],\"part\":\"d\",\"scene\":false,\"size\":64,\"view\":\"top\",\"inline\":false}"),
+        ("inspect", "{\"part\":\"d\",\"lint\":false}"),
+        ("inspect", "{\"topic\":\"uv\"}"),
+        ("tx", "{\"action\":\"checkpoint\",\"tag\":\"t\"}"),
+    ]
+    for (name, args) in calls {
+        let out = tool(mut s, name, args)
+        assert !out.is_error
+        if name == "eval" || name == "export" { assert out.images.is_empty() }
+    }
+    assert there(png)
+}
+
+priv fn lifecycle(dir: str) needs { std.sys.Host } {
+    let s = session()
+    let r1 = run_code(mut s, "base = box(2, 2, 1, z0=0)\ntop = cyl(0.5, 1, z0=1)", "")
+    assert !r1.is_error && !r1.text.contains("sync:")
+    assert s.scene.revision() == 1
+    let part = tool(mut s, "inspect", "{\"part\":\"top\"}")
+    assert !part.is_error && part.text.contains("- top:") && !part.text.contains("- base:")
+    assert part.text.contains("sync: rev=r1 render=none export=none")
+    assert tool(mut s, "inspect", "{\"part\":\"missing\"}").is_error
+    let png = "$dir/iso.png"
+    let glb = "$dir/assembly.glb"
+    let svg = "$dir/blueprint.svg"
+    let batch = tool(mut s, "export", "{\"paths\":[${q(png)},${q(glb)},${q(svg)}],\"scene\":true,\"view\":\"iso\"}")
+    assert !batch.is_error
+    for word in ["scene iso preview", "exported multi-node scene", "drew scene engineering blueprint"] { assert batch.text.contains(word) }
+    assert batch.images.len() == 1
+    assert there(png) && there(glb) && there(svg)
+    assert !s.scene.is_stale_since_render() && !s.scene.is_stale_since_export()
+    let query = run_code(mut s, "clearance(base, top)", "")
+    assert !query.is_error && s.scene.revision() == 1 && !query.text.contains("stale")
+    let bad = run_code(mut s, "base = base | cut(box(10, 10, 10))", ",\"strict\":true")
+    assert bad.is_error && s.scene.revision() == 1
+    assert !s.scene.is_stale_since_render() && !s.scene.is_stale_since_export()
+    let r2 = run_code(mut s, "base = base | cut(cyl(0.3, 2, z0=-0.5))", "")
+    assert !r2.is_error && s.scene.revision() == 2
+    assert s.scene.is_stale_since_render() && s.scene.is_stale_since_export()
+    assert r2.text.contains("sync: rev=r2 render=r1(stale) export=r1(stale)")
+    assert tool(mut s, "export", "{\"path\":${q("$dir/bad.png")},\"view\":\"bottom_diagonal\"}").is_error
+    assert tool(mut s, "export", "{}").is_error
+    let line = journal_record(s.scene, 7, "eval", json("{\"code\":\"base = box(2,2,1)\"}"), r2, 3.25, false)
+    for field in ["\"rec\":\"r7\"", "\"tool\":\"eval\"", "\"rev\":2", "\"ok\":true", "\"stale_render\":true", "\"stale_export\":true", "\"images\":0"] {
+        assert line.contains(field)
+    }
+}
+
+priv fn fused(dir: str) needs { std.sys.Host } {
+    let s = session()
+    let code = "p0 = box(1, 1, 1, at=(0, 0, 0))\np1 = box(1, 1, 1, at=(3, 0, 0))\np2 = box(1, 1, 1, at=(6, 0, 0))\np3 = box(1, 1, 1, at=(9, 0, 0))\np4 = cyl(0.5, 1, at=(12, 0, 0))"
+    let png = "$dir/fused_iso.png"
+    let glb = "$dir/fused.glb"
+    let svg = "$dir/fused.svg"
+    let r = run_code(mut s, code, ",\"out\":[${q(png)},${q(glb)},${q(svg)}],\"scene\":true,\"view\":\"iso\"")
+    assert !r.is_error
+    for i in 0..5 { assert r.text.contains("- p$i:") }
+    for word in ["scene iso preview", "exported multi-node scene", "drew scene engineering blueprint"] { assert r.text.contains(word) }
+    assert r.images.len() == 1
+    assert there(png) && there(glb) && there(svg)
+    assert !s.scene.is_stale_since_render() && !s.scene.is_stale_since_export()
+    let inc = run_code(mut s, "p2 = p2 | bevel(vertical, 0.1, segs=1)", "")
+    assert !inc.is_error && inc.text.contains("- p2:")
+    assert !inc.text.contains("- p0:") && !inc.text.contains("- p4:")
+    assert inc.text.contains("unchanged(4): p0, p1, p3, p4 (all WT=ok)")
+    assert inc.text.contains("sync: rev=r2 render=r1(stale) export=r1(stale)")
+    let query = run_code(mut s, "clearance(p0, p1)", "")
+    assert !query.is_error
+    assert query.text.contains("unchanged(5): p0, p1, p2, p3, p4 (all WT=ok)")
+    assert query.text.contains("query: clearance(p0, p1):")
+    let before = s.scene.revision()
+    assert run_code(mut s, "p5 = box(1,1,1)", ",\"out\":[\"\"]").is_error
+    assert s.scene.revision() == before && !s.scene.has_part("p5")
+}
+
+test "shifted booleans are refused or reported" {
+    provide { std.sys.Host } { shifted_booleans() }
+}
+
+test "exact booleans are not marked" {
+    provide { std.sys.Host } {
+        let s = session()
+        let r = run_code(mut s, "p=box(2,2,2)|add(box(2,2,2),at=(1,0,0))", ",\"strict\":true")
+        assert !r.is_error && !r.text.contains("SCULTA_BOOLEAN_APPROXIMATE")
+    }
+}
+
+test "load() stays inside the roots, also after reset" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sculta-mcp")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let d: str = dir.path().clone()
+        try { root_confinement(d)? } catch {
+                std.sys.IoError { kind, .. } => { assert "${kind}" == "" },
+                sculta.Error { msg } => { assert msg == "" },
+            }
+    }
+}
+
+test "schema and tools on a scene" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sculta-mcp")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let d: str = dir.path().clone()
+        schema_and_tools(d)
+    }
+}
+
+test "preview preflight and partial export receipts" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sculta-mcp")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let d: str = dir.path().clone()
+        try { partial_exports(d)? } catch {
+                std.sys.IoError { kind, .. } => { assert "${kind}" == "" },
+            }
+    }
+}
+
+test "unknown tool arguments are refused by name" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sculta-mcp")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let d: str = dir.path().clone()
+        unknown_arguments(d)
+    }
+}
+
+test "batch export, inspect and staleness" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sculta-mcp")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let d: str = dir.path().clone()
+        lifecycle(d)
+    }
+}
+
+test "delta first eval and eval with outputs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sculta-mcp")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let d: str = dir.path().clone()
+        fused(d)
+    }
+}

@@ -1,0 +1,92 @@
+namespace sculta.cli
+
+// The cases of crates/sculta-cli/tests/convert_cli.rs, run in this process.
+
+priv fn exit_of(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    try { run("sculta", args)? } catch { Exit { code } => code }
+}
+
+priv fn loaded(path: str) -> sculta.convert.LoadedConversion needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { sculta.Error } {
+    let o = sculta.convert.ConvertOptions.new()
+    o.to_unit = .Some(.Millimeter)
+    sculta.convert.load_scene_from_file(path, .None, o)?
+}
+
+priv fn check_closed(path: str, parts: u64) needs { std.sys.Host } fails { sculta.Error } {
+    let made = sculta.convert.export_loaded_to_bytes(loaded(path)?, .Glb, sculta.convert.ConvertOptions.new())?
+    assert made.report.watertight
+    assert made.report.parts == parts
+}
+
+test "convert: help and usage errors" {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.Host } {
+            assert exit_of(["help", "convert"]) == 0
+            for flag in ["sculta convert", "--from-unit", "--to-up"] { assert (command_usage("convert") ?? "").contains(flag) }
+            assert exit_of(["convert"]) == 2
+            assert exit_of(["convert", "--bogus-flag", "a.stl", "b.glb"]) == 2
+        }
+    }
+}
+
+priv fn several_outputs(d: str) needs { std.sys.Host, std.tasks.Tasks } fails { sculta.Error, std.sys.IoError, std.Malformed } {
+    let script = "$d/assembly.sculta"
+    let src = "$d/assembly.3mf"
+    std.sys.write_text(script, "units(\"mm\")\nbase = box(40, 30, 5, z0=0)\npin = cyl(4, 12, z0=5)\n")?
+
+    assert exit_of(["eval", "--scene", "--out", src.clone(), script.clone()]) == 0
+    let glb = "$d/assembly.glb"
+    assert exit_of(["convert", src.clone(), glb.clone()]) == 0
+    check_closed(glb, 2)?
+
+    let outs = "$d/assembly.gltf,$d/assembly.ply,$d/assembly.off,$d/assembly.step,$d/assembly.svg,$d/assembly.png"
+    assert exit_of(["convert", "--to-unit", "mm", "--pivot", "base", "--smooth", "35", "--size", "128", "--view", "iso", "--json", "-o", outs, glb.clone()]) == 0
+    for ext in ["gltf", "ply", "off", "step", "svg", "png"] {
+        assert std.sys.Fs.read("$d/assembly.$ext")?.len() > 0
+    }
+    for ext in ["3mf", "gltf", "ply", "off"] {
+        assert exit_of(["inspect", "--unit", "mm", "--json", "$d/assembly.$ext"]) == 0
+    }
+
+    let merged = "$d/merged.glb"
+    assert exit_of(["convert", "--merge", "--json", "$d/assembly.gltf", merged.clone()]) == 0
+    check_closed(merged, 1)?
+
+    let untouched = "$d/should_not_exist.stl"
+    assert exit_of(["convert", "-o", "$untouched,$d/bad.3ds", glb.clone()]) == 1
+    assert !std.sys.Fs.exists(untouched)?
+
+    let many = "$d/s.usda,$d/s.usdz,$d/s.dae,$d/s.amf,$d/s.x3d,$d/s.wrl,$d/s.vox,$d/s.stl,$d/s.dxf"
+    assert exit_of(["convert", "--ascii", "--voxel-res", "16", "--json", "-o", many, script.clone()]) == 0
+    assert std.sys.Fs.read_text("$d/s.stl")?.starts_with("solid ")
+
+    let dxf = "$d/slice.dxf"
+    let extruded = "$d/extruded.glb"
+    assert exit_of(["convert", "--section", "2.5", script.clone(), dxf.clone()]) == 0
+    assert exit_of(["convert", "--extrude", "10", "--json", dxf.clone(), extruded.clone()]) == 0
+    let made = sculta.convert.export_loaded_to_bytes(loaded(extruded)?, .Glb, sculta.convert.ConvertOptions.new())?
+    assert made.report.watertight
+}
+
+test "convert: several outputs, units, parts, merge and section round trip" {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.Host } {
+            let tmp = std.r#test.TempDir.with_prefix("sculta_convert")?
+            let d: str = tmp.path().clone()
+            try { several_outputs(d)? } catch {
+                sculta.Error { msg } => { assert msg == "" },
+                _ => { assert false },
+            }
+            tmp.close()?
+        }
+    }
+}
+
+test "convert: the face limit reaches the readers" {
+    let stl = "solid s\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nfacet normal 0 0 1\nouter loop\nvertex 1 0 0\nvertex 1 1 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid s\n"
+    let o = sculta.convert.ConvertOptions.new()
+    o.limits = sculta.import.Limits { max_faces: 1 }
+    let msg: str = ""
+    try { let _ = sculta.convert.load_scene_from_bytes(std.bytes.of_str(stl), .Stl, o)? } catch { sculta.Error { msg: m } => msg = m.clone() }
+    assert msg.contains("face budget (1)")
+}

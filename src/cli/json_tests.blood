@@ -1,0 +1,27 @@
+namespace sculta.cli
+
+priv fn parsed(text: str) -> str {
+    try { json_text(parse_json(std.bytes.of_str(text))?) } catch { JsonError { msg } => "ERR $msg" }
+}
+
+test "objects print their keys sorted and the last duplicate wins" {
+    assert parsed("{\"b\":1,\"a\":[true,null,\"x\"],\"b\":2}") == "{\"a\":[true,null,\"x\"],\"b\":2}"
+    assert parsed("  {}  ") == "{}"
+}
+
+test "escapes and unicode survive" {
+    assert parsed("\"a\\n\\u00e9\\ud83d\\ude00\"") == "\"a\\né😀\""
+}
+
+test "errors carry serde wording and a position" {
+    assert parsed("{bad json").contains("key must be a string at line 1 column 2")
+    assert parsed("").contains("EOF while parsing a value at line 1 column 0")
+    assert parsed("[1,]").contains("trailing comma")
+    assert parsed("1 2").contains("trailing characters")
+}
+
+test "very deep input is refused" {
+    let deep = std.bytes.Bytes.new()
+    for _ in 0..4000 { deep.push_byte('[') }
+    assert (try parse_json(deep.view_of())) is .Err(_)
+}
