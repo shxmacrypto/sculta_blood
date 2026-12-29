@@ -1,0 +1,231 @@
+/// The JSON forms of the sheet types: the part spec read, and the reports written.
+namespace sculta.sheet
+
+/// The fields of one struct, from a JSON object or a positional array, with `serde`'s errors.
+/// `values[i]` is the value of `names[i]`; fields from `required` on may be left out.
+priv fn slots(src: str, n: sculta.sheet.json.Node, what: str, names: [str], required: u64) -> Vec<Option<u64>> fails { sculta.Error } {
+    let found: Vec<Option<u64>> = []
+    for _ in 0..names.len() { found.push(.None) }
+    match n.v {
+        .Obj(fields) => {
+            for f in 0..fields.len() {
+                for i in 0..names.len() {
+                    if fields[f].key != names[i] { continue }
+                    if found[i].is_some() {
+                        fail sculta.sheet.json.located(src, "duplicate field `${names[i]}`", fields[f].key_end)
+                    }
+                    found[i] = .Some(f)
+                }
+            }
+        }
+        .Arr(items) => {
+            for i in 0..items.len() {
+                if i < names.len() { found[i] = .Some(i) }
+            }
+        }
+        _ => { fail sculta.sheet.json.wrong_type(src, n, "struct $what") }
+    }
+    found
+}
+
+priv fn missing(src: str, n: sculta.sheet.json.Node, what: str, names: [str], i: u64) -> sculta.Error {
+    if n.v is .Arr(items) {
+        return sculta.sheet.json.located(src, "invalid length ${items.len()}, expected struct $what with ${names.len()} elements", n.end)
+    }
+    sculta.sheet.json.located(src, "missing field `${names[i]}`", n.end)
+}
+
+priv fn number(src: str, n: sculta.sheet.json.Node) -> f64 fails { sculta.Error } {
+    match n.v {
+        .Int(x) => x.to_f64(),
+        .Num(x) => x,
+        _ => { fail sculta.sheet.json.wrong_type(src, n, "f64") }
+    }
+}
+
+priv fn optional_number(src: str, n: sculta.sheet.json.Node) -> Option<f64> fails { sculta.Error } {
+    if n.v is .Null { return .None }
+    .Some(number(src, n)?)
+}
+
+priv fn string(src: str, n: sculta.sheet.json.Node) -> str fails { sculta.Error } {
+    if n.v is .Str(s) { return s.clone() }
+    fail sculta.sheet.json.wrong_type(src, n, "a string")
+}
+
+priv fn edge(src: str, n: sculta.sheet.json.Node) -> FlangeEdge fails { sculta.Error } {
+    let .Str(s) = n.v else { fail sculta.sheet.json.located(src, "expected value", n.end) }
+    if s == "east" { return .East }
+    if s == "west" { return .West }
+    if s == "north" { return .North }
+    if s == "south" { return .South }
+    fail sculta.sheet.json.located(src, "unknown variant `$s`, expected one of `east`, `west`, `north`, `south`", n.end)
+}
+
+/// Value `at` of an object or array node.
+priv fn value_of(n: sculta.sheet.json.Node, at: u64) -> view sculta.sheet.json.Node {
+    if n.v is .Obj(fields) { return fields[at].node }
+    if n.v is .Arr(items) { return items[at] }
+    n
+}
+
+priv fn flange(src: str, n: sculta.sheet.json.Node) -> BendFlange fails { sculta.Error } {
+    let names = ["edge", "length", "angle_deg", "bend_radius"]
+    let at = slots(src, n, "BendFlange", names, 2)?
+    let out = BendFlange { edge: .East, length: 0.0 }
+    // In document order, so the first bad value is the one reported.
+    for i in in_order(at) {
+        let v = value_of(n, at[i] ?? 0)
+            if i == 0 { out.edge = edge(src, v)? }
+            else if i == 1 { out.length = number(src, v)? }
+            else if i == 2 { out.angle_deg = number(src, v)? }
+            else { out.bend_radius = optional_number(src, v)? }
+    }
+    for i in 0..2u64 {
+        if at[i].is_none() { fail missing(src, n, "BendFlange", names, i) }
+    }
+    out
+}
+
+priv fn hole(src: str, n: sculta.sheet.json.Node) -> SheetHole fails { sculta.Error } {
+    let names = ["x", "y", "diameter"]
+    let at = slots(src, n, "SheetHole", names, 3)?
+    let out = SheetHole { x: 0.0, y: 0.0, diameter: 0.0 }
+    for i in in_order(at) {
+        let v = value_of(n, at[i] ?? 0)
+            let x = number(src, v)?
+            if i == 0 { out.x = x } else if i == 1 { out.y = x } else { out.diameter = x }
+    }
+    for i in 0..3u64 {
+        if at[i].is_none() { fail missing(src, n, "SheetHole", names, i) }
+    }
+    out
+}
+
+/// The fields present, ordered by where their values stand.
+priv fn in_order(at: [Option<u64>]) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..at.len() {
+        let .Some(p) = at[i] else { continue }
+        order.push(i)
+        let j = order.len() - 1
+        while j > 0 && (at[order[j - 1]] ?? 0) > p {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = i
+    }
+    order
+}
+
+priv fn list(src: str, n: sculta.sheet.json.Node) -> u64 fails { sculta.Error } {
+    if n.v is .Arr(items) { return items.len() }
+    fail sculta.sheet.json.wrong_type(src, n, "a sequence")
+}
+
+/// Decode a part. `src` is the text the node was read from, or "" for one out of a parsed message.
+pub fn SheetPart.from_json(src: str, n: sculta.sheet.json.Node) -> SheetPart fails { sculta.Error } {
+    let names = ["name", "width", "depth", "thickness", "bend_radius", "material", "k_factor", "flanges", "holes"]
+    let at = slots(src, n, "SheetPart", names, 5)?
+    let part = SheetPart { name: "", width: 0.0, depth: 0.0, thickness: 0.0, bend_radius: 0.0, flanges: [], holes: [] }
+    for i in in_order(at) {
+        let v = value_of(n, at[i] ?? 0)
+            if i == 0 { part.name = string(src, v)? }
+            else if i == 1 { part.width = number(src, v)? }
+            else if i == 2 { part.depth = number(src, v)? }
+            else if i == 3 { part.thickness = number(src, v)? }
+            else if i == 4 { part.bend_radius = number(src, v)? }
+            else if i == 5 {
+                if !(v.v is .Null) { part.material = .Some(string(src, v)?) }
+            } else if i == 6 {
+                part.k_factor = optional_number(src, v)?
+            } else if v.v is .Arr(items) {
+                for item in items {
+                    if i == 7 { part.flanges.push(flange(src, item)?) } else { part.holes.push(hole(src, item)?) }
+                }
+            } else {
+                fail sculta.sheet.json.wrong_type(src, v, "a sequence")
+            }
+    }
+    for i in 0..5u64 {
+        if at[i].is_none() { fail missing(src, n, "SheetPart", names, i) }
+    }
+    part
+}
+
+pub fn SheetPart.parse(text: str) -> SheetPart fails { sculta.Error } {
+    SheetPart.from_json(text, sculta.sheet.json.parse(text)?)?
+}
+
+pub fn SheetMaterial.to_json(m: SheetMaterial) -> sculta.sheet.json.Node {
+    sculta.sheet.json.obj([
+        sculta.sheet.json.field("id", sculta.sheet.json.text(m.id)),
+        sculta.sheet.json.field("name", sculta.sheet.json.text(m.name)),
+        sculta.sheet.json.field("default_k_factor", sculta.sheet.json.num(m.default_k_factor)),
+        sculta.sheet.json.field("min_bend_radius_ratio", sculta.sheet.json.num(m.min_bend_radius_ratio)),
+        sculta.sheet.json.field("density_g_cm3", sculta.sheet.json.num(m.density_g_cm3)),
+    ])
+}
+
+pub fn materials_json() -> sculta.sheet.json.Node {
+    let items: Vec<sculta.sheet.json.Node> = []
+    for m in list_materials() { items.push(m.to_json()) }
+    sculta.sheet.json.arr(move items)
+}
+
+pub fn BendCalc.to_json(c: BendCalc) -> sculta.sheet.json.Node {
+    let keys = ["thickness", "inside_radius", "angle_deg", "k_factor", "neutral_radius", "bend_allowance", "outside_setback", "bend_deduction"]
+    let values: [f64; 8] = [c.thickness, c.inside_radius, c.angle_deg, c.k_factor, c.neutral_radius, c.bend_allowance, c.outside_setback, c.bend_deduction]
+    let fields: Vec<sculta.sheet.json.Field> = []
+    for i in 0..8u64 { fields.push(sculta.sheet.json.field(keys[i], sculta.sheet.json.num(values[i]))) }
+    sculta.sheet.json.obj(move fields)
+}
+
+priv fn pair(p: [f64; 2]) -> sculta.sheet.json.Node {
+    sculta.sheet.json.arr([sculta.sheet.json.num(p[0]), sculta.sheet.json.num(p[1])])
+}
+
+pub fn FlatPattern.to_json(p: FlatPattern) -> sculta.sheet.json.Node {
+    let contour: Vec<sculta.sheet.json.Node> = []
+    for c in p.outer_contour { contour.push(pair(c)) }
+    let bends: Vec<sculta.sheet.json.Node> = []
+    for b in p.bend_lines {
+        bends.push(sculta.sheet.json.obj([
+            sculta.sheet.json.field("edge", sculta.sheet.json.text(b.edge.label())),
+            sculta.sheet.json.field("direction", sculta.sheet.json.text(if b.direction == .Up { "up" } else { "down" })),
+            sculta.sheet.json.field("angle_deg", sculta.sheet.json.num(b.angle_deg)),
+            sculta.sheet.json.field("radius", sculta.sheet.json.num(b.radius)),
+            sculta.sheet.json.field("bend_allowance", sculta.sheet.json.num(b.bend_allowance)),
+            sculta.sheet.json.field("start", pair(b.start)),
+            sculta.sheet.json.field("end", pair(b.end)),
+        ]))
+    }
+    let holes: Vec<sculta.sheet.json.Node> = []
+    for h in p.holes {
+        holes.push(sculta.sheet.json.obj([
+            sculta.sheet.json.field("x", sculta.sheet.json.num(h.x)),
+            sculta.sheet.json.field("y", sculta.sheet.json.num(h.y)),
+            sculta.sheet.json.field("diameter", sculta.sheet.json.num(h.diameter)),
+        ]))
+    }
+    sculta.sheet.json.obj([
+        sculta.sheet.json.field("name", sculta.sheet.json.text(p.name)),
+        sculta.sheet.json.field("thickness", sculta.sheet.json.num(p.thickness)),
+        sculta.sheet.json.field("k_factor", sculta.sheet.json.num(p.k_factor)),
+        sculta.sheet.json.field("flat_width", sculta.sheet.json.num(p.flat_width)),
+        sculta.sheet.json.field("flat_depth", sculta.sheet.json.num(p.flat_depth)),
+        sculta.sheet.json.field("cut_perimeter", sculta.sheet.json.num(p.cut_perimeter)),
+        sculta.sheet.json.field("outer_contour", sculta.sheet.json.arr(move contour)),
+        sculta.sheet.json.field("bend_lines", sculta.sheet.json.arr(move bends)),
+        sculta.sheet.json.field("holes", sculta.sheet.json.arr(move holes)),
+    ])
+}
+
+pub fn FoldedSheet.to_json(f: FoldedSheet) -> sculta.sheet.json.Node {
+    sculta.sheet.json.obj([
+        sculta.sheet.json.field("watertight", sculta.sheet.json.flag(f.watertight)),
+        sculta.sheet.json.field("volume_mm3", sculta.sheet.json.num(f.volume_mm3)),
+        sculta.sheet.json.field("analytic_cylinders", sculta.sheet.json.int(f.analytic_cylinders)),
+        sculta.sheet.json.field("analytic_planes", sculta.sheet.json.int(f.analytic_planes)),
+    ])
+}
