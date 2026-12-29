@@ -1,7 +1,7 @@
 {
   "name": "sculta-3d",
   "version": "0.7.0",
-  "description": "Lightweight pure-Rust headless 3D polyhedral modeling engine built for AI agents — CLI, ~3 MB WASM library, and MCP server.",
+  "description": "Lightweight headless 3D polyhedral modeling engine built for AI agents — CLI, ~3 MB WASM library (written in Blood), and MCP server.",
   "license": "MIT",
   "author": "wrong-nebula",
   "type": "module",
@@ -54,8 +54,8 @@
     "LICENSE"
   ],
   "scripts": {
-    "build:wasm": "RUSTFLAGS=\"--remap-path-prefix=$HOME=/home -C target-feature=+simd128\" cargo build --locked --profile wasm-release --target wasm32-unknown-unknown -p sculta-wasm && mkdir -p wasm && cp target/wasm32-unknown-unknown/wasm-release/sculta_wasm.wasm wasm/sculta.wasm && (command -v wasm-opt >/dev/null 2>&1 && wasm-opt -Oz --enable-simd --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int wasm/sculta.wasm -o wasm/sculta.wasm || true)",
-    "test": "node tests/boolean_nudge_policy.mjs && node tests/npm_smoke.mjs && node tests/npm_docs_examples.mjs",
+    "build:wasm": "node scripts/build-wasm.mjs",
+    "test": "node tests/boolean_nudge_policy.mjs && node tests/npm_smoke.mjs && node tests/npm_docs_examples.mjs && node tests/wasm_trap.mjs",
     "test:tear": "tear test tests/*.tear.ts --runs 100 --keep-going"
   },
   "keywords": [
@@ -72,7 +72,7 @@
     "3mf",
     "stl",
     "wasm",
-    "rust",
+    "blood",
     "sculta"
   ],
   "repository": {
