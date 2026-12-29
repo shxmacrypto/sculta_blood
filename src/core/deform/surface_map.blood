@@ -245,7 +245,7 @@ pub fn map_surface(detail: sculta.mesh.PolyMesh, target: sculta.mesh.PolyMesh, p
     if !params.offset.is_finite() || !params.angle_deg.is_finite() || !params.span_deg.is_finite() {
         fail sculta.Error { msg: "map_surface: offset, angle, and span must be finite numbers" }
     }
-    if params.span_deg < 0.0 { fail sculta.Error { msg: "map_surface: span must be >= 0 (got ${params.span_deg})" } }
+    if params.span_deg < 0.0 { fail sculta.Error { msg: "map_surface: span must be >= 0 (got ${num(params.span_deg)})" } }
     if params.mode == .Wrap { check_axis(params.axis)? }
 
     let q = build_query(target)?

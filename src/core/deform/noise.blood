@@ -18,7 +18,7 @@ pub fn wave_heights(points: [sculta.math.Vec3], motion: WaveMotion, origin: scul
         fail sculta.Error { msg: "wave_heights: origin, offset and height must be finite" }
     }
     if !width.is_finite() || width <= 0.0 {
-        fail sculta.Error { msg: "wave_heights: width must be finite and positive (got $width)" }
+        fail sculta.Error { msg: "wave_heights: width must be finite and positive (got ${num(width)})" }
     }
     let period = 2.0 * width
     let out: Vec<f32> = Vec.with_capacity(points.len())
@@ -133,8 +133,8 @@ pub fn fbm3(p: sculta.math.Vec3, octaves: u64, seed: u64) -> f64 {
 
 /// Move every shared vertex along its area-weighted normal by `amount * fbm3(p * scale)`.
 pub fn deform_noise(mesh: sculta.mesh.PolyMesh, amount: f64, scale: f64, octaves: u64, seed: u64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
-    if !amount.is_finite() { fail sculta.Error { msg: "deform('noise'): amount must be finite (got $amount)" } }
-    if !scale.is_finite() || scale <= 0.0 { fail sculta.Error { msg: "deform('noise'): scale must be finite and > 0 (got $scale)" } }
+    if !amount.is_finite() { fail sculta.Error { msg: "deform('noise'): amount must be finite (got ${num(amount)})" } }
+    if !scale.is_finite() || scale <= 0.0 { fail sculta.Error { msg: "deform('noise'): scale must be finite and > 0 (got ${num(scale)})" } }
     if octaves < 1 || octaves > 12 { fail sculta.Error { msg: "deform('noise'): octaves must be in 1..=12 (got $octaves)" } }
     if mesh.verts.len() == 0 || mesh.faces.len() == 0 { fail sculta.Error { msg: "deform('noise'): empty mesh" } }
     let acc: Vec<sculta.math.Vec3> = Vec.filled(mesh.verts.len(), sculta.math.ZERO)

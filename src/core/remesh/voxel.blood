@@ -1,0 +1,407 @@
+namespace sculta.remesh
+
+// Surface-nets voxel remesher: inside/outside by exact scanline crossings, pinched cell
+// configurations repaired, then Taubin smoothing and a volume correction.
+
+/// A ray crossing of one scanline: coordinate along the ray and winding step.
+@derive(Copy)
+priv struct Hit { at: f64, step: i64 }
+
+priv fn buckets(n: u64) -> Vec<Vec<Hit>> {
+    let out: Vec<Vec<Hit>> = Vec.with_capacity(n)
+    for _i in 0..n { out.push([]) }
+    out
+}
+
+@inline priv fn cell_index(v: f64, n: u64) -> u64 {
+    let i = v.to_i64()
+    if i < 0 { 0 } else if i.to_u64() >= n { n - 1 } else { i.to_u64() }
+}
+
+/// Crossings of one triangle with the rays along `ra` through the grid of the two other axes.
+priv fn scan_triangle(mut rows: Vec<Vec<Hit>>, v: [sculta.math.Vec3; 3], ra: u64, pa: u64, qa: u64, op: f64, oq: f64, np: u64, nq: u64, eps_p: f64, eps_q: f64, h: f64) {
+    let inv_h = 1.0 / h
+    let p0 = v[0].at(pa)
+    let p1 = v[1].at(pa)
+    let p2 = v[2].at(pa)
+    let q0 = v[0].at(qa)
+    let q1 = v[1].at(qa)
+    let q2 = v[2].at(qa)
+    let d1p = p1 - p0
+    let d1q = q1 - q0
+    let d2p = p2 - p0
+    let d2q = q2 - q0
+    let det = d1p * d2q - d1q * d2p
+    if !(det.abs() >= 1e-18) { return }
+    let p_lo = cell_index(((std.f64.min(std.f64.min(p0, p1), p2) - op) * inv_h).floor(), np)
+    let p_hi = cell_index(((std.f64.max(std.f64.max(p0, p1), p2) - op) * inv_h).ceil(), np)
+    let q_lo = cell_index(((std.f64.min(std.f64.min(q0, q1), q2) - oq) * inv_h).floor(), nq)
+    let q_hi = cell_index(((std.f64.max(std.f64.max(q0, q1), q2) - oq) * inv_h).ceil(), nq)
+    let inv_det = 1.0 / det
+    let r0 = v[0].at(ra)
+    let d1r = v[1].at(ra) - r0
+    let d2r = v[2].at(ra) - r0
+    let step: i64 = if det < 0.0 { 1 } else { -1 }
+    let a_u = d2q * inv_det
+    let b_u = -d2p * inv_det
+    let a_v = -d1q * inv_det
+    let b_v = d1p * inv_det
+    let du = a_u * h
+    let dv = a_v * h
+    let rp0 = (op + eps_p - p0) + p_lo.to_f64() * h
+    let rq_base = oq + eps_q - q0
+    for iq in q_lo..=q_hi {
+        let rq = rq_base + iq.to_f64() * h
+        let u = rp0 * a_u + rq * b_u
+        let w = rp0 * a_v + rq * b_v
+        for ip in p_lo..=p_hi {
+            if u >= 0.0 && w >= 0.0 && u + w <= 1.0 { rows[iq * np + ip].push(Hit { at: r0 + u * d1r + w * d2r, step }) }
+            u += du
+            w += dv
+        }
+    }
+}
+
+/// Where the grid starts on one axis and how many samples it has.
+priv fn axis_grid(center: f64, span: f64, h: f64) -> (f64, u64) {
+    let inv_h = 1.0 / h
+    let half = 0.5 * span * inv_h
+    let d_int = (half - half.round()).abs()
+    let d_half = (half - 0.5 - (half - 0.5).round()).abs()
+    let shift = if span < h || d_half < d_int { 0.0 } else { 0.5 }
+    let half_n = ((0.5 * span + 2.0 * h) * inv_h).ceil().to_u64() + 1
+    (center - (half_n.to_f64() + shift) * h, 2 * half_n + (if shift > 0.0 { 2 } else { 1 }))
+}
+
+/// Whether the set corners of a cube (bit per corner) are connected along edges.
+priv fn connected_q3(sub: u64) -> bool {
+    if sub == 0 { return true }
+    let seen = sub & (~sub + 1 & 255)
+    let frontier = seen
+    while frontier != 0 {
+        let next: u64 = 0
+        for c in 0..8 {
+            if frontier & (1u64 << c) != 0 {
+                next |= (1u64 << (c ^ 1)) | (1u64 << (c ^ 2)) | (1u64 << (c ^ 4))
+            }
+        }
+        frontier = next & sub & ~seen
+        seen |= frontier
+    }
+    seen == sub
+}
+
+priv fn manifold_masks() -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity(256)
+    for m in 0..256 {
+        out.push(m == 0 || m == 255 || (connected_q3(m) && connected_q3(255 - m)))
+    }
+    out
+}
+
+priv fn bit_count(x: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..8 {
+        if x & (1u64 << i) != 0 { n += 1 }
+    }
+    n
+}
+
+/// The sample grid and which samples are inside the solid.
+priv struct Grid {
+    nx: u64
+    ny: u64
+    nz: u64
+    inside: Vec<bool>
+}
+
+@inline priv fn corner_offset(g: Grid, c: u64) -> u64 {
+    (c & 1) + ((c >> 1) & 1) * g.nx + ((c >> 2) & 1) * g.nx * g.ny
+}
+
+@inline priv fn cell_mask(g: Grid, base: u64) -> u64 {
+    let m: u64 = 0
+    for c in 0..8 {
+        if g.inside[base + corner_offset(g, c)] { m |= 1u64 << c }
+    }
+    m
+}
+
+/// Add inside samples until no cell pinches. Only interior samples change, only to inside.
+priv fn repair_pinches(mut g: Grid) {
+    let ok = manifold_masks()
+    let passes = std.num.max(g.nx + g.ny + g.nz, 64)
+    for _pass in 0..passes {
+        let changed = false
+        for z in 0..g.nz - 1 {
+            for y in 0..g.ny - 1 {
+                for x in 0..g.nx - 1 {
+                    let base = (z * g.ny + y) * g.nx + x
+                    let mask = cell_mask(g, base)
+                    if ok[mask] { continue }
+                    let interior: u64 = 0
+                    for c in 0..8 {
+                        let cx = x + (c & 1)
+                        let cy = y + ((c >> 1) & 1)
+                        let cz = z + ((c >> 2) & 1)
+                        if cx >= 1 && cx + 2 <= g.nx && cy >= 1 && cy + 2 <= g.ny && cz >= 1 && cz + 2 <= g.nz {
+                            interior |= 1u64 << c
+                        }
+                    }
+                    let avail = interior & ~mask
+                    let best = avail
+                    let best_count = bit_count(avail) + 1
+                    let sub = avail
+                    while sub != 0 {
+                        let count = bit_count(sub)
+                        if count <= best_count && ok[mask | sub] && (count < best_count || sub < best) {
+                            best_count = count
+                            best = sub
+                        }
+                        sub = (sub - 1) & avail
+                    }
+                    if best != 0 {
+                        for c in 0..8 {
+                            if best & (1u64 << c) != 0 { g.inside[base + corner_offset(g, c)] = true }
+                        }
+                        changed = true
+                    }
+                }
+            }
+        }
+        if !changed { break }
+    }
+}
+
+priv const NO_CELL: u32 = 0xFFFF_FFFF
+
+/// The crossing on one scanline nearest to `def` inside `lo..lo + h`, or `def`.
+priv fn snap(hits: [Hit], lo: f64, h: f64, def: f64) -> f64 {
+    let best = def
+    let best_d = h * 0.6
+    for hit in hits {
+        if hit.at >= lo - 1e-9 && hit.at <= lo + h + 1e-9 {
+            let d = (hit.at - def).abs()
+            if d < best_d {
+                best_d = d
+                best = hit.at
+            }
+        }
+    }
+    best
+}
+
+priv fn quad(mut out: sculta.mesh.PolyMesh, cells: [u32], a: u64, b: u64, c: u64, d: u64, flip: bool, tags: u32, op_id: u32) {
+    let v0 = cells[a]
+    let v1 = cells[b]
+    let v2 = cells[c]
+    let v3 = cells[d]
+    if v0 == NO_CELL || v1 == NO_CELL || v2 == NO_CELL || v3 == NO_CELL { return }
+    let start = out.corners.len().to_u32()
+    out.corners.push(v0)
+    out.corners.push(if flip { v3 } else { v1 })
+    out.corners.push(v2)
+    out.corners.push(if flip { v1 } else { v3 })
+    let lineage = out.alloc_lineage()
+    out.faces.push(sculta.mesh.Face { start, n: 4, tags, op_id, lineage })
+}
+
+priv fn taubin(mut m: sculta.mesh.PolyMesh) {
+    let edges: Vec<u64> = []
+    for fi in 0..m.faces.len() {
+        let l = m.loop_of(fi)
+        for i in 0..l.len() {
+            let a = l[i].to_u64()
+            let b = l[(i + 1) % l.len()].to_u64()
+            edges.push((a << 32) | b)
+            edges.push((b << 32) | a)
+        }
+    }
+    std.slice.sort_u64(mut edges.items.slice_mut(0, edges.len()))
+    let nbrs: Vec<u64> = []
+    for i in 0..edges.len() {
+        if i == 0 || edges[i] != edges[i - 1] { nbrs.push(edges[i]) }
+    }
+    let factors: [f64; 4] = [0.2863, -0.3008, 0.2863, -0.3008]
+    for k in 0..4 {
+        let prev = m.verts.clone()
+        let i: u64 = 0
+        while i < nbrs.len() {
+            let v = nbrs[i] >> 32
+            let sum = sculta.math.ZERO
+            let n: u64 = 0
+            while i < nbrs.len() && nbrs[i] >> 32 == v {
+                sum = sum.add(prev[nbrs[i].to_u32().to_u64()])
+                n += 1
+                i += 1
+            }
+            m.verts[v] = prev[v].add_scaled(sum.div(n.to_f64()).sub(prev[v]), factors[k])
+        }
+    }
+}
+
+/// Two damped steps along the vertex normals so the volume matches `target`.
+priv fn match_volume(mut m: sculta.mesh.PolyMesh, target: f64, h: f64) {
+    if !(target > 1e-6) { return }
+    for _step in 0..2 {
+        let volume = sculta.deform.triangle_volume(m).abs()
+        if volume < 1e-6 || (target - volume).abs() / target < 1e-4 { return }
+        let normals: Vec<sculta.math.Vec3> = Vec.filled(m.verts.len(), sculta.math.ZERO)
+        let area_sum = 0.0
+        for fi in 0..m.faces.len() {
+            let w = m.newell(fi).mul(0.5)
+            area_sum += w.len()
+            for v in m.loop_of(fi) { normals[v.to_u64()] = normals[v.to_u64()].add(w) }
+        }
+        if !(area_sum > 1e-6) { return }
+        let delta = std.f64.max(-h * 0.45, std.f64.min((target - volume) / area_sum * 0.9641, h * 0.45))
+        for i in 0..m.verts.len() {
+            let len = normals[i].len()
+            if len > 1e-12 { m.verts[i] = m.verts[i].add_scaled(normals[i].div(len), delta) }
+        }
+    }
+}
+
+priv fn voxel_once(mesh: sculta.mesh.PolyMesh, requested: f64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let bb = mesh.aabb()
+    let sz = bb.size()
+    let diag = std.f64.max(sz.len(), 1e-4)
+    let h = requested
+    let longest = std.f64.max(std.f64.max(sz.x, sz.y), sz.z)
+    if longest / h > 128.0 { h = longest / 128.0 }
+    if !h.is_finite() || h > diag * 2.0 { h = diag * 2.0 }
+    let c = bb.center()
+    let (ox, nx) = axis_grid(c.x, sz.x, h)
+    let (oy, ny) = axis_grid(c.y, sz.y, h)
+    let (oz, nz) = axis_grid(c.z, sz.z, h)
+
+    // Tiny fixed jitter keeps the rays off vertices and edges.
+    let rows_x = buckets(ny * nz)
+    let rows_y = buckets(nx * nz)
+    let rows_z = buckets(nx * ny)
+    let eps_x = 1.793e-7 * h
+    let eps_y = 1.137e-7 * h
+    let eps_z = 2.713e-7 * h
+    for fi in 0..mesh.faces.len() {
+        for t in mesh.triangulate_face(fi) {
+            let v: [sculta.math.Vec3; 3] = [mesh.verts[t[0].to_u64()], mesh.verts[t[1].to_u64()], mesh.verts[t[2].to_u64()]]
+            scan_triangle(mut rows_x, v, 0, 1, 2, oy, oz, ny, nz, eps_y, eps_z, h)
+            scan_triangle(mut rows_y, v, 1, 0, 2, ox, oz, nx, nz, eps_x, eps_z, h)
+            scan_triangle(mut rows_z, v, 2, 0, 1, ox, oy, nx, ny, eps_x, eps_y, h)
+        }
+    }
+
+    let g = Grid { nx, ny, nz, inside: Vec.filled(nx * ny * nz, false) }
+    for iz in 1..nz - 1 {
+        for iy in 1..ny - 1 {
+            let row = iz * ny + iy
+            if rows_x[row].len() < 2 { continue }
+            rows_x[row].sort_by { a, b => if a.at < b.at { Ordering.Less } else if a.at > b.at { Ordering.Greater } else { Ordering.Equal } }
+            let winding: i64 = 0
+            for k in 0..rows_x[row].len() - 1 {
+                winding += rows_x[row][k].step
+                if winding == 0 { continue }
+                let i0 = std.num.max(cell_index(((rows_x[row][k].at - ox) / h).ceil(), nx - 1), 1)
+                let i1 = std.num.max(cell_index(((rows_x[row][k + 1].at - ox) / h).floor(), nx - 1), 1)
+                for ix in i0..=i1 { g.inside[row * nx + ix] = true }
+            }
+        }
+    }
+    repair_pinches(mut g)
+
+    let out = sculta.deform.empty_like(mesh)
+    out.surfaces = mesh.surfaces.clone()
+    let cells: Vec<u32> = Vec.filled(nx * ny * nz, NO_CELL)
+    let origin = sculta.math.v3(ox, oy, oz)
+    for z in 0..nz - 1 {
+        for y in 0..ny - 1 {
+            for x in 0..nx - 1 {
+                let base = (z * ny + y) * nx + x
+                let mask = cell_mask(g, base)
+                if mask == 0 || mask == 255 { continue }
+                let p0 = origin.add(sculta.math.v3(x.to_f64() * h, y.to_f64() * h, z.to_f64() * h))
+                let sum = sculta.math.ZERO
+                let count: u64 = 0
+                // The 12 cube edges: from each corner along each axis it is low on.
+                for a in 0..8 {
+                    for axis in 0..3 {
+                        let bit = 1u64 << axis
+                        if a & bit != 0 { continue }
+                        if ((mask >> a) & 1) == ((mask >> (a | bit)) & 1) { continue }
+                        let dx = a & 1
+                        let dy = (a >> 1) & 1
+                        let dz = (a >> 2) & 1
+                        let mid = p0.add(sculta.math.v3(dx.to_f64() * h, dy.to_f64() * h, dz.to_f64() * h))
+                        if axis == 0 {
+                            mid.x = snap(rows_x[(z + dz) * ny + y + dy], p0.x, h, p0.x + 0.5 * h)
+                        } else if axis == 1 {
+                            mid.y = snap(rows_y[(z + dz) * nx + x + dx], p0.y, h, p0.y + 0.5 * h)
+                        } else {
+                            mid.z = snap(rows_z[(y + dy) * nx + x + dx], p0.z, h, p0.z + 0.5 * h)
+                        }
+                        sum = sum.add(mid)
+                        count += 1
+                    }
+                }
+                if count > 0 { cells[base] = out.add_vert(sum.div(count.to_f64())) }
+            }
+        }
+    }
+
+    let tags = out.intern_tags(["remesh"])
+    let sy = nx
+    let sz_step = nx * ny
+    for z in 1..nz - 1 {
+        for y in 1..ny - 1 {
+            for x in 1..nx - 1 {
+                let i = (z * ny + y) * nx + x
+                let s0 = g.inside[i]
+                if s0 != g.inside[i + 1] {
+                    quad(mut out, cells, i - sy - sz_step, i - sz_step, i, i - sy, !s0, tags, op_id)
+                }
+                if s0 != g.inside[i + sy] {
+                    quad(mut out, cells, i - 1 - sz_step, i - 1, i, i - sz_step, !s0, tags, op_id)
+                }
+                if s0 != g.inside[i + sz_step] {
+                    quad(mut out, cells, i - 1 - sy, i - sy, i, i - 1, !s0, tags, op_id)
+                }
+            }
+        }
+    }
+    if out.faces.len() == 0 { fail sculta.Error { msg: "remesh produced empty surface (voxel_size may be too large)" } }
+    taubin(mut out)
+    out.ensure_outward_winding()
+    match_volume(mut out, sculta.deform.triangle_volume(mesh).abs(), h)
+    out
+}
+
+priv fn attempt(mesh: sculta.mesh.PolyMesh, h: f64, op_id: u32) -> Option<sculta.mesh.PolyMesh> {
+    try { .Some(voxel_once(mesh, h, op_id)?) } catch { sculta.Error { msg: _ } => .None }
+}
+
+/// Rebuild the surface from voxels of `voxel_size` (0 chooses). Other sizes are tried when the
+/// first grid lands on a degenerate topology.
+pub fn remesh_voxel(mesh: sculta.mesh.PolyMesh, voxel_size: f64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if !voxel_size.is_finite() || voxel_size < 0.0 {
+        fail sculta.Error { msg: "remesh: voxel_size must be finite and >= 0 (got ${sculta.deform.num(voxel_size)}); 0 selects automatic sizing" }
+    }
+    if mesh.faces.len() == 0 || mesh.verts.len() == 0 { fail sculta.Error { msg: "remesh: empty mesh" } }
+    let diag = std.f64.max(mesh.aabb().size().len(), 1e-4)
+    let base = if voxel_size > 1e-5 { voxel_size } else { diag / 28.0 }
+    let scales: [f64; 4] = [1.0, 0.87, 1.13, 0.77]
+    let fallback: Option<sculta.mesh.PolyMesh> = .None
+    for i in 0..4 {
+        match attempt(mesh, base * scales[i], op_id) {
+            .Some(out) => {
+                if sculta.invariants.MeshInvariants.compute(out).is_valid_solid() { return out }
+                if fallback.is_none() { fallback = .Some(out) }
+            },
+            .None => {},
+        }
+    }
+    match fallback {
+        .Some(m) => m,
+        // Every size failed: the first one says why.
+        .None => voxel_once(mesh, base, op_id)?,
+    }
+}

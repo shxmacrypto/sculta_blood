@@ -326,3 +326,23 @@ pub fn restore_winding(mut m: sculta.mesh.PolyMesh, pre: Shells) {
         }
     }
 }
+
+/// A number as the messages print it: `2`, not `2.0`.
+@cold pub fn num(v: f64) -> str {
+    let s = "$v"
+    if s.ends_with(".0") { s[0..s.len() - 2].clone() } else { s }
+}
+
+/// Volume over the triangulated faces (`PolyMesh.signed_volume` fans, which differs on warped quads).
+pub fn triangle_volume(m: sculta.mesh.PolyMesh) -> f64 {
+    let sum = 0.0
+    if m.verts.len() == 0 { return sum }
+    let o = m.verts[0]
+    for fi in 0..m.faces.len() {
+        for t in m.triangulate_face(fi) {
+            let a = m.verts[t[0].to_u64()].sub(o)
+            sum += a.dot(m.verts[t[1].to_u64()].sub(o).cross(m.verts[t[2].to_u64()].sub(o)))
+        }
+    }
+    sum / 6.0
+}

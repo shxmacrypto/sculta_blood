@@ -22,7 +22,7 @@ pub fn deform_shear(mesh: sculta.mesh.PolyMesh, axis: u8, dir: u8, factor: f64, 
     if ax == dr {
         fail sculta.Error { msg: "deform('shear'): shear direction '${axis_name(dir)}' must differ from axis '${axis_name(axis)}'" }
     }
-    if !factor.is_finite() { fail sculta.Error { msg: "deform('shear'): factor must be finite (got $factor)" } }
+    if !factor.is_finite() { fail sculta.Error { msg: "deform('shear'): factor must be finite (got ${num(factor)})" } }
     if mesh.faces.len() == 0 { fail sculta.Error { msg: "deform: empty mesh" } }
     let out = if subdivs > 0 {
         subdivide_across_axis(mesh, axis, std.num.clamp(subdivs, 2, 24), op_id)
@@ -279,7 +279,7 @@ pub fn taper_positions(mesh: sculta.mesh.PolyMesh, axis: u8, factor: f64) -> Vec
         let p = mesh.verts[i]
         let scale = 1.0 + slope * p.at(slot)
         if !p.is_finite() || !scale.is_finite() || scale <= 0.0 {
-            fail sculta.Error { msg: "taper_positions: vertex $i would be scaled by $scale" }
+            fail sculta.Error { msg: "taper_positions: vertex $i would be scaled by ${num(scale)}" }
         }
         out.push(taper_point(p, sculta.math.ZERO, slot, scale))
     }
