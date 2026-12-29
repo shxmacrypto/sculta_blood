@@ -1,0 +1,117 @@
+namespace sculta.convert
+
+priv struct Rng { state: u64 }
+
+@overflow(wrap)
+priv fn Rng.next(mut r: Rng) -> u64 {
+    r.state += 0x9E3779B97F4A7C15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z ^ (z >> 31)
+}
+
+priv fn Rng.below(mut r: Rng, bound: u64) -> u64 { if bound == 0 { 0 } else { r.next() % bound } }
+priv fn Rng.unit(mut r: Rng) -> f64 { (r.next() >> 11).to_f64() / 9007199254740992.0 }
+priv fn Rng.range(mut r: Rng, lo: f64, hi: f64) -> f64 { lo + (hi - lo) * r.unit() }
+
+priv fn close_to(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() <= tol }
+
+priv fn paint(mut m: sculta.mesh.PolyMesh, name: str, color: [f32; 4]) {
+    m.materials.push(sculta.mesh.Material { name: name.clone(), color: color, emissive: [0.0, 0.0, 0.0] })
+    for i in 0..m.faces.len() { m.faces[i].mat_id = 0 }
+}
+
+priv fn test_box(x: f64, y: f64, z: f64) -> sculta.mesh.PolyMesh { sculta.primitives.make_box(x, y, z, 1) }
+
+/// No non-finite vertex, no short face, no index out of range.
+priv fn assert_safe(m: sculta.mesh.PolyMesh) {
+    for v in m.verts { assert v.x.is_finite() && v.y.is_finite() && v.z.is_finite() }
+    for fi in 0..m.faces.len() {
+        let ring = m.loop_of(fi)
+        assert ring.len() >= 3
+        for v in ring { assert v.to_u64() < m.verts.len() }
+    }
+}
+
+priv fn zip_crc(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFFFFFF
+    for b in data {
+        crc ^= b.to_u32()
+        for _ in 0..8 {
+            let low = crc & 1
+            crc = crc >> 1
+            if low != 0 { crc ^= 0xEDB88320 }
+        }
+    }
+    crc ^ 0xFFFFFFFF
+}
+
+/// A ZIP of one stored entry.
+priv fn stored_zip(name: str, data: [u8]) -> Vec<u8> {
+    let crc = zip_crc(data)
+    let len = data.len().to_u32()
+    let z = std.bytes.Bytes.new()
+    z.push_u32_le(0x04034B50)
+    z.push_u16_le(20)
+    for _ in 0..4 { z.push_u16_le(0) }
+    z.push_u32_le(crc)
+    z.push_u32_le(len)
+    z.push_u32_le(len)
+    z.push_u16_le(name.len().to_u16())
+    z.push_u16_le(0)
+    z.push_str(name)
+    z.push_bytes(data)
+    let cd_off = z.len().to_u32()
+    z.push_u32_le(0x02014B50)
+    z.push_u16_le(20)
+    z.push_u16_le(20)
+    for _ in 0..4 { z.push_u16_le(0) }
+    z.push_u32_le(crc)
+    z.push_u32_le(len)
+    z.push_u32_le(len)
+    z.push_u16_le(name.len().to_u16())
+    for _ in 0..4 { z.push_u16_le(0) }
+    z.push_u32_le(0)
+    z.push_u32_le(0)
+    z.push_str(name)
+    let cd_len = z.len().to_u32() - cd_off
+    z.push_u32_le(0x06054B50)
+    z.push_u16_le(0)
+    z.push_u16_le(0)
+    z.push_u16_le(1)
+    z.push_u16_le(1)
+    z.push_u32_le(cd_len)
+    z.push_u32_le(cd_off)
+    z.push_u16_le(0)
+    std.bytes.Bytes.into_vec(move z)
+}
+
+priv fn text_bytes(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+priv fn all_text(bytes: [u8]) -> str {
+    let s: str = ""
+    try { s = std.text.from_utf8_slice(bytes)? } catch { std.Malformed => {} }
+    s
+}
+
+priv fn has_text(bytes: [u8], needle: str) -> bool {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(bytes)
+    let s: str = ""
+    try { s = b.to_str()? } catch { std.Malformed => {} }
+    s.contains(needle)
+}
+
+priv fn inv_of(m: sculta.mesh.PolyMesh) -> sculta.invariants.MeshInvariants { sculta.invariants.MeshInvariants.compute(m) }
+
+priv fn sizes_are(size: [f64], x: f64, y: f64, z: f64, tol: f64) -> bool {
+    close_to(size[0], x, tol) && close_to(size[1], y, tol) && close_to(size[2], z, tol)
+}
+
+priv fn error_text(input: [u8], from: Format, to: Format, opts: ConvertOptions) -> str {
+    try {
+        let _ = convert_bytes(input, from, to, opts)?
+        return ""
+    } catch { sculta.Error { msg } => return msg.clone() }
+}

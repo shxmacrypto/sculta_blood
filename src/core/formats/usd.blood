@@ -400,7 +400,7 @@ priv fn xform_op(o: Own, op: [u8]) -> Option<[[f64; 4]; 4]> {
     }
     if op_is(op, "xformOp:rotateX") || op_is(op, "xformOp:rotateY") || op_is(op, "xformOp:rotateZ") {
         let deg = scalar_attr(o, op) ?? return .None
-        let which = op[15]
+        let which = op[14]
         let axis = if which == 'X' { sculta.math.X } else if which == 'Y' { sculta.math.Y } else { sculta.math.Z }
         return .Some(rotation(axis, deg))
     }
