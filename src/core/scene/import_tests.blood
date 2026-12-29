@@ -99,6 +99,23 @@ test "scene import: parents that are no rigid frames matter only when frames are
     }
 }
 
+test "scene import: a parent without a name is refused only when frames are asked for" {
+    provide { std.sys.Host } {
+        let s = Scene.new()
+        let _ = s.add_box("pin", 1.0, 1.0, 1.0, sculta.math.ZERO)?
+        s.set_part_group("pin", "arm")?
+        let glb = s.export_scene_bytes("glb")?
+        let json = json_of(glb)
+        assert json.contains("\"name\":\"arm\"")
+        let t = Scene.new()
+        t.insert_asset("a.glb", with_json(glb, json.replace("\"name\":\"arm\"", "\"extras\":{}")))
+        assert (try t.import_glb_scene("a.glb", .None, true)) is .Err(e) && e.text().contains("frames=true needs named parents") && t.part_names().is_empty()
+        assert t.load_glb_parts_with_groups("a.glb", .None)?.len() == 1
+        assert t.import_glb_scene("a.glb", .None, false)? == ["pin"] && near(t.get_invariants("pin")?.volume, 1.0)
+        assert t.now.group_frames.is_empty() && t.part_group("pin").is_none()
+    }
+}
+
 test "scene import: a refused part leaves the scene as it was" {
     let s = Scene.new()
     s.strict_manifold = true

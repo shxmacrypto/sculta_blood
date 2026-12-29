@@ -179,19 +179,14 @@ pub fn Scene.load_glb_parts_with_groups(s: Scene, path_or_key: str, yup: Option<
 /// that refuses files whose parent nodes have no name or are not rigid.
 priv fn Scene.read_scene_parts(s: Scene, path: str, yup: Option<bool>, want_frames: bool, mut frames: Vec<(str, sculta.instancing.Trs)>, mut warnings: sculta.import.GlbImportWarnings) -> Vec<(str, str, sculta.mesh.PolyMesh)> needs { std.sys.Fs } fails { sculta.Error } {
     let bytes = s.read_sandboxed_asset_bytes(path)?
-    let got = sculta.import.read_glb(bytes, sculta.import.GltfOptions { yup, separate_parts: true, want_frames })?
-    for l in got.lost { if !warnings.lost.contains(l) { warnings.lost.push(l.clone()) } }
-    for f in got.frames {
-        frames.push((f.path.clone(), sculta.instancing.Trs { translation: f.translation, rotation: f.rotation, scale: [1.0, 1.0, 1.0] }))
+    let parts = if want_frames {
+        sculta.import.read_glb_geometry(bytes, yup, true, mut frames, mut warnings)?
+    } else {
+        sculta.import.read_glb_geometry_unframed(bytes, yup, true, mut warnings)?
     }
     let k = 1.0 / s.now.unit.meters_per_unit()
-    let out: Vec<(str, str, sculta.mesh.PolyMesh)> = []
-    for i in 0..got.parts.len() {
-        let mesh = std.mem.replace(mut got.parts[i].mesh, sculta.mesh.PolyMesh.new())
-        if k != 1.0 { mesh.scale(sculta.math.v3(k, k, k)) }
-        out.push((got.parts[i].name.clone(), got.parts[i].group.clone(), mesh))
-    }
-    out
+    if k != 1.0 { for i in 0..parts.len() { parts[i].2.scale(sculta.math.v3(k, k, k)) } }
+    parts
 }
 
 /// Add every part of a GLB, all or none. `keep_frames` keeps the rigid frames of its named parent
