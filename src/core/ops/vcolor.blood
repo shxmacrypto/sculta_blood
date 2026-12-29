@@ -1,0 +1,138 @@
+namespace sculta.ops
+
+/// How to paint or bake colours. All colours are display sRGB with alpha.
+pub struct VColorParams {
+    /// `.None` paints every face.
+    pub selector: Option<sculta.selector.FaceSelector>
+    /// One colour, when there is no gradient.
+    pub color: Option<[f32; 4]>
+    /// Ends of a gradient along `axis`.
+    pub low: Option<[f32; 4]>
+    pub high: Option<[f32; 4]>
+    /// Gradient stops at positions in model units that do not decrease. Not with `low` and `high`.
+    pub ramp: Option<Vec<(f64, [f32; 4])>>
+    /// 0 is X, 1 is Y, 2 is Z.
+    pub axis: u64
+    /// Direction to the light for baked shading.
+    pub sun: Option<sculta.math.Vec3>
+    /// Colour of the shade; without it shade is the base colour times `ambient`.
+    pub shadow: Option<[f32; 4]>
+    pub ambient: f32
+    /// 0 for smooth shading, else the number of flat tones.
+    pub steps: u32
+    /// Strength of darkening below and near the base, 0 to 1.
+    pub ao: f32
+    /// Multiply into the colours that are there.
+    pub multiply: bool
+}
+
+pub fn VColorParams.default() -> VColorParams {
+    VColorParams {
+        selector: .None, color: .None, low: .None, high: .None, ramp: .None, axis: 2, sun: .None,
+        shadow: .None, ambient: 0.35, steps: 0, ao: 0.0, multiply: false,
+    }
+}
+
+/// A 32-bit number as Rust prints it.
+priv fn fmt_num32(x: f32) -> str {
+    let s = std.text.show(x)
+    if s.ends_with(".0") { s[..s.len() - 2].clone() } else { s }
+}
+
+priv fn check_ramp(p: VColorParams) fails { sculta.Error } {
+    let .Some(stops) = p.ramp else { return }
+    if p.low.is_some() || p.high.is_some() { fail refuse("vcolor: use ramp= or low=/high=, not both") }
+    if stops.len() < 2 { fail refuse("vcolor: ramp needs at least 2 stops (got ${stops.len()})") }
+    for i in 0..stops.len() {
+        let (pos, c) = stops[i]
+        if !pos.is_finite() { fail refuse("vcolor: ramp stop ${i + 1} position is not finite") }
+        if !c[0].is_finite() || !c[1].is_finite() || !c[2].is_finite() || !c[3].is_finite() { fail refuse("vcolor: ramp stop ${i + 1} color is not finite") }
+        if i > 0 && pos < stops[i - 1].0 {
+            fail refuse("vcolor: ramp positions must not decrease (stop ${i + 1} at ${fmt_num(pos)} is below stop $i at ${fmt_num(stops[i - 1].0)})")
+        }
+    }
+}
+
+priv fn mix(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, a[3] + (b[3] - a[3]) * t]
+}
+
+/// Colour of a ramp at `x`. Of stops at the same position, the last one counts from there on.
+priv fn ramp_at(stops: [(f64, [f32; 4])], x: f64) -> [f32; 4] {
+    let n = stops.len()
+    if !(x < stops[n - 1].0) { return stops[n - 1].1 }
+    if x < stops[0].0 { return stops[0].1 }
+    let i: u64 = 0
+    while i + 1 < n && stops[i + 1].0 <= x { i += 1 }
+    let (from, to) = (stops[i], stops[i + 1])
+    if to.0 - from.0 <= 1e-15 { return to.1 }
+    mix(from.1, to.1, ((x - from.0) / (to.0 - from.0)).clamp(0.0, 1.0).to_f32())
+}
+
+/// Paint faces, or bake gradients, light and darkening into a colour per face corner.
+pub fn op_vcolor(m: sculta.mesh.PolyMesh, p: VColorParams) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if p.axis > 2 { fail refuse("vcolor: axis must be 0 (x), 1 (y), or 2 (z) (got ${p.axis})") }
+    if !(p.ambient >= 0.0 && p.ambient <= 1.0) { fail refuse("vcolor: ambient must be in [0, 1] (got ${fmt_num32(p.ambient)})") }
+    if !(p.ao >= 0.0 && p.ao <= 1.0) { fail refuse("vcolor: ao must be in [0, 1] (got ${fmt_num32(p.ao)})") }
+    if p.steps == 1 { fail refuse("vcolor: steps must be 0 (smooth) or >= 2 (toon bands)") }
+    check_ramp(p)?
+    let shaded = p.sun.is_some() || p.steps >= 2 || p.shadow.is_some()
+    let sun = p.sun ?? sculta.math.v3(0.4, -0.4, 0.8)
+    if shaded && (!sun.is_finite() || sun.len_sq() <= 1e-12) { fail refuse("vcolor: sun direction must be a finite non-zero vector") }
+    sun = sun.normalized()
+
+    let out = m.clone()
+    let bb = m.aabb()
+    let ok = bb.is_valid()
+    let low = if ok { bb.min.at(p.axis) } else { 0.0 }
+    let span = if ok { (bb.max.at(p.axis) - low).max(1e-9) } else { 1.0 }
+    let ground = if ok { bb.min.z } else { 0.0 }
+    let height = if ok { (bb.max.z - ground).max(1e-9) } else { 1.0 }
+    let smooth = m.has_any_smooth()
+    let (normals, first): (Vec<sculta.math.Vec3>, Vec<u64>) = if smooth { m.compute_corner_normals_flat() } else { ([], []) }
+    let faces: Vec<u64> = if p.selector is .Some(s) { s.select(m) } else { [f for f in 0..m.faces.len()] }
+    if faces.len() > 0 { sculta.mesh.pad_colors(mut out.colors, m.corners.len()) }
+    let gradient = p.low.is_some() && p.high.is_some()
+    let white: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+    let (from, to) = (p.low ?? white, p.high ?? white)
+    for fi in faces {
+        let f = m.faces[fi]
+        let start = f.start.to_u64()
+        let before = has_color(m, f)
+        let flat = if smooth { sculta.math.ZERO } else { m.face_normal(fi) }
+        for i in 0..f.n.to_u64() {
+            let at = m.verts[m.corners[start + i].to_u64()]
+            let n = if smooth { normals[first[fi] + i] } else { flat }
+            let old = if before { m.colors[start + i] } else { white }
+            let c = if p.ramp is .Some(stops) {
+                ramp_at(stops, at.at(p.axis))
+            } else if gradient {
+                mix(from, to, ((at.at(p.axis) - low) / span).clamp(0.0, 1.0).to_f32())
+            } else {
+                p.color ?? (if p.multiply { white } else { old })
+            }
+            if shaded {
+                let light = (0.5 * n.dot(sun).clamp(-1.0, 1.0).to_f32() + 0.5).to_f64().clamp(0.0, 1.0)
+                if p.steps >= 2 {
+                    let s = p.steps.to_f64()
+                    light = (light * s).floor().min(s - 1.0) / (s - 1.0)
+                }
+                let t = light.to_f32()
+                let shade = p.ambient + (1.0 - p.ambient) * t
+                for k in 0..3 { c[k] = if p.shadow is .Some(dark) { dark[k] + (c[k] - dark[k]) * t } else { c[k] * shade } }
+            }
+            if p.ao > 1e-6 {
+                let under = (0.5 * (1.0 - n.z)).clamp(0.0, 1.0)
+                let near = 1.0 - ((at.z - ground) / height).clamp(0.0, 1.0).pow(0.6)
+                let keep = (1.0 - p.ao.to_f64() * (0.55 * under + 0.45 * near).clamp(0.0, 1.0)).clamp(0.0, 1.0).to_f32()
+                for k in 0..3 { c[k] = c[k] * keep }
+            }
+            for k in 0..4 {
+                if p.multiply { c[k] = c[k] * old[k] }
+                c[k] = c[k].to_f64().clamp(0.0, 1.0).to_f32()
+            }
+            out.colors[start + i] = c
+        }
+    }
+    out
+}

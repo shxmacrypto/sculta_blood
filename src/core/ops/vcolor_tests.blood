@@ -1,0 +1,111 @@
+namespace sculta.ops
+
+const LOW: [f32; 4] = [0.9, 0.2, 0.1, 1.0]
+const HIGH: [f32; 4] = [0.1, 0.3, 0.9, 1.0]
+
+priv fn close(a: [f32; 4], b: [f32; 4], tol: f64) -> bool {
+    for k in 0..4 { if (a[k].to_f64() - b[k].to_f64()).abs() > tol { return false } }
+    true
+}
+
+priv fn linear(c: f64) -> f64 { if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).pow(2.4) } }
+
+/// Whether a corner of `m` at `p` has the colour `c`, given in linear light as in a GLB file.
+priv fn shows(m: sculta.mesh.PolyMesh, p: (f64, f64, f64), c: [f64; 4]) -> bool {
+    for i in 0..m.corners.len() {
+        if m.verts[m.corners[i].to_u64()].sub(sculta.math.v3(p.0, p.1, p.2)).len() > 1e-3 { continue }
+        let q = m.colors[i]
+        if near(linear(q[0].to_f64()), c[0], 3e-5) && near(linear(q[1].to_f64()), c[1], 3e-5) && near(linear(q[2].to_f64()), c[2], 3e-5) && near(q[3].to_f64(), c[3], 3e-5) { return true }
+    }
+    false
+}
+
+test "a height gradient reaches both ends" {
+    let low: [f32; 4] = [0.2, 0.3, 0.4, 1.0]
+    let high: [f32; 4] = [0.8, 0.9, 1.0, 1.0]
+    let m = op_vcolor(sculta.primitives.make_box(1.0, 1.0, 2.0, 1), VColorParams { low: .Some(low), high: .Some(high), ..VColorParams.default() })?
+    assert m.colors.len() == m.corners.len()
+    for i in 0..m.corners.len() {
+        let z = m.verts[m.corners[i].to_u64()].z
+        assert close(m.colors[i], if z < 0.0 { low } else { high }, 1e-5)
+    }
+}
+
+test "shading matches the reference" {
+    let a = op_vcolor(sculta.primitives.make_box(1.0, 1.0, 2.0, 1), VColorParams {
+        low: .Some([0.2, 0.3, 0.4, 1.0]), high: .Some([0.8, 0.9, 1.0, 1.0]), sun: .Some(sculta.math.v3(1.0, 0.0, 1.0)),
+        ambient: 0.3, steps: 3, ao: 0.25, ..VColorParams.default()
+    })?
+    assert shows(a, (-0.5, -0.5, 1.0), [0.60383, 0.78741, 1.0, 1.0])
+    assert shows(a, (0.5, -0.5, -1.0), [0.01105, 0.0219, 0.03726, 1.0])
+    assert shows(a, (-0.5, -0.5, 1.0), [0.04091, 0.05145, 0.06343, 1.0])
+    let ramp: Vec<(f64, [f32; 4])> = [(-0.5f64, [1.0f32, 0.0, 0.0, 1.0]), (0.0, [0.0f32, 1.0, 0.0, 1.0]), (0.0, [0.0f32, 0.0, 1.0, 1.0]), (0.7, [1.0f32, 1.0, 1.0, 0.5])]
+    let b = op_vcolor(sculta.primitives.make_sphere(1.0, 12, 8, 1), VColorParams {
+        ramp: .Some(ramp), sun: .Some(sculta.math.v3(0.3, 0.2, 1.0)), shadow: .Some([0.1, 0.0, 0.2, 1.0]), ao: 0.4, ..VColorParams.default()
+    })?
+    assert shows(b, (0.0, 0.0, -1.0), [0.0067, 0.0, 0.01277, 1.0])
+    assert shows(b, (-0.6124, 0.3536, -0.7071), [0.02005, 0.0, 0.01349, 1.0])
+    assert shows(b, (0.4619, 0.8001, -0.3827), [0.07352, 0.00713, 0.00757, 1.0])
+    assert shows(b, (-0.5, 0.866, 0.0), [0.00322, 0.0, 0.20449, 1.0])
+    assert shows(b, (0.8001, 0.4619, 0.3827), [0.13693, 0.12464, 0.51508, 0.72665])
+    assert shows(b, (0.4619, 0.8001, 0.3827), [0.13124, 0.11807, 0.49306, 0.72665])
+}
+
+test "toon steps and occlusion darken the underside" {
+    let m = op_vcolor(sculta.primitives.make_sphere(1.0, 12, 8, 1), VColorParams {
+        color: .Some([0.9, 0.6, 0.3, 1.0]), sun: .Some(sculta.math.Z), ambient: 0.3, steps: 3, ao: 0.25, ..VColorParams.default()
+    })?
+    let (top, low): (f64, f64) = (0.0, 1.0)
+    for f in 0..m.faces.len() {
+        let n = m.face_normal(f)
+        let r = m.colors[m.faces[f].start.to_u64()][0].to_f64()
+        if n.z > 0.8 { top = top.max(r) } else if n.z < -0.8 { low = low.min(r) }
+    }
+    assert top > 0.85 && low < 0.25
+}
+
+test "colours multiply on chosen faces" {
+    let cube = sculta.primitives.make_box(1.0, 1.0, 1.0, 1)
+    let red = op_vcolor(cube, VColorParams { selector: .Some(.Top), color: .Some([1.0, 0.0, 0.0, 1.0]), ..VColorParams.default() })?
+    let m = op_vcolor(red, VColorParams { color: .Some([0.5, 0.5, 0.5, 1.0]), multiply: true, ..VColorParams.default() })?
+    for f in 0..m.faces.len() {
+        let c = m.colors[m.faces[f].start.to_u64()]
+        assert close(c, if m.face_normal(f).z > 0.9 { [0.5f32, 0.0, 0.0, 1.0] } else { [0.5f32, 0.5, 0.5, 1.0] }, 1e-5)
+    }
+}
+
+/// Checks every corner against the gradient of a unit ball at `at`; the number of faces.
+priv fn follows(m: sculta.mesh.PolyMesh, at: f64, tol: f64) -> bool {
+    if m.colors.len() != m.corners.len() { return false }
+    for i in 0..m.corners.len() {
+        let t = ((m.verts[m.corners[i].to_u64()].z - at + 1.0) / 2.0).clamp(0.0, 1.0)
+        if !close(m.colors[i], mix(LOW, HIGH, t.to_f32()), tol) { return false }
+    }
+    true
+}
+
+test "mirroring overlapping halves keeps the colours" {
+    let ball = sculta.primitives.make_sphere(1.0, 32, 16, 1)
+    ball.translate(sculta.math.v3(0.6, 0.0, 0.0))
+    let painted = op_vcolor(ball, VColorParams { low: .Some(LOW), high: .Some(HIGH), ..VColorParams.default() })?
+    let m = mirror_mesh(painted, 'x', true, 3)?
+    assert follows(m, 0.0, 1e-4)
+    assert m.aabb().min.x < -1.5
+}
+
+test "decimating keeps the colours" {
+    let painted = op_vcolor(sculta.primitives.make_sphere(1.0, 32, 16, 1), VColorParams { low: .Some(LOW), high: .Some(HIGH), ..VColorParams.default() })?
+    let m = decimate_mesh(painted, 0.5, .None, 3)?
+    assert m.faces.len() < painted.faces.len()
+    assert follows(m, 0.0, 0.005)
+}
+
+test "vcolor refusals" {
+    let cube = sculta.primitives.make_box(1.0, 1.0, 1.0, 1)
+    let d = VColorParams.default()
+    assert (try op_vcolor(cube, VColorParams { axis: 3, ..d.clone() })).is_err()
+    assert (try op_vcolor(cube, VColorParams { steps: 1, ..d.clone() })).is_err()
+    assert (try op_vcolor(cube, VColorParams { ambient: 1.5, ..d.clone() })).is_err()
+    assert (try op_vcolor(cube, VColorParams { ao: -0.1, ..d.clone() })).is_err()
+    assert (try op_vcolor(cube, VColorParams { sun: .Some(sculta.math.ZERO), ..d.clone() })).is_err()
+}
