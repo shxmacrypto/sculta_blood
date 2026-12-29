@@ -208,7 +208,7 @@ def oring_groove(r_id, width, depth, z0=0) = pipe(r_id + width, r_id, depth, z0=
 fn has_name(names: str, name: str) -> bool {
     let i: u64 = 0
     while i < names.len() {
-        let end = names.find_from(" ", i) catch { _ => names.len() }
+        let end = names.find_from(" ", i) catch { std.NotFound { .. } => names.len() }
         if end - i == name.len() {
             let w: view str = names[i..end]
             if w == name { return true }

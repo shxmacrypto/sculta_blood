@@ -1,0 +1,377 @@
+/// The compact dialect: one statement per line, arguments by position.
+namespace sculta.lang
+
+/// A command with a fixed shape: the fewest and most words, how it is written, and what a short
+/// line is told.
+struct Command {
+    name: str
+    least: u64
+    most: u64
+    usage: str
+    needs: str
+}
+
+const COMMANDS: [Command; 15] = [
+    Command { name: "undo", least: 1, most: 1, usage: "undo", needs: "" },
+    Command { name: "del", least: 2, most: 2, usage: "del ID", needs: "ID" },
+    Command { name: "ckpt", least: 2, most: 2, usage: "ckpt ID", needs: "TAG" },
+    Command { name: "rb", least: 2, most: 2, usage: "rb ID", needs: "TAG" },
+    Command { name: "units", least: 2, most: 2, usage: "units m|cm|mm|um|in|ft", needs: "NAME (m, cm, mm, um, in, ft)" },
+    Command { name: "subdiv", least: 3, most: 3, usage: "subdiv ID n", needs: "ID levels" },
+    Command { name: "z0", least: 3, most: 3, usage: "z0 ID z", needs: "ID z" },
+    Command { name: "mir", least: 3, most: 3, usage: "mir ID x|y|z", needs: "ID x|y|z" },
+    Command { name: "shl", least: 3, most: 4, usage: "shl ID t [open|closed]", needs: "ID thickness [open|closed]" },
+    Command { name: "ext", least: 4, most: 4, usage: "ext ID face_sel d", needs: "ID face_sel dist" },
+    Command { name: "bev", least: 4, most: 5, usage: "bev ID edge_sel w [segs]", needs: "ID edge_sel width [segs]" },
+    Command { name: "ins", least: 4, most: 5, usage: "ins ID face_sel a [d]", needs: "ID face_sel amt [depth]" },
+    Command { name: "mov", least: 5, most: 5, usage: "mov ID dx dy dz", needs: "ID dx dy dz" },
+    Command { name: "rot", least: 5, most: 5, usage: "rot ID rx ry rz", needs: "ID rx ry rz" },
+    Command { name: "scl", least: 5, most: 5, usage: "scl ID sx sy sz", needs: "ID sx sy sz" },
+]
+
+/// The names of a primitive, how many words must follow, and what a short line is told.
+const SHAPES: [(str, u64, str); 10] = [
+    ("box", 3, "sx sy sz"),
+    ("cyl", 2, "r h [segs] [ax]"),
+    ("cone", 3, "r0 r1 h [segs] [ax]"),
+    ("sph sphere", 1, "r"),
+    ("ico icosphere", 1, "r"),
+    ("tor torus", 2, "R r"),
+    ("rev", 3, "segs r0,z0 r1,z1 ..."),
+    ("arc", 8, "cx cy cz rx rz a0 a1 r [segs]"),
+    ("tube", 3, "r x0,y0,z0 x1,y1,z1 ..."),
+    ("ext2", 5, "z0 z1 x0,y0 x1,y1 x2,y2 ..."),
+]
+
+/// Runs a script as is. Transactions and the policy for shifted booleans are the caller's.
+fn eval_compact_inner(mut sc: sculta.scene.Scene, src: str) -> Vec<sculta.boolean.ToolNudge> fails { sculta.Error } {
+    let shifts: Vec<sculta.boolean.ToolNudge> = []
+    let line: u32 = 0
+    let count: u64 = 0
+    for raw in src.split("\n") {
+        line += 1
+        let hash = raw.find("#") catch { std.NotFound { .. } => raw.len() }
+        let code: str = raw[..hash].clone()
+        let words = split_words(code.replace("\t", " ").replace(" ,", ",").replace(", ", " , "))
+        if words.is_empty() { continue }
+        count += 1
+        if sc.max_statements > 0 && count > sc.max_statements {
+            fail bad("script exceeds maximum statement limit (${sc.max_statements}). Batch placements with '@' or split across multiple eval calls")
+        }
+        run_line(mut sc, words, mut shifts, line) catch { e => { fail bad("line $line: ${e.msg}") } }
+    }
+    shifts
+}
+
+fn split_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < s.len() {
+        while i < s.len() && s.byte(i) <= 32 { i += 1 }
+        let from = i
+        while i < s.len() && s.byte(i) > 32 { i += 1 }
+        if i > from { out.push(s[from..i].clone()) }
+    }
+    out
+}
+
+fn finite_word(v: f64, shown: str) -> f64 fails { sculta.Error } {
+    if !std.f64.is_finite(v) { fail bad("non-finite number '$shown'") }
+    v
+}
+
+/// A plain number word. `inf` and `nan` are numbers that are then refused.
+fn plain_number(s: str) -> Option<f64> {
+    let w = lower(s)
+    if w.starts_with("-") || w.starts_with("+") { w = w[1..].clone() }
+    if w == "inf" || w == "infinity" || w == "nan" { return .Some(std.f64.INFINITY) }
+    (try std.num.parse_f64(s)).ok()
+}
+
+/// A number, or a ratio or product of two such as `2.0/3`.
+fn number(s: str) -> f64 fails { sculta.Error } {
+    if plain_number(s) is .Some(v) { return finite_word(v, s)? }
+    for sign in ["/", "*"] {
+        let at = s.find(sign) catch { std.NotFound { .. } => { continue } }
+        if plain_number(s[..at]) is .Some(x) && plain_number(s[at + 1..]) is .Some(y) {
+            let a = finite_word(x, s)?
+            let b = finite_word(y, s)?
+            return finite_word(if sign == "/" { a / b } else { a * b }, s)?
+        }
+    }
+    fail bad("expected number, got '$s'")
+}
+
+fn pair_word(s: str) -> (f64, f64) fails { sculta.Error } {
+    let at = s.find(",") catch { std.NotFound { .. } => { fail bad("expected 'r,z' pair, got '$s'") } }
+    (number(s[..at])?, number(s[at + 1..])?)
+}
+
+fn triple(x: str, y: str, z: str) -> sculta.math.Vec3 fails { sculta.Error } { sculta.math.v3(number(x)?, number(y)?, number(z)?) }
+
+fn is_option_word(w: str) -> bool { w == "@" || w == "z0" || w == "ax" || w == "rot" }
+
+fn is_axis_word(w: str) -> bool { w.len() == 1 && has_name("x y z", lower(w)) }
+
+fn is_shape_word(w: str) -> bool { row3(w).is_some() }
+
+fn row3(w: str) -> Option<(u64, str)> {
+    for s in SHAPES { if has_name(s.0, w) { return .Some((s.1, s.2.clone())) } }
+    .None
+}
+
+/// The words of a primitive, read from the front.
+struct Words {
+    all: Vec<str>
+    i: u64
+}
+
+fn Words.next(mut w: Words) -> f64 fails { sculta.Error } {
+    w.i += 1
+    number(w.all[w.i - 1])?
+}
+
+/// Whether an argument of the shape itself follows.
+fn Words.more(w: Words) -> bool { w.i < w.all.len() && !is_option_word(w.all[w.i]) }
+
+fn Words.segs(mut w: Words, default: u64) -> u64 fails { sculta.Error } {
+    if w.more() && !is_axis_word(w.all[w.i]) { saturate(w.next()?) } else { default }
+}
+
+/// The primitive that starts at word `from`, turned and dropped, and where to put it.
+fn compact_shape(mut sc: sculta.scene.Scene, move words: Vec<str>, from: u64, line: u32) -> (sculta.mesh.PolyMesh, Vec<sculta.math.Vec3>) fails { sculta.Error } {
+    let kind: str = words[from].clone()
+    let w = Words { all: move words, i: from + 1 }
+    let op = sc.next_op()
+    let axis: u8 = 'z'
+    let .Some((least, usage)) = row3(kind) else { fail bad("unknown primitive '$kind'") }
+    if w.i + least > w.all.len() { fail bad("$kind requires $usage") }
+    let m = match kind {
+        "box" => {
+            let (x, y, z) = (w.next()?, w.next()?, w.next()?)
+            if !(positive(x) && positive(y) && positive(z)) { fail bad("box requires finite dimensions > 1e-9 (sx=${num_text(x)}, sy=${num_text(y)}, sz=${num_text(z)})") }
+            sculta.primitives.make_box(x, y, z, op)
+        }
+        "cyl" => {
+            let (r, h) = (w.next()?, w.next()?)
+            if !(positive(r) && positive(h)) { fail bad("cyl requires positive radius and height (r=${num_text(r)}, h=${num_text(h)})") }
+            sculta.primitives.make_cylinder(r, h, w.segs(32)?, op)
+        }
+        "cone" => {
+            let (r0, r1, h) = (w.next()?, w.next()?, w.next()?)
+            if !positive(h) || r0 < 0.0 || r1 < 0.0 || !positive(std.f64.max(r0, r1)) { fail bad("cone requires positive height and at least one positive radius") }
+            sculta.primitives.make_cone(r0, r1, h, w.segs(32)?, op)
+        }
+        "sph" | "sphere" => {
+            let r = w.next()?
+            if !positive(r) { fail bad("sphere requires positive radius (r=${num_text(r)})") }
+            let segs = if w.more() { saturate(w.next()?) } else { 32 }
+            sculta.primitives.make_sphere(r, segs, std.num.max(segs / 2, 12), op)
+        }
+        "ico" | "icosphere" => {
+            let r = w.next()?
+            make_icosphere(r, if w.more() { w.next()? } else { 1.0 }, op) catch { e => { fail bad("ico: ${e.msg}") } }
+        }
+        "tor" | "torus" => {
+            let (major, minor) = (w.next()?, w.next()?)
+            sculta.primitives.validate_torus_radii(major, minor)?
+            sculta.primitives.make_torus(major, minor, 32, 16, op)
+        }
+        "rev" => {
+            let segs = saturate(w.next()?)
+            let first: str = w.all[w.i].clone()
+            let (made, open) = sculta.primitives.make_revolve_with_warning(w.pairs()?, segs, op)?
+            if open.is_some() {
+                sc.push_warning("line $line: The open rev profile never reaches r=0, so both ends were joined to the axis. For a hollow ring, repeat $first at the end of the profile.")
+            }
+            made
+        }
+        "arc" => {
+            let c = sculta.math.v3(w.next()?, w.next()?, w.next()?)
+            let (rx, rz, a0, a1, r) = (w.next()?, w.next()?, w.next()?, w.next()?, w.next()?)
+            let segs = if w.more() { saturate(w.next()?) } else { 16 }
+            sculta.primitives.make_arc_tube(c, rx, rz, a0, a1, r, segs, 12, op)?
+        }
+        "tube" => {
+            let r = w.next()?
+            let pts: Vec<sculta.math.Vec3> = []
+            while w.more() {
+                let xs = w.all[w.i].split(",")
+                if xs.len() != 3 { fail bad("expected 'x,y,z' triple, got '${w.all[w.i]}'") }
+                pts.push(triple(xs[0], xs[1], xs[2])?)
+                w.i += 1
+            }
+            sculta.primitives.make_tube(pts, r, 12, false, op)?
+        }
+        _ => {
+            let (z0, z1) = (w.next()?, w.next()?)
+            sculta.primitives.make_extrude_2d(w.pairs()?, z0, z1, op)?
+        }
+    }
+    if (kind == "cyl" || kind == "cone") && w.i < w.all.len() && is_axis_word(w.all[w.i]) {
+        axis = lower(w.all[w.i]).byte(0)
+        w.i += 1
+    }
+    w.place(move m, axis)?
+}
+
+fn Words.pairs(mut w: Words) -> Vec<(f64, f64)> fails { sculta.Error } {
+    let out: Vec<(f64, f64)> = []
+    while w.more() {
+        out.push(pair_word(w.all[w.i])?)
+        w.i += 1
+    }
+    out
+}
+
+/// Reads the options after a shape: `ax`, `rot`, `z0`, and `@` with its placements.
+fn Words.place(mut w: Words, move m: sculta.mesh.PolyMesh, start: u8) -> (sculta.mesh.PolyMesh, Vec<sculta.math.Vec3>) fails { sculta.Error } {
+    let axis = start
+    let turn: Option<sculta.math.Vec3> = .None
+    let floor: Option<f64> = .None
+    let spots: Vec<sculta.math.Vec3> = []
+    while w.i < w.all.len() {
+        let word: str = w.all[w.i].clone()
+        w.i += 1
+        let left = w.all.len() - w.i
+        match word {
+            "ax" => {
+                if left == 0 { fail bad("ax requires x|y|z") }
+                if !is_axis_word(w.all[w.i]) { fail bad("ax: invalid axis '${w.all[w.i]}' (usage: ax x|y|z)") }
+                axis = lower(w.all[w.i]).byte(0)
+                w.i += 1
+            }
+            "rot" => {
+                if left < 3 { fail bad("rot requires rx ry rz") }
+                turn = .Some(sculta.math.v3(w.next()?, w.next()?, w.next()?))
+            }
+            "z0" => {
+                if left < 1 { fail bad("z0 requires value") }
+                floor = .Some(w.next()?)
+            }
+            "@" => {
+                for group in std.text.join(w.all.slice(w.i, w.all.len()), " ").split(",") {
+                    let g = split_words(group)
+                    if g.is_empty() { continue }
+                    if g.len() != 3 { fail bad("'@' placement expects 'x y z', got '$group'") }
+                    spots.push(triple(g[0], g[1], g[2])?)
+                }
+                w.i = w.all.len()
+            }
+            _ => { fail bad("unexpected trailing token '$word'") }
+        }
+    }
+    if axis == 'x' { m.rotate_deg(0.0, 90.0, 0.0) } else if axis == 'y' { m.rotate_deg(90.0, 0.0, 0.0) }
+    if turn is .Some(t) { m.rotate_deg(t.x, t.y, t.z) }
+    if floor is .Some(z) {
+        let box = m.aabb()
+        if box.is_valid() { m.translate(sculta.math.v3(0.0, 0.0, z - box.min.z)) }
+    }
+    if spots.is_empty() { spots.push(sculta.math.ZERO) }
+    (m, spots)
+}
+
+/// `new ID prim ..`: only the first placement counts.
+fn new_part(mut sc: sculta.scene.Scene, id: str, move words: Vec<str>, from: u64, line: u32) fails { sculta.Error } {
+    let (m, spots) = compact_shape(mut sc, move words, from, line)?
+    if spots[0].len_sq() > 1e-12 { m.translate(spots[0]) }
+    let _ = sc.set_part(id, move m) catch { e => { fail bad(e.text()) } }
+}
+
+fn run_line(mut sc: sculta.scene.Scene, words: [str], mut shifts: Vec<sculta.boolean.ToolNudge>, line: u32) fails { sculta.Error } {
+    let cmd: str = words[0].clone()
+    let n = words.len()
+    for c in COMMANDS {
+        if c.name != cmd { continue }
+        if n > c.most { fail bad("$cmd: unexpected trailing token '${words[c.most]}' (usage: ${c.usage})") }
+        if cmd == "shl" && n == 4 && words[3] != "open" && words[3] != "closed" { fail bad("shl: expected open or closed, got '${words[3]}' (usage: ${c.usage})") }
+        if cmd == "mir" && n == 3 && words[2] != "x" && words[2] != "y" && words[2] != "z" { fail bad("mir: invalid axis '${words[2]}' (usage: ${c.usage})") }
+        let at: u64 = if cmd == "bev" { 4 } else if cmd == "subdiv" { 2 } else { n }
+        if at < n {
+            let v = number(words[at])?
+            if !(v >= 0.0 && v <= 1024.0 && std.f64.floor(v) == v) {
+                fail bad("$cmd: ${if cmd == "bev" { "segs" } else { "n" }} must be a whole number >= 0 and <= 1024, got '${words[at]}'")
+            }
+        }
+        if n < c.least { fail bad("$cmd requires ${c.needs}") }
+        return run_command(mut sc, cmd, words)?
+    }
+    if cmd == "new" {
+        if n < 3 { fail bad("new requires ID prim...") }
+        return new_part(mut sc, words[1], words.to_vec(), 2, line)?
+    }
+    if cmd == "add" || cmd == "sub" || cmd == "int" {
+        if n < 3 { fail bad("$cmd requires TARGET (PART | prim...)") }
+        let kind: sculta.boolean.BoolOp = if cmd == "add" { .Union } else if cmd == "sub" { .Difference } else { .Intersect }
+        let target: str = words[1].clone()
+        if !is_shape_word(words[2]) {
+            let _ = sc.boolean_parts(target, words[2], kind, false) catch { e => { fail bad(e.text()) } }
+            return
+        }
+        let (tool, spots) = compact_shape(mut sc, words.to_vec(), 2, line)?
+        let cur = sculta.mesh.PolyMesh.new()
+        match try sc.get_part(target) {
+            .Ok(m) => { cur = m.to_owned() }
+            .Err(e) => { fail bad(e.text()) }
+        }
+        for p in spots {
+            let t = tool.clone()
+            if p.len_sq() > 1e-12 { t.translate(p) }
+            let op = sc.next_op()
+            cur = sculta.boolean.boolean_op(cur, t, kind, .None, op)?
+            for s in sculta.boolean.take_tool_nudges(mut cur) { shifts.push(s) }
+        }
+        let _ = sc.set_part(target, move cur) catch { e => { fail bad(e.text()) } }
+        return
+    }
+    // `box ID sx sy sz` is short for `new ID box sx sy sz`.
+    if is_shape_word(cmd) {
+        if n < 2 { fail bad("$cmd requires ID ...") }
+        let rest: Vec<str> = [cmd.clone()]
+        for i in 2..n { rest.push(words[i].clone()) }
+        return new_part(mut sc, words[1], move rest, 0, line)?
+    }
+    fail bad("unknown command '$cmd' (accepted: new, add, sub, int, bev, shl, ext, ins, subdiv, mov, rot, scl, z0, mir, del, ckpt, rb, undo, units)")
+}
+
+fn run_command(mut sc: sculta.scene.Scene, cmd: str, words: [str]) fails { sculta.Error } {
+    if cmd == "units" {
+        sc.now.unit = sculta.units.Unit.parse(words[1])?
+        return
+    }
+    if cmd == "ckpt" { return sc.checkpoint(words[1]) }
+    let faces: sculta.selector.FaceSelector = .All
+    let edges: sculta.selector.EdgeSelector = .All
+    if cmd == "bev" { edges = sculta.selector.EdgeSelector.parse_simple(words[2])? }
+    if cmd == "ext" || cmd == "ins" { faces = sculta.selector.FaceSelector.parse_simple(words[2])? }
+    let v: Vec<f64> = []
+    for i in 2..words.len() { v.push(if i == 2 && (cmd == "bev" || cmd == "ext" || cmd == "ins" || cmd == "mir") || cmd == "shl" && i == 3 { 0.0 } else { number(words[i])? }) }
+    let one = sculta.math.v3(1.0, 1.0, 1.0)
+    let zero = sculta.math.ZERO
+    match try apply_command(mut sc, cmd, words, v, faces, edges, zero, one) {
+        .Ok(_) => {}
+        .Err(e) => {
+            if e is .NothingToUndo { fail bad("${e.text()}. Undo reverts a whole earlier eval. Within this script, use ckpt x before editing and rb x to restore it.") }
+            fail bad(e.text())
+        }
+    }
+}
+
+fn apply_command(mut sc: sculta.scene.Scene, cmd: str, words: [str], v: [f64], faces: sculta.selector.FaceSelector, edges: sculta.selector.EdgeSelector, zero: sculta.math.Vec3, one: sculta.math.Vec3) fails { sculta.scene.SceneError } {
+    let id: str = if words.len() > 1 { words[1].clone() } else { "" }
+    match cmd {
+        "bev" => { let _ = sc.bevel(id, edges, v[1], if v.len() > 2 { saturate(v[2]) } else { 1 })? }
+        "shl" => { let _ = sc.shell(id, v[0], words.len() < 4 || words[3] != "closed")? }
+        "ext" => { let _ = sc.extrude(id, faces, v[1], .None)? }
+        "ins" => { let _ = sc.inset(id, faces, v[1], if v.len() > 2 { v[2] } else { 0.0 })? }
+        "subdiv" => { let _ = sc.subsurf(id, saturate(v[0]))? }
+        "mov" => { let _ = sc.transform(id, sculta.math.v3(v[0], v[1], v[2]), zero, one)? }
+        "rot" => { let _ = sc.transform(id, zero, sculta.math.v3(v[0], v[1], v[2]), one)? }
+        "scl" => { let _ = sc.transform(id, zero, zero, sculta.math.v3(v[0], v[1], v[2]))? }
+        "z0" => { let _ = sc.align_bottom_z(id, v[0])? }
+        "mir" => { let _ = sc.mirror(id, words[2].byte(0), true)? }
+        "del" => sc.remove_part(id)?
+        "rb" => sc.rollback(id)?
+        _ => sc.undo()?
+    }
+}
