@@ -195,3 +195,20 @@ test "a stray quote in one USDA mesh leaves the others readable" {
     let (_, _, parts) = read_usda_parts(std.bytes.of_str(text))?
     assert parts.len() == 1 && parts[0].0 == "b"
 }
+
+test "an unnamed parent node needs no name unless frames are kept" {
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"children\":[1]},{\"mesh\":0,\"name\":\"tri\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":36}],\"buffers\":[{\"byteLength\":36}]}"
+    let bin = std.bytes.Bytes.new()
+    let coords: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    for i in 0..9 { bin.push_u32_le(std.f32.to_bits(coords[i])) }
+    let glb = glb_with_json(json, bin.view_of())
+    let w = GlbImportWarnings.default()
+    let parts = read_glb_geometry_unframed(glb, .None, true, mut w)?
+    assert parts.len() == 1 && parts[0].0 == "tri"
+    let frames: Vec<(str, sculta.instancing.Trs)> = []
+    let message: str = ""
+    try {
+        let _ = read_glb_geometry(glb, .None, true, mut frames, mut w)?
+    } catch { sculta.Error { msg } => message = msg.clone() }
+    assert message == "frames=true needs named parents without '/'"
+}

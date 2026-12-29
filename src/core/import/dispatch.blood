@@ -61,6 +61,14 @@ pub fn read_glb_geometry(
     part_tuples(std.mem.replace(mut r.parts, []))
 }
 
+/// `read_glb_geometry` for a caller that keeps no group frames (`frames = None` in Rust), so
+/// unnamed parents and GPU instancing are accepted.
+pub fn read_glb_geometry_unframed(bytes: [u8], yup: Option<bool>, separate_parts: bool, mut w: GlbImportWarnings) -> Vec<(str, str, sculta.mesh.PolyMesh)> fails { sculta.Error } {
+    let r = read_glb(bytes, GltfOptions { yup: yup, separate_parts: separate_parts })?
+    for l in r.lost { record(mut w.lost, l) }
+    part_tuples(std.mem.replace(mut r.parts, []))
+}
+
 priv fn part_tuples(move parts: Vec<GlbPart>) -> Vec<(str, str, sculta.mesh.PolyMesh)> {
     let out: Vec<(str, str, sculta.mesh.PolyMesh)> = Vec.with_capacity(parts.len())
     for p in move parts {
