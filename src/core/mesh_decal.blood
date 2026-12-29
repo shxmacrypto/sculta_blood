@@ -1,0 +1,74 @@
+namespace sculta.mesh
+
+priv fn up_for(n: sculta.math.Vec3, raw: sculta.math.Vec3) -> sculta.math.Vec3 {
+    let proj = raw.add_scaled(n, -n.dot(raw))
+    if proj.len_sq() > 1e-18 { return proj.normalized() }
+    let seed = if n.z.abs() > 0.9 { sculta.math.Y } else { sculta.math.Z }
+    seed.add_scaled(n, -n.dot(seed)).normalized()
+}
+
+/// A validated decal anchor with an orthonormal frame.
+pub fn DecalAnchor.try_new(move name: str, origin: sculta.math.Vec3, normal: sculta.math.Vec3, up: Option<sculta.math.Vec3>, size: [f64; 3], move mode: Option<str>) -> DecalAnchor fails { sculta.Error } {
+    if name.trim().is_empty() { fail sculta.Error { msg: "decal_anchor: name must not be empty" } }
+    let sized = size[0].is_finite() && size[0] > 1e-9 && size[1].is_finite() && size[1] > 1e-9 && size[2].is_finite() && size[2] > 1e-9
+    if !origin.is_finite() || !normal.is_finite() || !sized {
+        fail sculta.Error { msg: "decal_anchor '$name': origin, normal, and positive size=[w,h,d] must be finite" }
+    }
+    let len = normal.len()
+    if len <= 1e-12 { fail sculta.Error { msg: "decal_anchor '$name': normal vector must be non-zero" } }
+    let n = normal.div(len)
+    let u = match up {
+        .Some(raw) => {
+            if !raw.is_finite() || raw.len_sq() <= 1e-18 {
+                fail sculta.Error { msg: "decal_anchor '$name': up vector must be finite and non-zero" }
+            }
+            let proj = raw.add_scaled(n, -n.dot(raw))
+            let pl = proj.len()
+            if pl <= 1e-9 {
+                let a = "${std.text.fmt_f64_fixed(raw.x, 3)},${std.text.fmt_f64_fixed(raw.y, 3)},${std.text.fmt_f64_fixed(raw.z, 3)}"
+                let b = "${std.text.fmt_f64_fixed(n.x, 3)},${std.text.fmt_f64_fixed(n.y, 3)},${std.text.fmt_f64_fixed(n.z, 3)}"
+                fail sculta.Error { msg: "decal_anchor '$name': up vector ($a) cannot be parallel to normal ($b)" }
+            }
+            proj.div(pl)
+        },
+        .None => up_for(n, if n.z.abs() > 0.9 { sculta.math.Y } else { sculta.math.Z }),
+    }
+    let kept: Option<str> = .None
+    if mode is .Some(s) {
+        if !s.trim().is_empty() { kept = .Some(s.clone()) }
+    }
+    DecalAnchor { name, origin, normal: n, up: u, size, mode: kept }
+}
+
+/// The artwork +X axis: `up x normal`.
+pub fn DecalAnchor.right(a: DecalAnchor) -> sculta.math.Vec3 { a.up.cross(a.normal).normalized() }
+
+pub fn DecalAnchor.translated(a: DecalAnchor, delta: sculta.math.Vec3) -> DecalAnchor {
+    let out = a.clone()
+    out.origin = out.origin.add(delta)
+    out
+}
+
+pub fn DecalAnchor.rotated_mat3(a: DecalAnchor, r: [[f64; 3]; 3]) -> DecalAnchor {
+    let out = a.clone()
+    out.origin = a.origin.mul_mat3(r)
+    out.normal = a.normal.mul_mat3(r).normalized()
+    out.up = up_for(out.normal, a.up.mul_mat3(r))
+    out
+}
+
+priv fn mul_each(v: sculta.math.Vec3, s: sculta.math.Vec3) -> sculta.math.Vec3 { sculta.math.v3(v.x * s.x, v.y * s.y, v.z * s.z) }
+
+pub fn DecalAnchor.scaled(a: DecalAnchor, s: sculta.math.Vec3) -> DecalAnchor {
+    let right = a.right()
+    let out = a.clone()
+    out.origin = mul_each(a.origin, s)
+    out.normal = a.normal.scaled_normal(s)
+    out.up = up_for(out.normal, mul_each(a.up, s))
+    out.size = [
+        a.size[0] * mul_each(right, s).len().max(1e-12),
+        a.size[1] * mul_each(a.up, s).len().max(1e-12),
+        a.size[2] * mul_each(a.normal, s).len().max(1e-12),
+    ]
+    out
+}

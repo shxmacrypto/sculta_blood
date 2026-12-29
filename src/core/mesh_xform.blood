@@ -1,0 +1,238 @@
+namespace sculta.mesh
+
+/// Two smoothing policies shade the same way.
+@inline pub fn same_policy(a: Option<f64>, aw: bool, b: Option<f64>, bw: bool) -> bool {
+    if aw != bw { return false }
+    match a {
+        .Some(x) => match b {
+            .Some(y) => (x - y).abs() <= 1e-9,
+            .None => false,
+        },
+        .None => b.is_none(),
+    }
+}
+
+/// Append `span`, joining it with the last one when the policy does not change.
+pub fn push_span(mut spans: Vec<SmoothSpan>, span: SmoothSpan) {
+    let n = spans.len()
+    if n > 0 {
+        let last = spans[n - 1]
+        if same_policy(last.smooth_angle_deg, last.weighted_normals, span.smooth_angle_deg, span.weighted_normals) {
+            spans[n - 1].face_end = span.face_end
+            return
+        }
+    }
+    spans.push(span)
+}
+
+priv fn append_policy(mut m: PolyMesh, o: PolyMesh) {
+    let base = m.faces.len()
+    if base == 0 {
+        m.smooth_angle_deg = o.smooth_angle_deg
+        m.weighted_normals = o.weighted_normals
+        if o.smooth_spans.len() > 0 { m.smooth_spans = o.smooth_spans.clone() }
+        return
+    }
+    let differs = !same_policy(m.smooth_angle_deg, m.weighted_normals, o.smooth_angle_deg, o.weighted_normals)
+    if m.smooth_spans.len() == 0 && o.smooth_spans.len() == 0 && !differs { return }
+    if m.smooth_spans.len() == 0 {
+        m.smooth_spans.push(SmoothSpan { face_end: base, smooth_angle_deg: m.smooth_angle_deg, weighted_normals: m.weighted_normals })
+    }
+    if o.smooth_spans.len() > 0 {
+        for s in o.smooth_spans {
+            let t = s
+            t.face_end += base
+            push_span(mut m.smooth_spans, t)
+        }
+    } else {
+        push_span(mut m.smooth_spans, SmoothSpan { face_end: base + o.faces.len(), smooth_angle_deg: o.smooth_angle_deg, weighted_normals: o.weighted_normals })
+    }
+}
+
+/// Make a corner array parallel to `n` corners, filling the new entries with NaN.
+pub fn pad_uvs(mut a: Vec<[f32; 2]>, n: u64) {
+    let nan = std.f32.NAN
+    while a.len() < n { a.push([nan, nan]) }
+}
+pub fn pad_colors(mut a: Vec<[f32; 4]>, n: u64) {
+    let nan = std.f32.NAN
+    while a.len() < n { a.push([nan, nan, nan, nan]) }
+}
+
+/// Add the geometry, materials and surfaces of `o` to `m`, without any boolean.
+pub fn PolyMesh.append_mesh(mut m: PolyMesh, o: PolyMesh) {
+    if o.faces.len() > 0 {
+        m.placement_count = 1
+        append_policy(mut m, o)
+    }
+    let voff = m.verts.len().to_u32()
+    for v in o.verts { m.verts.push(v) }
+    let soff = m.surfaces.len().to_u32()
+    for s in o.surfaces { m.surfaces.push(s) }
+
+    let default_mat: Option<u16> = if o.materials.len() == 0 && m.materials.len() > 0 && o.faces.len() > 0 {
+        .Some(m.add_material(Material.default()))
+    } else {
+        .None
+    }
+    let mats: Vec<u16> = []
+    if o.materials.len() > 0 {
+        if m.materials.len() == 0 && m.faces.len() > 0 { m.materials.push(Material.default()) }
+        for i in 0..o.materials.len() { mats.push(m.add_material(o.materials[i].clone())) }
+    }
+    let tags: Vec<u32> = Vec.with_capacity(o.tagsets.len())
+    for i in 0..o.tagsets.len() { tags.push(m.intern_tags(o.tagsets[i].names)) }
+
+    let coff = m.corners.len()
+    for c in o.corners { m.corners.push(c + voff) }
+    if o.uvs.len() > 0 || m.uvs.len() > 0 {
+        pad_uvs(mut m.uvs, coff)
+        for u in o.uvs { m.uvs.push(u) }
+        pad_uvs(mut m.uvs, m.corners.len())
+    }
+    if o.colors.len() > 0 || m.colors.len() > 0 {
+        pad_colors(mut m.colors, coff)
+        for u in o.colors { m.colors.push(u) }
+        pad_colors(mut m.colors, m.corners.len())
+    }
+    let coff32 = coff.to_u32()
+    for f in o.faces {
+        let g = f
+        g.start += coff32
+        g.tags = tags[f.tags.to_u64()]
+        if mats.len() > 0 {
+            g.mat_id = if f.mat_id.to_u64() < mats.len() { mats[f.mat_id.to_u64()] } else { 0 }
+        } else if default_mat is .Some(d) {
+            g.mat_id = d
+        }
+        if f.surf != NO_SURF { g.surf = f.surf + soff }
+        g.lineage = m.next_lineage
+        m.next_lineage += 1
+        m.faces.push(g)
+    }
+    if m.tangent_mode.is_none() { m.tangent_mode = o.tangent_mode }
+    for i in 0..o.decal_anchors.len() { m.add_decal_anchor(o.decal_anchors[i].clone()) }
+}
+
+pub fn PolyMesh.translate(mut m: PolyMesh, delta: sculta.math.Vec3) {
+    if delta == sculta.math.ZERO { return }
+    let (had_si, had_mf) = m.certificates()
+    let finite = true
+    let box = sculta.math.Aabb.empty()
+    for i in 0..m.verts.len() {
+        let p = m.verts[i].add(delta)
+        m.verts[i] = p
+        if !p.is_finite() { finite = false }
+        if had_si { box.include(p) }
+    }
+    for i in 0..m.surfaces.len() { m.surfaces[i] = sculta.analytic.Surface.translated(m.surfaces[i], delta) }
+    if m.tangent_mode is .Some(.Radial { origin, axis }) {
+        m.tangent_mode = .Some(.Radial { origin: origin.add(delta), axis })
+    }
+    for i in 0..m.decal_anchors.len() { m.decal_anchors[i].origin = m.decal_anchors[i].origin.add(delta) }
+    if finite && (had_si || had_mf) {
+        // Keep the self-intersection proof only while the shift leaves enough mantissa bits.
+        let extent = box.size().len()
+        let shift = delta.x.abs().max(delta.y.abs()).max(delta.z.abs())
+        let keep_si = had_si && extent.is_finite() && extent > 1e-12 && shift <= 1e4 * extent
+        m.add_certificates(keep_si, had_mf)
+    }
+}
+
+/// Reverse the corners (and their UVs and colours) of face `fi`.
+pub fn PolyMesh.reverse_face(mut m: PolyMesh, fi: u64) {
+    let f = m.faces[fi]
+    let i = f.start.to_u64()
+    let j = i + f.n.to_u64()
+    let uv = m.uvs.len() > 0
+    let col = m.colors.len() > 0
+    while i + 1 < j {
+        j -= 1
+        let c = m.corners[i]
+        m.corners[i] = m.corners[j]
+        m.corners[j] = c
+        if uv {
+            let u = m.uvs[i]
+            m.uvs[i] = m.uvs[j]
+            m.uvs[j] = u
+        }
+        if col {
+            let u = m.colors[i]
+            m.colors[i] = m.colors[j]
+            m.colors[j] = u
+        }
+        i += 1
+    }
+}
+
+pub fn PolyMesh.flip_winding(mut m: PolyMesh) {
+    for fi in 0..m.faces.len() {
+        m.reverse_face(fi)
+        if m.faces[fi].surf != NO_SURF { m.faces[fi].same_sense = !m.faces[fi].same_sense }
+    }
+}
+
+/// Flip the whole mesh when its volume is negative. True when it flipped.
+pub fn PolyMesh.ensure_outward_winding(mut m: PolyMesh) -> bool {
+    if m.signed_volume() < 0.0 {
+        m.flip_winding()
+        true
+    } else {
+        false
+    }
+}
+
+pub fn PolyMesh.scale(mut m: PolyMesh, s: sculta.math.Vec3) {
+    for i in 0..m.verts.len() {
+        let v = m.verts[i]
+        m.verts[i] = sculta.math.v3(v.x * s.x, v.y * s.y, v.z * s.z)
+    }
+    if m.surfaces.len() > 0 {
+        let valid: Vec<bool> = Vec.with_capacity(m.surfaces.len())
+        let lost = false
+        for i in 0..m.surfaces.len() {
+            if sculta.analytic.Surface.scaled(m.surfaces[i], s) is .Some(next) {
+                m.surfaces[i] = next
+                valid.push(true)
+            } else {
+                valid.push(false)
+                lost = true
+            }
+        }
+        if lost {
+            for i in 0..m.faces.len() {
+                let id = m.faces[i].surf.to_u64()
+                if m.faces[i].surf != NO_SURF && (id >= valid.len() || !valid[id]) { m.faces[i].surf = NO_SURF }
+            }
+        }
+    }
+    // A reflection turns faces inside out. Surfaces keep their outward normals.
+    if s.x * s.y * s.z < 0.0 {
+        for fi in 0..m.faces.len() { m.reverse_face(fi) }
+    }
+    if m.tangent_mode is .Some(.Radial { origin, axis }) {
+        let ax = sculta.math.v3(axis.x * s.x, axis.y * s.y, axis.z * s.z)
+        if ax.len_sq() > 1e-18 {
+            m.tangent_mode = .Some(.Radial { origin: sculta.math.v3(origin.x * s.x, origin.y * s.y, origin.z * s.z), axis: ax.normalized() })
+        }
+    }
+    for i in 0..m.decal_anchors.len() { m.decal_anchors[i] = m.decal_anchors[i].scaled(s) }
+}
+
+pub fn PolyMesh.rotate_deg(mut m: PolyMesh, rx: f64, ry: f64, rz: f64) {
+    let had_mf = m.manifold_certified()
+    let r = sculta.math.euler_xyz_deg_matrix(rx, ry, rz)
+    let finite = true
+    for i in 0..m.verts.len() {
+        let p = m.verts[i].mul_mat3(r)
+        m.verts[i] = p
+        if !p.is_finite() { finite = false }
+    }
+    for i in 0..m.surfaces.len() { m.surfaces[i] = sculta.analytic.Surface.rotated_mat3(m.surfaces[i], r) }
+    if m.tangent_mode is .Some(.Radial { origin, axis }) {
+        let a = axis.mul_mat3(r)
+        m.tangent_mode = .Some(.Radial { origin: origin.mul_mat3(r), axis: if a.len_sq() > 1e-18 { a.normalized() } else { axis } })
+    }
+    for i in 0..m.decal_anchors.len() { m.decal_anchors[i] = m.decal_anchors[i].rotated_mat3(r) }
+    if had_mf && finite { m.add_certificates(false, true) }
+}

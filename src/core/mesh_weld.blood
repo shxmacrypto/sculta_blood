@@ -1,0 +1,237 @@
+namespace sculta.mesh
+
+/// Vertices after welding, and for every old vertex its new index.
+pub struct WeldRemap {
+    pub verts: Vec<sculta.math.Vec3>
+    pub remap: Vec<u32>
+}
+
+/// Bits of `v` mapped so that unsigned order is the total order of floats.
+@inline priv fn total_key(v: f64) -> u64 {
+    let b = std.f64.to_bits(v)
+    b ^ (if b >> 63 != 0 { 0xFFFF_FFFF_FFFF_FFFF } else { 0x8000_0000_0000_0000 })
+}
+
+priv fn before(a: sculta.math.Vec3, ai: u64, b: sculta.math.Vec3, bi: u64) -> bool {
+    let ax = total_key(a.x)
+    let bx = total_key(b.x)
+    if ax != bx { return ax < bx }
+    let ay = total_key(a.y)
+    let by = total_key(b.y)
+    if ay != by { return ay < by }
+    let az = total_key(a.z)
+    let bz = total_key(b.z)
+    if az != bz { return az < bz }
+    ai < bi
+}
+
+/// Vertex numbers ordered by (x, y, z, index). Sorts packed `(x bucket, index)` words, then
+/// settles the few vertices sharing a bucket.
+priv fn sorted_by_position(vs: [sculta.math.Vec3]) -> Vec<u32> {
+    let n = vs.len()
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    for v in vs {
+        if v.x.is_finite() {
+            lo = lo.min(v.x)
+            hi = hi.max(v.x)
+        }
+    }
+    let scale = if hi > lo { 4294967040.0 / (hi - lo) } else { 0.0 }
+    if !scale.is_finite() { scale = 0.0 }
+    let keys: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let b = if vs[i].x > lo { ((vs[i].x - lo) * scale).to_u32() } else { 0 }
+        keys.push((b.to_u64() << 32) | i)
+    }
+    keys.sort()
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for k in keys { out.push((k & 0xFFFF_FFFF).to_u32()) }
+    // Runs of one bucket: insertion sort when short, comparison sort when long.
+    let start: u64 = 0
+    while start < n {
+        let end = start + 1
+        let b = keys[start] >> 32
+        while end < n && keys[end] >> 32 == b { end += 1 }
+        if end - start > 32 {
+            std.slice.sort_by(mut out.items.slice_mut(start, end), { i, j =>
+                if before(vs[i.to_u64()], i.to_u64(), vs[j.to_u64()], j.to_u64()) { std.Ordering.Less } else { std.Ordering.Greater }
+            })
+        } else {
+            for i in start + 1..end {
+                let x = out[i]
+                let j = i
+                while j > start && before(vs[x.to_u64()], x.to_u64(), vs[out[j - 1].to_u64()], out[j - 1].to_u64()) {
+                    out[j] = out[j - 1]
+                    j -= 1
+                }
+                out[j] = x
+            }
+        }
+        start = end
+    }
+    out
+}
+
+@inline @overflow(wrap)
+priv fn cell_key(y: i64, z: i64) -> u64 {
+    y.to_u64() * 0x9E37_79B9_7F4A_7C15 ^ z.to_u64() * 0xC2B2_AE3D_27D4_EB4F
+}
+
+/// Merge vertices closer than `tol`: walking in x order, each joins the latest kept vertex within
+/// reach, else it is kept. A grid over (y, z) finds that vertex in constant time.
+pub fn weld_remap(vs: [sculta.math.Vec3], tol: f64) -> WeldRemap {
+    let n = vs.len()
+    let order = sorted_by_position(vs)
+    let kept: Vec<sculta.math.Vec3> = Vec.with_capacity(n)
+    let remap: Vec<u32> = Vec.filled(n, 0)
+    let tol_sq = tol * tol
+    let h = 4.0 * tol
+    // `head[cell]` is the newest kept vertex of a cell plus one; `prev` chains older ones.
+    let cap: u64 = 16
+    while cap < n * 2 { cap *= 2 }
+    let grid = tol > 0.0 && h.is_finite() && tol_sq > 0.0 && tol_sq.is_finite()
+    let head: Vec<u32> = Vec.filled(if grid { cap } else { 0 }, 0)
+    let prev: Vec<u32> = Vec.with_capacity(n)
+    let mask = cap - 1
+    for oi in order {
+        let i = oi.to_u64()
+        let p = vs[i]
+        let found: u64 = 0
+        if grid && p.is_finite() {
+            let cy = std.f64.floor(p.y / h).to_i64()
+            let cz = std.f64.floor(p.z / h).to_i64()
+            // Only cells the tolerance ball reaches, with a margin for rounding.
+            let y0 = std.f64.floor((p.y - 1.5 * tol) / h).to_i64()
+            let y1 = std.f64.floor((p.y + 1.5 * tol) / h).to_i64()
+            let z0 = std.f64.floor((p.z - 1.5 * tol) / h).to_i64()
+            let z1 = std.f64.floor((p.z + 1.5 * tol) / h).to_i64()
+            for y in std.num.min(y0, cy)..=std.num.max(y1, cy) {
+                for z in std.num.min(z0, cz)..=std.num.max(z1, cz) {
+                    let k = head[(cell_key(y, z) >> 20) & mask].to_u64()
+                    while k > found {
+                        let q = kept[k - 1]
+                        if p.x - q.x > tol { break }
+                        if p.sub(q).len_sq() <= tol_sq {
+                            found = k
+                            break
+                        }
+                        k = prev[k - 1].to_u64()
+                    }
+                }
+            }
+        } else if p.is_finite() {
+            // Zero tolerance: only identical positions merge, and those are neighbours.
+            let k = kept.len()
+            if k > 0 && p.sub(kept[k - 1]).len_sq() <= tol_sq { found = k }
+        }
+        if found > 0 {
+            remap[i] = (found - 1).to_u32()
+        } else {
+            remap[i] = kept.len().to_u32()
+            if grid {
+                let slot = if p.is_finite() {
+                    (cell_key(std.f64.floor(p.y / h).to_i64(), std.f64.floor(p.z / h).to_i64()) >> 20) & mask
+                } else {
+                    0
+                }
+                prev.push(head[slot])
+                head[slot] = (kept.len() + 1).to_u32()
+            }
+            kept.push(p)
+        }
+    }
+    WeldRemap { verts: kept, remap }
+}
+
+/// Weld vertices within `tol`, drop faces that collapse, and remove unused vertices.
+pub fn PolyMesh.weld_and_clean(mut m: PolyMesh, tol: f64) {
+    if m.verts.len() == 0 { return }
+    let w = weld_remap(m.verts, tol)
+    m.verts = std.mem.take(mut w.verts)
+    let uv = m.uvs.len() > 0
+    let col = m.colors.len() > 0
+    let vs: [sculta.math.Vec3] = m.verts
+    // Survivors are written back over the front: corners only ever move down when the faces
+    // own increasing ranges, which every builder here keeps. Otherwise rebuild into new arrays.
+    let corners: Vec<u32> = Vec.with_capacity(m.corners.len())
+    let uvs: Vec<[f32; 2]> = Vec.with_capacity(m.uvs.len())
+    let colors: Vec<[f32; 4]> = Vec.with_capacity(m.colors.len())
+    let out: u64 = 0
+    let spans: Vec<SmoothSpan> = m.smooth_spans.clone()
+    let span: u64 = 0
+    for fi in 0..m.faces.len() {
+        while span < spans.len() && spans[span].face_end <= fi {
+            m.smooth_spans[span].face_end = out
+            span += 1
+        }
+        let f = m.faces[fi]
+        let s = f.start.to_u64()
+        let n = f.n.to_u64()
+        if n < 3 { continue }
+        let from = corners.len()
+        for c in s..s + n {
+            let v = w.remap[m.corners[c].to_u64()]
+            if corners.len() > from && corners[corners.len() - 1] == v { continue }
+            corners.push(v)
+            if uv { uvs.push(m.uvs[c]) }
+            if col { colors.push(m.colors[c]) }
+        }
+        let kept = corners.len() - from
+        if kept > 1 && corners[from] == corners[corners.len() - 1] { kept -= 1 }
+        let ok = kept >= 3
+        if ok {
+            let o = vs[corners[from].to_u64()]
+            let area2 = sculta.math.ZERO
+            for k in 1..kept - 1 {
+                area2 = area2.add(vs[corners[from + k].to_u64()].sub(o).cross(vs[corners[from + k + 1].to_u64()].sub(o)))
+            }
+            ok = area2.len_sq() > 1e-24
+            // A triangle with a repeated corner that is not adjacent has no area either.
+        }
+        let end = if ok { from + kept } else { from }
+        corners.truncate(end)
+        if uv { uvs.truncate(end) }
+        if col { colors.truncate(end) }
+        if ok {
+            let g = f
+            g.start = from.to_u32()
+            g.n = kept.to_u32()
+            m.faces[out] = g
+            out += 1
+        }
+    }
+    while span < spans.len() {
+        m.smooth_spans[span].face_end = out
+        span += 1
+    }
+    m.faces.truncate(out)
+    m.corners = corners
+    m.uvs = uvs
+    m.colors = colors
+    m.compact_unused_verts()
+}
+
+pub fn PolyMesh.compact_unused_verts(mut m: PolyMesh) {
+    let n = m.verts.len()
+    let remap: Vec<u32> = Vec.filled(n, NO_SURF)
+    for fi in 0..m.faces.len() {
+        for v in m.loop_of(fi) {
+            if v.to_u64() < n { remap[v.to_u64()] = 0 }
+        }
+    }
+    let used: u64 = 0
+    for i in 0..n {
+        if remap[i] != NO_SURF {
+            remap[i] = used.to_u32()
+            m.verts[used] = m.verts[i]
+            used += 1
+        }
+    }
+    if used == n { return }
+    m.verts.truncate(used)
+    for i in 0..m.corners.len() {
+        let v = m.corners[i].to_u64()
+        if v < n && remap[v] != NO_SURF { m.corners[i] = remap[v] }
+    }
+}

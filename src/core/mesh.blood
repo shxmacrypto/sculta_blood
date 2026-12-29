@@ -75,14 +75,15 @@ pub fn PolyMesh.add_tag(mut m: PolyMesh, fi: u64, tag: str) {
     m.faces[fi].tags = id
 }
 
-/// Newell normal, not normalized: its length is twice the area.
-@inline pub fn PolyMesh.newell(m: PolyMesh, fi: u64) -> sculta.math.Vec3 {
-    let l = m.loop_of(fi)
+/// Newell normal of a corner loop, not normalized: its length is twice the area.
+/// Coordinates are taken relative to the first corner to keep precision far from the origin.
+@inline pub fn PolyMesh.newell_of(m: PolyMesh, l: [u32]) -> sculta.math.Vec3 {
     let n = sculta.math.ZERO
-    if l.len() == 0 { return n }
-    let a = m.verts[l[l.len() - 1].to_u64()]
+    if l.len() < 3 { return n }
+    let o = m.verts[l[0].to_u64()]
+    let a = m.verts[l[l.len() - 1].to_u64()].sub(o)
     for vi in l {
-        let b = m.verts[vi.to_u64()]
+        let b = m.verts[vi.to_u64()].sub(o)
         n.x += (a.y - b.y) * (a.z + b.z)
         n.y += (a.z - b.z) * (a.x + b.x)
         n.z += (a.x - b.x) * (a.y + b.y)
@@ -90,6 +91,8 @@ pub fn PolyMesh.add_tag(mut m: PolyMesh, fi: u64, tag: str) {
     }
     n
 }
+
+@inline pub fn PolyMesh.newell(m: PolyMesh, fi: u64) -> sculta.math.Vec3 { m.newell_of(m.loop_of(fi)) }
 
 pub fn PolyMesh.face_normal(m: PolyMesh, fi: u64) -> sculta.math.Vec3 { m.newell(fi).normalized() }
 pub fn PolyMesh.face_area(m: PolyMesh, fi: u64) -> f64 { m.newell(fi).len() * 0.5 }
@@ -100,17 +103,41 @@ pub fn PolyMesh.aabb(m: PolyMesh) -> sculta.math.Aabb {
     b
 }
 
+pub fn PolyMesh.face_centroid(m: PolyMesh, fi: u64) -> sculta.math.Vec3 {
+    let l = m.loop_of(fi)
+    let s = sculta.math.ZERO
+    if l.len() == 0 { return s }
+    for v in l { s = s.add(m.verts[v.to_u64()]) }
+    s.div(l.len().to_f64())
+}
+
 /// Volume by the divergence theorem. Positive when faces point outward.
 pub fn PolyMesh.signed_volume(m: PolyMesh) -> f64 {
+    if m.verts.len() == 0 { return 0.0 }
+    let vs: [sculta.math.Vec3] = m.verts
+    let o = vs[0]
     let sum = 0.0
-    if m.verts.len() == 0 { return sum }
-    let o = m.verts[0]
+    let tris: Vec<[u32; 3]> = []
     for fi in 0..m.faces.len() {
         let l = m.loop_of(fi)
-        if l.len() >= 3 {
-            let a = m.verts[l[0].to_u64()].sub(o)
-            for k in 1..l.len() - 1 {
-                sum += a.dot(m.verts[l[k].to_u64()].sub(o).cross(m.verts[l[k + 1].to_u64()].sub(o)))
+        if l.len() == 3 {
+            sum += vs[l[0].to_u64()].sub(o).dot(vs[l[1].to_u64()].sub(o).cross(vs[l[2].to_u64()].sub(o)))
+        } else if l.len() == 4 {
+            let a = vs[l[0].to_u64()].sub(o)
+            let b = vs[l[1].to_u64()].sub(o)
+            let c = vs[l[2].to_u64()].sub(o)
+            let d = vs[l[3].to_u64()].sub(o)
+            if quad_uses_02(a, b, c, d) {
+                sum += a.dot(b.cross(c)) + a.dot(c.cross(d))
+            } else {
+                sum += b.dot(c.cross(d)) + b.dot(d.cross(a))
+            }
+        } else if l.len() > 4 {
+            tris.clear()
+            m.triangulate_face_corners_into(fi, mut tris)
+            for t in tris {
+                let a = vs[l[t[0].to_u64()].to_u64()].sub(o)
+                sum += a.dot(vs[l[t[1].to_u64()].to_u64()].sub(o).cross(vs[l[t[2].to_u64()].to_u64()].sub(o)))
             }
         }
     }
