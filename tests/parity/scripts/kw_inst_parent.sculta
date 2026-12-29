@@ -1,0 +1,2 @@
+p = box(0.2,0.2,0.2)
+inst(mesh=p, pos=[(0,0,0),(1,0,0)], parent="rig")

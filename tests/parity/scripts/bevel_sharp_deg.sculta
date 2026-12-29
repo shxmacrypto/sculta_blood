@@ -1,0 +1,1 @@
+a = cyl(2,2,segs=12) | bevel("sharp:25", 0.1)

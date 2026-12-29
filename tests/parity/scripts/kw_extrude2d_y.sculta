@@ -1,0 +1,2 @@
+a = extrude2d([(0,0),(1,0),(0,1)], y0=0, y1=2, plane="xz")
+b = rect2d(1,1,at=(4,0)) | extrude2d(y0=0, y1=1, plane="xz")

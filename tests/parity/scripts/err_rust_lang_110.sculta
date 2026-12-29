@@ -1,0 +1,1 @@
+arr = box(0.2, 0.2, 0.2) | array(300, (1, 0, 0), union=false)

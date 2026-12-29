@@ -1,0 +1,2 @@
+a = cyl(1,2) | cut(cyl(0.5,4))
+facts(a)

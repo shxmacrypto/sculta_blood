@@ -1,0 +1,2 @@
+base_s = 2.0
+anchor = box(2, 2, 1, z0=0)

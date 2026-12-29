@@ -1,0 +1,1 @@
+a = load("fixtures/two_cubes.obj", union=true)

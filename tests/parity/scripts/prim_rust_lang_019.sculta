@@ -1,0 +1,2 @@
+base = sphere(1.5, segs=32)
+bracket = box(2, 1, 0.5, at=(3, 0, 0))

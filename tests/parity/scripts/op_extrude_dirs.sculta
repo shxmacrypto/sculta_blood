@@ -1,0 +1,1 @@
+a = box(2,2,2) | extrude(front, 0.5) | extrude(left, 0.3) | extrude(right, 0.2) | extrude(back, 0.1)

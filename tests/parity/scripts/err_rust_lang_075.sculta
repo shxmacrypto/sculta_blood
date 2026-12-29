@@ -1,0 +1,1 @@
+p = rect2d(10, 10) | cut2d(rect2d(20, 20)) | extrude2d(0, 1)

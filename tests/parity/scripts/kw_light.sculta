@@ -1,0 +1,2 @@
+light(kind="spot", at=(1,1,1), look_at=(0,0,0), inner_cone=10, outer_cone=20)
+a = box(1,1,1)

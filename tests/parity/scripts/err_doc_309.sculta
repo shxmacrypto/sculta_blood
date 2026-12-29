@@ -1,0 +1,7 @@
+bm = bmesh.new()
+bmesh.ops.create_cube(bm, size=1.0, matrix=Matrix.Translation((0, 0, 0.8)) @ Matrix.Diagonal((4.0, 1.2, 1.6, 1.0)))
+top_edges = [e for e in bm.edges if e.verts[0].co.z > 1.5 and e.verts[1].co.z > 1.5]
+bmesh.ops.bevel(bm, geom=top_edges, offset=0.1, offset_type='OFFSET', segments=2, profile=0.5, affect='EDGES')
+blk = make_obj("bridge", bm)
+arch = cyl("arch", 1.1, 2.0, 48, (0, 0, 0), rot=(math.pi/2, 0, 0))
+bool_op(blk, arch, 'DIFFERENCE')

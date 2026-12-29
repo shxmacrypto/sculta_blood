@@ -1,0 +1,1 @@
+a = arc_tube(center=(0,0,0), rx=2, rz=2, a0=0, a1=180, tube_r=0.2, segs=12, arc_segs=16)

@@ -1,0 +1,2 @@
+def gusset(len, h, t) = extrude2d([(0, 0), (len, 0), (0, h)], -t/2, t/2) | rot(90, 0, 0)
+a = gusset(5,5,1)

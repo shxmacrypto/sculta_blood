@@ -1,0 +1,3 @@
+smooth(50)
+a = box(1,1,1)
+flat()

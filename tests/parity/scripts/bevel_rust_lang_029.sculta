@@ -1,0 +1,5 @@
+_plate = extrude2d([(0, 0), (3, 0), (3, 1.25), (0, 1.25)], 0, 0.2, holes=[[(0.5, 0.375), (0.5, 0.875), (1.25, 0.875), (1.25, 0.375)]])
+every = _plate | bevel(all, 0.02)
+crisp = _plate | bevel(sharp, 0.02)
+rim = _plate | bevel(top_rim, 0.02)
+both = _plate | bevel(between(top, sides), 0.02)

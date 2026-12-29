@@ -1,0 +1,5 @@
+secs = [(0, circle2d(4, segs=24)), (5, circle2d(7, segs=24)), (10, circle2d(3, segs=24)), (15, circle2d(5, segs=24))]
+lin = loft(secs)
+pch = loft(secs, interp="pchip", steps=6)
+spl = loft(secs, interp="spline", steps=6)
+hollow = loft(secs, thickness=0.4, interp="pchip", steps=4)

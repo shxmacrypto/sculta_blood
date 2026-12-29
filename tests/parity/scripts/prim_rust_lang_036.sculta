@@ -1,0 +1,1 @@
+plank = box(3.0, 0.4, 0.1) | box_uv(scale=1.0, axis=x, rect=(0.55, 0.0, 0.95, 1.0))

@@ -1,0 +1,9 @@
+units("mm")
+        laser_box = box(14, 30, 6, z0=0)
+          | decal_anchor("caution", size=(10.5, 18.7), at=(0, -4, 6), normal=top, up=-x, mode="foil_sticker")
+          | move(13.6, -25.2, 25.8)
+
+        cheek = box(10, 10, 2)
+          | decal_anchor("danger", size=(7.0, 4.8, 1.2), at=(0, 0, 1), mode="foil_sticker")
+          | rot(0, 12, 0)
+          | move(-13.4, 0.5, 25.0)

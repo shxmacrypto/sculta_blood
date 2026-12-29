@@ -1,0 +1,2 @@
+_parts = [box(1, 1, 1)]
+one = _parts | move(0, 0, 1)

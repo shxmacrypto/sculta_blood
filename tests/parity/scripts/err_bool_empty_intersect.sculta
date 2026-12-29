@@ -1,0 +1,1 @@
+a = box(1,1,1) | intersect(box(1,1,1, at=(5,0,0)))

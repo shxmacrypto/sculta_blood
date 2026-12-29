@@ -1,0 +1,2 @@
+chord_tol(tolerance=0.02)
+a = cyl(4,1)

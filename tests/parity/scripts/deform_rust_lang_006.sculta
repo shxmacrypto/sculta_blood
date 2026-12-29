@@ -1,0 +1,5 @@
+# Level for 0.35, up an arc of radius 0.24 through 110 degrees in 40 steps, straight on for 0.25.
+_track = [(-0.35, 0, 0)] + [(0.24 * sin(rad(2.75 * k)), 0, 0.24 - 0.24 * cos(rad(2.75 * k))) for k in range(41)] + [(0.24 * sin(rad(110)) + 0.25 * cos(rad(110)), 0, 0.24 - 0.24 * cos(rad(110)) + 0.25 * sin(rad(110)))]
+_leaf = extrude2d([(0.53 * cos(2 * pi * k / 52), 0.18 * sin(2 * pi * k / 52)) for k in range(52)], 0, 0.014)
+plain = _leaf | deform("curve", path=_track, axis=x)
+fine = _leaf | deform("curve", path=_track, axis=x, subdivs=3)

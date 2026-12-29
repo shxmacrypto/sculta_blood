@@ -1,0 +1,1 @@
+a = box(2,2,2) | solidify(thickness=0.2, open_top=true)

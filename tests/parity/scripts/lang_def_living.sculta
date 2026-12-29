@@ -1,0 +1,2 @@
+def living_hinge_cuts(n_cols, pitch, slot_l, slot_w, h) = [box(slot_w, slot_l, h + 2, at=((i - (n_cols - 1)/2) * pitch, ((i % 2) - 0.5) * slot_l * 0.5, h/2)) for i in range(n_cols)]
+panel = box(30,20,2,z0=0) | cut(living_hinge_cuts(6,2,10,0.8,2))

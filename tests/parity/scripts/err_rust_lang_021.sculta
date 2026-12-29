@@ -1,0 +1,1 @@
+x = gear(22, module=0.64, h=0.14) | bevel("all", 0.24) | bevel("all", 0.22) | bevel("on:z>0.069", 0.29)

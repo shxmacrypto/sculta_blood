@@ -1,0 +1,2 @@
+#! --strict
+a = load("fixtures/non_manifold.stl")

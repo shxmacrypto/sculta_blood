@@ -1,0 +1,1 @@
+a = box(4,3,2) | bevel(bottom_rim, 0.2)

@@ -1,0 +1,5 @@
+units("m")
+a = box(1, 1, 1)
+camera(eye=(4, -5, 3), target=(0, 0, 0.5), fov=35, name="hero_cam")
+sun(at=(5, -5, 8), target=(0, 0, 0), color=(1.0, 0.95, 0.85), intensity=3.0, name="key_sun")
+light("point", at=(-2, 2, 3), color=(0.4, 0.6, 1.0), intensity=15.0, name="fill_pt")

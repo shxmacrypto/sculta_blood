@@ -1,0 +1,1 @@
+a = box(3,3,3) | cut(cyl(0.8,5)) | cut(cyl(0.8,5,axis=x)) | cut(cyl(0.8,5,axis=y))

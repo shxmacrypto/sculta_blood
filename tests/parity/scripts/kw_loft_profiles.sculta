@@ -1,0 +1,2 @@
+a = loft(profiles=[(0,rect2d(2,2)),(1,rect2d(1,1))], align=true)
+b = loft(sections=[(0,rect2d(2,2)),(1,rect2d(1,1))], at=(5,0,0))

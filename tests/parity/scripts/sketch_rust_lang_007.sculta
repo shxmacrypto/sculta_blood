@@ -1,0 +1,10 @@
+i = 7
+pts = [(10 * cos(2 * pi * i / 12), 10 * sin(2 * pi * i / 12)) for i in range(12)]
+poly = extrude2d(pts, 0, 4)
+# Verify outer `i` was NOT overwritten by loop variable `i`
+marker = box(i, 1, 1, at=(25, 0, 0))
+# 2-arg and 3-arg range (including negative step)
+pins = cyl(0.5, 2, at=[(k * 3, 0, 0) for k in range(2, 10, 2)])
+rev_pins = cyl(0.5, 2, at=[(k * 3, 5, 0) for k in range(8, 0, -2)])
+# Regular list literals still work
+reg = extrude2d([(0, 0), (2, 0), (2, 2), (0, 2)], 0, 1)

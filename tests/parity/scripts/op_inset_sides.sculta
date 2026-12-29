@@ -1,0 +1,1 @@
+a = box(2,2,2) | inset(faces=sides, amount=0.2, depth=-0.1)

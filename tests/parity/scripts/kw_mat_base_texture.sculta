@@ -1,0 +1,1 @@
+a = box(1,1,1) | unwrap() | material(name="m", base_color_texture="fixtures/tex.png")

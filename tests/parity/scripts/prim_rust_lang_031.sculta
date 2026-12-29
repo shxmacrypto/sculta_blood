@@ -1,0 +1,2 @@
+a = box(2, 2, 2) | align(z, min)
+b = box(2, 2, 2) | align(z, max)

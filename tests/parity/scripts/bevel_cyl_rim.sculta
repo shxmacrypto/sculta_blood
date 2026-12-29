@@ -1,0 +1,1 @@
+a = cyl(1,3) | bevel(top_rim, 0.15, segs=3)

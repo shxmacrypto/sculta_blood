@@ -1,0 +1,7 @@
+units("mm")
+def poly_circle(cx, cy, r, n=16) = [(cx + r * cos(2 * pi * i / n), cy + r * sin(2 * pi * i / n)) for i in range(n)]
+plate = extrude2d(
+  [(-50,-25),(50,-25),(60,-10),(60,10),(50,25),(-50,25),(-60,10),(-60,-10)],
+  0, 6,
+  holes=[poly_circle(-35, 0, 8, 20), poly_circle(35, 0, 8, 20), poly_circle(0, 0, 14, 24)]
+) | mat("alu", color=(0.76, 0.78, 0.82), metallic=0.88, roughness=0.28)

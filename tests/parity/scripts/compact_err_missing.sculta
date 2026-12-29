@@ -1,0 +1,2 @@
+#! --dialect compact
+sub nothing cyl 1 1

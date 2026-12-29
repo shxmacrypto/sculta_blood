@@ -1,0 +1,1 @@
+a = rect2d(1,1) | union2d(rect2d(1,1,at=(3,0))) | extrude2d(0,1)

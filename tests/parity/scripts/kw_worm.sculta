@@ -1,0 +1,1 @@
+a = worm(m=1, starts=1, len=10, rp=4)

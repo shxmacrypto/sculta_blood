@@ -1,0 +1,1 @@
+a = cyl(1,2) | vcolor(color=(0.8,0.8,0.8), sun=(1,1,1), shadow=(0.2,0.2,0.3), ambient=0.4, ao=0.5)

@@ -1,0 +1,1 @@
+x = gear(17, module=0.21, h=0.72) | subsurf(1) | bevel("all", 0.16)

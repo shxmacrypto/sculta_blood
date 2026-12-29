@@ -1,0 +1,6 @@
+units("mm")
+        plain = box(10, 10, 10)
+        unwrapped = box(20, 14, 8) | bevel(vertical, 2, segs=3) | unwrap()
+        button = revolve([(0, 0), (8, 0), (8, 4), (7.5, 4.5), (0, 4.5)], segs=48)
+          | move(-8.8, -22.5, 26.5)
+          | tangents("radial")

@@ -1,0 +1,4 @@
+units("cm")
+_cup = cyl(4.2, 9.8, segs=36, z0=0) | shell(0.55, open_top=true)
+_handle = arc_tube(center=(4.0, 0, 4.9), rx=2.4, rz=2.8, start=-82, end=82, r=0.62)
+mug = _cup | add(_handle) | mat("terracotta", color=(0.74, 0.36, 0.24), metallic=0.0, roughness=0.72)
