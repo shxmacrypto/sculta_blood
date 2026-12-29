@@ -1,0 +1,40 @@
+namespace sculta.print
+
+priv fn shoot(m: sculta.mesh.PolyMesh, o: (f64, f64, f64), d: (f64, f64, f64), skip: u32) -> f64 {
+    let b = TriBvh.new(m, Topo.new(m))
+    if b.raycast(m, sculta.math.v3(o.0, o.1, o.2), sculta.math.v3(d.0, d.1, d.2).normalized(), skip) is .Some(h) { h.t } else { std.f64.INFINITY }
+}
+
+test "bvh: rays along the axes, a skipped face and a slanted ray" {
+    let m = sculta.primitives.make_box(20.0, 10.0, 6.0, 1)
+    assert TriBvh.new(m, Topo.new(m)).tris.len() == 12
+    let top = NONE
+    for fi in 0..m.faces.len() { if m.face_normal(fi).z > 0.9 { top = fi.to_u32() } }
+    assert close_to(shoot(m, (0.0, 0.0, 2.999), (0.0, 0.0, -1.0), top), 5.999, 1e-6)
+    assert close_to(shoot(m, (-9.99, 0.0, 0.0), (1.0, 0.0, 0.0), NONE), 19.99, 1e-6)
+    assert close_to(shoot(m, (0.0, 10.0, 0.0), (0.0, -1.0, 0.0), NONE), 5.0, 1e-6)
+    let slanted = shoot(m, (-20.0, -20.0, -20.0), (1.0, 1.0, 1.0), NONE)
+    assert slanted > 0.0
+}
+
+test "bvh: a concave face has no hidden triangle" {
+    let m = sculta.primitives.make_extrude_2d([(0.0, 0.0), (20.0, 0.0), (20.0, 6.0), (6.0, 6.0), (6.0, 20.0), (0.0, 20.0)], 0.0, 10.0, 1)?
+    let b = TriBvh.new(m, Topo.new(m))
+    assert b.tris.len() >= 16
+    assert shoot(m, (15.0, 15.0, 5.0), (0.0, 0.0, 1.0), NONE) == std.f64.INFINITY
+    assert close_to(shoot(m, (3.0, 15.0, 10.1), (0.0, 0.0, -1.0), NONE), 0.1, 1e-6)
+}
+
+test "bvh: a very uneven set of triangles" {
+    let m = sculta.mesh.PolyMesh.new()
+    let x = -2.0
+    for _ in 0..200 {
+        let a = m.add_vert(sculta.math.v3(x, 0.0, 0.0))
+        let b = m.add_vert(sculta.math.v3(x, 1.0, 0.0))
+        let c = m.add_vert(sculta.math.v3(x, 0.0, 1.0))
+        let _ = m.add_face([a, b, c], 1)
+        x *= 2.0
+    }
+    assert TriBvh.new(m, Topo.new(m)).tris.len() == 200
+    assert close_to(shoot(m, (0.0, 0.2, 0.2), (-1.0, 0.0, 0.0), NONE), 2.0, 1e-9)
+}

@@ -1,0 +1,50 @@
+namespace sculta.print
+
+priv fn printer_id(name: str) -> str { if get_printer(name) is .Some(p) { p.id.clone() } else { "" } }
+priv fn material_id(name: str) -> str { if get_material(name) is .Some(m) { m.id.clone() } else { "" } }
+priv fn insert_id(name: str) -> str { if get_heat_insert(name) is .Some(h) { h.id.clone() } else { "" } }
+
+test "profiles: counts and unique names" {
+    assert list_printers(.None).len() == 20 && list_materials(.None).len() == 9 && list_heat_inserts().len() == 6
+    assert list_printers(.Some(.Fdm)).len() == 16 && list_printers(.Some(.Msla)).len() == 3 && list_printers(.Some(.Sls)).len() == 1
+    assert list_materials(.Some(.Fdm)).len() == 6
+    let ids: Set<str> = Set.new()
+    for p in list_printers(.None) { assert ids.insert(p.id.clone()) }
+    for m in list_materials(.None) { assert ids.insert(m.id.clone()) }
+}
+
+test "profiles: other names of printers, materials and inserts" {
+    for c in [
+        ("P1S", "bambu_p1s"), ("bambu-p1s", "bambu_p1s"), ("voron 2.4 350", "voron_24_350"), ("fuse 1+", "formlabs_fuse_1p"),
+        ("h2d", "bambu_h2d_single"), ("h2d_dual", "bambu_h2d_dual"), ("x2d", "bambu_x2d"), ("bambu-x2d", "bambu_x2d"),
+        ("x2d_dual", "bambu_x2d_dual"), ("bambu_x2d_shared", "bambu_x2d_dual"), ("nonexistent", ""), ("", ""),
+        ("voron_2_4_250", "voron_24_250"), ("voron_2_4_300", "voron_24_300"), ("voron_2_4_350", "voron_24_350"),
+    ] { assert printer_id(c.0) == c.1 }
+    for c in [("pa-cf", "PA_CF"), ("pa12", "SLS_PA12"), ("resin", "RESIN_STD"), ("", "")] { assert material_id(c.0) == c.1 }
+    for c in [("m3", "M3_voron"), ("M3-std", "M3_std"), ("m2_5", "M2.5")] { assert insert_id(c.0) == c.1 }
+    let .Some(cf) = get_material("PA_CF") else { assert false
+        return }
+    assert cf.requires_enclosure && cf.requires_hardened_nozzle
+}
+
+test "profiles: zones, beds and default materials" {
+    let (p1s, pla) = resolve_profiles("bambu_p1s", .None)?
+    assert pla.id == "PLA" && p1s.exclusion_zones.len() == 1
+    assert p1s.exclusion_zones[0].x_max_mm == 18.0 && p1s.exclusion_zones[0].y_max_mm == 28.0
+    let (h2d, _) = resolve_profiles("bambu_h2d_dual", .None)?
+    assert h2d.build_volume_mm == [300.0, 320.0, 320.0] && h2d.physical_bed_mm == [350.0, 320.0]
+    assert h2d.usable_origin_offset_mm == [25.0, 0.0] && h2d.exclusion_zones.len() == 2
+    let (x2d, _) = resolve_profiles("bambu_x2d", .None)?
+    assert x2d.build_volume_mm == [256.0, 256.0, 261.0] && x2d.physical_bed_mm == [256.0, 256.0]
+    assert x2d.usable_origin_offset_mm == [0.0, 0.0] && x2d.exclusion_zones.len() == 0
+    let (dual, _) = resolve_profiles("bambu_x2d_dual", .None)?
+    assert dual.build_volume_mm == [235.5, 256.0, 256.0] && dual.physical_bed_mm == [256.0, 256.0]
+    assert dual.usable_origin_offset_mm == [20.5, 0.0] && dual.exclusion_zones.len() == 1 && dual.exclusion_zones[0].x_max_mm == 20.5
+    assert resolve_profiles("formlabs_form_4", .None)?.1.id == "RESIN_STD"
+    assert resolve_profiles("formlabs_fuse_1p", .None)?.1.id == "SLS_PA12"
+}
+
+test "profiles: kinds of printer" {
+    assert parse_tech("fdm")? == .Fdm && parse_tech("sla")? == .Msla && parse_tech("msla")? == .Msla && parse_tech("sls")? == .Sls
+    assert (try parse_tech("binder_jet")).is_err()
+}
