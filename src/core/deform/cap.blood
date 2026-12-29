@@ -140,9 +140,9 @@ pub fn cap_loops(mut out: sculta.mesh.PolyMesh, pairs: [u64], flat: [(f64, f64)]
     }
     let count: u64 = 0
     for o in 0..outers.len() {
-        let inner: Vec<sculta.curves.HoleLoop2d> = []
+        let inner: Vec<(Vec<(f64, f64)>, Vec<u32>)> = []
         for h in 0..holes.len() {
-            if owner[h] == o { inner.push(sculta.curves.HoleLoop2d { pts: loop_points(flat, holes[h]), idx: holes[h].clone() }) }
+            if owner[h] == o { inner.push((loop_points(flat, holes[h]), holes[h].clone())) }
         }
         let tris = sculta.curves.triangulate_polygon_with_holes_2d(loop_points(flat, outers[o]), outers[o], inner)
         if tris.len() == 0 { return .None }

@@ -1,0 +1,183 @@
+namespace sculta.uv
+
+// Island partition of an existing UV layer, and box (triplanar) projection.
+
+/// One side of an edge with its UVs and seam flag.
+@derive(Copy)
+priv struct Half { face: u64, uv_a: [f32; 2], uv_b: [f32; 2], cut: bool }
+
+/// Partition the faces into UV islands. `uv` and `cut` hold one entry per corner, faces in order;
+/// `cut[c]` marks the edge leaving corner `c` as a seam. Two faces join when neither marks the
+/// shared edge and both ends carry identical UVs.
+pub fn indexed_islands(mesh: sculta.mesh.PolyMesh, uv: [[f32; 2]], cut: [bool]) -> Vec<Vec<u64>> fails { sculta.Error } {
+    let nf = mesh.faces.len()
+    let nv = mesh.verts.len()
+    let total: u64 = 0
+    for f in mesh.faces { total += f.n.to_u64() }
+    if uv.len() != total { fail sculta.Error { msg: "indexed_islands: expected $total UV corners, got ${uv.len()}" } }
+    if cut.len() != total { fail sculta.Error { msg: "indexed_islands: expected $total cut flags, got ${cut.len()}" } }
+    for i in 0..uv.len() {
+        if !uv[i][0].is_finite() || !uv[i][1].is_finite() { fail sculta.Error { msg: "indexed_islands: non-finite UV at corner $i" } }
+    }
+
+    let halves: Map<(u32, u32), Half> = Map.new()
+    let offset: u64 = 0
+    for fi in 0..nf {
+        let l = mesh.loop_of(fi)
+        let n = l.len()
+        if n < 3 { fail sculta.Error { msg: "indexed_islands: face $fi has fewer than 3 vertices" } }
+        for i in 0..n {
+            let a = l[i]
+            let b = l[(i + 1) % n]
+            if a.to_u64() >= nv || b.to_u64() >= nv { fail sculta.Error { msg: "indexed_islands: vertex index out of range on face $fi" } }
+            if a == b { fail sculta.Error { msg: "indexed_islands: degenerate edge on face $fi" } }
+            for j in i + 1..n {
+                if l[j] == a { fail sculta.Error { msg: "indexed_islands: repeated vertex $a in face $fi" } }
+            }
+            let ca = offset + i
+            let cb = offset + (i + 1) % n
+            if halves.contains((a, b)) { fail sculta.Error { msg: "indexed_islands: duplicate directed edge ($a, $b)" } }
+            halves.insert((a, b), Half { face: fi, uv_a: uv[ca], uv_b: uv[cb], cut: cut[ca] })
+        }
+        offset += n
+    }
+
+    let nbrs: Vec<Vec<u64>> = Vec.with_capacity(nf)
+    for _ in 0..nf { nbrs.push([]) }
+    for key in halves.keys_view() {
+        let (a, b) = key
+        if a > b { continue }
+        if halves.lookup((a, b)) is .Some(x) {
+            if halves.lookup((b, a)) is .Some(y) {
+                if x.face != y.face && !x.cut && !y.cut && same_uv(x.uv_a, y.uv_b) && same_uv(x.uv_b, y.uv_a) {
+                    nbrs[x.face].push(y.face)
+                    nbrs[y.face].push(x.face)
+                }
+            }
+        }
+    }
+    for i in 0..nf { nbrs[i].sort() }
+
+    let seen: Vec<bool> = Vec.filled(nf, false)
+    let islands: Vec<Vec<u64>> = []
+    for start in 0..nf {
+        if seen[start] { continue }
+        seen[start] = true
+        let comp: Vec<u64> = [start]
+        let head: u64 = 0
+        while head < comp.len() {
+            let fi = comp[head]
+            head += 1
+            for nb in nbrs[fi].view_of() {
+                if !seen[nb] {
+                    seen[nb] = true
+                    comp.push(nb)
+                }
+            }
+        }
+        comp.sort()
+        islands.push(comp)
+    }
+    islands
+}
+
+priv fn same_uv(a: [f32; 2], b: [f32; 2]) -> bool { a[0] == b[0] && a[1] == b[1] }
+
+/// World-scale box projection: each face onto its dominant axis plane, Z upright on side walls.
+pub fn box_uv_project(mut mesh: sculta.mesh.PolyMesh, scale: f64) fails { sculta.Error } {
+    box_uv_project_ex(mut mesh, scale, .None, .None)?
+}
+
+/// `box_uv_project` remapped into an atlas rectangle `[u0, v0, u1, v1]`.
+pub fn box_uv_project_rect(mut mesh: sculta.mesh.PolyMesh, scale: f64, rect: Option<[f64; 4]>) fails { sculta.Error } {
+    box_uv_project_ex(mut mesh, scale, .None, rect)?
+}
+
+/// Box projection with an optional grain `axis` (`'x'`, `'y'` or `'z'`). With a rectangle, faces
+/// running along the grain keep V in world units, so tiling strips never stretch lengthwise.
+pub fn box_uv_project_ex(mut mesh: sculta.mesh.PolyMesh, scale: f64, axis: Option<u8>, rect: Option<[f64; 4]>) fails { sculta.Error } {
+    if !scale.is_finite() || scale <= 0.0 { fail sculta.Error { msg: "box_uv: scale must be finite and > 0 (got ${sculta.deform.num(scale)})" } }
+    let grain: Option<u8> = .None
+    if axis is .Some(c) {
+        let low = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if low != 'x' && low != 'y' && low != 'z' { fail sculta.Error { msg: "box_uv: axis must be x, y, or z (got '${sculta.deform.axis_name(c)}')" } }
+        grain = .Some(low)
+    }
+    if rect is .Some(r) {
+        if !(r[0].is_finite() && r[1].is_finite() && r[2].is_finite() && r[3].is_finite()) || r[2] <= r[0] || r[3] <= r[1] {
+            fail sculta.Error { msg: "box_uv: rect=(u0, v0, u1, v1) must be finite with u1 > u0 and v1 > v0" }
+        }
+    }
+    if mesh.faces.is_empty() { fail sculta.Error { msg: "box_uv: empty mesh" } }
+    ensure_corner_uvs(mut mesh)
+    for fi in 0..mesh.faces.len() {
+        let uvs = project_face(mesh, fi, scale, grain, rect)
+        let at = mesh.faces[fi].start.to_u64()
+        for i in 0..uvs.len() { mesh.uvs[at + i] = uvs[i] }
+    }
+}
+
+priv fn project_face(mesh: sculta.mesh.PolyMesh, fi: u64, scale: f64, grain: Option<u8>, rect: Option<[f64; 4]>) -> Vec<[f32; 2]> {
+    let l = mesh.loop_of(fi)
+    let n = l.len()
+    let out: Vec<[f32; 2]> = Vec.with_capacity(n)
+    if n < 3 { return out }
+    let norm = mesh.newell(fi)
+    let ax = norm.x.abs()
+    let ay = norm.y.abs()
+    let az = norm.z.abs()
+    let raw: Vec<(f64, f64)> = Vec.with_capacity(n)
+    let along_grain = false
+    if grain is .Some(g) {
+        let dominant = if g == 'x' { ax >= ay && ax >= az } else if g == 'y' { ay >= ax && ay >= az } else { az >= ax && az >= ay }
+        if !dominant {
+            along_grain = true
+            for vi in l {
+                let p = mesh.verts[vi.to_u64()]
+                let (u, v) = if g == 'x' {
+                    (if az >= ay { p.y } else { p.z }, p.x)
+                } else if g == 'y' {
+                    (if az >= ax { p.x } else { p.z }, p.y)
+                } else {
+                    (if ax >= ay { p.y } else { p.x }, p.z)
+                }
+                raw.push((u * scale, v * scale))
+            }
+        }
+    }
+    if raw.is_empty() {
+        for vi in l {
+            let p = mesh.verts[vi.to_u64()]
+            let (u, v) = if az >= ax && az >= ay {
+                (if norm.z >= 0.0 { p.x * scale } else { -p.x * scale }, p.y * scale)
+            } else if ax >= ay {
+                (if norm.x >= 0.0 { p.y * scale } else { -p.y * scale }, p.z * scale)
+            } else {
+                (if norm.y >= 0.0 { -p.x * scale } else { p.x * scale }, p.z * scale)
+            }
+            raw.push((u, v))
+        }
+    }
+    if rect is .Some(r) {
+        let lo_u = std.f64.INFINITY
+        let hi_u = std.f64.NEG_INFINITY
+        let lo_v = std.f64.INFINITY
+        let hi_v = std.f64.NEG_INFINITY
+        for p in raw {
+            lo_u = std.f64.min(lo_u, p.0)
+            hi_u = std.f64.max(hi_u, p.0)
+            lo_v = std.f64.min(lo_v, p.1)
+            hi_v = std.f64.max(hi_v, p.1)
+        }
+        let du = std.f64.max(hi_u - lo_u, 1e-9)
+        let dv = std.f64.max(hi_v - lo_v, 1e-9)
+        for p in raw {
+            let nu = r[0] + (p.0 - lo_u) / du * (r[2] - r[0])
+            let nv = if along_grain { r[1] + p.1 } else { r[1] + (p.1 - lo_v) / dv * (r[3] - r[1]) }
+            out.push([nu.to_f32(), nv.to_f32()])
+        }
+    } else {
+        for p in raw { out.push([p.0.to_f32(), p.1.to_f32()]) }
+    }
+    out
+}

@@ -1,0 +1,303 @@
+namespace sculta.uv
+
+// Divide charts: folded ones by surface distance, long strips into bands, concave outlines by cuts.
+
+/// Shortest surface distance from the nearest source to every listed face, walking between
+/// centroids and charging extra for bends, plus the index of that source.
+priv fn face_distances(prep: Prep, faces: [u64], slot_of: Map<u64, u64>, sources: [u64]) -> (Vec<f64>, Vec<u64>) {
+    let dist: Vec<f64> = Vec.filled(faces.len(), std.f64.INFINITY)
+    let owner: Vec<u64> = Vec.filled(faces.len(), 0)
+    let heap: std.BinaryHeap<Visit> = std.BinaryHeap.new()
+    for si in 0..sources.len() {
+        dist[sources[si]] = 0.0
+        owner[sources[si]] = si
+        heap.push(Visit.at(0.0, sources[si]))
+    }
+    while heap.pop() is .Some(top) {
+        let slot = top.id()
+        if top.bits() != std.f64.to_bits(dist[slot]) { continue }
+        let fi = faces[slot]
+        for nb in prep.nbrs[fi].view_of() {
+            if slot_of.lookup(nb) is .Some(to) {
+                let bend = 1.0 - prep.face_n[fi].dot(prep.face_n[nb])
+                let step = prep.face_c[nb].sub(prep.face_c[fi]).len() * (1.0 + 2.0 * bend)
+                let step = if step.is_finite() { std.f64.max(step, 0.0) } else { 1.0 }
+                let reach = dist[slot] + step
+                if reach < dist[to] {
+                    dist[to] = reach
+                    owner[to] = owner[slot]
+                    heap.push(Visit.at(reach, to))
+                }
+            }
+        }
+    }
+    (dist, owner)
+}
+
+priv fn farthest_from(prep: Prep, faces: [u64], slot_of: Map<u64, u64>, from: u64) -> u64 {
+    let sources: [u64; 1] = [from]
+    let (dist, _) = face_distances(prep, faces, slot_of, sources)
+    let best: u64 = if from == 0 { 1 } else { 0 }
+    for i in 0..dist.len() {
+        if i != from && dist[i] > dist[best] { best = i }
+    }
+    best
+}
+
+/// Halve two or more faces between two that are far apart on the surface.
+pub fn halve_by_distance(prep: Prep, faces: [u64]) -> (Vec<u64>, Vec<u64>) {
+    let slot_of: Map<u64, u64> = Map.new()
+    for i in 0..faces.len() { slot_of.insert(faces[i], i) }
+    let first = farthest_from(prep, faces, slot_of, 0)
+    let second = farthest_from(prep, faces, slot_of, first)
+    let sources: [u64; 2] = [first, second]
+    let (dist, owner) = face_distances(prep, faces, slot_of, sources)
+    let a: Vec<u64> = []
+    let b: Vec<u64> = []
+    for i in 0..faces.len() {
+        if owner[i] == 0 && dist[i].is_finite() { a.push(faces[i]) } else { b.push(faces[i]) }
+    }
+    (a, b)
+}
+
+/// Lift some faces out of a fold-free chart, keeping its parameterization. `.None` if they fold.
+priv fn slice_chart(m: sculta.mesh.PolyMesh, parent: Chart, sub: [u64]) -> Option<Chart> {
+    if sub.is_empty() { return .None }
+    let slot: Map<u64, u64> = Map.new()
+    for i in 0..parent.faces.len() { slot.insert(parent.faces[i], i) }
+    let new_id: Vec<u32> = Vec.filled(parent.uvs.len(), std.u32.MAX)
+    let uvs: Vec<[f64; 2]> = []
+    let lv: Vec<Vec<u32>> = Vec.with_capacity(sub.len())
+    let area = 0.0
+    for fi in sub {
+        let at = slot.lookup(fi)?
+        area += m.face_area(fi)
+        let local: Vec<u32> = []
+        for old in parent.lv[at].view_of() {
+            let o = old.to_u64()
+            if new_id[o] == std.u32.MAX {
+                new_id[o] = uvs.len().to_u32()
+                uvs.push(parent.uvs[o])
+            }
+            local.push(new_id[o])
+        }
+        lv.push(local)
+    }
+    if count_bad(chart_tris(m, sub, lv.view_of()), uvs.view_of(), area) > 0 { return .None }
+    let out = orient_chart(m, sub, move lv, move uvs, area, 0)
+    out.iso = parent.iso
+    .Some(out)
+}
+
+/// Cut a solved chart across its long side into `bands` slices. A face joins the slice that holds
+/// its middle. `.None` when nothing was separated or a slice could not be lifted out without folds.
+priv fn slice_into_bands(m: sculta.mesh.PolyMesh, prep: Prep, chart: Chart, bands: u64) -> Option<Vec<Chart>> {
+    let axis: u64 = if chart.w >= chart.h { 0 } else { 1 }
+    let span = if axis == 0 { chart.w } else { chart.h }
+    let groups: Vec<Vec<u64>> = Vec.with_capacity(bands)
+    for _ in 0..bands { groups.push([]) }
+    for i in 0..chart.faces.len() {
+        let lo = std.f64.INFINITY
+        let hi = std.f64.NEG_INFINITY
+        for v in chart.lv[i].view_of() {
+            let t = chart.uvs[v.to_u64()][axis]
+            lo = std.f64.min(lo, t)
+            hi = std.f64.max(hi, t)
+        }
+        let at = 0.5 * (lo + hi) / span * bands.to_f64()
+        let at = if at > 0.0 { std.f64.min(at, (bands - 1).to_f64()).to_u64() } else { 0 }
+        groups[at].push(chart.faces[i])
+    }
+    let filled: u64 = 0
+    for g in groups {
+        if !g.is_empty() { filled += 1 }
+    }
+    if filled < 2 { return .None }
+    let out: Vec<Chart> = []
+    for g in groups {
+        for part in split_components(g.view_of(), prep.nbrs.view_of()) {
+            out.push(slice_chart(m, chart, part.view_of())?)
+        }
+    }
+    .Some(out)
+}
+
+priv fn all_shorter(parts: [Chart], limit: f64) -> bool {
+    for i in 0..parts.len() {
+        if !(std.f64.max(parts[i].w, parts[i].h) <= limit) { return false }
+    }
+    true
+}
+
+/// Slice charts much longer than the side of a square holding the whole surface: one texel
+/// density is shared, so the longest chart alone would set the size of the atlas.
+pub fn shorten_long_charts(m: sculta.mesh.PolyMesh, prep: Prep, move charts: Vec<Chart>, policy: sculta.uv_policy.UvPolicy) -> Vec<Chart> {
+    let square = prep.total_area.sqrt()
+    let limit = std.f64.max(square * policy.target_max_side_mult, 1e-4)
+    // Exact unrolled bands have no distortion and one seam, so they get more room.
+    let exact_limit = std.f64.max(limit, square * 1.5)
+    let out: Vec<Chart> = Vec.with_capacity(charts.len())
+    let todo: std.VecDeque<(Chart, u64)> = std.VecDeque.new()
+    for c in move charts { todo.push_back((move c, 0)) }
+    while todo.pop_front() is .Some(item) {
+        let (chart, depth) = item
+        let long = std.f64.max(chart.w, chart.h)
+        let short = std.f64.min(chart.w, chart.h)
+        let allowed = if chart.iso { std.f64.max(exact_limit, 2.4 * short) } else { limit }
+        if long > allowed && depth < policy.strip_max_depth && chart.faces.len() >= 2 {
+            let want = (long / allowed).ceil().to_u64()
+            let bands = if want < 2 { 2 } else if want > chart.faces.len() { chart.faces.len() } else { want }
+            if slice_into_bands(m, prep, chart, bands) is .Some(parts) {
+                if all_shorter(parts.view_of(), long * policy.strip_gain_ratio) {
+                    for p in move parts { todo.push_back((move p, depth + 1)) }
+                    continue
+                }
+            }
+        }
+        out.push(move chart)
+    }
+    out
+}
+
+/// One candidate cut: the projection axis, the position along it and its score.
+@derive(Copy)
+pub struct Cut { pub axis: u64, pub at: f64, pub score: i64 }
+
+/// Unit directions of the four cut axes, each with its perpendicular.
+priv fn cut_axis(axis: u64) -> [f64; 4] {
+    let r = 0.7071067811865475
+    let table: [[f64; 4]; 4] = [[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, -1.0, 0.0], [r, r, -r, r], [r, -r, r, r]]
+    table[axis]
+}
+
+/// Projected bounds of one side of a cut.
+@derive(Copy)
+priv struct Span { p0: f64, p1: f64, q0: f64, q1: f64 }
+
+priv fn Span.empty() -> Span { Span { p0: std.f64.INFINITY, p1: std.f64.NEG_INFINITY, q0: std.f64.INFINITY, q1: std.f64.NEG_INFINITY } }
+
+priv fn Span.join(mut s: Span, o: Span) {
+    s.p0 = std.f64.min(s.p0, o.p0)
+    s.p1 = std.f64.max(s.p1, o.p1)
+    s.q0 = std.f64.min(s.q0, o.q0)
+    s.q1 = std.f64.max(s.q1, o.q1)
+}
+
+priv fn Span.box_area(s: Span) -> f64 {
+    std.f64.max(std.f64.max(s.p1 - s.p0, 1e-7) * std.f64.max(s.q1 - s.q0, 1e-7), 1e-9)
+}
+
+@inline priv fn clamp(x: f64, lo: f64, hi: f64) -> f64 { std.f64.min(std.f64.max(x, lo), hi) }
+
+priv fn centroid_of(ch: Chart, i: u64) -> [f64; 2] {
+    let su = 0.0
+    let sv = 0.0
+    for v in ch.lv[i].view_of() {
+        su += ch.uvs[v.to_u64()][0]
+        sv += ch.uvs[v.to_u64()][1]
+    }
+    let n = ch.lv[i].len()
+    let inv = 1.0 / (if n > 1 { n } else { 1 }).to_f64()
+    [su * inv, sv * inv]
+}
+
+/// Up to 28 cuts of a concave chart (4 axes at 7 fractions), scored by the cut model.
+pub fn cut_candidates(ch: Chart, face_a: [f64], ch_bb: f64, area3: f64, fill: f64, depth: u64, min_child: u64) -> Vec<Cut> {
+    let nf = ch.faces.len()
+    let max_wh = std.f64.max(std.f64.max(ch.w, ch.h), 1e-9)
+    let area3 = std.f64.max(area3, 1e-12)
+    let centres: Vec<[f64; 2]> = Vec.with_capacity(nf)
+    for i in 0..nf { centres.push(centroid_of(ch, i)) }
+
+    let out: Vec<Cut> = Vec.with_capacity(28)
+    let mid_p: Vec<f64> = Vec.filled(nf, 0.0)
+    let spans: Vec<Span> = Vec.filled(nf, Span.empty())
+    for axis in 0..4 {
+        let d = cut_axis(axis)
+        let whole = Span.empty()
+        for i in 0..nf {
+            mid_p[i] = centres[i][0] * d[0] + centres[i][1] * d[1]
+            let s = Span.empty()
+            for v in ch.lv[i].view_of() {
+                let uv = ch.uvs[v.to_u64()]
+                let p = uv[0] * d[0] + uv[1] * d[1]
+                let q = uv[0] * d[2] + uv[1] * d[3]
+                s.join(Span { p0: p, p1: p, q0: q, q1: q })
+            }
+            spans[i] = s
+            whole.join(s)
+        }
+        let span_p = std.f64.max(whole.p1 - whole.p0, 1e-9)
+        let span_q = std.f64.max(whole.q1 - whole.q0, 1e-9)
+        let slab_half = span_p * 0.055
+
+        for frac in sculta.uv_policy.SPLIT_FRACS {
+            let at = whole.p0 + span_p * frac
+            let l_count: u64 = 0
+            let r_count: u64 = 0
+            let l_area = 0.0
+            let r_area = 0.0
+            let slab = 0.0
+            let crossing: u64 = 0
+            let left = Span.empty()
+            let right = Span.empty()
+            let across = Span.empty()
+            for i in 0..nf {
+                let a = face_a[ch.faces[i]]
+                let s = spans[i]
+                if mid_p[i] <= at {
+                    l_count += 1
+                    l_area += a
+                    left.join(s)
+                } else {
+                    r_count += 1
+                    r_area += a
+                    right.join(s)
+                }
+                if (mid_p[i] - at).abs() <= slab_half { slab += a }
+                if s.p0 <= at && s.p1 >= at {
+                    crossing += 1
+                    across.join(s)
+                }
+            }
+            if l_count < min_child || r_count < min_child { continue }
+            let l_bb = left.box_area()
+            let r_bb = right.box_area()
+            let gain = clamp((ch_bb - (l_bb + r_bb)) / ch_bb, -0.5, 1.0)
+            let cross_fill = if across.q0 <= across.q1 { clamp((across.q1 - across.q0) / span_q, 0.0, 1.0) } else { 0.0 }
+            let smaller = if l_count < r_count { l_count } else { r_count }
+            let feats: [f32; 16] = [
+                frac.to_f32(),
+                ((frac - 0.5).abs() * 2.0).to_f32(),
+                if axis >= 2 { 1.0 } else { 0.0 },
+                clamp(span_p / max_wh, 0.0, 1.5).to_f32(),
+                clamp(l_area / area3, 0.0, 1.0).to_f32(),
+                clamp(smaller.to_f64() / nf.to_f64() * 2.0, 0.0, 1.0).to_f32(),
+                clamp(l_bb / ch_bb, 0.0, 1.5).to_f32(),
+                clamp(r_bb / ch_bb, 0.0, 1.5).to_f32(),
+                gain.to_f32(),
+                clamp(l_area / l_bb, 0.0, 1.0).to_f32(),
+                clamp(r_area / r_bb, 0.0, 1.0).to_f32(),
+                clamp(slab / area3, 0.0, 1.0).to_f32(),
+                cross_fill.to_f32(),
+                clamp(crossing.to_f64() / nf.to_f64(), 0.0, 1.0).to_f32(),
+                clamp(fill, 0.0, 1.0).to_f32(),
+                clamp(depth.to_f64() / 5.0, 0.0, 1.0).to_f32(),
+            ]
+            out.push(Cut { axis, at, score: sculta.uv_policy.score_split_cut(feats) })
+        }
+    }
+    out
+}
+
+/// The faces on each side of a cut, by where their centres project.
+pub fn partition_by_cut(ch: Chart, cut: Cut) -> (Vec<u64>, Vec<u64>) {
+    let d = cut_axis(cut.axis)
+    let a: Vec<u64> = []
+    let b: Vec<u64> = []
+    for i in 0..ch.faces.len() {
+        let c = centroid_of(ch, i)
+        if c[0] * d[0] + c[1] * d[1] <= cut.at { a.push(ch.faces[i]) } else { b.push(ch.faces[i]) }
+    }
+    (a, b)
+}
