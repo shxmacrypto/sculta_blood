@@ -1,0 +1,210 @@
+namespace sculta.lang
+
+fn put(mut sc: sculta.scene.Scene, src: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    match try eval_script(mut sc, .Pipe, src) { .Ok(_) => "", .Err(e) => e.msg.clone() }
+}
+
+fn put_compact(mut sc: sculta.scene.Scene, src: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    match try eval_script(mut sc, .Compact, src) { .Ok(_) => "", .Err(e) => e.msg.clone() }
+}
+
+priv fn strict() -> sculta.scene.Scene {
+    let sc = sculta.scene.Scene.new()
+    sc.strict_manifold = true
+    sc
+}
+
+priv fn names(sc: sculta.scene.Scene) -> str { std.text.join(sc.part_names(), " ") }
+
+priv fn face_count(sc: sculta.scene.Scene, name: str) -> u64 {
+    if sc.try_get_part(name) is .Some(m) { m.faces.len() } else { 0 }
+}
+
+/// Everything about the parts that a later operation could see, as a number.
+priv fn print_of(sc: sculta.scene.Scene) -> str {
+    let out = ""
+    for n in sc.part_names() {
+        let k = sculta.op_cache.OpKeyBuilder.new()
+        if sc.try_get_part(n) is .Some(m) { k.mesh(m) }
+        if k.finish(std.u32.MAX) is .Some(done) { out.push("$n ${done.hash.0} ${done.hash.1}\n") }
+    }
+    out
+}
+
+test "undo then edit restores the whole history before the eval" {
+    provide { std.sys.Host } {
+        let s = sculta.scene.Scene.new()
+        assert put(mut s, "a = box(2,2,2)") == ""
+        assert put(mut s, "undo()\nc = box(1,1,5)") == ""
+        assert names(s) == "c"
+        s.undo()?
+        assert names(s) == "a"
+        s.undo()?
+        assert names(s) == ""
+        let last = try s.undo()
+        assert last.is_err()
+    }
+}
+
+test "queries and checkpoints keep the last edit undoable" {
+    provide { std.sys.Host } {
+        let s = sculta.scene.Scene.new()
+        assert put(mut s, "a = box(2,2,2)") == ""
+        let rev = s.revision()
+        let seen = eval_script(mut s, .Pipe, "section(a,0)")?
+        assert seen.text.contains("query: section(a")
+        assert put_compact(mut s, "ckpt saved") == ""
+        assert s.revision() == rev
+        s.undo()?
+        assert names(s) == ""
+        s.rollback("saved")?
+        assert names(s) == "a"
+    }
+}
+
+test "undos without an edit make no other frame" {
+    provide { std.sys.Host } {
+        let s = sculta.scene.Scene.new()
+        for src in ["w = 2", "units(\"mm\")", "w = 3"] { assert put(mut s, src) == "" }
+        assert put_compact(mut s, "undo\nundo") == ""
+        assert s.get_scalar("w") == .Some(2.0)
+        assert s.unit() == sculta.units.Unit.Meter
+        s.undo()?
+        assert s.get_scalar("w") == .None
+    }
+}
+
+test "settings and scalars changed after undo count as edits" {
+    provide { std.sys.Host } {
+        for edit in ["w = 2", "units(\"mm\")", "pivot(\"base\")"] {
+            let s = sculta.scene.Scene.new()
+            assert put(mut s, "a = box(2,2,2)") == ""
+            assert put(mut s, "undo()\n$edit") == ""
+            s.undo()?
+            assert names(s) == "a"
+            assert s.get_scalar("w") == .None
+            assert s.unit() == sculta.units.Unit.Meter
+        }
+    }
+}
+
+test "a failed eval keeps scalars and parts" {
+    provide { std.sys.Host } {
+        let s = strict()
+        assert put(mut s, "v = 7\nbase = box(1,1,1)") == ""
+        for bad in ["floor(1e309)", "max(1, 1e309)", "clamp(5, 0, 1e309)"] {
+            assert put(mut s, "base = box(9,9,9)\nv = $bad") == "line 2: non-finite number '1e309' (out of range)"
+            assert s.get_scalar("v") == .Some(7.0)
+            assert face_count(s, "base") == 6
+        }
+        assert put(mut s, "v = pow(10, 400)") == "line 1: pow(): non-finite numeric result (inf)"
+        assert s.get_scalar("v") == .Some(7.0)
+    }
+}
+
+test "a lone bare mesh becomes result" {
+    provide { std.sys.Host } {
+        let s = strict()
+        assert put(mut s, "box(4, 2, 0.4) | cut(cyl(0.5, 1))") == ""
+        assert names(s) == "result"
+    }
+}
+
+test "a bare mesh next to a part is refused with the repair" {
+    provide { std.sys.Host } {
+        let s = strict()
+        assert put(mut s, "plate = box(4, 2, 0.4)") == ""
+        let cases: [(str, str, str); 5] = [
+            ("plate = box(4, 2, 0.4)\nplate | cut(cyl(0.5, 1))", "line 2:", "plate = plate | cut(...)"),
+            ("plate | cut(cyl(0.5, 1)) | move(1, 0, 0)", "prefix the statement with 'plate = '", "plate = plate | cut(...) | ..."),
+            ("box(1, 1, 1)", "line 1:", "name = ..."),
+            ("_tmp = box(1, 1, 1)\n_tmp", "line 2:", "name = ..."),
+            ("plate = box(4, 2, 0.4)\n[box(1, 1, 1)]", "line 2:", "union([...])"),
+        ]
+        for c in cases {
+            let e = put(mut s, c.0)
+            assert e.contains(c.1) && e.contains(c.2)
+            assert names(s) == "plate"
+            assert face_count(s, "plate") == 6
+        }
+    }
+}
+
+test "statements that build nothing stay legal after parts exist" {
+    provide { std.sys.Host } {
+        let s = strict()
+        let src = "units(\"mm\")\nbase = box(12, 8, 3) | cut(cyl(1.5, 4))\nknob = sphere(2, at=(20, 0, 0))\nsection(base, 0.5)\nclearance(base, knob)\nfeatures(base)\nsmooth(40)\nknob\n2 + 3\n# done"
+        assert put(mut s, src) == ""
+        assert names(s) == "base knob"
+        assert s.unit() == sculta.units.Unit.Millimeter
+    }
+}
+
+test "helpers with an underscore stay out of the scene" {
+    provide { std.sys.Host } {
+        let s = strict()
+        assert put(mut s, "_blank = box(10, 10, 2)\n_bore = cyl(2, 8)\npart = _blank | cut(_bore)\nother = cyl(1, 2, at=(20, 0, 0))") == ""
+        assert names(s) == "other part"
+        assert put(mut s, "again = _blank").contains("`_`-prefixed names are local to a single eval")
+    }
+}
+
+/// Runs the scripts side by side without and with an operation cache; the scenes must stay equal.
+priv fn cache_differs(budget: u64, scripts: [str]) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let plain = sculta.scene.Scene.new()
+    let cached = sculta.scene.Scene.new()
+    cached.enable_op_cache(budget)
+    for src in scripts {
+        let want = put(mut plain, src)
+        let got = put(mut cached, src)
+        if want != got { return "$src: $got instead of $want" }
+        if print_of(plain) != print_of(cached) { return "the scenes differ after $src" }
+    }
+    ""
+}
+
+priv fn workshop(hole: str, knob: str) -> str {
+    "plate = box(12, 6, 1) | bevel(vertical, 0.4, segs=2) | cut(cyl($hole, 3), at=[(2*i-4, 1.5, 0) for i in range(5)])\n$knob = sphere(1) | smooth_add(cyl(0.5, 2), 0.3) | move(0, 0, 6)\nrock = icosphere(1.5, 3) | decimate(0.5) | unwrap() | move(12, 0, 0)\nlid = plate | extrude(top, 0.5) | move(0, 12, 0)"
+}
+
+test "a scene that remembers operations equals one that does not" {
+    provide { std.sys.Host } {
+        let first = workshop("0.3", "knob")
+        let steps = [first.clone(), first.clone(), workshop("0.35", "knob"), first.clone(), workshop("0.3", "handle"), "plate = plate | cut(box(1, 1, 3))", first.clone()]
+        let wrong = cache_differs(67108864, steps)
+        assert wrong == ""
+    }
+}
+
+test "a cache that keeps running full changes nothing" {
+    provide { std.sys.Host } {
+        let steps: Vec<str> = []
+        for r in ["3", "4", "3", "5", "3", "4"] { steps.push("ball = sphere($r) | cut(box(2, 2, 20))\nring = ball | cut(cyl(1.5, 20, axis=x))") }
+        let wrong = cache_differs(300000, steps)
+        assert wrong == ""
+    }
+}
+
+test "repair notes, errors and functions match with a cache too" {
+    provide { std.sys.Host } {
+        let noted = "skin = icosphere(1, 2) | unwrap()\nfixed = box(1, 1, 1, at=(5, 0, 0)) | repair()"
+        let bad = "bad = box(2, 2, 1) | inset(top, 5)"
+        let wide = "wide = box(2, 2, 1) | cut(cyl(0.4, 3), at=[(0.5, 0.5, 0), (-0.5, -0.5, 0)])"
+        let steps = [noted.clone(), noted.clone(), "other = box(1, 1, 1, at=(5, 0, 0)) | repair()", bad.clone(), wide.clone(), bad.clone(), wide.clone()]
+        let wrong = cache_differs(67108864, steps)
+        assert wrong == ""
+    }
+}
+
+test "a repeated operation comes from the cache" {
+    provide { std.sys.Host } {
+        let s = sculta.scene.Scene.new()
+        s.enable_op_cache(67108864)
+        assert put(mut s, "a = box(4,4,1) | cut(cyl(1,3))") == ""
+        assert s.cache.len() == 1
+        assert put(mut s, "a = box(4,4,1) | cut(cyl(1,3))") == ""
+        assert s.cache.len() == 1
+        assert put(mut s, "a = box(4,4,1) | cut(cyl(1.1,3))") == ""
+        assert s.cache.len() == 2
+    }
+}

@@ -5,6 +5,9 @@ namespace sculta.lang
 fn Run.mesh_op(mut r: Run, mut sc: sculta.scene.Scene, move m: sculta.mesh.PolyMesh, name: str, move a: Args, line: u32, head: str) -> sculta.mesh.PolyMesh needs { std.sys.Fs } fails { sculta.Error } {
     r.pool.keep_nudges(mut m)
     let node = a.node
+    let key: Option<sculta.op_cache.OpKey> = if sc.has_op_cache() { r.cache_key(sc, m, name, a) } else { .None }
+    if key is .Some(k) && sc.cached_op(k) is .Some(hit) { return std.mem.replace(mut hit.mesh, sculta.mesh.PolyMesh.new()) }
+    let mark = sc.op_mark()
     let out = match try r.run_op(mut sc, move m, name, move a, line) {
         .Ok(made) => made
         .Err(e) => { fail with_usage(name, at(line, "| $name()", e)) }
@@ -16,8 +19,60 @@ fn Run.mesh_op(mut r: Run, mut sc: sculta.scene.Scene, move m: sculta.mesh.PolyM
         let pair = "$left $name ${r.operand_label(node)}"
         let ctx = "line $line: | $name()"
         sc.accept_boolean_nudges_with_operands(ctx, part, .Some(pair), shifts) catch { e => { fail r.scene_error(ctx, e) } }
+        return out
+    }
+    if key is .Some(k) {
+        let made = sculta.op_cache.OpResult { mesh: move out, checks: sculta.scene.Checks {} }
+        sc.store_op(move k, mark, made)
+        return std.mem.replace(mut made.mesh, sculta.mesh.PolyMesh.new())
     }
     out
+}
+
+/// Identifies a costly operation by everything it reads, for the operation cache.
+fn Run.cache_key(r: Run, sc: sculta.scene.Scene, m: sculta.mesh.PolyMesh, name: str, a: Args) -> Option<sculta.op_cache.OpKey> {
+    let costly = "bevel bisect decimate deform extrude imprint inset lod remesh repair shell solidify subdiv subsurf unwrap uv"
+    if !has_name(costly, name) && !is_boolean(name) && !is_smooth_boolean(name) { return .None }
+    let k = sculta.op_cache.OpKeyBuilder.new()
+    k.text(name)
+    // The report of a repair names the part.
+    if name == "repair" { k.text(r.target) }
+    k.mesh(m)
+    k.word(a.pos.len())
+    for v in a.pos { r.pool.describe(v, mut k) }
+    for w in a.kw {
+        k.text(w.name)
+        r.pool.describe(w.val, mut k)
+    }
+    sc.op_key(move k)
+}
+
+fn Pool.describe(p: Pool, v: Val, mut k: sculta.op_cache.OpKeyBuilder) {
+    match v {
+        .Num(n) => {
+            k.word(1)
+            k.float(n)
+        }
+        .Bool(b) => k.word(if b { 258 } else { 2 })
+        .Str(s) => {
+            k.word(3)
+            k.text(s)
+        }
+        .Axis(s) => {
+            k.word(4)
+            k.text(s)
+        }
+        .List(xs) => {
+            k.word(5 | xs.len() << 8)
+            for x in xs { p.describe(x, mut k) }
+        }
+        .Mesh(i) => {
+            k.word(6)
+            k.mesh(p.slots[i.to_u64()].mesh)
+        }
+        // A function can read variables that the key would miss.
+        .Fn(_) => k.reject()
+    }
 }
 
 /// How the first argument of a call is written, shortened.
