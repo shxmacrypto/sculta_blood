@@ -635,7 +635,7 @@ fn Run.include(mut r: Run, mut sc: sculta.scene.Scene, a: Args) -> Val needs { s
     r.code.pos = back
     r.dir = outer
     r.target = target
-    let _ = r.includes.pop() catch { _ => "" }
+    r.includes.truncate(r.includes.len() - 1)
     .Bool(true)
 }
 
@@ -718,7 +718,7 @@ fn load_csv(sc: sculta.scene.Scene, a: Args) -> Val needs { std.sys.Fs } fails {
 /// The number a word spells, or NaN.
 fn number_word(s: str) -> f64 {
     let t: view str = if s.starts_with("+") && !s.starts_with("+-") { s[1..] } else { s[0..] }
-    std.num.parse_f64(t) catch { _ => std.f64.INFINITY - std.f64.INFINITY }
+    std.num.parse_f64(t) catch { std.Malformed { .. } => std.f64.INFINITY - std.f64.INFINITY }
 }
 
 fn load_json(sc: sculta.scene.Scene, a: Args) -> Val needs { std.sys.Fs } fails { sculta.Error } {

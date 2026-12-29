@@ -91,14 +91,17 @@ fn Repair.fix_line(mut r: Repair, n: u64, err: str, trial: (str) -> str) -> bool
 /// `line N: ...` is about line N. 0 when there is none.
 fn error_line(err: str) -> u64 {
     if !err.starts_with("line ") { return 0 }
-    let end = err.find(":") catch { _ => { return 0 } }
-    std.num.parse_u64(err[5..end].trim()) catch { _ => 0 }
+    let end = err.find(":") catch { std.NotFound { .. } => { return 0 } }
+    std.num.parse_u64(err[5..end].trim()) catch {
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
 }
 
 /// Drops the list of accepted names, which a fix makes redundant.
 fn without_names(err: str) -> str {
-    let from = err.find("; accepted: ") catch { _ => { return err.clone() } }
-    let to = err.find_from(" (usage:", from) catch { _ => err.len() }
+    let from = err.find("; accepted: ") catch { std.NotFound { .. } => { return err.clone() } }
+    let to = err.find_from(" (usage:", from) catch { std.NotFound { .. } => err.len() }
     "${err[..from]}${err[to..]}"
 }
 
@@ -155,7 +158,7 @@ fn openscad_fn(line: str) -> str {
     let out = line.replace(r"$fn", "segs")
     for special in [r"$fa", r"$fs"] {
         while out.contains(special) {
-            let at = out.find(special) catch { _ => { return out } }
+            let at = out.find(special) catch { std.NotFound { .. } => { return out } }
             let (from, to) = argument_span(out, at)
             out = "${out[..from]}${out[to..]}"
         }
@@ -170,7 +173,7 @@ fn method_chain(line: str) -> str {
     for i in 0..line.len() {
         if line.byte(i) == '.' && !quoted[i] && is_method_dot(line, i) { out.push_str(" | ") } else { out.push_byte(line.byte(i)) }
     }
-    out.to_str() catch { _ => line.clone() }
+    out.to_str() catch { std.Malformed { .. } => line.clone() }
 }
 
 fn is_letter(c: u8) -> bool { is_name_byte(c) && !(c >= '0' && c <= '9') }
@@ -187,9 +190,9 @@ fn is_method_dot(s: str, i: u64) -> bool {
 
 /// The quoted text after `prefix`, or empty.
 fn quoted_after(s: str, prefix: str) -> str {
-    let at = s.find(prefix) catch { _ => { return "" } }
+    let at = s.find(prefix) catch { std.NotFound { .. } => { return "" } }
     let from = at + prefix.len()
-    let to = s.find_from("'", from) catch { _ => { return "" } }
+    let to = s.find_from("'", from) catch { std.NotFound { .. } => { return "" } }
     s[from..to].clone()
 }
 
@@ -241,7 +244,7 @@ fn fillet_to_bevel(line: str, name: str, rounded: bool, mut note: str) -> str {
 
 /// `p = a - b + c` on meshes becomes `p = a | cut(b) | add(c)`.
 fn mesh_arithmetic(line: str) -> str {
-    let eq = line.find("=") catch { _ => { return line.clone() } }
+    let eq = line.find("=") catch { std.NotFound { .. } => { return line.clone() } }
     let name = line[..eq].trim()
     let plain = !name.is_empty() && !(eq + 1 < line.len() && line.byte(eq + 1) == '=')
     for i in 0..name.len() { if !is_name_byte(name.byte(i)) { plain = false } }
@@ -284,7 +287,7 @@ fn mesh_arithmetic(line: str) -> str {
 
 /// `rotate([0,0,45])` becomes `rotate(0,0,45)`.
 fn unwrap_vector(line: str, err: str) -> str {
-    let end = err.find("():") catch { _ => { return line.clone() } }
+    let end = err.find("():") catch { std.NotFound { .. } => { return line.clone() } }
     let from = end
     while from > 0 && is_name_byte(err.byte(from - 1)) { from -= 1 }
     let name: str = err[from..end].clone()
@@ -351,7 +354,7 @@ fn drop_center(line: str, mut note: str) -> str {
     if at == NOWHERE { return line.clone() }
     let (from, to) = argument_span(line, at)
     if to < at { return line.clone() }
-    let eq = line.find_from("=", at) catch { _ => { return line.clone() } }
+    let eq = line.find_from("=", at) catch { std.NotFound { .. } => { return line.clone() } }
     let value: str = line[eq + 1..std.num.max(eq + 1, to)].trim().clone()
     let v = lower(value)
     if v == "false" { note = "primitives are centered on the origin; add | align(z, min, 0) to rest one on z=0" }
@@ -379,7 +382,7 @@ fn find_code(line: str, pat: str, from: u64) -> u64 {
     let quoted = in_strings(line)
     let at = from
     loop {
-        at = line.find_from(pat, at) catch { _ => { return NOWHERE } }
+        at = line.find_from(pat, at) catch { std.NotFound { .. } => { return NOWHERE } }
         if !quoted[at] { return at }
         at += 1
     }

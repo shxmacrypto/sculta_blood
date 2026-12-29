@@ -592,14 +592,10 @@ fn Run.comprehension(mut r: Run, mut sc: sculta.scene.Scene, n: Node, clause_at:
                 r.locals.push((w, values[k].clone()))
             }
         }
-        let keep = true
-        for k in 0..conds {
+        let keep = for k in 0..conds {
             let cond = r.code.kids[first_cond + k]
-            if !truthy(r.eval(mut sc, cond)?) {
-                keep = false
-                break
-            }
-        }
+            if !truthy(r.eval(mut sc, cond)?) { break false }
+        } else { true }
         if !keep { continue }
         if left > 1 {
             r.comprehension(mut sc, n, first_cond + conds, left - 1, mut out)?

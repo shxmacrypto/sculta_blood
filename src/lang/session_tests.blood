@@ -208,3 +208,17 @@ test "a repeated operation comes from the cache" {
         assert s.cache.len() == 2
     }
 }
+
+test "a proven solid stays proven through a boolean, a turn and an even scale" {
+    provide { std.sys.Host } {
+        let s = strict()
+        assert put(mut s, "a = box(4,4,1) | cut(cyl(1,3)) | rot(10,20,30) | scale(2)\nb = box(4,4,1) | cut(cyl(1,3)) | scale(1,2,1)") == ""
+        let proven = if s.try_get_part("a") is .Some(a) { a.certificates() } else { (false, false) }
+        assert proven == (true, true)
+        // Far away from the origin nothing is taken for granted, and the part is still checked.
+        assert put(mut s, "c = box(1,1,1) | move(1e7,0,0) | rot(0,0,30)") == ""
+        assert s.has_part("c")
+        let box = sculta.math.Aabb.empty()
+        assert !keeps_shape(box)
+    }
+}
