@@ -1,0 +1,247 @@
+namespace sculta.lang
+
+priv fn volume(s: sculta.scene.Scene, name: str) -> f64 {
+    if s.try_get_part(name) is .Some(m) { m.signed_volume() } else { -1.0 }
+}
+
+test "state: a failed eval restores the scene before it, not the middle of the script" {
+    provide { std.sys.Host } {
+        let s = scene_of("a = box(1, 1, 1)\ncheckpoint(\"v1\")")?
+        assert put(mut s, "a = box(5, 5, 5)\ncheckpoint(\"leaked\")\nsection(a, 0.0)\nrollback(\"v1\")\nb = box(-1, 1, 1)") != ""
+        assert volume(s, "a") == 1.0 && (try s.rollback("leaked")).is_err() && s.take_notes().is_empty()
+        assert put(mut s, "a = box(2, 2, 2)") == "" && volume(s, "a") == 8.0
+        assert put(mut s, "undo()") == "" && volume(s, "a") == 1.0
+        assert put(mut s, "a = box(3, 3, 3)") == ""
+        assert put(mut s, "undo()\nb = box(-1, 1, 1)") != "" && volume(s, "a") == 27.0
+    }
+}
+
+test "state: names in a script follow its own rollback and del" {
+    provide { std.sys.Host } {
+        let s = scene_of("x = 2\na = box(1, 1, 1)\ncheckpoint(\"c1\")\nx = 9\na = box(5, 5, 5)\nrollback(\"c1\")\nb = a\nc = box(x, 1, 1)")?
+        assert volume(s, "b") == 1.0 && volume(s, "c") == 2.0
+        assert error_of("a = box(1, 1, 1)\ndel(\"a\")\nb = a") != "(no error)"
+    }
+}
+
+test "state: a rollback brings the same observation back" {
+    provide { std.sys.Host } {
+        let s = scene_of("base = sphere(1.5, segs=32)\nbracket = box(2, 1, 0.5, at=(3, 0, 0))")?
+        let before = s.observe(0.0, .None)
+        s.checkpoint("v1")
+        assert put(mut s, "base = box(5, 5, 5)\nextra = cyl(0.5, 2, at=(-3, 0, 0))") == ""
+        s.rollback("v1")?
+        assert s.observe(0.0, .None).text == before.text && before.ok
+        s.undo()?
+        assert s.part_names().len() == 3
+        s.rollback("v1")?
+        assert s.observe(0.0, .None).text == before.text
+    }
+}
+
+test "state: the way back is named when there is none" {
+    provide { std.sys.Host } {
+        let s = scene_of("a = box(1, 1, 1)\ncheckpoint(\"alpha\")\ncheckpoint(\"beta\")")?
+        let e = put(mut s, "rollback(\"nope\")")
+        assert e.contains("unknown checkpoint 'nope'") && e.contains("alpha") && e.contains("beta")
+
+        let p = sculta.scene.Scene.new()
+        let pipe = put(mut p, "a = box(1, 1, 1)\na = box(2, 2, 2)\nundo()")
+        assert pipe.contains("nothing to undo") && pipe.contains("eval") && pipe.contains("checkpoint(") && pipe.contains("rollback(") && p.part_names().is_empty()
+        let compact = put_compact(mut p, "new a box 1 1 1\nnew a box 2 2 2\nundo")
+        assert compact.contains("nothing to undo") && compact.contains("ckpt ") && compact.contains("rb ") && p.part_names().is_empty()
+        assert put(mut p, "a = box(1, 1, 1)\ncheckpoint(\"x\")\na = box(2, 2, 2)\nrollback(\"x\")") == "" && volume(p, "a") == 1.0
+        assert put_compact(mut p, "new a box 1 1 1\nckpt x\nnew a box 2 2 2\nrb x") == "" && volume(p, "a") == 1.0
+    }
+}
+
+test "state: one undo per eval, also after rollbacks in a script" {
+    provide { std.sys.Host } {
+        for compact in [false, true] {
+            let s = sculta.scene.Scene.new()
+            s.checkpoint("empty")
+            for i in 1..=64 { assert put(mut s, "p = box($i,1,1)") == "" }
+            assert (if compact { put_compact(mut s, "rb empty\nrb empty") } else { put(mut s, "rollback(\"empty\")\nrollback(\"empty\")") }) == ""
+            assert s.part_names().is_empty()
+            for i in 0..64 {
+                s.undo()?
+                assert (volume(s, "p") - (64 - i).to_f64()).abs() < 1e-9
+            }
+            assert (try s.undo()).is_err()
+        }
+    }
+}
+
+test "state: the default part is the last one still assigned" {
+    provide { std.sys.Host } {
+        let s = scene_of("z = box(1,1,1)\na = box(2,2,2)\ntmp = box(3,3,3)")?
+        s.checkpoint("before")
+        assert put(mut s, "del(\"tmp\")") == "" && s.last_part_name() == .Some("a")
+        assert put(mut s, "z = box(4,4,4)") == "" && s.last_part_name() == .Some("z")
+        s.undo()?
+        assert s.last_part_name() == .Some("a")
+        s.rollback("before")?
+        assert s.last_part_name() == .Some("tmp")
+        let m = s.map_world_vertices { p => p }
+        m.remove_part("tmp")?
+        assert m.last_part_name() == .Some("a")
+        m.remove_part("a")?
+        m.remove_part("z")?
+        assert m.last_part_name().is_none()
+    }
+}
+
+test "state: scalars stay for the next eval, helpers do not" {
+    provide { std.sys.Host } {
+        let s = strict()
+        assert put(mut s, "units(\"mm\")\nm = 2.0\nz1 = 16\nz2 = 32\nh = 10.0\n_local_only = 999.0") == ""
+        assert s.get_scalar("m") == .Some(2.0) && s.get_scalar("_local_only").is_none()
+        assert put(mut s, "center_dist = m * (z1 + z2) / 2\npinion = gear(z1, m=m, h=h, bore=5, z0=0)\nwheel = gear(z2, m=m, h=h, bore=8, rot=(0, 0, 180 / z2), at=(center_dist, 0, 0), z0=0)") == ""
+        assert names(s) == "pinion wheel" && s.get_scalar("center_dist") == .Some(48.0)
+        assert put(mut s, "x = _local_only") != "" && put(mut s, "m = 99.0\nbad = box(0, 1, 1)") != "" && s.get_scalar("m") == .Some(2.0)
+    }
+}
+
+test "state: a failed assert takes the whole eval back" {
+    provide { std.sys.Host } {
+        let s = strict()
+        assert put(mut s, """
+base = box(10, 10, 1, z0=0)
+arm = box(4, 0.5, 0.5, at=(2, 0, 1.5))
+post = box(1, 1, 3, at=(0, 6, 0), z0=0)
+drawer = box(2, 2, 1, at=(0, -3, 1.5))
+assert grounded(base, z=0)
+assert clearance(arm, post) > 4.0
+assert swing_clear(arm, post, origin=(0, 0, 1.5), axis=z, deg=90, steps=16, tol=2) > 1.0
+assert slide_clear(drawer, post, dir=x, dist=4, steps=12) > 5.0
+""") == ""
+        let e = put(mut s, "blocker = box(1, 1, 3, at=(2, 2, 0), z0=0)\nassert swing_clear(arm, blocker, origin=(0, 0, 1.5), axis=z, deg=90, steps=16) >= 0.01, \"arm hits blocker\"")
+        assert e.contains("arm hits blocker") && e.contains("delta=") && !s.has_part("blocker")
+        for src in ["a = box(2, 2, 2)\nb = box(2, 2, 2, at=(0.5, 0, 0))\nassert clearance(a, b) >= 0", "floating = box(1, 1, 1, at=(0, 0, 50))\nassert connected()"] {
+            match try eval_script_typed(mut s, .Pipe, src) { .Ok(_) => { assert false }, .Err(e) => { assert e.is_invariant_violation() } }
+        }
+        assert s.part_names().len() == 4
+    }
+}
+
+test "state: empty and open results say what is wrong in both modes" {
+    provide { std.sys.Host } {
+        let s = sculta.scene.Scene.new()
+        s.strict_manifold = false
+        assert put(mut s, "x = box(1, 1, 1) | intersect(box(1, 1, 1), at=(5, 0, 0))") == ""
+        let w = std.text.join(s.observe(0.0, .None).warnings, " | ")
+        assert w.contains("part 'x' is empty") && w.contains("do not overlap") && !w.contains("invalid solid")
+
+        let o = strict()
+        o.insert_asset("open_box.obj", std.bytes.of_str("v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv 0 0 1\nv 1 0 1\nv 1 1 1\nv 0 1 1\nf 1 4 3 2\nf 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\n"))
+        let refused = put(mut o, "cup = load(\"open_box.obj\")")
+        o.strict_manifold = false
+        let seen = eval_script(mut o, .Pipe, "cup = load(\"open_box.obj\")")?
+        let warned = std.text.join(seen.warnings, " | ")
+        assert warned.contains("part 'cup' invalid solid") && warned.contains("B=4")
+        for t in [refused, warned] { assert t.contains("at (0.500, 0.500, 1.000) [4 bad edges, coplanar at z=1.000]") && t.contains("| solidify(t)") }
+        assert o.observe(0.0, .None).warnings == seen.warnings
+        let moved = std.text.join(eval_script(mut o, .Pipe, "cup = cup | move(0,0,2)")?.warnings, " | ")
+        assert moved.contains("coplanar at z=3.000") && !moved.contains("z=1.000")
+    }
+}
+
+test "state: a loaded open sheet points to solidify, not to a cutter" {
+    provide { std.sys.Host } {
+        let s = strict()
+        s.insert_asset("sheet.obj", std.bytes.of_str("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"))
+        let e = put(mut s, "p = load(\"sheet.obj\")")
+        assert e.contains("B=3") && e.contains("| solidify(t)") && !e.contains("cutter") && s.part_names().is_empty()
+        assert put(mut s, "p = load(\"sheet.obj\") | solidify(0.05)") == "" && names(s) == "p"
+    }
+}
+
+test "state: moves keep what was proven, unless rounding may close a gap" {
+    provide { std.sys.Host } {
+        let pair = "p = box(1, 1, 1) | array(2, step=(1 + 3e-9, 0, 0))"
+        // Doubles near 2500 keep a gap of 3e-9; near 5e7 both faces round to the same place.
+        assert error_of("$pair | move(2500, 0, 0)") == "(no error)"
+        let s = strict()
+        assert put(mut s, "$pair | move(50000000, 0, 0)").contains("overlap")
+    }
+}
+
+test "state: a part and an instance cannot share a node name" {
+    provide { std.sys.Host } {
+        let pegs = "_p = cyl(0.5, 2)\ninst(_p, at=[(0, 0, 1.5), (2, 0, 1.5)], name=\"peg\")"
+        let a = error_of("peg_0 = box(1, 1, 1, at=(5, 5, 5))\n$pegs")
+        assert a.contains("'peg_0'") && a.contains("is already a part")
+        let b = error_of("$pegs\npeg_1 = box(1, 1, 1, at=(5, 5, 5))")
+        assert b.contains("'peg_1'") && b.contains("instance set 'peg'")
+        let c = error_of("lamp = box(1, 1, 1)\n_q = sphere(0.3)\ninst(_q, at=[(3, 0, 0)], name=\"lamp\")")
+        assert c.contains("'lamp'") && c.contains("is already a part")
+        let s = scene_of("tree = cone(1, 0, 2)\ninst(tree, at=[(3, 0, 0), (6, 0, 0)])\n$pegs\npeg_2 = box(1, 1, 1, at=(9, 9, 9))")?
+        assert s.has_part("tree") && s.has_part("peg_2") && s.total_instance_count() == 4
+    }
+}
+
+/// The scales of three to four rocks, as text.
+priv fn scales(n: u64, scale: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    match try scene_of("_r = box(1, 1, 1)\ninst(_r, at=[(2*k, 0, 0) for k in range($n)], scale=$scale, name=\"rock\")") {
+        .Ok(s) => std.text.join(["${num_text(p.trs.scale[0])},${num_text(p.trs.scale[1])},${num_text(p.trs.scale[2])}" for p in s.placed_nodes()], " ")
+        .Err(e) => e.msg.clone()
+    }
+}
+
+test "state: a list of three scales for three instances is refused as ambiguous" {
+    provide { std.sys.Host } {
+        assert scales(2, "[0.5 + 0.25*k for k in range(2)]") == "0.5,0.5,0.5 0.75,0.75,0.75"
+        assert scales(4, "[0.5 + 0.25*k for k in range(4)]") == "0.5,0.5,0.5 0.75,0.75,0.75 1,1,1 1.25,1.25,1.25"
+        let e = scales(3, "[0.5 + 0.25*k for k in range(3)]")
+        assert e.contains("ambiguous") && e.contains("[(s, s, s), ...]") && e.contains("[(sx, sy, sz)]")
+        assert scales(3, "[(0.5 + 0.25*k, 0.5 + 0.25*k, 0.5 + 0.25*k) for k in range(3)]") == "0.5,0.5,0.5 0.75,0.75,0.75 1,1,1"
+        assert scales(3, "[(1, 2, 3)]") == "1,2,3 1,2,3 1,2,3" && scales(3, "(2, 2, 2)") == "2,2,2 2,2,2 2,2,2"
+        assert scales(3, "0.5") == "0.5,0.5,0.5 0.5,0.5,0.5 0.5,0.5,0.5" && scales(4, "(1, 2, 3)") == "1,2,3 1,2,3 1,2,3 1,2,3"
+        for n in [1u64, 3, 4] { assert scales(n, "[1, 0, 2]").contains("scale must be positive (got 0)") }
+        assert error_of("_p = box(1,1,1)\ninst(_p, [(0,0,0),(2,0,0),(4,0,0)], (0,0,0), (1,2,3))").contains("ambiguous")
+    }
+}
+
+test "state: attached files feed heights, tables and includes" {
+    provide { std.sys.Host } {
+        let s = strict()
+        s.allow_fs_import = false
+        s.insert_asset("relief.asc", std.bytes.of_str("ncols 4\nnrows 4\nxllcorner 0\nyllcorner 0\ncellsize 2.0\n1 2 2 1\n2 5 5 2\n2 5 5 2\n1 2 2 1\n"))
+        s.insert_asset("dims.csv", std.bytes.of_str("name,w,h\nplate,10,4\npost,2,8\n"))
+        s.insert_asset("cfg.json", std.bytes.of_str("{\"enclosure\":{\"w\":20,\"d\":12,\"h\":6},\"holes\":[[-6,0,0],[6,0,0]]}"))
+        s.insert_asset("lib.sculta", std.bytes.of_str("r_base = 5\ndef peg(r=r_base, h=10) = cyl(r, h, z0=0)\n"))
+        assert put(mut s, """
+terrain = heightfield("relief.asc", base=0.0, z_scale=0.5)
+grid_part = heightfield([[1, 2, 1], [2, 4, 2], [1, 2, 1]], cell=1.5, base=0.0)
+rows = load_csv("dims.csv", header=true)
+from_csv = box(rows[0][1], rows[0][2], 2)
+from_json = box(load_json("cfg.json", key="enclosure.w"), load_json("cfg.json", key="enclosure.d"), 6) | cut(cyl(1.5, 8), at=load_json("cfg.json", key="holes"))
+include("lib.sculta")
+r_base = 3
+pin = peg(h=12)
+""") == ""
+        for n in ["terrain", "grid_part", "from_csv", "from_json", "pin"] { assert s.get_invariants(n)?.is_valid_solid() }
+        assert s.get_part("from_csv")?.aabb().size() == sculta.math.v3(10.0, 4.0, 2.0)
+        // The default r=r_base is read when peg runs, so the later value counts.
+        let pin = s.get_part("pin")?.aabb().size()
+        assert (pin.x - 6.0).abs() < 0.2 && (pin.z - 12.0).abs() < 1e-3
+        let e = put(mut s, "x = load_json(\"/etc/hosts\")")
+        assert e.contains("disabled") || e.contains("not registered")
+        assert put(mut s, "include(\"parts.sculta\")").contains("sandboxed")
+        s.insert_asset("cyc_a.sculta", std.bytes.of_str("include(\"cyc_b.sculta\")\n"))
+        s.insert_asset("cyc_b.sculta", std.bytes.of_str("include(\"cyc_a.sculta\")\n"))
+        assert put(mut s, "include(\"cyc_a.sculta\")").contains("cycle")
+    }
+}
+
+test "state: a STEP file names the program that imports it" {
+    provide { std.sys.Host } {
+        let base = std.r#test.TempDir.with_prefix("sculta-step")?.keep()
+        for ext in ["step", "STP"] {
+            let path = std.path.join(base, "a.$ext").replace("\\", "/")
+            std.sys.write_text(path, "ISO-10303-21;\nEND-ISO-10303-21;\n")?
+            let e = error_of("p = load(\"$path\")")
+            assert e.contains("(supported: .glb, .gltf, .obj, .stl, .3mf, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .fbx, .vox, .dxf, .svg)") && e.contains("sculta-cad import-step")
+        }
+    }
+}
