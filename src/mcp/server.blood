@@ -104,7 +104,7 @@ priv fn prepare(args: Vec<str>) -> (Session, Option<str>) needs { std.sys.Host }
 
 /// `sculta mcp`. The requests run in an engine process (`serve_engine`); without one, here.
 pub fn serve_stdio(args: Vec<str>) -> u8 needs { std.sys.Host } fails { sculta.cli.Exit } {
-    let (s, log) = prepare(args.clone())?
+    let (s, log) = prepare(args)?
     if !supervise(args)? { run(mut s, log)? }
     0
 }

@@ -591,3 +591,26 @@ test "approximate booleans are marked" {
         }
     }
 }
+
+test "--max-import-bytes and --max-faces bound what load() reads" {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.Host } {
+            let tmp = std.r#test.TempDir.with_prefix("sculta_import_limits")?
+            defer { let _ = try std.r#test.TempDir.close(move tmp) }
+            let d: str = tmp.path().replace("\\", "/")
+            assert sculta(["eval", "--out", "$d/a.obj", write_script(d, "box.sculta", "a = box(1,1,1)\n")]).code == 0
+            let load = write_script(d, "load.sculta", "b = load(\"$d/a.obj\")\n")
+            assert sculta(["eval", load.clone()]).code == 0
+            let big = sculta(["eval", "--max-import-bytes", "100", load.clone()])
+            assert big.code == 1 && big.err.contains("OBJ exceeds max size (100 bytes)")
+            let many = sculta(["eval", "--max-faces", "2", load.clone()])
+            assert many.code == 1 && many.err.contains("OBJ exceeds max face budget (2)")
+        }
+    }
+}
+
+priv fn write_script(dir: str, name: str, text: str) -> str needs { std.sys.Fs } {
+    let path = "$dir/$name"
+    assert (try std.sys.write_text(path, text)).is_ok()
+    path
+}

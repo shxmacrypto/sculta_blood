@@ -230,7 +230,7 @@ fn server(exe: str, args: Vec<str>, port: u64, cwd: str) -> std.sys.PipeChild ne
 }
 
 /// Both servers on 127.0.0.1, stopped before this returns.
-fn run_http(p: Pair, mut names: Vec<str>, mut reports: Vec<Report>) needs { std.sys.Clock, std.sys.Net, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+fn run_http(p: Pair, mut names: Vec<str>, mut reports: Vec<Report>) needs { std.sys.Clock, std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
     let old = server(sibling(p.reference, "sculta-server"), [], 18841, p.ref_dir)?
     let new = try server(p.tested, ["serve"], 18842, p.new_dir)
     let .Ok(mine) = move new else {

@@ -43,7 +43,7 @@ priv fn run(name: str, args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tas
         let kind: str = args[1].clone()
         let tail = rest(rest(args))
         if kind == "mcp" { return sculta.mcp.serve_engine(tail)? }
-        return sculta.server.serve_engine(tail)?
+        return sculta.server.serve_engine(tail)
     }
     if name == "sculta-mcp" { return sculta.mcp.serve_stdio(args)? }
     if name == "sculta-server" { return sculta.server.serve_http(args)? }

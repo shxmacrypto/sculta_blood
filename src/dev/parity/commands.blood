@@ -100,7 +100,7 @@ fn compare_bytes(mut r: Report, name: str, a: [u8], b: [u8], folders: Vec<str>) 
     } else {
         let p = (try std.text.from_utf8_slice(a)).ok() ?? "not UTF-8"
         let q = (try std.text.from_utf8_slice(b)).ok() ?? "not UTF-8"
-        if text_difference(name, normalise(p, folders.clone()), normalise(q, folders)) is .Some(d) { r.diffs.push(d) }
+        if text_difference(name, normalise(p, folders), normalise(q, folders)) is .Some(d) { r.diffs.push(d) }
     }
 }
 
