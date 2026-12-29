@@ -1,0 +1,474 @@
+/// Wall thickness: rays shot inwards from chosen points of each flat region.
+namespace sculta.print
+
+/// Cosine of 20 degrees: flanks closer to opposite than this make a razor edge.
+priv const COS_20: f64 = 0.9396926207859084
+priv const SIN_10: f64 = 0.17364817766693033
+priv const COS_12: f64 = 0.9781476007338057
+priv const SIN_12: f64 = 0.20791169081775934
+
+/// Everything the wall check looks things up in.
+priv struct Walls {
+    mesh: view sculta.mesh.PolyMesh
+    topo: view Topo
+    pose: view Pose
+    ps: Patches
+    limit: f64
+}
+
+@inline priv fn Walls.vert(w: Walls, v: u32) -> sculta.math.Vec3 { w.mesh.verts[v.to_u64()] }
+
+@inline priv fn is_convex(w: Walls, n: sculta.math.Vec3, e: Rim, other: sculta.math.Vec3) -> bool {
+    let d = w.vert(e.v).sub(w.vert(e.u))
+    let len = d.len()
+    len >= 1e-9 && d.div(len).cross(n).dot(other) > 1e-6
+}
+
+/// Whether three of the normals close around a sharp tip.
+priv fn is_needle(normals: [sculta.math.Vec3]) -> bool {
+    let k = normals.len()
+    for i in 0..k {
+        for j in i + 1..k {
+            if normals[i].dot(normals[j]) > 0.99 { continue }
+            for l in j + 1..k {
+                let c = normals[j].sub(normals[i]).cross(normals[l].sub(normals[i]))
+                let len = c.len()
+                if !len.is_finite() || len < 1e-6 { continue }
+                let axis = c.div(len)
+                if normals[i].dot(axis).abs() > SIN_10 { continue }
+                let (u, v) = ortho_basis(axis)
+                let p0 = v2(normals[i].dot(u), normals[i].dot(v))
+                let p1 = v2(normals[j].dot(u), normals[j].dot(v))
+                let p2 = v2(normals[l].dot(u), normals[l].dot(v))
+                let c0 = p0.x * p1.y - p0.y * p1.x
+                let c1 = p1.x * p2.y - p1.y * p2.x
+                let c2 = p2.x * p0.y - p2.y * p0.x
+                if (c0 > 1e-6 && c1 > 1e-6 && c2 > 1e-6) || (c0 < -1e-6 && c1 < -1e-6 && c2 < -1e-6) { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn add_normal(mut list: Vec<sculta.math.Vec3>, n: sculta.math.Vec3) {
+    for e in list { if e.dot(n) > 0.995 { return } }
+    list.push(n)
+}
+
+/// A razor edge cut flat: across edge `e` lies a cap so narrow that the far flank matters.
+priv fn is_blunt_razor(w: Walls, id: u32, e: Rim) -> bool {
+    let cap = e.patch
+    if cap == NONE || cap == id { return false }
+    let twin: Option<Rim> = .None
+    for r in w.ps.rims_of(cap) {
+        if same_edge(r, e) {
+            twin = .Some(r)
+            break
+        }
+    }
+    let .Some(t) = twin else { return false }
+    let n = w.ps.at(id).normal
+    let mid = w.vert(e.u).add(w.vert(e.v)).mul(0.5)
+    let reach = 1.5 * w.limit
+    if span_across(w.ps.rims_of(cap), w.ps.at(cap).flat(mid), t) >= reach { return false }
+    let normals: Vec<sculta.math.Vec3> = [n]
+    // Patches seen, and how many of them were walked.
+    let seen: Vec<u32> = [id, cap]
+    let queue: Vec<u32> = [cap]
+    let head: u64 = 0
+    while head < queue.len() {
+        let cur = queue[head]
+        head += 1
+        for r in w.ps.rims_of(cur) {
+            let o = r.patch
+            if o == NONE || seen.contains(o) { continue }
+            let to = closest_pt_on_seg_3d(mid, w.vert(r.u), w.vert(r.v)).sub(mid)
+            if to.len() > reach { continue }
+            let on = w.ps.at(o).normal
+            if to.dot(n) < 0.0 {
+                let d = n.dot(on)
+                if d <= -COS_20 { return true }
+                if d < -0.25 { add_normal(mut normals, on) }
+            }
+            if seen.len() < 16 {
+                seen.push(o)
+                queue.push(o)
+            }
+        }
+    }
+    w.vert(e.v).sub(w.vert(e.u)).len() < 2.0 * w.limit && is_needle(normals)
+}
+
+/// Whether vertex `v` of patch `id` is a sharp tip: a flank nearly opposite the patch meets it or
+/// a vertex just below it.
+priv fn is_tip(w: Walls, id: u32, v: u32) -> bool {
+    let n = w.ps.at(id).normal
+    if touches_opposite(w, id, n, v) { return true }
+    let normals: Vec<sculta.math.Vec3> = [n]
+    for f in w.topo.vert_faces.of(v.to_u64()) {
+        let p = w.ps.of_face[f.to_u64()]
+        let fnrm = w.pose.normals[f.to_u64()]
+        if p != NONE && p != id && is_unit(fnrm) && n.dot(fnrm) < -0.25 { add_normal(mut normals, fnrm) }
+    }
+    if is_needle(normals) { return true }
+    let reach = 1.5 * w.limit
+    if !(reach > 0.0) || !reach.is_finite() { return false }
+    // Shortest paths along edges, over at most 64 vertices.
+    let start = w.vert(v)
+    let near: Vec<(u32, f64)> = [(v, 0.0)]
+    let done: Vec<bool> = [false]
+    loop {
+        let pick = near.len()
+        let d = std.f64.INFINITY
+        for i in 0..near.len() {
+            if !done[i] && near[i].1 < d {
+                d = near[i].1
+                pick = i
+            }
+        }
+        if pick == near.len() { return false }
+        done[pick] = true
+        let cur = near[pick].0
+        if cur != v && w.vert(cur).sub(start).dot(n) < 0.0 && touches_opposite(w, id, n, cur) { return true }
+        for nb in w.topo.neighbors.of(cur.to_u64()) {
+            let len = w.vert(nb).sub(w.vert(cur)).len()
+            if !(d + len <= reach + 1e-9) { continue }
+            let at = near.len()
+            for i in 0..near.len() {
+                if near[i].0 == nb {
+                    at = i
+                    break
+                }
+            }
+            if at < near.len() {
+                if d + len < near[at].1 { near[at] = (nb, d + len) }
+            } else if at < 64 {
+                near.push((nb, d + len))
+                done.push(false)
+            }
+        }
+    }
+}
+
+priv fn touches_opposite(w: Walls, id: u32, n: sculta.math.Vec3, v: u32) -> bool {
+    for f in w.topo.vert_faces.of(v.to_u64()) {
+        let p = w.ps.of_face[f.to_u64()]
+        if p != NONE && p != id && n.dot(w.pose.normals[f.to_u64()]) <= -COS_20 { return true }
+    }
+    false
+}
+
+/// Probes just inside pointed corners, at most 32 per patch.
+priv fn tip_samples(w: Walls, id: u32, tris: [PatchTri], mut samples: Vec<Sample>) {
+    // `vertex << 32 | rim << 1 | arriving`, sorted: the ends at one vertex stand together.
+    let p = w.ps.at(id)
+    let ends: Vec<u64> = Vec.with_capacity((p.r1 - p.r0) * 2)
+    for i in p.r0..p.r1 {
+        let r = w.ps.rims[i]
+        if r.a.dist(r.b) < 1e-9 { continue }
+        ends.push((r.u.to_u64() << 32) | (i << 1))
+        ends.push((r.v.to_u64() << 32) | (i << 1) | 1)
+    }
+    ends.sort()
+    let added: u64 = 0
+    let i: u64 = 0
+    while i < ends.len() && added < 32 {
+        let j = i + 1
+        while j < ends.len() && ends[j] >> 32 == ends[i] >> 32 { j += 1 }
+        let v = (ends[i] >> 32).to_u32()
+        let e0 = ends[i]
+        let two = j - i == 2 && (e0 & 1) != (ends[i + 1] & 1)
+        let e1 = if two { ends[i + 1] } else { e0 }
+        i = j
+        if !two { continue }
+        let leaving = w.ps.rims[((if e0 & 1 == 0 { e0 } else { e1 }) & 0xFFFF_FFFF) >> 1]
+        let arriving = w.ps.rims[((if e0 & 1 == 0 { e1 } else { e0 }) & 0xFFFF_FFFF) >> 1]
+        let lo = leaving.a.dist(leaving.b)
+        let li = arriving.a.dist(arriving.b)
+        let o = v2((leaving.b.x - leaving.a.x) / lo, (leaving.b.y - leaving.a.y) / lo)
+        let b = v2((arriving.a.x - arriving.b.x) / li, (arriving.a.y - arriving.b.y) / li)
+        if o.x * b.y - o.y * b.x <= 1e-6 { continue }
+        if o.x * b.x + o.y * b.y <= 0.5 && !is_tip(w, id, v) { continue }
+        let mid = v2(o.x + b.x, o.y + b.y)
+        let len = mid.len()
+        if len <= 1e-6 { continue }
+        for k in [0.15f64, 0.5] {
+            let d = k * w.limit / len
+            if point_over(v2(leaving.a.x + mid.x * d, leaving.a.y + mid.y * d), tris) is .Some(s) {
+                if add_sample(mut samples, s) { added += 1 }
+                break
+            }
+        }
+    }
+}
+
+/// How far the surface goes on beyond edge `e`, walking over patches that bend by under 30 degrees.
+priv fn span_beyond(w: Walls, id: u32, e: Rim, at: sculta.math.Vec3, e_dir: sculta.math.Vec3) -> f64 {
+    let hp = w.ps.at(id)
+    let inward = hp.normal.cross(e_dir.neg())
+    let d = v2(inward.dot(hp.u_axis), inward.dot(hp.v_axis))
+    let len = d.len()
+    if len < 1e-9 { return 0.0 }
+    let dir = v2(d.x / len, d.y / len)
+    let p = hp.flat(at)
+    let reach = 4.0 * w.limit
+    let queue: Vec<u32> = [id]
+    let head: u64 = 0
+    let best = std.f64.INFINITY
+    while head < queue.len() {
+        let cur = queue[head]
+        head += 1
+        for r in w.ps.rims_of(cur) {
+            if same_edge(r, e) { continue }
+            if r.patch != NONE && hp.normal.dot(w.ps.at(r.patch).normal) >= 0.866 {
+                if !queue.contains(r.patch) && dist_pt_seg_3d(at, w.vert(r.u), w.vert(r.v)) <= reach { queue.push(r.patch) }
+                continue
+            }
+            best = best.min(ray_seg_2d(p, dir, hp.flat(w.vert(r.u)), hp.flat(w.vert(r.v))))
+        }
+    }
+    if best.is_finite() { best } else { reach }
+}
+
+/// The ray only cut a convex corner: both flanks go on far enough beside their shared edge.
+priv fn is_corner_hit(w: Walls, id: u32, origin: sculta.math.Vec3, hit: RayHit, other: u32) -> bool {
+    let p = w.ps.at(id)
+    let reach = 3.0 * w.limit
+    let need = 2.0 * w.limit
+    for e in w.ps.rims_of(id) {
+        if e.patch != other { continue }
+        let a = w.vert(e.u)
+        let b = w.vert(e.v)
+        let ab = b.sub(a)
+        let l2 = ab.len_sq()
+        if l2 < 1e-12 { continue }
+        let dir = ab.div(l2.sqrt())
+        if dir.cross(p.normal).dot(w.ps.at(other).normal) <= 1e-6 { continue }
+        if dist_pt_seg_3d(origin, a, b) > reach || dist_pt_seg_3d(hit.point, a, b) > reach { continue }
+        let at = a.add_scaled(ab, (origin.sub(a).dot(ab) / l2).max(0.05).min(0.95))
+        if span_across(w.ps.rims_of(id), p.flat(at), e) >= need && span_beyond(w, other, e, at, dir) >= need { return true }
+    }
+    false
+}
+
+/// Furthest rim point from `apex` over the patch and those that bend little from it. Stops at
+/// `enough`.
+priv fn extent_from(w: Walls, id: u32, apex: sculta.math.Vec3, enough: f64) -> f64 {
+    let n = w.ps.at(id).normal
+    let queue: Vec<u32> = [id]
+    let head: u64 = 0
+    let far: f64 = 0.0
+    while head < queue.len() {
+        let cur = queue[head]
+        head += 1
+        for r in w.ps.rims_of(cur) {
+            let a = w.vert(r.u)
+            let b = w.vert(r.v)
+            far = far.max(a.sub(apex).len()).max(b.sub(apex).len())
+            if far >= enough { return far }
+            if r.patch != NONE && queue.len() < 64 && !queue.contains(r.patch) && n.dot(w.ps.at(r.patch).normal) >= 0.866
+                && dist_pt_seg_3d(apex, a, b) <= 2.0 * enough { queue.push(r.patch) }
+        }
+    }
+    far
+}
+
+/// The same at a convex corner where the two flanks share only a vertex.
+priv fn is_apex_hit(w: Walls, id: u32, origin: sculta.math.Vec3, hit: RayHit, other: u32) -> bool {
+    let way = hit.point.sub(origin)
+    if way.dot(w.ps.at(id).normal) >= -1e-6 || way.dot(hit.normal) <= 1e-6 { return false }
+    let reach = 3.0 * w.limit
+    let need = 2.0 * w.limit
+    // Flanks that share an edge near the hit were judged by `is_corner_hit`.
+    for e in w.ps.rims_of(id) {
+        if e.patch == other && dist_pt_seg_3d(origin, w.vert(e.u), w.vert(e.v)) <= reach && dist_pt_seg_3d(hit.point, w.vert(e.u), w.vert(e.v)) <= reach {
+            return false
+        }
+    }
+    for e in w.ps.rims_of(id) {
+        let p = w.vert(e.u)
+        if origin.sub(p).len() > reach || hit.point.sub(p).len() > reach { continue }
+        let shared = false
+        for h in w.ps.rims_of(other) {
+            if h.u == e.u || w.vert(h.u).sub(p).len_sq() < 1e-8 {
+                shared = true
+                break
+            }
+        }
+        if shared && extent_from(w, id, p, need) >= need && extent_from(w, other, p, need) >= need { return true }
+    }
+    false
+}
+
+/// Centre of the largest triangle far enough from the rim, or of the triangle furthest from it.
+priv fn main_sample(w: Walls, id: u32, tris: [PatchTri], margin: f64) -> Sample {
+    let p = w.ps.at(id)
+    let first = w.ps.faces[p.f0]
+    if p.f1 - p.f0 == 1 && w.mesh.faces[first.to_u64()].n <= 4 { return Sample { at: w.mesh.face_centroid(first.to_u64()), face: first } }
+    let best_d: f64 = -1.0
+    let best_area: f64 = -1.0
+    let best: u64 = 0
+    let rims = w.ps.rims_of(id)
+    for i in 0..tris.len() {
+        let t: view PatchTri = tris[i]
+        // A smaller triangle cannot win once the best lies past the margin.
+        if best_d >= margin && t.area2 <= best_area { continue }
+        let c = v2((t.a.x + t.b.x + t.c.x) / 3.0, (t.a.y + t.b.y + t.c.y) / 3.0)
+        let d = margin
+        for r in rims { d = d.min(dist_pt_seg_2d(c, r.a, r.b)) }
+        if d > best_d + 1e-9 || ((d - best_d).abs() <= 1e-9 && t.area2 > best_area) {
+            best_d = d
+            best_area = t.area2
+            best = i
+        }
+    }
+    let t: view PatchTri = tris[best]
+    Sample { at: t.va.add(t.vb).add(t.vc).mul(1.0 / 3.0), face: t.face }
+}
+
+@inline priv fn grid_count(size: f64, wall: f64) -> u64 {
+    if size < 3.0 * wall { 1 } else { (size / (4.0 * wall)).ceil().max(2.0).min(5.0).to_u64() }
+}
+
+/// Up to 5 x 5 samples inside a large patch. Returns how many were added.
+priv fn grid_samples(w: Walls, id: u32, tris: [PatchTri], margin: f64, most: u64, mut out: Vec<Sample>) -> u64 {
+    let p = w.ps.at(id)
+    let su = p.max.x - p.min.x
+    let sv = p.max.y - p.min.y
+    if su < 1e-4 || sv < 1e-4 { return 0 }
+    let ku = grid_count(su, w.limit)
+    let kv = grid_count(sv, w.limit)
+    let added: u64 = 0
+    for iu in 1..=ku {
+        for iv in 1..=kv {
+            if added >= most { return added }
+            let q = v2(p.min.x + su * (iu.to_f64() / (ku + 1).to_f64()), p.min.y + sv * (iv.to_f64() / (kv + 1).to_f64()))
+            let clear = true
+            for r in w.ps.rims_of(id) {
+                if dist_pt_seg_2d(q, r.a, r.b) < margin {
+                    clear = false
+                    break
+                }
+            }
+            if clear && point_over(q, tris) is .Some(s) && add_sample(mut out, s) { added += 1 }
+        }
+    }
+    added
+}
+
+/// Centres of faces in narrow strips or beside razor edges.
+priv fn narrow_samples(w: Walls, id: u32, margin: f64, mut out: Vec<Sample>) {
+    let p = w.ps.at(id)
+    let rims = w.ps.rims_of(id)
+    for i in p.f0..p.f1 {
+        let f = w.ps.faces[i].to_u64()
+        if w.pose.areas[f] < 1e-6 { continue }
+        let c = w.mesh.face_centroid(f)
+        let q = p.flat(c)
+        let best = std.f64.INFINITY
+        let at: u64 = 0
+        for k in 0..rims.len() {
+            let d = dist_sq_pt_seg_2d(q, rims[k].a, rims[k].b)
+            if d < best {
+                best = d
+                at = k
+            }
+        }
+        let d = best.sqrt()
+        if !(d < margin) { continue }
+        let e = rims[at]
+        let razor = false
+        if e.face != NONE {
+            let on = w.pose.normals[e.face.to_u64()]
+            razor = p.normal.dot(on) <= -COS_20 && is_convex(w, p.normal, e, on)
+        }
+        if razor || width_at(rims, q, e, d) < 2.0 * w.limit { let _ = add_sample(mut out, Sample { at: c, face: f.to_u32() }) }
+    }
+}
+
+/// Probes beside razor edges, sharp or cut flat.
+priv fn razor_samples(w: Walls, id: u32, tris: [PatchTri], mut out: Vec<Sample>) {
+    let n = w.ps.at(id).normal
+    for e in w.ps.rims_of(id) {
+        if e.face == NONE { continue }
+        let on = w.pose.normals[e.face.to_u64()]
+        if !is_convex(w, n, e, on) { continue }
+        let sharp = n.dot(on) <= -COS_20
+        if !sharp && !is_blunt_razor(w, id, e) { continue }
+        let len = e.a.dist(e.b)
+        if len < 1e-9 { continue }
+        for k in (if sharp { [0.5f64, 0.15] } else { [0.15f64, 0.5] }) {
+            let d = k * w.limit / len
+            let q = v2(0.5 * (e.a.x + e.b.x) - (e.b.y - e.a.y) * d, 0.5 * (e.a.y + e.b.y) + (e.b.x - e.a.x) * d)
+            if point_over(q, tris) is .Some(s) {
+                let _ = add_sample(mut out, s)
+                break
+            }
+        }
+    }
+}
+
+pub fn check_walls(m: sculta.mesh.PolyMesh, topo: Topo, pose: Pose, limit: f64, solid: bool, mut r: DfmReport) {
+    let nf = m.faces.len()
+    let bvh = TriBvh.new(m, topo)
+    let w = Walls { mesh: m, topo, pose, ps: Patches.new(m, topo, pose), limit }
+    let margin = 1.05 * limit
+    let large = 16.0 * limit * limit
+    let budget: u64 = 4096
+    let thin: Vec<f64> = Vec.filled(nf, std.f64.INFINITY)
+    let samples: Vec<Sample> = Vec.with_capacity(32)
+    let tris: Vec<PatchTri> = []
+    for idx in 0..w.ps.list.len() {
+        let id = idx.to_u32()
+        let p = w.ps.list[idx]
+        w.ps.triangles(m, topo, id, mut tris)
+        if tris.len() == 0 { continue }
+        samples.clear()
+        samples.push(main_sample(w, id, tris, margin))
+        if p.area > large && budget > 0 { budget -= grid_samples(w, id, tris, margin, std.num.min(budget, 25), mut samples) }
+        narrow_samples(w, id, margin, mut samples)
+        razor_samples(w, id, tris, mut samples)
+        tip_samples(w, id, tris, mut samples)
+
+        let inward = p.normal.neg()
+        let (u, v) = ortho_basis(inward)
+        let axis = inward.mul(COS_12)
+        let dirs = [
+            inward, axis.add_scaled(u, SIN_12).normalized(), axis.add_scaled(u, -SIN_12).normalized(),
+            axis.add_scaled(v, SIN_12).normalized(), axis.add_scaled(v, -SIN_12).normalized(),
+        ]
+        for s in samples {
+            let own = s.face.to_u64()
+            for dir in dirs {
+                let .Some(hit) = bvh.raycast(m, s.at, dir, s.face) else { continue }
+                let other = w.ps.of_face[hit.face.to_u64()]
+                if other == id || hit.t >= thin[own] { continue }
+                let facing = p.normal.dot(hit.normal)
+                if dir.dot(hit.normal) <= 0.25 || facing >= -0.25 { continue }
+                if hit.t < limit && solid && facing > -COS_20 && other != NONE
+                    && (is_corner_hit(w, id, s.at, hit, other) || is_apex_hit(w, id, s.at, hit, other)) { continue }
+                thin[own] = hit.t
+            }
+        }
+    }
+
+    let critical: Vec<u32> = []
+    let weak: Vec<u32> = []
+    let least = std.f64.INFINITY
+    for f in 0..nf {
+        let t = thin[f]
+        least = least.min(t)
+        if t < limit { if t < 0.5 * limit { critical.push(f.to_u32()) } else { weak.push(f.to_u32()) } }
+    }
+    if least.is_finite() { r.stats.min_wall_measured_mm = .Some(least) }
+    let n = critical.len() + weak.len()
+    r.stats.thin_wall_face_count = n
+    if n == 0 { return }
+    r.bump_all(critical, SEV_CRITICAL)
+    r.bump_all(weak, SEV_WARNING)
+    let severe = critical.len() > 0
+    for f in weak { critical.push(f) }
+    let tail = if severe { "limit" } else { "recommended" }
+    r.note(.WallThickness, if severe { SEV_CRITICAL } else { SEV_WARNING }, critical, n,
+        "${if severe { "critically " } else { "" }}thin walls detected: min ${fx(least, 3)} mm < ${fx(limit, 2)} mm $tail ($n faces)", .None, .Some(least), .Some(limit))
+}

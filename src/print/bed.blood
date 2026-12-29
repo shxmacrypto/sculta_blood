@@ -1,0 +1,72 @@
+/// Contact with the bed and stability on it.
+namespace sculta.print
+
+pub struct Bed {
+    pub is_bed: Vec<bool>
+    pub area: f64
+    pub com: sculta.math.Vec3
+    pub height_to_width: f64
+    /// The centre of mass stands over the footprint.
+    pub stable: bool
+    pub z_min: f64
+    pub tol: f64
+}
+
+pub fn Bed.new(m: sculta.mesh.PolyMesh, tris: [[u32; 3]], pose: Pose, layer_h: f64) -> Bed {
+    let z_min = pose.bbox.min.z
+    let height = pose.bbox.max.z - z_min
+    let b = Bed { is_bed: Vec.filled(m.faces.len(), false), area: 0.0, com: center_of_mass(m, tris, pose.bbox), height_to_width: 0.0, stable: false, z_min, tol: (layer_h * 0.5).max(0.05) }
+    let foot: Vec<V2> = []
+    for f in 0..m.faces.len() {
+        if pose.normals[f].z < -0.95 && pose.z1[f] <= z_min + b.tol {
+            b.is_bed[f] = true
+            b.area += pose.areas[f]
+            for v in m.loop_of(f) { foot.push(xy(m.verts[v.to_u64()])) }
+        }
+    }
+    if foot.len() == 0 { for v in m.verts { if v.z <= z_min + b.tol { foot.push(xy(v)) } } }
+    let hull = convex_hull_2d(foot)
+    let width = if hull.len() == 2 { hull[0].dist(hull[1]) } else { min_hull_caliper_width(hull) }
+    b.height_to_width = if width > 1e-6 { height / width } else if height > 1e-6 { 9999.0 } else { 0.0 }
+    b.stable = hull.len() >= 3 && hull_area_2d(hull) > 1e-6 && point_in_convex_hull_2d(xy(b.com), hull, 1e-3)
+    b
+}
+
+/// Bed faces, numbered from `offset`.
+pub fn Bed.faces(b: Bed, offset: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..b.is_bed.len() { if b.is_bed[i] { out.push((offset + i).to_u32()) } }
+    out
+}
+
+/// Tipping, contact area and slenderness of the whole model, or of the part called `part` whose
+/// faces start at `offset`.
+pub fn check_bed(b: Bed, printer: PrinterProfile, part: Option<str>, offset: u64, mut r: DfmReport) {
+    let c = b.com
+    let com = c.to_array()
+    let foot: [f64; 3] = [c.x, c.y, b.z_min]
+    let who = if part is .Some(n) { "part '$n' " } else { "" }
+    let whole = part.is_none()
+    let at = "center of mass (${fx(c.x, 2)}, ${fx(c.y, 2)}, ${fx(c.z, 2)}) mm projects outside"
+    let faces = b.faces(offset)
+    if !b.stable {
+        let text = if whole { "$at bed contact footprint — part will tip" } else { "$who$at its own bed contact footprint — part will tip" }
+        if !whole { r.bump_all(faces, SEV_CRITICAL) }
+        r.note(.BedAdhesion, SEV_CRITICAL, faces.clone(), 1, text, .Some(com), .Some(b.area), .None)
+    }
+    let area = fx(b.area, 2)
+    if b.area < 4.0 {
+        let text = if whole { "bed contact area is $area mm^2 (< 4.0 mm^2; point/edge contact requires re-orientation or raft)" } else { "${who}bed contact area is $area mm^2 (< 4.0 mm^2; requires re-orientation or raft)" }
+        let n = std.num.max(faces.len(), 1)
+        r.flag(.BedAdhesion, SEV_CRITICAL, faces, n, text, .Some(foot), .Some(b.area), .Some(4.0))
+    } else if b.area < 100.0 {
+        let text = if whole { "low bed contact area ($area mm^2 < 100.0 mm^2); consider brim or re-orientation" } else { "${who}has low bed contact area ($area mm^2 < 100.0 mm^2); consider brim or re-orientation" }
+        r.note(.BedAdhesion, SEV_WARNING, faces, 1, text, .Some(foot), .Some(b.area), .Some(100.0))
+    }
+    let limit: f64 = if printer.kinematics == 0 { 3.0 } else { 4.0 }
+    if b.height_to_width > limit {
+        let ratio = "tall/slender height-to-width ratio ${fx(b.height_to_width, 2)} exceeds ${fx(limit, 1)} (${KINEMATICS[printer.kinematics].0})"
+        let text = if whole { "$ratio; risk of wobble or bed detachment" } else { "$who$ratio" }
+        r.note(.BedAdhesion, SEV_WARNING, [], 1, text, .Some(com), .Some(b.height_to_width), .Some(limit))
+    }
+}

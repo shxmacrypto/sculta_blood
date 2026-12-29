@@ -1,0 +1,419 @@
+/// The printability audit: nine checks over one mesh or a scene.
+namespace sculta.print
+
+/// Where on the bed a model with this box goes.
+pub fn compute_checked_pose(bbox: sculta.math.Aabb, printer: PrinterProfile, o: DfmOptions) -> CheckedPose {
+    let d: [f64; 3] = [0.0, 0.0, 0.0]
+    if o.placement == .Auto {
+        for a in 0..2 {
+            if o.plate_center_xy || bbox.min.at(a) < 0.0 {
+                d[a] = printer.usable_origin_offset_mm[a] + 0.5 * printer.build_volume_mm[a] - 0.5 * (bbox.min.at(a) + bbox.max.at(a))
+            }
+        }
+        d[2] = -bbox.min.z
+    }
+    let by = sculta.math.Vec3.from_array(d)
+    CheckedPose {
+        mode: o.placement, translation_mm: d,
+        checked_bbox_min_mm: bbox.min.add(by).to_array(), checked_bbox_max_mm: bbox.max.add(by).to_array(),
+        transform_3mf: if d[0].abs() + d[1].abs() + d[2].abs() > 1e-9 { .Some("1 0 0 0 1 0 0 0 1 ${fx(d[0], 6)} ${fx(d[1], 6)} ${fx(d[2], 6)}") } else { .None },
+    }
+}
+
+/// A report on a model whose coordinates cannot be checked.
+@cold priv fn broken(printer: PrinterProfile, material: MaterialProfile, o: DfmOptions, faces: u64, message: str) -> DfmReport {
+    let r = DfmReport {
+        printable: false, printer_id: printer.id.clone(), material_id: material.id.clone(), checked_pose: CheckedPose { mode: o.placement },
+        checks: Vec.filled(9, .Skipped), stats: PrintStats {}, face_severities: Vec.filled(faces, SEV_CRITICAL),
+    }
+    r.note(.Watertight, SEV_CRITICAL, [], std.num.max(faces, 1), message, .None, .None, .None)
+    r
+}
+
+priv fn layer_height(printer: PrinterProfile, o: DfmOptions) -> f64 { (o.layer_height_mm ?? printer.default_layer_height_mm).max(0.01) }
+
+pub fn audit_mesh(m: sculta.mesh.PolyMesh, printer: PrinterProfile, material: MaterialProfile, o: DfmOptions) -> DfmReport {
+    if m.verts.len() == 0 || m.faces.len() == 0 || !all_finite(m) || has_bad_index(m) {
+        return broken(printer, material, o, m.faces.len(), "mesh is empty, contains non-finite vertex coordinates, or has out-of-bounds vertex indices")
+    }
+    audit_prepared(m, Topo.new(m), printer, material, o)
+}
+
+/// The audit of a mesh with sound coordinates. `topo` may come from the same mesh turned otherwise.
+pub fn audit_prepared(m: sculta.mesh.PolyMesh, topo: Topo, printer: PrinterProfile, material: MaterialProfile, o: DfmOptions) -> DfmReport {
+    let layer_h = layer_height(printer, o)
+    let nozzle = (o.nozzle_mm ?? printer.default_nozzle_mm).max(0.01)
+    let pose = Pose.new(m)
+    let r = DfmReport {
+        printable: true, printer_id: printer.id.clone(), material_id: material.id.clone(), checked_pose: compute_checked_pose(pose.bbox, printer, o),
+        checks: Vec.filled(9, .Pass), stats: PrintStats {}, face_severities: Vec.filled(m.faces.len(), SEV_OK),
+    }
+    let inv: view sculta.invariants.MeshInvariants = topo.inv
+    let size = pose.bbox.max.sub(pose.bbox.min)
+    r.stats.volume_mm3 = finite_or_zero(inv.volume)
+    r.stats.volume_cm3 = r.stats.volume_mm3 * 1e-3
+    r.stats.surface_area_mm2 = finite_or_zero(inv.surface_area)
+    r.stats.bbox_min_mm = pose.bbox.min.to_array()
+    r.stats.bbox_max_mm = pose.bbox.max.to_array()
+    r.stats.size_mm = size.to_array()
+
+    let solid = check_watertight(m, topo, mut r)
+    check_build_volume(m, topo, pose, printer, mut r)
+
+    let bed = Bed.new(m, topo.tris, pose, layer_h)
+    for f in 0..m.faces.len() { if bed.is_bed[f] { r.bump(f, SEV_BED) } }
+    r.stats.com_mm = bed.com.to_array()
+    r.stats.bed_contact_area_mm2 = finite_or_zero(bed.area)
+    r.stats.height_to_width_ratio = finite_or_zero(bed.height_to_width)
+    if printer.tech == .Fdm { check_bed(bed, printer, .None, 0, mut r) }
+
+    let max_bridge = o.max_bridge_mm ?? printer.max_bridge_mm.min(material.max_bridge_mm)
+    let ceiling = check_bridges(m, topo, pose, bed, printer.tech, max_bridge, layer_h, nozzle, mut r)
+    let limit_deg = o.overhang_deg ?? printer.default_overhang_deg.min(material.max_overhang_deg)
+    if printer.tech != .Sls {
+        if limit_deg < 89.9 { check_overhangs(pose, bed, ceiling, limit_deg, layer_h, nozzle, mut r) }
+        check_islands(m, topo, pose, bed.z_min + bed.tol, layer_h, nozzle, o.slice_step_mm, mut r)
+    }
+    if o.skip_wall_thickness {
+        r.set(.WallThickness, .Skipped)
+    } else {
+        check_walls(m, topo, pose, o.min_wall_mm ?? printer.min_wall_mm.max(material.min_wall_mm), solid && inv.signed_volume > 0.0, mut r)
+    }
+    check_material(m, topo, pose, printer, material, o, layer_h, nozzle, mut r)
+    r.settle()
+    r
+}
+
+/// Closed, consistently wound, and with a volume.
+priv fn check_watertight(m: sculta.mesh.PolyMesh, topo: Topo, mut r: DfmReport) -> bool {
+    let inv: view sculta.invariants.MeshInvariants = topo.inv
+    if inv.watertight && inv.consistent_winding && inv.non_manifold_edges == 0 && inv.boundary_edges == 0 && !inv.has_negligible_volume() { return true }
+    let nf = m.faces.len()
+    let bad: Vec<bool> = Vec.filled(nf, false)
+    let n: u64 = 0
+    for e in 0..topo.adj.len() {
+        let uses = topo.adj.faces_of(e)
+        if uses.len() == 2 && topo.adj.forward[e] == 1 { continue }
+        for f in uses {
+            if !bad[f.to_u64()] { n += 1 }
+            bad[f.to_u64()] = true
+        }
+    }
+    let all = n == 0 && inv.has_negligible_volume()
+    let faces: Vec<u32> = []
+    for f in 0..nf { if all || bad[f] { faces.push(f.to_u32()) } }
+    let count = std.num.max(faces.len(), 1)
+    r.flag(.Watertight, SEV_CRITICAL, faces, count,
+        "mesh is not a valid watertight solid (B=${inv.boundary_edges}, NM=${inv.non_manifold_edges}, consistent_winding=${inv.consistent_winding}, nan_verts=${inv.nan_verts}, signed_vol=${fx(inv.signed_volume, 3)} mm^3)",
+        .None, .Some(inv.signed_volume), .None)
+    false
+}
+
+priv fn check_build_volume(m: sculta.mesh.PolyMesh, topo: Topo, pose: Pose, printer: PrinterProfile, mut r: DfmReport) {
+    let d = sculta.math.Vec3.from_array(r.checked_pose.translation_mm)
+    let size = pose.bbox.max.sub(pose.bbox.min)
+    let room = sculta.math.Vec3.from_array(printer.build_volume_mm)
+    let eps = 1e-4
+    let lo = sculta.math.v3(printer.usable_origin_offset_mm[0] - eps, printer.usable_origin_offset_mm[1] - eps, -eps)
+    let hi = sculta.math.v3(printer.usable_origin_offset_mm[0] + room.x + eps, printer.usable_origin_offset_mm[1] + room.y + eps, room.z + eps)
+    let out: Vec<u32> = []
+    let low = pose.bbox.min.add(d)
+    let high = pose.bbox.max.add(d)
+    let box_out = low.x < lo.x || low.y < lo.y || low.z < lo.z || high.x > hi.x || high.y > hi.y || high.z > hi.z
+    if box_out {
+        for f in 0..m.faces.len() {
+            for v in m.loop_of(f) {
+                let p = m.verts[v.to_u64()].add(d)
+                if p.x < lo.x || p.x > hi.x || p.y < lo.y || p.y > hi.y || p.z < lo.z || p.z > hi.z {
+                    out.push(f.to_u32())
+                    break
+                }
+            }
+        }
+    }
+    let fits = size.x <= room.x + eps && size.y <= room.y + eps && size.z <= room.z + eps
+    if !fits || out.len() > 0 {
+        let turned = (size.x > room.x || size.y > room.y) && size.y <= room.x + eps && size.x <= room.y + eps && size.z <= room.z + eps
+        let hint = if turned { " (fits if rotated 90 deg around Z)" } else { "" }
+        let n = std.num.max(out.len(), 1)
+        r.flag(.BuildVolume, SEV_CRITICAL, out, n,
+            "part dimensions [${fx(size.x, 2)} x ${fx(size.y, 2)} x ${fx(size.z, 2)}] mm exceed usable build volume [${fx(room.x, 2)} x ${fx(room.y, 2)} x ${fx(room.z, 2)}] mm on ${printer.id}$hint",
+            .None, .Some(size.x.max(size.y).max(size.z)), .Some(room.x.min(room.y).min(room.z)))
+    }
+
+    for z in printer.exclusion_zones {
+        let top = z.z_max_mm ?? (pose.bbox.max.z + d.z + 1.0).max(room.z + 1.0)
+        let b = sculta.math.Aabb {
+            min: sculta.math.v3(z.x_min_mm + eps, z.y_min_mm + eps, z.z_min_mm + eps),
+            max: sculta.math.v3(z.x_max_mm - eps, z.y_max_mm - eps, top - eps),
+        }
+        if !b.is_valid() || !strictly_overlap(low, high, b) { continue }
+        let hits: Vec<u32> = []
+        for f in 0..m.faces.len() {
+            let fb = face_box(m, f)
+            if !fb.is_valid() || !strictly_overlap(fb.min.add(d), fb.max.add(d), b) { continue }
+            for t in topo.tris_of(f) {
+                if tri_overlaps_aabb(m.verts[t[0].to_u64()].add(d), m.verts[t[1].to_u64()].add(d), m.verts[t[2].to_u64()].add(d), b) {
+                    hits.push(f.to_u32())
+                    break
+                }
+            }
+        }
+        if hits.len() == 0 { continue }
+        let n = hits.len()
+        r.flag(.BuildVolume, SEV_CRITICAL, hits, n, "part overlaps printer exclusion zone '${z.name}' (${z.reason})",
+            .Some([0.5 * (z.x_min_mm + z.x_max_mm), 0.5 * (z.y_min_mm + z.y_max_mm), z.z_min_mm]), .None, .None)
+    }
+}
+
+@inline priv fn strictly_overlap(lo: sculta.math.Vec3, hi: sculta.math.Vec3, b: sculta.math.Aabb) -> bool {
+    hi.x > b.min.x && lo.x < b.max.x && hi.y > b.min.y && lo.y < b.max.y && hi.z > b.min.z && lo.z < b.max.z
+}
+
+/// Whether the plane square to `n` separates the triangle from the box of half size `h` at 0.
+@inline priv fn apart(p: [sculta.math.Vec3; 3], h: sculta.math.Vec3, n: sculta.math.Vec3) -> bool {
+    let a = p[0].dot(n)
+    let b = p[1].dot(n)
+    let c = p[2].dot(n)
+    let reach = h.x * n.x.abs() + h.y * n.y.abs() + h.z * n.z.abs()
+    a.min(b).min(c) > reach || a.max(b).max(c) < -reach
+}
+
+/// Separating axes of a triangle and a box.
+priv fn tri_overlaps_aabb(v0: sculta.math.Vec3, v1: sculta.math.Vec3, v2: sculta.math.Vec3, b: sculta.math.Aabb) -> bool {
+    let c = b.min.add(b.max).mul(0.5)
+    let h = b.max.sub(b.min).mul(0.5)
+    let p = [v0.sub(c), v1.sub(c), v2.sub(c)]
+    let e = [p[1].sub(p[0]), p[2].sub(p[1]), p[0].sub(p[2])]
+    let axes = [sculta.math.X, sculta.math.Y, sculta.math.v3(0.0, 0.0, 1.0)]
+    for x in axes {
+        if apart(p, h, x) { return false }
+        for k in e { if apart(p, h, x.cross(k)) { return false } }
+    }
+    !apart(p, h, e[0].cross(e[1]))
+}
+
+priv fn check_overhangs(pose: Pose, bed: Bed, ceiling: [bool], limit_deg: f64, layer_h: f64, nozzle: f64, mut r: DfmReport) {
+    let warn = -sculta.math.to_radians(limit_deg).sin()
+    let crit = -sculta.math.to_radians((limit_deg + 15.0).min(85.0)).sin()
+    let faces: Vec<u32> = []
+    let area: f64 = 0.0
+    let severe: f64 = 0.0
+    let worst: f64 = 0.0
+    for f in 0..ceiling.len() {
+        let nz = pose.normals[f].z
+        if bed.is_bed[f] || ceiling[f] || !(nz < warn) { continue }
+        faces.push(f.to_u32())
+        area += pose.areas[f]
+        worst = worst.min(nz)
+        if nz < crit { severe += pose.areas[f] }
+        r.bump(f, if nz < crit { SEV_CRITICAL } else { SEV_WARNING })
+    }
+    let n = faces.len()
+    r.stats.overhang_face_count = n
+    r.stats.overhang_area_mm2 = finite_or_zero(area)
+    if n == 0 || (area < 1.0 && area < (layer_h * nozzle).min(1.0)) { return }
+    let deg = sculta.math.to_degrees((-worst).max(-1.0).min(1.0).asin())
+    let text = "overhangs up to ${fx(deg, 1)} deg from vertical (limit ${fx(limit_deg, 1)} deg, ${fx(area, 2)} mm^2"
+    if severe >= 4.0 {
+        r.note(.Overhangs, SEV_CRITICAL, faces, n, "severe $text across $n faces)", .None, .Some(deg), .Some(limit_deg))
+    } else {
+        r.note(.Overhangs, SEV_WARNING, faces, n, "moderate $text)", .None, .Some(deg), .Some(limit_deg))
+    }
+}
+
+/// Filament changes over the layers when each layer prints its materials in a good order.
+priv fn count_swaps(m: sculta.mesh.PolyMesh, ids: [u16], pose: Pose, layers: u64, layer_h: f64) -> u64 {
+    // `on[layer * ids + slot]`: the layer uses that material.
+    let k = ids.len()
+    let on: Vec<bool> = Vec.filled(layers * k, false)
+    let last = (layers - 1).to_f64()
+    let z_min = pose.bbox.min.z
+    for f in 0..m.faces.len() {
+        let slot = std.slice.partition_point(ids, { i => i < m.faces[f].mat_id })
+        let from = ((pose.z0[f] - z_min) / layer_h).floor().max(0.0).min(last).to_u64()
+        let to = ((pose.z1[f] - z_min) / layer_h).floor().max(0.0).min(last).to_u64()
+        for l in from..=to { on[l * k + slot] = true }
+    }
+    let swaps: u64 = 0
+    // The material loaded; `k` before the first layer.
+    let loaded = k
+    for l in 0..layers {
+        let used: u64 = 0
+        let first = k
+        let highest = k
+        for s in 0..k {
+            if !on[l * k + s] { continue }
+            used += 1
+            highest = s
+            if first == k && s != loaded { first = s }
+        }
+        if used == 0 { continue }
+        if loaded < k && on[l * k + loaded] {
+            swaps += used - 1
+            if used > 1 { loaded = first }
+        } else {
+            swaps += if loaded == k { used - 1 } else { used }
+            loaded = highest
+        }
+    }
+    swaps
+}
+
+priv fn say_material(mut r: DfmReport, sev: u8, text: str) { r.note(.MaterialAndSwaps, sev, [], 1, text, .None, .None, .None) }
+
+priv fn check_material(m: sculta.mesh.PolyMesh, topo: Topo, pose: Pose, printer: PrinterProfile, material: MaterialProfile, o: DfmOptions, layer_h: f64, nozzle: f64, mut r: DfmReport) {
+    if material.tech != printer.tech {
+        say_material(mut r, SEV_CRITICAL, "material '${material.id}' (${material.tech}) is incompatible with printer '${printer.id}' (${printer.tech})")
+    }
+    if material.requires_enclosure && !printer.enclosed {
+        say_material(mut r, SEV_WARNING, "material '${material.id}' requires an enclosed chamber to prevent warping ('${printer.id}' is open-frame)")
+    }
+    if material.requires_hardened_nozzle && !printer.hardened_nozzle {
+        say_material(mut r, SEV_WARNING, "abrasive material '${material.id}' requires a hardened nozzle ('${printer.id}' ships with stock brass/stainless)")
+    }
+    let ids = material_ids(m)
+    let unique = ids.len()
+    r.stats.unique_materials = unique
+    if unique > printer.multi_material_slots {
+        r.note(.MaterialAndSwaps, if printer.tech == .Fdm { SEV_WARNING } else { SEV_CRITICAL }, [], unique,
+            "mesh uses $unique materials, exceeding ${printer.multi_material_slots} multi-material slot(s) on '${printer.id}'",
+            .None, .Some(unique.to_f64()), .Some(printer.multi_material_slots.to_f64()))
+    }
+
+    let height = pose.bbox.max.z - pose.bbox.min.z
+    let layers = (height / layer_h).ceil().max(1.0).min(50000.0).to_u64()
+    let swaps = if unique > 1 { count_swaps(m, ids, pose, layers, if layers == 50000 && height > 0.0 { height / 50000.0 } else { layer_h }) } else { 0 }
+    r.stats.ams_swap_count = swaps
+    let purge: f64 = 0.0
+    let swap_s: f64 = 0.0
+    if unique > 1 && printer.purge.supported {
+        // With fewer toolheads than materials, a machine of several heads falls back to its feeder.
+        let feeder = printer.toolheads < unique && printer.toolheads > 1
+        purge = if feeder { 450.0 } else { printer.purge.purge_volume_mm3_per_swap }
+        swap_s = if feeder { 55.0 } else { printer.purge.swap_time_s }
+    }
+
+    let inv: view sculta.invariants.MeshInvariants = topo.inv
+    let purge_g = swaps.to_f64() * purge * 1e-3 * material.density_g_cm3
+    let volume = inv.volume
+    if printer.tech == .Fdm {
+        let shell = (inv.surface_area * (std.num.max(o.wall_loops, 1).to_f64() * nozzle)).min(volume)
+        volume = shell + (volume - shell).max(0.0) * o.infill_ratio.max(0.05).min(1.0)
+    }
+    let part_g = volume * 1e-3 * material.density_g_cm3
+    let n = layers.to_f64()
+    let minutes = match printer.tech {
+        .Fdm => volume / (material.max_volumetric_flow_mm3_s.max(1.0) * 0.65) / 60.0 + n * 1.2 / 60.0,
+        .Msla => n * 3.5 / 60.0,
+        .Sls => n * 8.0 / 60.0,
+    }
+    let swap_min = swaps.to_f64() * swap_s / 60.0
+    r.stats.part_mass_g = finite_or_zero(part_g)
+    r.stats.purge_mass_g = finite_or_zero(purge_g)
+    r.stats.total_mass_g = finite_or_zero(part_g + purge_g)
+    r.stats.print_time_min = finite_or_zero(minutes)
+    r.stats.swap_time_min = finite_or_zero(swap_min)
+    r.stats.total_time_min = finite_or_zero(minutes + swap_min)
+    if purge_g > 0.5 * part_g && swaps > 10 {
+        r.note(.MaterialAndSwaps, SEV_WARNING, [], swaps, "high AMS/MMU purge waste: ${fx(purge_g, 1)} g purge for ${fx(part_g, 1)} g part across $swaps swaps",
+            .None, .Some(purge_g), .Some(0.5 * part_g))
+    }
+}
+
+/// Material numbers in use, ascending.
+pub fn material_ids(m: sculta.mesh.PolyMesh) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let last: u16 = 0
+    for f in m.faces {
+        if out.len() > 0 && f.mat_id == last { continue }
+        last = f.mat_id
+        if !out.contains(last) { out.push(last) }
+    }
+    out.sort()
+    out
+}
+
+priv struct Part { name: str, mesh: sculta.mesh.PolyMesh, first_face: u64, box: sculta.math.Aabb }
+
+/// The audit of all parts together, then of the gaps between them and of each part on the bed.
+pub fn audit_scene(scene: sculta.scene.Scene, printer: PrinterProfile, material: MaterialProfile, o: DfmOptions) -> DfmReport {
+    let parts: Vec<Part> = []
+    let empty: Vec<str> = []
+    let merged = sculta.mesh.PolyMesh.new()
+    let total: u64 = 0
+    let sound = true
+    for node in scene.placed_nodes() {
+        let mesh = node.world_mesh()
+        total += mesh.faces.len()
+        if !all_finite(mesh) || has_bad_index(mesh) { sound = false }
+        if mesh.verts.len() == 0 || mesh.faces.len() == 0 {
+            empty.push(node.name.clone())
+        } else {
+            parts.push(Part { name: node.name.clone(), box: mesh.aabb(), mesh, first_face: 0 })
+        }
+    }
+    if parts.len() + empty.len() == 0 { return audit_mesh(merged, printer, material, o) }
+    if !sound { return broken(printer, material, o, total, "scene contains non-finite vertex coordinates or out-of-bounds vertex indices") }
+    for i in 0..parts.len() {
+        parts[i].first_face = merged.faces.len()
+        merged.append_mesh(parts[i].mesh)
+    }
+
+    let r = audit_mesh(merged, printer, material, o)
+    if empty.len() > 0 {
+        r.note(.Watertight, SEV_CRITICAL, [], empty.len(), "scene contains empty part(s) with no vertices or faces: ${std.text.join(empty, ", ")}", .None, .None, .None)
+        if parts.len() < 2 { r.set(.Clearance, .Skipped) }
+        r.printable = false
+    }
+    if parts.len() < 2 { return r }
+    r.set(.Clearance, .Pass)
+    check_clearance(parts, o.min_clearance_mm ?? printer.min_clearance_mm.max(material.min_clearance_mm), mut r)
+
+    // Each part on its own, so a wide one cannot hide another that tips.
+    if printer.tech == .Fdm {
+        for p in parts {
+            let tris: Vec<[u32; 3]> = Vec.with_capacity(p.mesh.corners.len())
+            for f in 0..p.mesh.faces.len() { p.mesh.triangulate_face_into(f, mut tris) }
+            check_bed(Bed.new(p.mesh, tris, Pose.new(p.mesh), layer_height(printer, o)), printer, .Some(p.name.clone()), p.first_face, mut r)
+        }
+    }
+    r.settle()
+    r
+}
+
+priv fn faces_near(p: Part, other: sculta.math.Aabb, eps: f64, mut out: Vec<u32>) {
+    for f in 0..p.mesh.faces.len() {
+        let b = face_box(p.mesh, f)
+        if b.is_valid() && b.overlaps(other, eps) { out.push((p.first_face + f).to_u32()) }
+    }
+}
+
+priv fn check_clearance(parts: [Part], limit: f64, mut r: DfmReport) {
+    let least = std.f64.INFINITY
+    for i in 0..parts.len() {
+        for j in i + 1..parts.len() {
+            let a: view Part = parts[i]
+            let b: view Part = parts[j]
+            if !a.box.is_valid() || !b.box.is_valid() { continue }
+            let gap = a.box.min.sub(b.box.max).max(b.box.min.sub(a.box.max)).max(sculta.math.ZERO).len()
+            if gap > limit + 1.0 && gap > least { continue }
+            let c = sculta.spatial.clearance(a.mesh, b.mesh)
+            least = least.min(c.min_distance)
+            if !c.intersecting && !(c.min_distance < limit) { continue }
+            let pad = if c.intersecting { 0.5 } else { limit + 0.5 }
+            let faces: Vec<u32> = []
+            faces_near(a, b.box, pad, mut faces)
+            faces_near(b, a.box, pad, mut faces)
+            let n = std.num.max(faces.len(), 1)
+            let sev = if c.intersecting || c.min_distance < 0.5 * limit { SEV_CRITICAL } else { SEV_WARNING }
+            let text = if c.intersecting {
+                "parts '${a.name}' and '${b.name}' intersect (collision)"
+            } else {
+                "clearance between '${a.name}' and '${b.name}' is ${fx(c.min_distance, 3)} mm (< ${fx(limit, 2)} mm limit)"
+            }
+            r.flag(.Clearance, sev, faces, n, text, .Some(c.closest_a), .Some(if c.intersecting { 0.0 } else { c.min_distance }), .Some(limit))
+        }
+    }
+    if least.is_finite() { r.stats.min_part_clearance_mm = .Some(least) }
+}

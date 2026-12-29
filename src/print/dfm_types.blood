@@ -259,3 +259,15 @@ pub fn DfmReport.json(r: DfmReport, mut j: J, detail: Detail) {
     r.json_fields(mut j, detail)
     j.end()
 }
+
+/// Record an issue, mark its faces, and lower the status of its check.
+pub fn DfmReport.flag(mut r: DfmReport, check: Check, severity: u8, move faces: Vec<u32>, count: u64, message: str, location: Option<[f64; 3]>, measured: Option<f64>, threshold: Option<f64>) {
+    r.bump_all(faces, severity)
+    r.note(check, severity, faces, count, message, location, measured, threshold)
+}
+
+/// The same without marking the faces.
+pub fn DfmReport.note(mut r: DfmReport, check: Check, severity: u8, move faces: Vec<u32>, count: u64, message: str, location: Option<[f64; 3]>, measured: Option<f64>, threshold: Option<f64>) {
+    if severity == SEV_CRITICAL { r.set(check, .Fail) } else { r.warn(check) }
+    r.issues.push(DfmIssue { check, severity, message: message.clone(), count, affected_faces: faces, location_mm: location, measured_value: measured, threshold_value: threshold })
+}
