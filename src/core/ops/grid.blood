@@ -115,6 +115,11 @@ priv fn plane_loops(edges: [u64], at: (u32) -> (f64, f64)) -> Vec<Vec<(f64, f64)
     out
 }
 
+priv fn check_spacing(label: str, s: Option<f64>) fails { sculta.Error } {
+    let .Some(x) = s else { return }
+    if !x.is_finite() || x <= 1e-6 { fail refuse("grid_on: spacing '$label' must be finite and > 0 (got ${fmt_num(x)})") }
+}
+
 /// Build a grid of bars on every flat group of the selected faces, cut to its outline and holes.
 pub fn grid_on_faces(m: sculta.mesh.PolyMesh, selector: sculta.selector.FaceSelector, opts: FaceGridOptions, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
     if m.faces.len() == 0 || m.verts.len() == 0 { fail refuse("grid_on: target mesh is empty") }
@@ -127,6 +132,8 @@ pub fn grid_on_faces(m: sculta.mesh.PolyMesh, selector: sculta.selector.FaceSele
     if chosen.len() == 0 { fail refuse("grid_on: face selector matched 0 faces") }
     let groups = flat_groups(m, chosen, (1e-4 * m.aabb().size().len().max(1.0)).max(1e-7))
     if groups.len() == 0 { fail refuse("grid_on: selected faces have no valid planar geometry") }
+    check_spacing("du", opts.du)?
+    check_spacing("dv", opts.dv)?
 
     let off = opts.offset.clamp(-1.0, 1.0)
     let out = sculta.mesh.PolyMesh.new()

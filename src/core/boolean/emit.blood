@@ -72,12 +72,13 @@ pub struct Writer {
     colors: bool
 }
 
-/// A result without faces that carries the attributes of `a` followed by those of `b`.
-pub fn Writer.new(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, b_name: Option<str>, op_id: u32, flip: bool) -> Writer {
+/// A result without faces that carries the attributes of `a` followed, when `with_b`, by those of `b`.
+pub fn Writer.new(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, with_b: bool, b_name: Option<str>, op_id: u32, flip: bool) -> Writer {
     let out = shell_of(a)
     let mats: Vec<u16> = []
-    if out.materials.len() == 0 && a.faces.len() > 0 && b.materials.len() > 0 { out.materials.push(sculta.mesh.Material.default()) }
+    if with_b && out.materials.len() == 0 && a.faces.len() > 0 && b.materials.len() > 0 { out.materials.push(sculta.mesh.Material.default()) }
     for bm in b.materials {
+        if !with_b { break }
         let at = out.materials.len()
         for i in 0..out.materials.len() {
             if same_material(out.materials[i], bm) {
@@ -89,9 +90,11 @@ pub fn Writer.new(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, b_name: Opti
         mats.push(at.to_u16())
     }
     let surf_base = a.surfaces.len().to_u32()
-    out.surfaces.append_copy(b.surfaces)
-    if out.tangent_mode.is_none() { out.tangent_mode = b.tangent_mode }
-    out.decal_anchors.append_cloned(b.decal_anchors)
+    if with_b {
+        out.surfaces.append_copy(b.surfaces)
+        if out.tangent_mode.is_none() { out.tangent_mode = b.tangent_mode }
+        out.decal_anchors.append_cloned(b.decal_anchors)
+    }
     out.next_lineage = if a.next_lineage > b.next_lineage { a.next_lineage } else { b.next_lineage }
     out.nudges.append_copy(b.nudges)
     let tag: Option<str> = .None
@@ -185,8 +188,11 @@ priv fn Writer.blend_corner(mut w: Writer, m: sculta.mesh.PolyMesh, fi: u64, p: 
 
 /// Write the result: untouched faces in their order, then rebuilt ones, `a` before `b`. `near_a` and
 /// `near_b` tell which faces took part in the arrangement, `keep_a` and `keep_b` whether the others stay.
-pub fn Arr.write(k: Arr, a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, near_a: [bool], near_b: [bool], keep_a: bool, keep_b: bool, built: Built, b_name: Option<str>, op_id: u32, flip: bool) -> sculta.mesh.PolyMesh {
-    let w = Writer.new(a, b, b_name, op_id, flip)
+/// Also returns how many of the first faces are exact copies of faces of `a`.
+pub fn Arr.write(k: Arr, a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, near_a: [bool], near_b: [bool], keep_a: bool, keep_b: bool, built: Built, b_name: Option<str>, op_id: u32, flip: bool) -> (sculta.mesh.PolyMesh, u64) {
+    let from_b = keep_b
+    for o in built.faces { if o.side == 1 { from_b = true } }
+    let w = Writer.new(a, b, from_b, b_name, op_id, flip)
     let slot = Vec.filled<u32>(k.pos.len(), NONE)
     for v in built.corners { slot[v.to_u64()] = 0 }
     let corner_count = built.corners.len()
@@ -218,6 +224,8 @@ pub fn Arr.write(k: Arr, a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, near_
     w.out.corners.reserve(corner_count)
     w.out.faces.reserve(face_count)
     let at: u64 = 0
+    let copied: u64 = 0
+    let exact = true
     for side in 0..2 {
         let base = if side == 0 { 0 } else { k.nb0 }
         let keep = if side == 0 { keep_a } else { keep_b }
@@ -231,6 +239,8 @@ pub fn Arr.write(k: Arr, a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, near_
                     let attrs = if side == 0 { src } else { w.tool_face(b, src) }
                     if side == 0 { w.put_built(k, a, 0, attrs, o, built.corners, slot) } else { w.put_built(k, b, base, attrs, o, built.corners, slot) }
                     at += 1
+                    if o.n != src.n || side == 1 { exact = false }
+                    if exact { copied += 1 }
                 }
             } else if keep {
                 let start = w.out.corners.len()
@@ -245,6 +255,8 @@ pub fn Arr.write(k: Arr, a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, near_
                     }
                 }
                 w.finish_face(attrs, start)
+                if side == 1 { exact = false }
+                if exact { copied += 1 }
             }
         }
     }
@@ -258,7 +270,7 @@ pub fn Arr.write(k: Arr, a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, near_
         }
         at += 1
     }
-    std.mem.replace(mut w.out, sculta.mesh.PolyMesh.new())
+    (std.mem.replace(mut w.out, sculta.mesh.PolyMesh.new()), copied)
 }
 
 pub fn Writer.put_built(mut w: Writer, k: Arr, m: sculta.mesh.PolyMesh, base: u32, attrs: sculta.mesh.Face, o: OutFace, corners: [u32], slot: [u32]) {

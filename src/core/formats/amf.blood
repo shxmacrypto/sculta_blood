@@ -34,7 +34,7 @@ priv fn amf_object(mut out: std.bytes.Bytes, idx: u64, name: str, m: sculta.mesh
     line(mut out, "  </object>")
 }
 
-pub fn write_scene_amf_bytes_with_unit(parts: [(str, sculta.mesh.PolyMesh)], unit: sculta.units.Unit) -> Vec<u8> fails { sculta.Error } {
+pub fn write_scene_amf_bytes_with_unit(parts: [(str, view sculta.mesh.PolyMesh)], unit: sculta.units.Unit) -> Vec<u8> fails { sculta.Error } {
     let keep = keep_parts(parts)
     if keep.len() == 0 { fail sculta.Error { msg: "cannot export empty scene to AMF" } }
     let out = std.bytes.Bytes.with_capacity(4096)
