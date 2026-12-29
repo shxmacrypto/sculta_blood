@@ -15,3 +15,4 @@ pub struct PrintError {
 @cold pub fn invalid_unit(m: str) -> PrintError { usage("invalid unit or scale: $m") }
 @cold pub fn invalid_mesh(m: str) -> PrintError { runtime("invalid or empty mesh: $m") }
 @cold pub fn export_error(m: str) -> PrintError { runtime("export error: $m") }
+@cold pub fn err(msg: str) -> sculta.Error { sculta.Error { msg: msg.clone() } }

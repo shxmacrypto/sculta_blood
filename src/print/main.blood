@@ -173,14 +173,32 @@ pub fn report_tail(mut j: J, r: DfmReport, u: UnitScale) {
 priv fn run_check(a: Args, mut out: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { PrintError } {
     let _ = a.source()?
     let (printer, material) = resolve_profiles(a.printer, a.material)?
+    let spec: Option<SpecContract> = .None
+    if a.spec is .Some(p) { spec = .Some(SpecContract.from_path(p) catch { sculta.Error { msg } => fail usage(msg) }) }
     let fits = a.fit_profile()?
     let (mm, unit) = a.load()?
     let r = mm.audit(printer, material, a.options())
+    let verdict: Option<SpecReport> = .None
+    if spec is .Some(c) {
+        let v = verify_spec(mm.merged(), c, FitContext { printer_id: printer.id.clone(), nozzle_mm: a.nozzle ?? printer.default_nozzle_mm, material_id: material.id.clone(), fits })
+        if !v.passed { r.printable = false }
+        verdict = .Some(v)
+    }
+    if a.heatmap is .Some(p) {
+        let _ = save_heatmap(mm, r, p) catch {
+            PrintError { usage: u, msg } => fail PrintError { usage: u, msg },
+            std.sys.IoError { kind, path: at, .. } => fail io_failure(std.sys.IoError { kind, path: at }),
+        }
+    }
     if a.json {
         let j = J.new()
         j.obj()
         r.json_fields(mut j, a.detail)
         report_tail(mut j, r, unit)
+        if verdict is .Some(v) {
+            j.key("spec_report")
+            v.json(mut j)
+        }
         j.end()
         out.push(j.pretty())
         out.push("\n")
@@ -189,12 +207,73 @@ priv fn run_check(a: Args, mut out: str) -> u8 needs { std.sys.Fs, std.sys.Stdio
         out.push("${if r.printable { "PASS" } else { "FAIL" }} printer=${r.printer_id} material=${r.material_id} placement=${r.checked_pose.mode.as_str()} size=${size_text(s.size_mm)}mm vol=${fx(s.volume_cm3, 2)}cm3 mass=${fx(s.total_mass_g, 1)}g time=${fx(s.total_time_min, 1)}min swaps=${s.ams_swap_count} purge=${fx(s.purge_mass_g, 2)}g\n")
         for i in 0..9 { out.push("  check ${CHECK_KEYS[i]}: ${r.checks[i].key()}\n") }
         for i in r.issues { out.push("  [${SEVERITY_NAMES[i.severity.to_u64()]}] ${i.check.key()}: ${i.message}\n") }
+        if verdict is .Some(v) { v.text(mut out) }
         if a.heatmap is .Some(p) { out.push("  heatmap: $p\n") }
     }
     if r.printable { 0 } else { 3 }
 }
 
 priv fn size_text(s: [f64; 3]) -> str { "${fx(s[0], 1)}x${fx(s[1], 1)}x${fx(s[2], 1)}" }
+
+priv fn save(path: str, bytes: [u8]) needs { std.sys.Fs } fails { PrintError } { std.sys.Fs.write_atomic(path, bytes) catch { e => fail io_failure(e) } }
+
+priv fn run_orient(a: Args, mut out: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { PrintError } {
+    let _ = a.source()?
+    let (printer, material) = resolve_profiles(a.printer, a.material)?
+    let (mm, unit) = a.load()?
+    let (turned, r) = mm.auto_orient(printer, material, a.options())?
+    if a.out is .Some(p) {
+        let x = Export3mfOptions { part_name: turned.label.clone(), layer_height_mm: a.layer_height, nozzle_mm: a.nozzle }
+        save(p, turned.export_bytes(extension_of(p), printer, material, x)?)?
+    }
+    let best: view OrientCandidate = r.candidates[r.best]
+    if a.json {
+        let j = J.new()
+        j.obj()
+        j.kstr("printer_id", printer.id)
+        j.kstr("material_id", material.id)
+        j.key("unit")
+        unit.json(mut j)
+        j.kbool("rotated_from_input", r.rotated)
+        j.kint("candidates_evaluated", r.candidates.len())
+        j.key("best")
+        best.json(mut j)
+        j.key("report")
+        r.report.json(mut j, a.detail)
+        j.kint("ams_swaps", r.report.stats.ams_swap_count)
+        j.knum("purge_grams", r.report.stats.purge_mass_g)
+        j.kstr_some("out_path", a.out)
+        j.key("candidates")
+        j.arr()
+        for c in r.candidates { c.json(mut j) }
+        j.end_arr()
+        j.end()
+        out.push(j.pretty())
+        out.push("\n")
+        return
+    }
+    let d = best.rotation_deg
+    out.push("ORIENT printer=${printer.id} material=${material.id} rotated=${r.rotated} source=${best.source} score=${fx(best.score, 3)} rot_deg=[${fx(d[0], 1)},${fx(d[1], 1)},${fx(d[2], 1)}] overhang_mm2=${fx(best.stats.overhang_area_mm2, 2)} bed_mm2=${fx(best.stats.bed_contact_area_mm2, 2)} printable=${r.report.printable}\n")
+    if a.out is .Some(p) { out.push("  out: $p\n") }
+}
+
+priv fn run_export(a: Args, mut out: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { PrintError } {
+    let _ = a.source()?
+    let .Some(path) = a.out else { fail usage("export requires --out <path>") }
+    let (printer, material) = resolve_profiles(a.printer, a.material)?
+    let (mm, unit) = a.load()?
+    let x = Export3mfOptions { layer_height_mm: a.layer_height, nozzle_mm: a.nozzle, modifier_parts: a.modifiers.clone(), include_thumbnail: a.thumbnail }
+    let e = build_export(move mm, path, a.orient, printer, material, a.options(), move x)?
+    save(path, e.bytes)?
+    if a.json {
+        let j = J.new()
+        e.json(mut j, path, printer, material, "unit", unit)
+        out.push(j.pretty())
+        out.push("\n")
+        return
+    }
+    out.push("OK exported '$path' (${e.bytes.len()} bytes, format=${e.ext}, parts=${e.input.part_count()}, size=${size_text(e.input.aabb().size().to_array())}mm, oriented=${a.orient}, placement=${e.pose.mode.as_str()})\n")
+}
 
 priv fn run_fit(a: Args, mut out: str) needs { std.sys.Fs } fails { PrintError } {
     let .Some(shaft) = a.shaft else { fail usage("fit requires --shaft <mm>") }
@@ -210,8 +289,8 @@ priv fn run_fit(a: Args, mut out: str) needs { std.sys.Fs } fails { PrintError }
         return
     }
     let correction = "missing"
-    if r.diametral_correction_mm is .Some(c) { correction = "${if c.to_bits() >> 63 == 0 { "+" } else { "" }}${fx(c, 3)}mm" }
-    out.push("FIT printer=${r.printer_id} nozzle=${fx(r.nozzle_mm, 2)}mm material=${r.material_id} orientation=${r.orientation.as_str()} shaft=${fx(r.nominal_shaft_diameter_mm, 3)}mm radial_clearance=${fx(r.radial_clearance_mm, 3)}mm target_bore=${fx(r.target_finished_bore_diameter_mm, 3)}mm diametral_correction=$correction cutter=${fx(r.compensated_cutter_diameter_mm, 3)}mm status=${r.calibration_status}\n")
+    if r.diametral_correction_mm is .Some(c) { correction = "${signed(c, 3)}mm" }
+    out.push("FIT printer=${r.printer_id} nozzle=${fx(r.nozzle_mm, 2)}mm material=${r.material_id} orientation=${r.orientation.as_str()} shaft=${fx(r.nominal_shaft_diameter_mm, 3)}mm radial_clearance=${fx(r.radial_clearance_mm, 3)}mm target_bore=${fx(r.target_finished_bore_diameter_mm, 3)}mm diametral_correction=$correction cutter=${fx(r.compensated_cutter_diameter_mm, 3)}mm status=${if r.diametral_correction_mm.is_some() { "Calibrated" } else { "Missing" }}\n")
 }
 
 priv fn run_profiles(a: Args, mut out: str) {
@@ -235,6 +314,9 @@ priv fn run(args: [str], mut out: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, 
         "-h" | "--help" | "help" => { out.push(HELP) }
         "-V" | "--version" | "version" => { out.push("sculta-print $VERSION\n") }
         "check" => { return run_check(parse_args(rest, CHECK, "check")?, mut out)? }
+        "orient" => { run_orient(parse_args(rest, ORIENT, "orient")?, mut out)? }
+        "export" => { run_export(parse_args(rest, EXPORT, "export")?, mut out)? }
+        "--mcp" => { run_mcp(rest)? }
         "fit" => { run_fit(parse_args(rest, FIT, "fit")?, mut out)? }
         "profiles" => { run_profiles(parse_args(rest, PROFILES, "profiles")?, mut out) }
         other => { fail usage("unknown subcommand '$other'. Run `sculta-print --help`.") }

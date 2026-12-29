@@ -219,6 +219,22 @@ pub enum Detail {
     Full,
 }
 
+pub fn DfmReport.checks_json(r: DfmReport, mut j: J) {
+    j.key("checks")
+    j.obj()
+    for i in 0..9 { j.kstr(CHECK_KEYS[i], r.checks[i].key()) }
+    j.end()
+}
+
+pub fn DfmReport.issues_json(r: DfmReport, mut j: J, with_faces: bool) {
+    j.key("issues")
+    j.arr()
+    for i in r.issues { i.json(mut j, with_faces) }
+    j.end_arr()
+    j.key("stats")
+    r.stats.json(mut j)
+}
+
 /// The fields of the report, inside an object the caller opened.
 pub fn DfmReport.json_fields(r: DfmReport, mut j: J, detail: Detail) {
     j.kbool("printable", r.printable)
@@ -226,10 +242,7 @@ pub fn DfmReport.json_fields(r: DfmReport, mut j: J, detail: Detail) {
     j.kstr("material_id", r.material_id)
     j.key("checked_pose")
     r.checked_pose.json(mut j)
-    j.key("checks")
-    j.obj()
-    for i in 0..9 { j.kstr(CHECK_KEYS[i], r.checks[i].key()) }
-    j.end()
+    r.checks_json(mut j)
     if detail == .Summary {
         j.kint("issue_count", r.issues.len())
         j.kint("fail_count", r.count_issues(SEV_CRITICAL))
@@ -240,12 +253,7 @@ pub fn DfmReport.json_fields(r: DfmReport, mut j: J, detail: Detail) {
         j.knum("total_time_min", r.stats.total_time_min)
         return
     }
-    j.key("issues")
-    j.arr()
-    for i in r.issues { i.json(mut j, detail == .Full) }
-    j.end_arr()
-    j.key("stats")
-    r.stats.json(mut j)
+    r.issues_json(mut j, detail == .Full)
     if detail == .Full {
         j.key("face_severities")
         j.arr()

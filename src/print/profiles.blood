@@ -6,6 +6,7 @@ pub enum Tech { Fdm, Msla, Sls }
 pub fn Tech.key(t: Tech) -> str {
     match t { .Fdm => "fdm", .Msla => "msla", .Sls => "sls" }
 }
+priv fn Tech.title(t: Tech) -> str { match t { .Fdm => "Fdm", .Msla => "Msla", .Sls => "Sls" } }
 
 pub fn parse_tech(s: str) -> Tech fails { PrintError } {
     let t: str = s.trim().lower()
@@ -465,17 +466,59 @@ pub fn profiles_json(mut j: J, tech: Option<Tech>) {
     j.end()
 }
 
+/// The short form of the same lists, with sorted keys: the default answer of `print_profiles`.
+pub fn profiles_brief(mut j: J, tech: Option<Tech>) {
+    j.obj()
+    j.key("heat_inserts")
+    j.arr()
+    for h in list_heat_inserts() {
+        j.obj()
+        j.knum("blind_depth_mm", h.blind_depth_mm)
+        j.kstr("id", h.id)
+        j.knum("min_boss_od_mm", h.min_boss_od_mm)
+        j.knum("pilot_hole_mm", h.pilot_hole_mm)
+        j.end()
+    }
+    j.end_arr()
+    j.key("materials")
+    j.arr()
+    for m in list_materials(tech) {
+        j.obj()
+        j.kstr("id", m.id)
+        j.knum("max_overhang_deg", m.max_overhang_deg)
+        j.knum("min_wall_mm", m.min_wall_mm)
+        j.kstr("name", m.name)
+        j.kstr("tech", m.tech.key())
+        j.end()
+    }
+    j.end_arr()
+    j.key("printers")
+    j.arr()
+    for p in list_printers(tech) {
+        j.obj()
+        j.knums("build_volume_mm", p.build_volume_mm)
+        j.knum("default_nozzle_mm", p.default_nozzle_mm)
+        j.kstr("id", p.id)
+        j.knum("min_wall_mm", p.min_wall_mm)
+        j.kstr("name", p.name)
+        j.kstr("tech", p.tech.key())
+        j.end()
+    }
+    j.end_arr()
+    j.end()
+}
+
 pub fn profiles_text(tech: Option<Tech>) -> str {
     let printers = list_printers(tech)
     let out = "Printers (${printers.len()}):\n"
     for p in printers {
         let b = p.build_volume_mm
-        out.push("  ${pad(p.id, 22)} ${p.tech} ${KINEMATICS[p.kinematics].0} ${fx(b[0], 1)}x${fx(b[1], 1)}x${fx(b[2], 1)}mm nozzle=${fx(p.default_nozzle_mm, 2)}mm\n")
+        out.push("  ${pad(p.id, 22)} ${p.tech.title()} ${KINEMATICS[p.kinematics].0} ${fx(b[0], 1)}x${fx(b[1], 1)}x${fx(b[2], 1)}mm nozzle=${fx(p.default_nozzle_mm, 2)}mm\n")
     }
     let materials = list_materials(tech)
     out.push("Materials (${materials.len()}):\n")
     for m in materials {
-        out.push("  ${pad(m.id, 12)} ${m.tech} density=${fx(m.density_g_cm3, 2)}g/cm3 overhang<=${fx(m.max_overhang_deg, 0)}deg min_wall=${fx(m.min_wall_mm, 2)}mm\n")
+        out.push("  ${pad(m.id, 12)} ${m.tech.title()} density=${fx(m.density_g_cm3, 2)}g/cm3 overhang<=${fx(m.max_overhang_deg, 0)}deg min_wall=${fx(m.min_wall_mm, 2)}mm\n")
     }
     let inserts = list_heat_inserts()
     out.push("Heat-Set Inserts (${inserts.len()}):\n")

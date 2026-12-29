@@ -17,7 +17,7 @@ pub struct LoadedInput {
 /// Unit of the coordinates written to a file of this type.
 pub fn export_format_output_unit(ext: str) -> str { if ext == "glb" || ext == "gltf" { "m" } else { "mm" } }
 
-@cold priv fn io_failure(e: std.sys.IoError) -> PrintError needs { std.sys.Fs } { runtime("I/O error: ${io_text(e)}") }
+@cold pub fn io_failure(e: std.sys.IoError) -> PrintError needs { std.sys.Fs } { runtime("I/O error: ${io_text(e)}") }
 
 pub fn LoadedInput.aabb(l: LoadedInput) -> sculta.math.Aabb { if l.scene is .Some(s) { scene_aabb(s) } else { l.mesh.aabb() } }
 pub fn LoadedInput.part_count(l: LoadedInput) -> u64 { if l.scene is .Some(s) { s.placed_nodes().len() } else { 1 } }

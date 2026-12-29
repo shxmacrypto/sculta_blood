@@ -1,0 +1,347 @@
+/// 3MF for slicers: one object per part, split by colour, with the settings files of Bambu Studio,
+/// OrcaSlicer and PrusaSlicer and a picture.
+namespace sculta.print
+
+pub struct Export3mfOptions {
+    pub part_name: str = "sculta_part"
+    pub scale_to_mm: f64 = 1.0
+    pub layer_height_mm: Option<f64> = .None
+    pub nozzle_mm: Option<f64> = .None
+    /// Parts the slicer treats as modifiers.
+    pub modifier_parts: Vec<str> = []
+    pub include_thumbnail: bool = true
+    /// Move on the plate, written into the file next to unmoved coordinates.
+    pub build_transform_mm: Option<[f64; 3]> = .None
+}
+
+pub struct Part3mf { pub name: str, pub mesh: sculta.mesh.PolyMesh }
+
+priv struct Color { name: str, rgba: [u8; 4] }
+/// The faces of one part in one colour.
+priv struct Volume { id: u64, name: str, extruder: u64, from: u64, to: u64 }
+priv struct Assembly { id: u64, name: str, bbox: sculta.math.Aabb, area: f64, modifier: bool, volumes: Vec<Volume> }
+
+pub fn check_exportable(m: sculta.mesh.PolyMesh, label: str) fails { PrintError } {
+    if m.verts.len() == 0 || m.faces.len() == 0 { fail invalid_mesh("cannot export empty mesh '$label'") }
+    if !all_finite(m) { fail invalid_mesh("mesh '$label' contains non-finite vertex coordinates") }
+    if has_bad_index(m) { fail invalid_mesh("mesh '$label' contains out-of-bounds vertex index") }
+}
+
+pub fn check_scale(k: f64) fails { PrintError } {
+    if !k.is_finite() || k <= 0.0 { fail invalid_unit("scale_to_mm must be finite and > 0, got ${show_num(k)}") }
+}
+
+priv fn byte_of(c: f32) -> u8 { (c.to_f64().max(0.0).min(1.0).to_f32() * 255.0).round().to_u8() }
+
+priv fn hex_color(c: [u8; 4], n: u64) -> str {
+    let digits = "0123456789ABCDEF"
+    let s = "#"
+    for i in 0..n {
+        let hi = (c[i] >> 4).to_u64()
+        let lo = (c[i] & 15).to_u64()
+        s.push(digits[hi..hi + 1])
+        s.push(digits[lo..lo + 1])
+    }
+    s
+}
+
+/// Number of the colour in `all`, added when new.
+priv fn slot_of(mut all: Vec<Color>, name: str, color: [f32; 4]) -> u32 {
+    let rgba = [byte_of(color[0]), byte_of(color[1]), byte_of(color[2]), byte_of(color[3])]
+    for i in 0..all.len() { if all[i].rgba == rgba && all[i].name == name { return i.to_u32() } }
+    all.push(Color { name: name.clone(), rgba })
+    all.len().to_u32() - 1
+}
+
+/// Total area, or an error when no face has any.
+priv fn area_of(m: sculta.mesh.PolyMesh, name: str) -> f64 fails { PrintError } {
+    let sum: f64 = 0.0
+    let sound = false
+    for f in 0..m.faces.len() {
+        let a = m.face_area(f)
+        sum += a
+        if !sound && a.is_finite() && is_unit(m.face_normal(f)) { sound = true }
+    }
+    if !sound || !sum.is_finite() || sum <= 0.0 { fail invalid_mesh("mesh '$name' has no valid finite non-degenerate faces for 3MF export") }
+    sum
+}
+
+/// One `<object>` with the given faces. Returns its number of triangles.
+priv fn write_volume(mut x: std.bytes.Bytes, m: sculta.mesh.PolyMesh, keys: [u64], id: u64, slot: u32, mut local: Vec<u32>) -> u64 {
+    let tris: Vec<[u32; 3]> = []
+    for k in keys { m.triangulate_face_into(k & 0xFFFF_FFFF, mut tris) }
+    if tris.len() == 0 { return 0 }
+    x.push_str("<object id=\"$id\" type=\"model\" pid=\"1\" pindex=\"$slot\"><mesh><vertices>")
+    let used: Vec<u32> = []
+    for t in tris {
+        for v in t {
+            let i = v.to_u64()
+            if local[i] != NONE { continue }
+            local[i] = used.len().to_u32()
+            used.push(v)
+            let p = m.verts[i]
+            x.push_str("<vertex x=\"")
+            sculta.export.push_fixed6(mut x, p.x)
+            x.push_str("\" y=\"")
+            sculta.export.push_fixed6(mut x, p.y)
+            x.push_str("\" z=\"")
+            sculta.export.push_fixed6(mut x, p.z)
+            x.push_str("\"/>")
+        }
+    }
+    x.push_str("</vertices><triangles>")
+    for t in tris {
+        x.push_str("<triangle v1=\"")
+        x.push_u64(local[t[0].to_u64()].to_u64())
+        x.push_str("\" v2=\"")
+        x.push_u64(local[t[1].to_u64()].to_u64())
+        x.push_str("\" v3=\"")
+        x.push_u64(local[t[2].to_u64()].to_u64())
+        x.push_str("\"/>")
+    }
+    x.push_str("</triangles></mesh></object>")
+    for v in used { local[v.to_u64()] = NONE }
+    tris.len()
+}
+
+priv fn meta(mut o: str, attrs: str, key: str, value: str) { o.push("<metadata ${attrs}key=\"$key\" value=\"$value\"/>") }
+
+/// The settings read by Bambu Studio and OrcaSlicer.
+priv fn bambu_config(all: [Assembly]) -> str {
+    let o = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><config>"
+    for a in all {
+        o.push("<object id=\"${a.id}\">")
+        meta(mut o, "", "name", sculta.formats.xml_escape(a.name))
+        meta(mut o, "", "extruder", "${a.volumes[0].extruder}")
+        for v in a.volumes {
+            o.push("<part id=\"${v.id}\" subtype=\"${if a.modifier { "modifier_part" } else { "normal_part" }}\">")
+            meta(mut o, "", "name", sculta.formats.xml_escape(v.name))
+            meta(mut o, "", "extruder", "${v.extruder}")
+            o.push("</part>")
+        }
+        o.push("</object>")
+    }
+    o.push("<plate>")
+    meta(mut o, "", "plater_id", "1")
+    meta(mut o, "", "plater_name", "")
+    for a in all {
+        o.push("<model_instance>")
+        meta(mut o, "", "object_id", "${a.id}")
+        meta(mut o, "", "instance_id", "0")
+        o.push("</model_instance>")
+    }
+    o.push("</plate></config>")
+    o
+}
+
+/// The settings read by PrusaSlicer.
+priv fn prusa_config(all: [Assembly]) -> str {
+    let o = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><config>"
+    for a in all {
+        o.push("<object id=\"${a.id}\" instances_count=\"1\">")
+        meta(mut o, "type=\"object\" ", "name", sculta.formats.xml_escape(a.name))
+        for v in a.volumes {
+            o.push("<volume firstid=\"${v.from}\" lastid=\"${v.to}\">")
+            meta(mut o, "type=\"volume\" ", "name", sculta.formats.xml_escape(v.name))
+            meta(mut o, "type=\"volume\" ", "extruder", "${v.extruder}")
+            meta(mut o, "type=\"volume\" ", "volume_type", if a.modifier { "ParameterModifier" } else { "ModelPart" })
+            o.push("</volume>")
+        }
+        o.push("</object>")
+    }
+    o.push("</config>")
+    o
+}
+
+priv fn middle(t: Option<[u64; 2]>) -> u64 { if t is .Some(r) { (r[0] + r[1]) / 2 } else { 0 } }
+
+priv const TYPES: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/><Default Extension=\"png\" ContentType=\"image/png\"/><Default Extension=\"config\" ContentType=\"text/plain\"/><Default Extension=\"json\" ContentType=\"application/json\"/></Types>"
+priv const RELS: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Target=\"/3D/3dmodel.model\" Id=\"rel0\" Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\"/>"
+priv const REL_PICTURE: str = "<Relationship Target=\"/Metadata/plate_1.png\" Id=\"rel1\" Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail\"/>"
+priv const MODEL: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\" xmlns:m=\"http://schemas.microsoft.com/3dmanufacturing/material/2015/05\"><metadata name=\"Application\">sculta-print</metadata><resources><basematerials id=\"1\">"
+
+/// A 3MF of parts that are already in millimetres.
+pub fn export_3mf_parts(parts: [Part3mf], printer: PrinterProfile, material: MaterialProfile, o: Export3mfOptions) -> Vec<u8> fails { PrintError } {
+    if parts.len() == 0 { fail invalid_mesh("cannot export empty scene to 3MF") }
+    let areas: Vec<f64> = []
+    for p in parts {
+        check_exportable(p.mesh, p.name)?
+        areas.push(area_of(p.mesh, p.name)?)
+    }
+    // Every colour of every part once, then the faces of each part by colour.
+    let colors: Vec<Color> = []
+    let faces: Vec<Vec<u64>> = []
+    for p in parts {
+        let slots: Vec<u32> = [slot_of(mut colors, x.name, x.color) for x in p.mesh.materials]
+        if slots.len() == 0 { slots.push(slot_of(mut colors, material.id, sculta.mesh.Material.default().color)) }
+        let keys: Vec<u64> = Vec.with_capacity(p.mesh.faces.len())
+        for f in 0..p.mesh.faces.len() {
+            keys.push(slots[std.num.min(p.mesh.faces[f].mat_id.to_u64(), slots.len() - 1)].to_u64() << 32 | f)
+        }
+        keys.sort()
+        faces.push(keys)
+    }
+
+    let x = std.bytes.Bytes.with_capacity(65536)
+    x.push_str(MODEL)
+    for c in colors { x.push_str("<base name=\"${sculta.formats.xml_escape(c.name)}\" displaycolor=\"${hex_color(c.rgba, if c.rgba[3] == 255 { 3 } else { 4 })}\"/>") }
+    x.push_str("</basematerials><m:colorgroup id=\"2\">")
+    for c in colors { x.push_str("<m:color color=\"${hex_color(c.rgba, 4)}\"/>") }
+    x.push_str("</m:colorgroup>")
+
+    let next: u64 = 3
+    let all: Vec<Assembly> = []
+    for i in 0..parts.len() {
+        let m: view sculta.mesh.PolyMesh = parts[i].mesh
+        let name: str = parts[i].name.clone()
+        let keys: [u64] = faces[i]
+        let local: Vec<u32> = Vec.filled(m.verts.len(), NONE)
+        let volumes: Vec<Volume> = []
+        let done: u64 = 0
+        let a: u64 = 0
+        while a < keys.len() {
+            let slot = keys[a] >> 32
+            let b = a
+            while b < keys.len() && keys[b] >> 32 == slot { b += 1 }
+            let n = write_volume(mut x, m, keys[a..b], next, slot.to_u32(), mut local)
+            a = b
+            if n == 0 { continue }
+            volumes.push(Volume {
+                id: next, name: "${name}_slot${slot + 1}", extruder: slot % std.num.max(printer.multi_material_slots, 1) + 1, from: done, to: done + n - 1,
+            })
+            next += 1
+            done += n
+        }
+        if volumes.len() == 0 { fail export_error("part '$name' produced zero triangles for 3MF export") }
+        x.push_str("<object id=\"$next\" type=\"model\" name=\"${sculta.formats.xml_escape(name)}\"><components>")
+        for v in volumes { x.push_str("<component objectid=\"${v.id}\"/>") }
+        x.push_str("</components></object>")
+        let modifier = o.modifier_parts.contains(name)
+        all.push(Assembly { id: next, name, bbox: m.aabb(), area: areas[i], modifier, volumes })
+        next += 1
+    }
+
+    let shift = sculta.math.ZERO
+    if o.build_transform_mm is .Some(t) && t[0].abs() + t[1].abs() + t[2].abs() > 1e-9 { shift = sculta.math.v3(t[0], t[1], t[2]) }
+    x.push_str("</resources><build>")
+    for a in all {
+        x.push_str("<item objectid=\"${a.id}\"")
+        if shift != sculta.math.ZERO {
+            x.push_str(" transform=\"1 0 0 0 1 0 0 0 1 ")
+            sculta.export.push_fixed6_xyz(mut x, shift)
+            x.push_str("\"")
+        }
+        x.push_str("/>")
+    }
+    x.push_str("</build></model>")
+
+    let nozzle = (o.nozzle_mm ?? printer.default_nozzle_mm).max(0.01)
+    let layer = (o.layer_height_mm ?? printer.default_layer_height_mm).max(0.01)
+    let hexes: Vec<str> = [hex_color(c.rgba, 3) for c in colors]
+    let filaments: Vec<str> = [material.id.clone() for _ in colors]
+    let b = printer.build_volume_mm
+    let bx = fx(b[0], 1)
+    let by = fx(b[1], 1)
+    let project = J.new()
+    project.obj()
+    project.kstrs("filament_colour", hexes)
+    project.kstrs("filament_density", [fx(material.density_g_cm3, 2) for _ in colors])
+    project.kstrs("filament_type", filaments)
+    project.key("hot_plate_temp")
+    project.raw("[${middle(material.bed_temp_c)}]")
+    project.kstr("initial_layer_print_height", fx(layer, 2))
+    project.kstr("layer_height", fx(layer, 2))
+    project.kstrs("nozzle_diameter", [fx(nozzle, 2)])
+    project.key("nozzle_temperature")
+    project.raw("[${middle(material.nozzle_temp_c)}]")
+    project.kstrs("printable_area", ["0x0", "${bx}x0", "${bx}x$by", "0x$by"])
+    project.kstr("printable_height", fx(b[2], 1))
+    project.kstr("printer_id", printer.id)
+    project.kstr("printer_model", printer.name)
+    project.end()
+
+    let whole = sculta.math.Aabb.empty()
+    for a in all {
+        if !a.bbox.is_valid() { continue }
+        whole.include(a.bbox.min.add(shift))
+        whole.include(a.bbox.max.add(shift))
+    }
+    let plate = J.new()
+    plate.obj()
+    plate.knums("bbox_max_mm", whole.max.to_array())
+    plate.knums("bbox_min_mm", whole.min.to_array())
+    plate.key("bbox_objects")
+    plate.arr()
+    for a in all {
+        plate.obj()
+        plate.knum("area", a.area)
+        plate.knums("bbox", [a.bbox.min.x, a.bbox.min.y, a.bbox.max.x, a.bbox.max.y])
+        plate.kint("id", a.id)
+        plate.knum("layer_height", layer)
+        plate.kstr("name", a.name)
+        plate.end()
+    }
+    plate.end_arr()
+    plate.knums("build_volume_mm", b)
+    plate.kstrs("filament_colors", hexes)
+    plate.kstrs("filament_ids", filaments)
+    plate.kbool("is_seq_print", false)
+    plate.knum("nozzle_diameter", nozzle)
+    plate.kint("plate_id", 1)
+    plate.kstr("printer_id", printer.id)
+    plate.end()
+
+    let z = DeflatedZip.new()
+    z.add("[Content_Types].xml", std.bytes.of_str(TYPES))
+    z.add("_rels/.rels", std.bytes.of_str("$RELS${if o.include_thumbnail { REL_PICTURE } else { "" }}</Relationships>"))
+    z.add("3D/3dmodel.model", x)
+    z.add("Metadata/model_settings.config", std.bytes.of_str(bambu_config(all)))
+    z.add("Metadata/project_settings.config", std.bytes.of_str(project.pretty()))
+    z.add("Metadata/plate_1.json", std.bytes.of_str(plate.pretty()))
+    z.add("Metadata/Slic3r_PE_model.config", std.bytes.of_str(prusa_config(all)))
+    if o.include_thumbnail {
+        let merged = sculta.mesh.PolyMesh.new()
+        for p in parts { merged.append_mesh(p.mesh) }
+        z.add("Metadata/plate_1.png", sculta.render.render_quad_png_bytes(merged, 256) catch { sculta.Error { msg } => fail runtime("render error: $msg") })
+    }
+    DeflatedZip.finish(move z)
+}
+
+/// The shared archive writer stores entries as they are. Here it gets compressed bytes, and the
+/// headers are then corrected to say so.
+priv struct DeflatedZip { zip: sculta.codecs.ZipWriter, plain: Vec<(u32, u32)> }
+
+priv fn DeflatedZip.new() -> DeflatedZip { DeflatedZip { zip: sculta.codecs.ZipWriter.new(65536, 1), plain: [] } }
+
+priv fn DeflatedZip.add(mut z: DeflatedZip, name: str, data: [u8]) {
+    z.zip.add(name, std.compress.deflate.deflate(data))
+    z.plain.push((sculta.codecs.crc32(data), data.len().to_u32()))
+}
+
+/// Method 8 and the date 1980-01-01 (time 0), the CRC and the plain size, with the packed size
+/// `packed` between the last two. `at` is the method field.
+priv fn put_header(mut b: [u8], at: u64, crc: u32, size: u32) {
+    b[at] = 8
+    b[at + 4] = 33
+    for k in 0..4 {
+        b[at + 6 + k] = (crc >> (8 * k.to_u32())).to_u8()
+        b[at + 14 + k] = (size >> (8 * k.to_u32())).to_u8()
+    }
+}
+
+priv fn u16_at(b: [u8], i: u64) -> u64 { b[i].to_u64() | b[i + 1].to_u64() << 8 }
+priv fn u32_at(b: [u8], i: u64) -> u64 { u16_at(b, i) | u16_at(b, i + 2) << 16 }
+
+priv fn DeflatedZip.finish(move z: DeflatedZip) -> Vec<u8> {
+    let DeflatedZip { zip, plain } = z
+    let out = sculta.codecs.ZipWriter.finish(move zip)
+    let p = u32_at(out, out.len() - 6)
+    for e in plain {
+        let local = u32_at(out, p + 42)
+        let len = out.len()
+        put_header(mut out.items.slice_mut(0, len), p + 10, e.0, e.1)
+        put_header(mut out.items.slice_mut(0, len), local + 8, e.0, e.1)
+        p += 46 + u16_at(out, p + 28) + u16_at(out, p + 30) + u16_at(out, p + 32)
+    }
+    out
+}

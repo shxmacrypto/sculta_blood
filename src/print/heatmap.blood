@@ -1,0 +1,43 @@
+/// The severity of every face as a colour, drawn from four sides.
+namespace sculta.print
+
+/// Material name and colour per severity, `SEV_OK` first.
+priv const PALETTE: [(str, [f32; 4]); 5] = [
+    ("dfm_ok", [0.52, 0.76, 0.56, 1.0]), ("dfm_bed_contact", [0.18, 0.66, 0.92, 1.0]), ("dfm_bridge", [0.95, 0.82, 0.18, 1.0]),
+    ("dfm_warning", [0.96, 0.50, 0.10, 1.0]), ("dfm_critical", [0.90, 0.14, 0.14, 1.0]),
+]
+
+/// `m` with one material per severity. Faces past the end of `severities` are fine.
+pub fn heatmap_mesh(m: sculta.mesh.PolyMesh, severities: [u8]) -> sculta.mesh.PolyMesh {
+    let out = m.clone()
+    out.materials.clear()
+    for p in PALETTE {
+        let mat = sculta.mesh.Material.default()
+        mat.name = p.0.clone()
+        mat.color = p.1
+        mat.metallic = 0.05
+        mat.roughness = 0.65
+        out.materials.push(mat)
+    }
+    for fi in 0..out.faces.len() { out.faces[fi].mat_id = if fi < severities.len() { severities[fi].to_u16() } else { 0 } }
+    out
+}
+
+/// A square PNG of front, right, top and corner views.
+pub fn render_heatmap_png(m: sculta.mesh.PolyMesh, severities: [u8], size: u64) -> Vec<u8> fails { PrintError } {
+    if size == 0 { fail runtime("render error: heatmap PNG size must be > 0") }
+    if m.verts.len() == 0 || m.faces.len() == 0 { fail invalid_mesh("cannot render heatmap of empty mesh") }
+    if !all_finite(m) { fail invalid_mesh("mesh contains non-finite vertex coordinates") }
+    if has_bad_index(m) { fail invalid_mesh("mesh contains out-of-bounds vertex index") }
+    if severities.len() != m.faces.len() {
+        fail runtime("render error: face_severities length (${severities.len()}) does not match mesh face count (${m.faces.len()})")
+    }
+    sculta.render.render_quad_png_bytes(heatmap_mesh(m, severities), size) catch { sculta.Error { msg } => fail runtime("render error: $msg") }
+}
+
+/// Draw the report of `l` into the file `path`.
+pub fn save_heatmap(l: LoadedInput, r: DfmReport, path: str) -> Vec<u8> needs { std.sys.Fs } fails { PrintError, std.sys.IoError } {
+    let png = render_heatmap_png(l.merged(), r.face_severities, 512)?
+    std.sys.Fs.write_atomic(path, png)?
+    png
+}

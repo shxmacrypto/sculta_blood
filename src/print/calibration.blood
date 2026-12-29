@@ -82,52 +82,64 @@ pub fn FitResolution.json(r: FitResolution, mut j: J) {
 priv fn printer_key(raw: str) -> str { if get_printer(raw) is .Some(p) { p.id.clone() } else { raw.trim().lower() } }
 priv fn material_key(raw: str) -> str { if get_material(raw) is .Some(m) { m.id.clone() } else { raw.trim().upper() } }
 
-@cold priv fn err(msg: str) -> sculta.Error { sculta.Error { msg: msg.clone() } }
 
-priv fn read_entry(e: std.json.Cursor) -> FitCalibrationEntry fails { std.json.Bad, sculta.Error } {
-    let size = e.get_field("bore_undersize_diameter_mm")?
-    if size.is_none() { size = e.get_field("diametral_correction_mm")? }
-    let .Some(d) = size else { fail err("missing field `bore_undersize_diameter_mm`") }
-    for k in ["printer", "nozzle_mm", "material", "orientation"] {
-        if e.get_field(k)?.is_none() { fail err("missing field `$k`") }
+priv fn read_entry(src: str, n: sculta.sheet.json.Node) -> FitCalibrationEntry fails { sculta.Error } {
+    let e = FitCalibrationEntry { printer: "", nozzle_mm: 0.0, material: "", orientation: .Vertical, bore_undersize_diameter_mm: 0.0 }
+    let seen: Vec<str> = []
+    for f in fields_of(src, n, "FitCalibrationEntry")? {
+        let v: view sculta.sheet.json.Node = f.node
+        let key: str = if f.key == "diametral_correction_mm" { "bore_undersize_diameter_mm" } else { f.key.clone() }
+        match key {
+            "printer" | "nozzle_mm" | "material" | "orientation" | "bore_undersize_diameter_mm" | "notes" => once(src, mut seen, key, f)?,
+            _ => {}
+        }
+        match key {
+            "printer" => { e.printer = read_str(src, v)? }
+            "nozzle_mm" => { e.nozzle_mm = read_num(src, v)? }
+            "material" => { e.material = read_str(src, v)? }
+            "orientation" => {
+                let i = read_word(src, v, ["vertical", "horizontal", "angled"], "one of `vertical`, `horizontal`, `angled`")?
+                e.orientation = if i == 0 { .Vertical } else if i == 1 { .Horizontal } else { .Angled }
+            }
+            "bore_undersize_diameter_mm" => { e.bore_undersize_diameter_mm = read_num(src, v)? }
+            "notes" => { if v.v is .Null { e.notes = .None } else { e.notes = .Some(read_str(src, v)?) } }
+            _ => {}
+        }
     }
-    let o = e.field("orientation")?.as_str()?
-    let orientation: BoreOrientation = match o {
-        "vertical" => .Vertical,
-        "horizontal" => .Horizontal,
-        "angled" => .Angled,
-        _ => fail err("unknown variant `$o`, expected one of `vertical`, `horizontal`, `angled`"),
-    }
-    FitCalibrationEntry {
-        printer: e.field("printer")?.as_str()?, nozzle_mm: e.field("nozzle_mm")?.as_f64()?,
-        material: e.field("material")?.as_str()?, orientation, bore_undersize_diameter_mm: d.as_f64()?,
-        notes: e.opt_str("notes")?,
-    }
+    need(src, n, seen, ["printer", "nozzle_mm", "material", "orientation", "bore_undersize_diameter_mm"])?
+    e
 }
 
-priv fn read_profile(c: std.json.Cursor) -> FitCalibrationProfile fails { std.json.Bad, sculta.Error } {
+priv fn read_profile(src: str, n: sculta.sheet.json.Node) -> FitCalibrationProfile fails { sculta.Error } {
     let p = FitCalibrationProfile {}
-    if c.get_field("units")? is .Some(u) { p.units = u.as_str()? }
-    if c.get_field("entries")? is .Some(found) {
-        let list = found
-        while list.next_elem()? is .Some(e) { p.entries.push(read_entry(e)?) }
+    let seen: Vec<str> = []
+    for f in fields_of(src, n, "FitCalibrationProfile")? {
+        if f.key == "units" {
+            once(src, mut seen, f.key, f)?
+            p.units = read_str(src, f.node)?
+        } else if f.key == "entries" {
+            once(src, mut seen, f.key, f)?
+            for e in items_of(src, f.node)? { p.entries.push(read_entry(src, e)?) }
+        }
     }
     p
 }
 
-/// `what` is "calibration JSON" for a file and "calibration object" for a tool argument.
-pub fn FitCalibrationProfile.parse(raw: [u8], what: str) -> FitCalibrationProfile fails { sculta.Error } {
-    let p = read_profile(std.json.Cursor.new(raw)) catch {
-        sculta.Error { msg } => fail err("invalid $what: $msg"),
-        e => fail err("invalid $what: ${e.format_in(raw)}"),
-    }
+pub fn FitCalibrationProfile.from_json_str(raw: str) -> FitCalibrationProfile fails { sculta.Error } {
+    let n = sculta.sheet.json.parse(raw) catch { sculta.Error { msg } => fail err("invalid calibration JSON: $msg") }
+    let p = read_profile(raw, n) catch { sculta.Error { msg } => fail err("invalid calibration JSON: $msg") }
+    p.validate()?
+    p
+}
+
+pub fn FitCalibrationProfile.from_node(n: sculta.sheet.json.Node) -> FitCalibrationProfile fails { sculta.Error } {
+    let p = read_profile("", n) catch { sculta.Error { msg } => fail err("invalid calibration object: $msg") }
     p.validate()?
     p
 }
 
 pub fn FitCalibrationProfile.from_path(path: str) -> FitCalibrationProfile needs { std.sys.Fs } fails { sculta.Error } {
-    let raw = std.sys.Fs.read(path) catch { e => fail err("failed reading calibration '$path': ${io_text(e)}") }
-    FitCalibrationProfile.parse(raw, "calibration JSON")?
+    FitCalibrationProfile.from_json_str(read_text_file(path, "calibration")?)?
 }
 
 pub fn FitCalibrationProfile.validate(p: FitCalibrationProfile) fails { sculta.Error } {
