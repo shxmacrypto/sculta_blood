@@ -183,8 +183,9 @@ priv fn tip_samples(w: Walls, id: u32, tris: [PatchTri], mut samples: Vec<Sample
         if !two { continue }
         let leaving = w.ps.rims[((if e0 & 1 == 0 { e0 } else { e1 }) & 0xFFFF_FFFF) >> 1]
         let arriving = w.ps.rims[((if e0 & 1 == 0 { e1 } else { e0 }) & 0xFFFF_FFFF) >> 1]
-        let lo = leaving.a.dist(leaving.b)
-        let li = arriving.a.dist(arriving.b)
+        // `hypot`, not `dist`: 60 degree corners stand on the 0.5 limit below and its last bit decides.
+        let lo = std.f64.hypot(leaving.b.x - leaving.a.x, leaving.b.y - leaving.a.y)
+        let li = std.f64.hypot(arriving.b.x - arriving.a.x, arriving.b.y - arriving.a.y)
         let o = v2((leaving.b.x - leaving.a.x) / lo, (leaving.b.y - leaving.a.y) / lo)
         let b = v2((arriving.a.x - arriving.b.x) / li, (arriving.a.y - arriving.b.y) / li)
         if o.x * b.y - o.y * b.x <= 1e-6 { continue }

@@ -2,7 +2,7 @@ namespace sculta.print
 
 priv fn to_3mf(m: sculta.mesh.PolyMesh, o: Export3mfOptions) -> Vec<u8> fails { PrintError } {
     let (p, f) = resolve_profiles("bambu_p1s", .None)?
-    export_3mf_parts([Part3mf { name: o.part_name.clone(), mesh: m.clone() }], p, f, o)?
+    export_3mf_parts([Part3mf { name: o.part_name.clone(), mesh: scale_mesh_to_mm(m, o.scale_to_mm) }], p, f, o)?
 }
 priv fn painted(name: str, r: f32, g: f32, b: f32) -> sculta.mesh.Material {
     let mat = sculta.mesh.Material.default()
