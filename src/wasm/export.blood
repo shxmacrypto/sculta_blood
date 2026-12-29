@@ -1,0 +1,232 @@
+/// The exports that write files and pictures into the result buffer.
+namespace sculta.wasm
+
+const CONFLICT: str = "Choose 'part' or 'scene=true' for export, not both"
+
+/// An extension without its dot, in lower case.
+fn extension(bytes: [u8]) -> str fails { sculta.Error } {
+    let ext = text_of(bytes)?
+    let from: u64 = 0
+    while from < ext.len() && ext.byte(from) == '.' { from += 1 }
+    ext[from..].lower()
+}
+
+/// The view or mode named by `bytes`, or `fallback` when it is blank.
+fn named(bytes: [u8], fallback: str) -> str fails { sculta.Error } {
+    let text = text_of(bytes)?
+    let name = text.trim()
+    if name.is_empty() { fallback.clone() } else { name.clone() }
+}
+
+fn pixels(size: u32) -> u64 { if size == 0 { 512 } else { size.to_u64() } }
+
+fn marked(mut scene: sculta.scene.Scene, rendered: bool) {
+    if rendered { scene.mark_rendered() } else { scene.mark_exported() }
+}
+
+/// Bytes of one part, or of the last one, in the format `ext`.
+@export("sculta_session_export")
+pub fn session_export(id: u32, ext: [u8], part: [u8], size: u32) -> u32 needs { Glue } {
+    match try extension(ext) {
+        .Ok(format) => match try part_of(part) {
+            .Ok(name) => with_session(id) { mut scene => try export_part(mut scene, format, name, size) }
+            .Err(e) => refuse(e.msg)
+        }
+        .Err(e) => refuse(e.msg)
+    }
+}
+
+fn export_part(mut scene: sculta.scene.Scene, format: str, part: Option<str>, size: u32) -> Vec<u8> fails { sculta.Error } {
+    if format == "glb" {
+        let bytes = scene.export_part_glb_bytes(part) catch { e => { fail scene_failed(e) } }
+        scene.mark_exported()
+        return bytes
+    }
+    let found = scene.mesh_view(part) catch { e => { fail scene_failed(e) } }
+    let bytes = match format {
+        "png" => sculta.render.render_quad_png_bytes(found.mesh(), pixels(size))?
+        "svg" => std.bytes.of_str(sculta.render.render_blueprint_svg_string_with_unit(found.mesh(), part ?? "SCULTA PART", scene.unit())?)
+        _ => scene.export_mesh_bytes(found.mesh(), format)?
+    }
+    marked(mut scene, format == "png")
+    bytes
+}
+
+fn export_nodes(mut scene: sculta.scene.Scene) -> Vec<u8> fails { sculta.Error } {
+    let bytes = scene.export_scene_glb_bytes(true) catch { e => { fail scene_failed(e) } }
+    scene.mark_exported()
+    bytes
+}
+
+/// Every named part as a node of one glTF scene.
+@export("sculta_session_export_scene")
+pub fn session_export_scene(id: u32) -> u32 needs { Glue } {
+    with_session(id) { mut scene => try export_nodes(mut scene) }
+}
+
+fn export_all(mut scene: sculta.scene.Scene, format: str) -> Vec<u8> fails { sculta.Error } {
+    let bytes = scene.export_scene_bytes(format) catch { e => { fail scene_failed(e) } }
+    marked(mut scene, format == "png")
+    bytes
+}
+
+@export("sculta_session_export_scene_format")
+pub fn session_export_scene_format(id: u32, ext: [u8]) -> u32 needs { Glue } {
+    match try text_of(ext) {
+        .Ok(raw) => {
+            let format = raw.trim().lower()
+            while format.starts_with(".") { format = format[1..].clone() }
+            with_session(id) { mut scene => try export_all(mut scene, format) }
+        }
+        .Err(e) => refuse(e.msg)
+    }
+}
+
+fn view_of_part(scene: sculta.scene.Scene, part: Option<str>, size: u32, view: str) -> Vec<u8> fails { sculta.Error } {
+    let found = scene.mesh_view(part) catch { e => { fail scene_failed(e) } }
+    sculta.render.render_view_png_bytes(found.mesh(), pixels(size), view)?
+}
+
+@export("sculta_session_export_png_view")
+pub fn session_export_png_view(id: u32, part: [u8], view: [u8], size: u32) -> u32 needs { Glue } {
+    match try part_of(part) {
+        .Ok(name) => match try named(view, "quad") {
+            .Ok(angle) => with_session(id) { mut scene => try view_of_part(scene, name, size, angle) }
+            .Err(e) => refuse(e.msg)
+        }
+        .Err(e) => refuse(e.msg)
+    }
+}
+
+fn preview_all(mut scene: sculta.scene.Scene, size: u32) -> Vec<u8> fails { sculta.Error } {
+    let bytes = scene.render_preview_scene_bytes(pixels(size)) catch { e => { fail scene_failed(e) } }
+    scene.mark_rendered()
+    bytes
+}
+
+fn view_of_all(scene: sculta.scene.Scene, size: u32, view: str) -> Vec<u8> fails { sculta.Error } {
+    scene.render_preview_scene_view_bytes(pixels(size), view) catch { e => { fail scene_failed(e) } }
+}
+
+@export("sculta_session_export_scene_png")
+pub fn session_export_scene_png(id: u32, size: u32) -> u32 needs { Glue } {
+    with_session(id) { mut scene => try preview_all(mut scene, size) }
+}
+
+@export("sculta_session_export_scene_png_view")
+pub fn session_export_scene_png_view(id: u32, view: [u8], size: u32) -> u32 needs { Glue } {
+    match try named(view, "quad") {
+        .Ok(angle) => with_session(id) { mut scene => try view_of_all(scene, size, angle) }
+        .Err(e) => refuse(e.msg)
+    }
+}
+
+/// What the three "view" exports ask for.
+struct Shot {
+    part: Option<str>
+    view: str
+    size: u32
+    scene: bool
+    transparent: bool
+    hide_labels: bool
+    mark: bool
+    /// A diagnostic mode; only the `_mode` export has one, and it draws a whole scene as one mesh.
+    mode: Option<sculta.render.RenderMode>
+}
+
+fn shot(part: [u8], view: [u8], size: u32, is_scene: u32, transparent: u32, hide_labels: u32, mark_rendered: u32) -> Shot fails { sculta.Error } {
+    let name = part_of(part)?
+    if is_scene != 0 && name.is_some() { bad<bool>(CONFLICT)? }
+    Shot {
+        part: name, view: named(view, "quad")?, size, scene: is_scene != 0, transparent: transparent != 0,
+        hide_labels: hide_labels != 0, mark: mark_rendered != 0, mode: .None,
+    }
+}
+
+fn take(mut scene: sculta.scene.Scene, s: Shot) -> Vec<u8> fails { sculta.Error } {
+    let options = sculta.render.PreviewOptions {
+        transparent: s.transparent, hide_labels: s.hide_labels, mode: s.mode ?? .Shaded, unit_label: .Some(scene.unit().symbol()),
+    }
+    let bytes: Vec<u8> = []
+    if s.scene && s.mode.is_none() {
+        bytes = scene.render_scene_preview(pixels(s.size), s.view, options, .Png) catch { e => { fail scene_failed(e) } }
+    } else if s.scene {
+        let found = scene.scene_mesh_view() catch { e => { fail scene_failed(e) } }
+        bytes = sculta.render.render_view_png_with_options(found.mesh(), pixels(s.size), s.view, options)?
+    } else {
+        let found = scene.mesh_view(s.part) catch { e => { fail scene_failed(e) } }
+        bytes = sculta.render.render_view_png_with_options(found.mesh(), pixels(s.size), s.view, options)?
+    }
+    if s.mark { scene.mark_rendered() }
+    bytes
+}
+
+fn answer_shot(id: u32, move request: Result<Shot, sculta.Error>) -> u32 needs { Glue } {
+    match request {
+        .Ok(s) => with_session(id) { mut scene => try take(mut scene, s) }
+        .Err(e) => refuse(e.msg)
+    }
+}
+
+@export("sculta_session_export_view_png")
+pub fn session_export_view_png(id: u32, part: [u8], size: u32, view: [u8], is_scene: u32) -> u32 needs { Glue } {
+    answer_shot(id, try shot(part, view, size, is_scene, 0, 0, 1))
+}
+
+/// A view with background and labels chosen. Any flag but zero means yes.
+@export("sculta_session_export_view_png_opts")
+pub fn session_export_view_png_opts(id: u32, part: [u8], size: u32, view: [u8], is_scene: u32, transparent: u32, hide_labels: u32, mark_rendered: u32) -> u32 needs { Glue } {
+    answer_shot(id, try shot(part, view, size, is_scene, transparent, hide_labels, mark_rendered))
+}
+
+fn with_mode(move s: Shot, mode: [u8]) -> Shot fails { sculta.Error } {
+    s.mode = .Some(sculta.render.RenderMode.parse(named(mode, "shaded")?)?)
+    s
+}
+
+/// `_opts` with a diagnostic mode: `shaded`, `section`, `wire` or `scale`.
+@export("sculta_session_export_view_png_mode")
+pub fn session_export_view_png_mode(id: u32, part: [u8], size: u32, view: [u8], mode: [u8], is_scene: u32, transparent: u32, hide_labels: u32, mark_rendered: u32) -> u32 needs { Glue } {
+    let request = try {
+        with_mode(shot(part, view, size, is_scene, transparent, hide_labels, mark_rendered)?, mode)?
+    }
+    answer_shot(id, move request)
+}
+
+fn draw_all(mut scene: sculta.scene.Scene) -> Vec<u8> fails { sculta.Error } {
+    let svg = scene.export_blueprint_svg_scene_string() catch { e => { fail scene_failed(e) } }
+    scene.mark_exported()
+    std.bytes.of_str(svg)
+}
+
+@export("sculta_session_export_scene_svg")
+pub fn session_export_scene_svg(id: u32) -> u32 needs { Glue } {
+    with_session(id) { mut scene => try draw_all(mut scene) }
+}
+
+fn triangles(scene: sculta.scene.Scene, name: Option<str>, normalize: u32) -> Vec<u8> fails { sculta.Error } {
+    let mesh = scene.merged_mesh(name) catch { e => { fail scene_failed(e) } }
+    let center = sculta.math.ZERO
+    let inverse = 1.0
+    let move_points = normalize != 0
+    if move_points {
+        let box = mesh.aabb()
+        let size = box.size()
+        let extent = std.f64.max(std.f64.max(size.x, size.y), size.z)
+        if std.f64.is_finite(extent) && extent > 0.0 {
+            center = box.center()
+            inverse = 1.0 / extent
+        }
+    }
+    sculta.export.write_indexed_triangles_bytes(mesh) { p => if move_points { p.sub(center).mul(inverse) } else { p } }?
+}
+
+/// `[nv: u32, ni: u32, positions: f32[nv*3], indices: u32[ni]]` for viewers. With `normalize` the
+/// positions are centred and scaled into the unit box before they are narrowed.
+@export("sculta_session_export_indexed_triangles")
+pub fn session_export_indexed_triangles(id: u32, part: [u8], normalize: u32) -> u32 needs { Glue } {
+    match try part_of(part) {
+        .Ok(name) => with_session(id) { mut scene => try triangles(scene, name, normalize) }
+        .Err(e) => refuse(e.msg)
+    }
+}

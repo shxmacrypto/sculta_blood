@@ -1,0 +1,65 @@
+/// The sessions of the module and the replies the caller reads.
+namespace sculta.wasm
+
+/// `src/wasm/glue.c`: the globals Blood cannot hold.
+extern service Glue {
+    fn root() -> u64 = "sc_root"
+    fn set_root(handle: u64) = "sc_set_root"
+    fn reply(bytes: [u8], is_err: u32) -> u32 = "sc_reply"
+}
+
+struct State {
+    next_id: u32 = 1
+    sessions: Vec<(u32, sculta.scene.Scene)>
+}
+
+fn done(bytes: [u8]) -> u32 needs { Glue } { Glue.reply(bytes, 0) }
+
+fn done_text(text: str) -> u32 needs { Glue } { done(std.bytes.of_str(text)) }
+
+@cold
+fn refuse(msg: str) -> u32 needs { Glue } { Glue.reply(std.bytes.of_str(msg), 1) }
+
+@cold
+fn bad<T>(msg: str) -> T fails { sculta.Error } { fail sculta.Error { msg: msg.clone() } }
+
+/// A UTF-8 argument of the caller.
+fn text_of(bytes: [u8]) -> str fails { sculta.Error } {
+    std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => bad("invalid utf-8")? }
+}
+
+/// The handle of the state box, made on first use. Zero if it cannot be made.
+fn state_handle() -> u64 needs { Glue } {
+    let handle = Glue.root()
+    if handle != 0 { return handle }
+    match std.hot.try_box_new(State { sessions: [] }) {
+        .Ok(made) => {
+            Glue.set_root(made)
+            made
+        }
+        .Err(_) => 0
+    }
+}
+
+fn index_of(state: State, id: u32) -> Option<u64> {
+    for i in 0..state.sessions.len() { if state.sessions[i].0 == id { return .Some(i) } }
+    .None
+}
+
+/// Runs `work` on session `id` and makes its bytes, or its failure, the result.
+fn with_session(id: u32, work: (mut sculta.scene.Scene) -> Result<Vec<u8>, sculta.Error>) -> u32 needs { Glue } {
+    let answer: Option<(Vec<u8>, u32)> = std.hot.try_with_box_mut(state_handle()) { mut state: State =>
+        if index_of(state, id) is .Some(i) {
+            match work(mut state.sessions[i].1) {
+                .Ok(bytes) => (bytes, 0)
+                .Err(e) => (std.bytes.of_str(e.msg), 1)
+            }
+        } else {
+            (std.bytes.of_str("invalid session id $id"), 1)
+        }
+    }
+    match answer {
+        .Some(pair) => Glue.reply(pair.0, pair.1)
+        .None => refuse("sculta engine state was lost; load a new instance")
+    }
+}
