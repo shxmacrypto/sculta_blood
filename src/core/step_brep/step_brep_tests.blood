@@ -250,3 +250,14 @@ test "names and splines are written as in Rust" {
     let named = std.text.from_utf8(write_scene_step_bytes_with_unit([("it's #1", a_box(sculta.math.v3(1.0, 1.0, 1.0), sculta.math.ZERO))], .Meter)?)?
     assert named.contains("MANIFOLD_SOLID_BREP('it_s #1',")
 }
+
+test "a file on disk holds the same bytes" {
+    provide { std.sys.MemFs } {
+        let m = a_cylinder(1.0, 2.0)
+        write_step_with_unit(m, "a.step", .Millimeter)?
+        assert std.sys.Fs.read("a.step")? == write_step_bytes_with_unit(m, .Millimeter)?
+        write_step(m, "a.step")?
+        assert std.sys.Fs.read("a.step")? == write_step_bytes(m)?
+        assert (try write_step(m, "missing/dir/a.step")) is .Err(e) && e.msg.starts_with("create missing/dir/a.step: ")
+    }
+}

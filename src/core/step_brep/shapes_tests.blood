@@ -3,7 +3,7 @@ namespace sculta.step_brep
 /// Mesh from a text case: `v x y z`, `s kind origin axis ref r0 r1`, `f surface vertices`.
 /// Surface -1 means none; 1000 is added when the surface points into the solid.
 /// The cases are meshes of the Rust version, tagged with the surfaces of its STEP files.
-priv fn read_case(text: str) -> sculta.mesh.PolyMesh fails { std.Malformed, std.Overflow } {
+priv fn read_case(text: str) -> sculta.mesh.PolyMesh fails { std.Malformed } {
     let m = sculta.mesh.PolyMesh.new()
     for line in text.lines() {
         let w = line.split(" ")
