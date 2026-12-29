@@ -1,0 +1,417 @@
+namespace sculta.ops
+
+priv fn check_inset(who: str, count: u64, amount: f64, depth: f64) fails { sculta.Error } {
+    if count == 0 { fail refuse("$who: face selector matched 0 faces") }
+    if !amount.is_finite() || amount <= 0.0 {
+        fail refuse("$who: amount must be a finite distance > 0 (got ${fmt_num(amount)})")
+    }
+    if !depth.is_finite() { fail refuse("$who: depth must be finite (got ${fmt_num(depth)})") }
+}
+
+/// Replace the selected faces by an inner face with a border of uniform width `amount` around it,
+/// moved along the face normal by `depth`. Connected coplanar faces of one material are one
+/// region. Fails when the border does not fit.
+pub fn inset_faces(m: sculta.mesh.PolyMesh, sel: sculta.selector.FaceSelector, amount: f64, depth: f64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let picked = sel.select(m)
+    check_inset("inset", picked.len(), amount, depth)?
+    let chosen: Vec<bool> = Vec.filled(m.faces.len(), false)
+    for fi in picked { chosen[fi] = true }
+    let out = inset_start(m)
+    for fi in 0..m.faces.len() {
+        if !chosen[fi] { copy_face(mut out, m, m.faces[fi]) }
+    }
+
+    // Faces by directed edge.
+    let edges: Vec<(u64, u64)> = []
+    for fi in picked {
+        let l = m.loop_of(fi)
+        for i in 0..l.len() { edges.push((pack(l[i], l[(i + 1) % l.len()]), fi)) }
+    }
+    edges.sort_by { a, b => a.0.cmp(b.0) }
+    let keys: Vec<u64> = [e.0 for e in edges]
+    let plane_eps = 1e-5 * m.aabb().size().len().max(1e-6)
+    let inner = tags_plus_all(mut out, "inner")
+    let rim = out.intern_tags(["rim"])
+    let seen: Vec<bool> = Vec.filled(m.faces.len(), false)
+    let regions: Vec<Vec<u64>> = []
+    for start in picked {
+        if seen[start] { continue }
+        seen[start] = true
+        let n0 = m.face_normal(start)
+        let c0 = m.face_centroid(start)
+        let patch: Vec<u64> = [start]
+        let head: u64 = 0
+        while head < patch.len() {
+            let l = m.loop_of(patch[head])
+            head += 1
+            for i in 0..l.len() {
+                let key = pack(l[(i + 1) % l.len()], l[i])
+                let at = lower(keys, key)
+                while at < keys.len() && keys[at] == key {
+                    let fj = edges[at].1
+                    at += 1
+                    if seen[fj] || m.faces[fj].mat_id != m.faces[start].mat_id { continue }
+                    if n0.dot(m.face_normal(fj)) > 0.9999 && m.face_centroid(fj).sub(c0).dot(n0).abs() < plane_eps {
+                        seen[fj] = true
+                        patch.push(fj)
+                    }
+                }
+            }
+        }
+        regions.push(patch)
+    }
+    for r in 0..regions.len() {
+        if regions[r].len() == 1 {
+            inset_one(m, mut out, regions[r][0], amount, depth, op_id, rim, inner)?
+        } else {
+            inset_region(m, mut out, regions[r], amount, depth, op_id, rim, inner)?
+        }
+    }
+    inset_finish(mut out)
+    out
+}
+
+/// Inset every selected face on its own, in place, even next to coplanar selected faces.
+pub fn inset_individual_faces(m: sculta.mesh.PolyMesh, sel: sculta.selector.FaceSelector, amount: f64, depth: f64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let picked = sel.select(m)
+    check_inset("inset_individual_faces", picked.len(), amount, depth)?
+    let chosen: Vec<bool> = Vec.filled(m.faces.len(), false)
+    for fi in picked { chosen[fi] = true }
+    let out = inset_start(m)
+    let inner = tags_plus_all(mut out, "inner")
+    let rim = out.intern_tags(["rim"])
+    for fi in 0..m.faces.len() {
+        if chosen[fi] {
+            inset_one(m, mut out, fi, amount, depth, op_id, rim, inner)?
+        } else {
+            copy_face(mut out, m, m.faces[fi])
+        }
+    }
+    inset_finish(mut out)
+    out
+}
+
+priv fn inset_start(m: sculta.mesh.PolyMesh) -> sculta.mesh.PolyMesh {
+    let out = shell_of(m)
+    out.verts = m.verts.clone()
+    out
+}
+
+priv fn inset_finish(mut out: sculta.mesh.PolyMesh) {
+    pad_corners(mut out)
+    out.compact_unused_verts()
+    let _ = out.ensure_outward_winding()
+}
+
+/// How far each corner of a closed loop moves for a border one unit wide. `dirs[i]` is the unit
+/// direction of the edge that leaves corner `i`. `None` when a corner folds back on itself.
+priv fn corner_miters(nrm: sculta.math.Vec3, dirs: [sculta.math.Vec3]) -> Option<Vec<sculta.math.Vec3>> {
+    let out: Vec<sculta.math.Vec3> = Vec.with_capacity(dirs.len())
+    if dirs.len() == 0 { return .Some(out) }
+    let from = nrm.cross(dirs[dirs.len() - 1])
+    for d in dirs {
+        let to = nrm.cross(d)
+        let turn = 1.0 + from.dot(to)
+        if turn < 1e-6 { return .None }
+        out.push(from.add(to).div(turn))
+        from = to
+    }
+    .Some(out)
+}
+
+/// Border width at which the first edge of the loop shrinks to nothing, infinite when none does.
+priv fn widest_border(miters: [sculta.math.Vec3], dirs: [sculta.math.Vec3], lens: [f64]) -> f64 {
+    let best = std.f64.INFINITY
+    for i in 0..miters.len() {
+        let growth = miters[(i + 1) % miters.len()].sub(miters[i]).dot(dirs[i])
+        if growth < -1e-12 { best = best.min(lens[i] / -growth) }
+    }
+    best
+}
+
+priv fn six(x: f64) -> str { if x.is_finite() { std.text.fmt_f64_fixed_ties_even(x, 6) } else { fmt_num(x) } }
+
+priv fn inset_one(m: sculta.mesh.PolyMesh, mut out: sculta.mesh.PolyMesh, fi: u64, amount: f64, depth: f64, op_id: u32, rim: u32, inner: [u32]) fails { sculta.Error } {
+    let f = m.faces[fi]
+    let l = m.loop_of(fi)
+    let n = l.len()
+    let nrm = m.face_normal(fi)
+    let dirs: Vec<sculta.math.Vec3> = Vec.with_capacity(n)
+    let lens: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let raw = m.verts[l[(i + 1) % n].to_u64()].sub(m.verts[l[i].to_u64()])
+        let e = raw.sub(nrm.mul(raw.dot(nrm)))
+        let len = e.len()
+        if n < 3 || nrm.len_sq() < 0.5 || !len.is_finite() || len < 1e-12 {
+            fail refuse("inset: face $fi is degenerate (zero-length edge or zero area)")
+        }
+        dirs.push(e.div(len))
+        lens.push(len)
+    }
+    let .Some(miters) = corner_miters(nrm, dirs) else {
+        fail refuse("inset: face $fi has a corner that folds back on itself; it cannot be offset")
+    }
+    let widest = widest_border(miters, dirs, lens)
+    if amount >= widest * (1.0 - 1e-9) {
+        fail refuse("inset: amount ${fmt_num(amount)} does not fit face $fi (a uniform border on it must be narrower than ${six(widest)})")
+    }
+    let lift = nrm.mul(depth)
+    let ring: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n { ring.push(out.add_vert(m.verts[l[i].to_u64()].add_scaled(miters[i], amount).add(lift))) }
+    for i in 0..n {
+        let j = (i + 1) % n
+        let r = new_face(mut out, [l[i], l[j], ring[j], ring[i]], op_id, rim)
+        out.faces[r].mat_id = f.mat_id
+    }
+    let _ = push_face(mut out, ring, sculta.mesh.Face { start: 0, n: 0, tags: inner[f.tags.to_u64()], lineage: f.lineage, op_id, mat_id: f.mat_id })
+}
+
+priv fn crosses(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> bool {
+    sculta.curves.cross2d(a, b, c) * sculta.curves.cross2d(a, b, d) < 0.0
+        && sculta.curves.cross2d(c, d, a) * sculta.curves.cross2d(c, d, b) < 0.0
+}
+
+priv fn loop_crosses_itself(p: [(f64, f64)]) -> bool {
+    let n = p.len()
+    if n < 4 { return false }
+    for i in 0..n {
+        for j in i + 2..n {
+            if i == 0 && j == n - 1 { continue }
+            if crosses(p[i], p[(i + 1) % n], p[j], p[(j + 1) % n]) { return true }
+        }
+    }
+    false
+}
+
+priv fn loops_cross(a: [(f64, f64)], b: [(f64, f64)]) -> bool {
+    for i in 0..a.len() {
+        for j in 0..b.len() {
+            if crosses(a[i], a[(i + 1) % a.len()], b[j], b[(j + 1) % b.len()]) { return true }
+        }
+    }
+    false
+}
+
+priv fn strictly_convex(p: [(f64, f64)]) -> bool {
+    let n = p.len()
+    if n < 3 { return false }
+    for i in 0..n {
+        let (a, b, c) = (p[i], p[(i + 1) % n], p[(i + 2) % n])
+        if (b.0 - a.0) * (c.1 - b.1) - (b.1 - a.1) * (c.0 - b.0) <= 1e-12 { return false }
+    }
+    true
+}
+
+/// Coordinates in a plane whose normal is `u x v`.
+@derive(Copy)
+priv struct Plane2 { o: sculta.math.Vec3, u: sculta.math.Vec3, v: sculta.math.Vec3 }
+
+@inline priv fn flat(p: Plane2, x: sculta.math.Vec3) -> (f64, f64) {
+    let d = x.sub(p.o)
+    (d.dot(p.u), d.dot(p.v))
+}
+
+/// The outline of a coplanar patch as closed vertex loops: outer ones counterclockwise, holes
+/// clockwise. Where loops touch, each turn takes the next edge counterclockwise.
+priv fn patch_loops(m: sculta.mesh.PolyMesh, patch: [u64], pl: Plane2) -> Vec<Vec<u32>> fails { sculta.Error } {
+    let rep = patch[0]
+    let all: Vec<u64> = []
+    for fi in patch {
+        let l = m.loop_of(fi)
+        for i in 0..l.len() { all.push(pack(l[i], l[(i + 1) % l.len()])) }
+    }
+    all.sort()
+    // What is left after cancelling opposite edges, sorted by start.
+    let open: Vec<u64> = []
+    let i: u64 = 0
+    while i < all.len() {
+        let j = i
+        while j < all.len() && all[j] == all[i] { j += 1 }
+        let back = pack(key_lo(all[i]), key_hi(all[i]))
+        let r = lower(all, back)
+        let opposite: u64 = 0
+        while r + opposite < all.len() && all[r + opposite] == back { opposite += 1 }
+        for k in opposite..j - i { open.push(all[i]) }
+        i = j
+    }
+    let used: Vec<bool> = Vec.filled(open.len(), false)
+    let loops: Vec<Vec<u32>> = []
+    for first in 0..open.len() {
+        if used[first] { continue }
+        used[first] = true
+        let start = key_hi(open[first])
+        let ring: Vec<u32> = [start]
+        let prev = start
+        let cur = key_lo(open[first])
+        while cur != start {
+            ring.push(cur)
+            let lo = lower(open, pack(cur, 0))
+            let pick: Option<u64> = .None
+            let least = std.f64.INFINITY
+            let at = flat(pl, m.verts[cur.to_u64()])
+            let from = flat(pl, m.verts[prev.to_u64()])
+            let came = (from.1 - at.1).atan2(from.0 - at.0)
+            while lo < open.len() && key_hi(open[lo]) == cur {
+                if !used[lo] {
+                    let to = flat(pl, m.verts[key_lo(open[lo]).to_u64()])
+                    let turn = (to.1 - at.1).atan2(to.0 - at.0) - came
+                    while turn <= 0.0 { turn += 6.283185307179586 }
+                    if pick.is_none() || turn < least {
+                        least = turn
+                        pick = .Some(lo)
+                    }
+                }
+                lo += 1
+            }
+            let .Some(next) = pick else { fail refuse("inset: open boundary in coplanar region at face $rep") }
+            used[next] = true
+            prev = cur
+            cur = key_lo(open[next])
+        }
+        if ring.len() < 3 { fail refuse("inset: failed to extract closed boundary loop for region at face $rep") }
+        loops.push(ring)
+    }
+    loops
+}
+
+/// An outline moved inwards.
+priv struct OffsetLoop {
+    /// Outline vertices from each true corner to the next, both included.
+    chains: Vec<Vec<u32>>
+    /// The moved true corners, in the mesh and in the plane.
+    ring: Vec<u32>
+    pts: Vec<(f64, f64)>
+    area: f64
+}
+
+priv fn inset_region(m: sculta.mesh.PolyMesh, mut out: sculta.mesh.PolyMesh, patch: [u64], amount: f64, depth: f64, op_id: u32, rim: u32, inner: [u32]) fails { sculta.Error } {
+    let rep = patch[0]
+    let like = m.faces[rep]
+    let sum = sculta.math.ZERO
+    for fi in patch { sum = sum.add(m.newell(fi)) }
+    let nrm = sum.normalized()
+    if nrm.len_sq() < 0.5 { fail refuse("inset: region starting at face $rep is degenerate") }
+    let up = if nrm.z.abs() < 0.9 { sculta.math.Z } else { sculta.math.X }
+    let bu = up.cross(nrm).normalized()
+    let pl = Plane2 { o: m.face_centroid(rep), u: bu, v: nrm.cross(bu).normalized() }
+    let lift = nrm.mul(depth)
+    let misfit = "inset: amount ${fmt_num(amount)} does not fit region at face $rep"
+
+    let outers: Vec<OffsetLoop> = []
+    let holes: Vec<OffsetLoop> = []
+    let loops = patch_loops(m, patch, pl)?
+    for li in 0..loops.len() {
+        let lv: [u32] = loops[li]
+        let n = lv.len()
+        let was: Vec<(f64, f64)> = [flat(pl, m.verts[v.to_u64()]) for v in lv]
+        let area0 = sculta.curves.poly_area_2d(was)
+        if area0.abs() <= 1e-12 { continue }
+        // Straight runs (from boolean splits) count as one edge.
+        let turns: Vec<u64> = []
+        for i in 0..n {
+            let p = m.verts[lv[i].to_u64()]
+            let a = p.sub(m.verts[lv[(i + n - 1) % n].to_u64()])
+            let b = m.verts[lv[(i + 1) % n].to_u64()].sub(p)
+            let ein = a.sub(nrm.mul(a.dot(nrm))).normalized()
+            let eout = b.sub(nrm.mul(b.dot(nrm))).normalized()
+            if ein.len_sq() < 0.5 || eout.len_sq() < 0.5 || ein.dot(eout) < 1.0 - 1e-7 { turns.push(i) }
+        }
+        let nc = turns.len()
+        if nc < 3 { fail refuse("inset: boundary loop for region at face $rep has fewer than 3 corners") }
+        let chains: Vec<Vec<u32>> = []
+        let dirs: Vec<sculta.math.Vec3> = []
+        let lens: Vec<f64> = []
+        for c in 0..nc {
+            let to = turns[(c + 1) % nc]
+            let i = turns[c]
+            let chain: Vec<u32> = [lv[i]]
+            while i != to {
+                i = (i + 1) % n
+                chain.push(lv[i])
+            }
+            let raw = m.verts[lv[to].to_u64()].sub(m.verts[lv[turns[c]].to_u64()])
+            let e = raw.sub(nrm.mul(raw.dot(nrm)))
+            let len = e.len()
+            if !len.is_finite() || len < 1e-12 { fail refuse("inset: degenerate boundary edge in region at face $rep") }
+            dirs.push(e.div(len))
+            lens.push(len)
+            chains.push(chain)
+        }
+        let .Some(miters) = corner_miters(nrm, dirs) else {
+            fail refuse("inset: region at face $rep has a corner that folds back on itself; it cannot be offset")
+        }
+        let widest = widest_border(miters, dirs, lens)
+        if amount >= widest * (1.0 - 1e-9) {
+            fail refuse("$misfit (a uniform border on it must be narrower than ${six(widest)})")
+        }
+        let moved: Vec<sculta.math.Vec3> = Vec.from_fn(nc) { c =>
+            m.verts[lv[turns[c]].to_u64()].add_scaled(miters[c], amount).add(lift)
+        }
+        let pts: Vec<(f64, f64)> = [flat(pl, p) for p in moved]
+        let area = sculta.curves.poly_area_2d(pts)
+        if area * area0 <= 0.0 || area.abs() <= 1e-12 || loop_crosses_itself(pts) {
+            fail refuse("$misfit (offset boundary collapses or self-intersects)")
+        }
+        let ring: Vec<u32> = []
+        for p in moved { ring.push(out.add_vert(p)) }
+        let done = OffsetLoop { chains, ring, pts, area }
+        if area0 > 0.0 { outers.push(done) } else { holes.push(done) }
+    }
+    if outers.len() == 0 { fail refuse("inset: region at face $rep has no valid outer boundary") }
+
+    // Every hole goes to the smallest outer loop around it.
+    let home: Vec<u64> = []
+    for h in 0..holes.len() {
+        let best: Option<u64> = .None
+        let least = std.f64.INFINITY
+        for o in 0..outers.len() {
+            let inside = true
+            for p in holes[h].pts {
+                if !sculta.curves.pt_in_poly_2d(p, outers[o].pts) { inside = false }
+            }
+            if inside && !loops_cross(holes[h].pts, outers[o].pts) && outers[o].area < least {
+                least = outers[o].area
+                best = .Some(o)
+            }
+        }
+        let .Some(o) = best else { fail refuse("$misfit (offset hole reaches outer border)") }
+        for g in 0..h {
+            if home[g] != o { continue }
+            let (a, b) = (holes[g].pts.view_of(), holes[h].pts.view_of())
+            if loops_cross(a, b) || sculta.curves.pt_in_poly_2d(a[0], b) || sculta.curves.pt_in_poly_2d(b[0], a) {
+                fail refuse("$misfit (offset holes overlap)")
+            }
+        }
+        home.push(o)
+    }
+
+    for o in 0..outers.len() { emit_rims(mut out, outers[o], op_id, rim, like.mat_id) }
+    for h in 0..holes.len() { emit_rims(mut out, holes[h], op_id, rim, like.mat_id) }
+
+    let lid = sculta.mesh.Face { start: 0, n: 0, tags: inner[like.tags.to_u64()], lineage: like.lineage, op_id, mat_id: like.mat_id }
+    for o in 0..outers.len() {
+        let mine: Vec<(Vec<(f64, f64)>, Vec<u32>)> = []
+        for h in 0..holes.len() {
+            if home[h] == o { mine.push((holes[h].pts.clone(), holes[h].ring.clone())) }
+        }
+        if mine.len() == 0 && strictly_convex(outers[o].pts) {
+            push_face(mut out, outers[o].ring, lid)
+            continue
+        }
+        let tris = sculta.curves.triangulate_polygon_with_holes_2d(outers[o].pts, outers[o].ring, mine)
+        if tris.len() == 0 { fail refuse("inset: failed to triangulate offset region at face $rep") }
+        for t in tris { push_face(mut out, [t[0], t[1], t[2]], lid) }
+    }
+}
+
+/// Rim faces start at an inner corner, so that a fan never starts in the middle of a straight run.
+priv fn emit_rims(mut out: sculta.mesh.PolyMesh, l: OffsetLoop, op_id: u32, rim: u32, mat: u16) {
+    let n = l.chains.len()
+    for c in 0..n {
+        let poly: Vec<u32> = [l.ring[c]]
+        for v in l.chains[c] { poly.push(v) }
+        poly.push(l.ring[(c + 1) % n])
+        let fi = new_face(mut out, poly, op_id, rim)
+        out.faces[fi].mat_id = mat
+    }
+}

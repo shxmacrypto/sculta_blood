@@ -1,0 +1,282 @@
+namespace sculta.bevel_pro
+
+/// Topology of a rounded corner patch. Nodes are numbered with the boundary first, in loop order,
+/// then the interior.
+///
+/// With `n` segments per rail and `h` half of that, rounded down, each sector is a block of `h * h`
+/// quads. For even `n` the sectors meet in one central vertex. For odd `n` each sector also has `h`
+/// quads joining it to the sector before it, and one polygon fills the middle.
+priv struct Layout {
+    /// Boundary nodes.
+    rim: u64
+    interior: u64
+    /// All wound along the boundary loop, sector by sector, with the source face of each.
+    polygons: Vec<Vec<u32>>
+    donors: Vec<u64>
+    /// Edge neighbours of every interior node.
+    neighbours: Vec<Vec<u32>>
+    segments: u64
+}
+
+/// Position (i, j) of sector k lies i steps along its own rail and j steps back along the rail
+/// before it; (0, 0) is the corner between them. For even n, the row j = h of a sector is the
+/// column i = h of the sector before it, and all sectors share (h, h).
+priv fn node(m: u64, n: u64, k: u64, i: u64, j: u64) -> u32 {
+    let h = n / 2
+    let even = n % 2 == 0
+    let rim = m * n
+    let columns = if even { h - 1 } else { h }
+    if j == 0 { return (k * n + i).to_u32() }
+    if i == 0 { return ((k * n + rim - j) % rim).to_u32() }
+    if even && i == h && j == h { return (rim + m * h * columns).to_u32() }
+    if even && j == h { return (rim + ((k + m - 1) % m * h + h - 1) * columns + i - 1).to_u32() }
+    (rim + (k * h + i - 1) * columns + j - 1).to_u32()
+}
+
+/// `faces[k]` is the source face of sector `k`. A quad that joins two sectors has the lower of
+/// theirs if `shared`, else that of its own sector.
+priv fn Layout.of(faces: [u64], n: u64, middle: u64, shared: bool) -> Layout {
+    let m = faces.len()
+    let h = n / 2
+    let even = n % 2 == 0
+    let polygons: Vec<Vec<u32>> = []
+    let donors: Vec<u64> = []
+    for k in 0..m {
+        for i in 0..h {
+            for j in 0..h {
+                polygons.push([node(m, n, k, i, j), node(m, n, k, i + 1, j), node(m, n, k, i + 1, j + 1), node(m, n, k, i, j + 1)])
+                donors.push(faces[k])
+            }
+        }
+        if even { continue }
+        let other = (k + m - 1) % m
+        for i in 0..h {
+            polygons.push([node(m, n, k, i, h), node(m, n, k, i + 1, h), node(m, n, other, h, i + 1), node(m, n, other, h, i)])
+            donors.push(if shared { std.num.min(faces[k], faces[other]) } else { faces[k] })
+        }
+    }
+    if !even {
+        polygons.push([node(m, n, k, h, h) for k in 0..m])
+        donors.push(middle)
+    }
+    let rim = m * n
+    let interior = if even { m * h * (h - 1) + 1 } else { m * h * h }
+    let neighbours: Vec<Vec<u32>> = []
+    for i in 0..interior { neighbours.push([]) }
+    for l in polygons {
+        for i in 0..l.len() {
+            let (a, b) = (l[i], l[if i + 1 < l.len() { i + 1 } else { 0 }])
+            meet(mut neighbours, rim, a, b)
+            meet(mut neighbours, rim, b, a)
+        }
+    }
+    Layout { rim, interior, polygons, donors, neighbours, segments: n }
+}
+
+priv fn meet(mut neighbours: Vec<Vec<u32>>, rim: u64, from: u32, to: u32) {
+    if from.to_u64() >= rim && !neighbours[from.to_u64() - rim].contains(to) { neighbours[from.to_u64() - rim].push(to) }
+}
+
+/// Interior values that each equal the mean of their neighbours, given the boundary values: the
+/// discrete Laplace equation, solved by successive over-relaxation.
+priv fn Layout.relax(l: Layout, boundary: [sculta.math.Vec3]) -> Vec<sculta.math.Vec3> {
+    let mean = sculta.math.ZERO
+    for p in boundary { mean = mean.add(p) }
+    mean = mean.div(l.rim.to_f64())
+    let spread: f64 = 0.0
+    for p in boundary { spread = spread.max(p.sub(mean).len()) }
+    let values: Vec<sculta.math.Vec3> = [p for p in boundary]
+    for i in 0..l.interior { values.push(mean) }
+    // The best factor for a square grid with this many steps across.
+    let factor = 2.0 / (1.0 + (std.f64.PI / l.segments.to_f64()).sin())
+    for round in 0..200 + 20 * l.segments {
+        let change: f64 = 0.0
+        for i in 0..l.interior {
+            let sum = sculta.math.ZERO
+            for v in l.neighbours[i] { sum = sum.add(values[v.to_u64()]) }
+            let step = sum.div(l.neighbours[i].len().to_f64()).sub(values[l.rim + i]).mul(factor)
+            values[l.rim + i] = values[l.rim + i].add(step)
+            change = change.max(step.len())
+        }
+        if change <= 1e-14 * spread { break }
+    }
+    values.slice(l.rim, l.rim + l.interior)
+}
+
+/// Affine frame of a corner where three profiled strips meet: the rounded corner is the surface
+/// `x^r + y^r + z^r = 1` in it, and its unit points are the sector corners.
+priv struct TripleFrame { center: sculta.math.Vec3, axes: [sculta.math.Vec3; 3] }
+
+/// Recover the frame from the boundary points. Each rail is an affine image of the profile and so
+/// has a centre of its own; the frame uses their mean. `.None` for a straight profile, which has no
+/// centre, and if the frame is flat or the centres are far apart.
+priv fn TripleFrame.of(boundary: [sculta.math.Vec3], n: u64, profile: [(f64, f64)]) -> Option<TripleFrame> {
+    let (u, v) = profile[n / 2]
+    let bulge = 1.0 - u - v
+    if bulge.abs() < 1e-6 { return .None }
+    let c = [boundary[0], boundary[n], boundary[2 * n]]
+    let own = c
+    for k in 0..3 { own[k] = boundary[k * n + n / 2].sub(c[k].mul(u)).sub(c[(k + 1) % 3].mul(v)).div(bulge) }
+    let center = own[0].add(own[1]).add(own[2]).div(3.0)
+    let axes = [c[0].sub(center), c[1].sub(center), c[2].sub(center)]
+    let shortest = axes[0].len().min(axes[1].len()).min(axes[2].len())
+    let volume = axes[0].cross(axes[1]).dot(axes[2]).abs()
+    let agree = volume > 1e-3 * (axes[0].len() * axes[1].len() * axes[2].len())
+    for p in own { agree = agree && p.sub(center).len() <= 0.5 * shortest }
+    if agree { .Some(TripleFrame { center, axes }) } else { .None }
+}
+
+priv fn TripleFrame.to_world(f: TripleFrame, p: sculta.math.Vec3) -> sculta.math.Vec3 {
+    f.center.add(f.axes[0].mul(p.x)).add(f.axes[1].mul(p.y)).add(f.axes[2].mul(p.z))
+}
+
+/// Interior positions on the surface.
+///
+/// Every node gets a direction from the centre, relaxed between those of the boundary, and is placed
+/// where that ray meets the surface. Seen from the centre, each node lies among its neighbours
+/// inside a triangle, so the net does not fold (Tutte's embedding). If the three centres differ, the
+/// boundary is slightly off the surface; that error is spread smoothly over the interior.
+priv fn TripleFrame.interior(f: TripleFrame, l: Layout, boundary: [sculta.math.Vec3], profile: [(f64, f64)], shape: f64) -> Vec<sculta.math.Vec3> {
+    let n = l.segments
+    let directions: Vec<sculta.math.Vec3> = []
+    let errors: Vec<sculta.math.Vec3> = []
+    for i in 0..boundary.len() {
+        let (u, v) = profile[i % n]
+        let k = i / n
+        let p = if k == 0 { sculta.math.v3(u, v, 0.0) } else if k == 1 { sculta.math.v3(0.0, u, v) } else { sculta.math.v3(v, 0.0, u) }
+        directions.push(p.normalized())
+        errors.push(boundary[i].sub(f.to_world(p)))
+    }
+    let out = l.relax(directions)
+    let shifts = l.relax(errors)
+    for i in 0..out.len() { out[i] = f.to_world(on_corner(out[i], shape)).add(shifts[i]) }
+    out
+}
+
+/// Where the ray along `direction`, which has no negative coordinate, meets the surface. The limits
+/// are the centre itself for shape 0 and the outer corner's three planes for 1.
+priv fn on_corner(direction: sculta.math.Vec3, shape: f64) -> sculta.math.Vec3 {
+    let largest = direction.x.max(direction.y).max(direction.z)
+    if shape <= 0.0 || largest <= 0.0 { return sculta.math.ZERO }
+    let d = direction.div(largest)
+    if shape >= 1.0 { return d }
+    let r = superellipse_exponent(shape)
+    d.div((d.x.pow(r) + d.y.pow(r) + d.z.pow(r)).pow(1.0 / r))
+}
+
+/// Whether the polygon `l` turns against `outward`.
+priv fn faces_away(m: sculta.mesh.PolyMesh, l: [u32], outward: sculta.math.Vec3) -> bool {
+    outward.len_sq() >= 1e-12 && m.newell_of(l).dot(outward) < 0.0
+}
+
+/// Fill the hole that the closed loop `rails` leaves at a corner with a rounded patch. Each rail
+/// ends where the next begins, and sector `k` surrounds the start of rail `k`. Returns the source
+/// face of every new face. `edges` tells where the strips of bevelled edges meet from where a vertex
+/// was cut off.
+priv fn fill_corner(
+    mut out: sculta.mesh.PolyMesh, source: sculta.mesh.PolyMesh, rails: [Vec<u32>], faces: [u64], middle: u64,
+    outward: sculta.math.Vec3, profile: [(f64, f64)], shape: f64, edges: bool, op_id: u32,
+) -> Vec<u64> fails { sculta.Error } {
+    let tags = out.intern_tags(["bevel_corner"])
+    let n = profile.len() - 1
+    if n == 1 {
+        let l: Vec<u32> = [r[0] for r in rails]
+        if faces_away(out, l, outward) { l.reverse() }
+        let f = sculta.ops.new_face(mut out, l, op_id, tags)
+        out.faces[f].mat_id = source.faces[middle].mat_id
+        return [middle]
+    }
+    let closed = rails.len() >= 3 && faces.len() == rails.len()
+    for k in 0..rails.len() { closed = closed && rails[k].len() == n + 1 && rails[k][n] == rails[(k + 1) % rails.len()][0] }
+    if !closed { fail bad("bevel: the boundary of a corner patch is not a closed loop of strips") }
+
+    let layout = Layout.of(faces, n, middle, edges)
+    let vertex_of: Vec<u32> = []
+    for r in rails {
+        for i in 0..n { vertex_of.push(r[i]) }
+    }
+    let boundary: Vec<sculta.math.Vec3> = [out.verts[v.to_u64()] for v in vertex_of]
+    let frame: Option<TripleFrame> = if edges && rails.len() == 3 { TripleFrame.of(boundary, n, profile) } else { .None }
+    let inside = if frame is .Some(f) { f.interior(layout, boundary, profile, shape) } else { layout.relax(boundary) }
+    // All polygons share one winding, so the loop of sector corners decides for all of them.
+    let flip = faces_away(out, [r[0] for r in rails], outward)
+    for p in inside { vertex_of.push(out.add_vert(p)) }
+    for i in 0..layout.polygons.len() {
+        let l: Vec<u32> = [vertex_of[v.to_u64()] for v in layout.polygons[i]]
+        if flip { l.reverse() }
+        let f = sculta.ops.new_face(mut out, l, op_id, tags)
+        out.faces[f].mat_id = source.faces[layout.donors[i]].mat_id
+    }
+    layout.donors.clone()
+}
+
+/// Orient a finished bevel of `source`, tag its flat faces and check that it is a valid solid.
+/// Self-intersection only counts if `source` was free of it.
+priv fn finish(mut out: sculta.mesh.PolyMesh, source: sculta.mesh.PolyMesh, caller: str) fails { sculta.Error } {
+    out.ensure_outward_winding()
+    sculta.ops.tag_planar_faces(mut out, (out.aabb().size().len() * 1e-5).max(1e-7))
+    if !sculta.invariants.MeshInvariants.compute(out).is_valid_solid() { fail bad("$caller: resulting mesh failed solid invariants") }
+    let budget = sculta.boolean.SELF_INTERSECTION_BUDGET
+    if sculta.boolean.check_self_intersections(out, budget) == .Overlap && sculta.boolean.check_self_intersections(source, budget) != .Overlap {
+        fail bad("$caller: self-intersection detected")
+    }
+}
+
+/// The face corners around vertex `v` in order, each leaving where the next arrives.
+priv fn fan_at(around: sculta.ops.Spokes, v: u64) -> Vec<sculta.ops.Spoke> fails { sculta.Error } {
+    let star = around.at(v)
+    let n = star.len()
+    if n < 3 { fail bad("bevel: vertex $v has fewer than 3 incident faces") }
+    for i in 0..n {
+        for j in 0..i {
+            if star[i].prev == star[j].prev { fail bad("bevel: non-manifold fan at vertex $v") }
+        }
+    }
+    let fan: Vec<sculta.ops.Spoke> = []
+    let cur = star[0]
+    for k in 0..n {
+        fan.push(cur)
+        let hit = n
+        for i in 0..n {
+            if star[i].prev == cur.next { hit = i }
+        }
+        if hit == n { fail bad("bevel: open boundary fan at vertex $v") }
+        cur = star[hit]
+    }
+    if cur.face != star[0].face { fail bad("bevel: pinched multi-fan vertex $v") }
+    fan
+}
+
+/// The amount to use: `amount`, or less when bevels would touch and `margin` allows it.
+priv fn settle(caller: str, amount: f64, contact: Option<f64>, margin: Option<f64>) -> f64 fails { sculta.Error } {
+    let used = amount
+    if contact is .Some(c) {
+        if margin is .Some(m) {
+            used = amount.min(c * (1.0 - m))
+        } else if amount >= c * (1.0 - 1e-9) {
+            fail bad("$caller: requested ${sculta.ops.fmt_num(amount)} exceeds contact limit ${sculta.ops.fmt_num(c)}")
+        }
+    }
+    if !used.is_finite() || used <= 1e-12 { fail bad("$caller: applied offset collapsed to zero") }
+    used
+}
+
+priv fn valid_margin(margin: Option<f64>) -> bool {
+    if margin is .Some(m) { m >= 0.0 && m < 1.0 } else { true }
+}
+
+/// An empty mesh with the materials, tag sets and policy of `m`, without its surfaces.
+priv fn fresh(m: sculta.mesh.PolyMesh) -> sculta.mesh.PolyMesh {
+    let out = sculta.ops.shell_of(m)
+    out.surfaces.clear()
+    sculta.ops.take_policy(mut out, m)
+    out
+}
+
+/// Append the trimmed face `like` with corners `l`.
+priv fn keep_face(mut out: sculta.mesh.PolyMesh, l: [u32], like: sculta.mesh.Face) {
+    let f = like
+    f.surf = sculta.mesh.NO_SURF
+    f.same_sense = true
+    let _ = sculta.ops.push_face(mut out, l, f)
+}

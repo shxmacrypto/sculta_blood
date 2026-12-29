@@ -1,0 +1,105 @@
+namespace sculta.selector
+
+priv const BOX_FACES: [[u32; 4]; 6] = [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [2, 3, 7, 6], [3, 0, 4, 7], [1, 2, 6, 5]]
+priv const BOX_TAGS: [str; 6] = ["bottom", "top", "front", "back", "left", "right"]
+
+priv fn cube(size: f64, op: u32) -> sculta.mesh.PolyMesh {
+    let m = sculta.mesh.PolyMesh.new()
+    let h = size * 0.5
+    for i in 0..8 {
+        let right = i % 4 == 1 || i % 4 == 2
+        let back = i % 4 >= 2
+        let _ = m.add_vert(sculta.math.v3(if right { h } else { -h }, if back { h } else { -h }, if i >= 4 { h } else { -h }))
+    }
+    for i in 0..6 { let _ = m.add_face_with_tag(BOX_FACES[i], op, BOX_TAGS[i]) }
+    m
+}
+
+priv fn faces(text: str, m: sculta.mesh.PolyMesh) -> Vec<u64> fails { sculta.Error } { FaceSelector.parse_simple(text)?.select(m) }
+priv fn edges(text: str, m: sculta.mesh.PolyMesh) -> u64 fails { sculta.Error } { EdgeSelector.parse_simple(text)?.select(m).len() }
+
+priv fn face_error(text: str) -> str {
+    try { let _ = FaceSelector.parse_simple(text)?; "" } catch { sculta.Error { msg } => msg.clone() }
+}
+priv fn edge_error(text: str) -> str {
+    try { let _ = EdgeSelector.parse_simple(text)?; "" } catch { sculta.Error { msg } => msg.clone() }
+}
+
+test "face words pick the sides of a cube at any scale" {
+    let sizes: Vec<f64> = [0.001, 2.0, 1e6]
+    for s in sizes {
+        let m = cube(s, 1)
+        let want: Vec<(str, u64)> = [
+            ("bottom", 0), (" TOP ", 1), ("front", 2), ("+y", 3), ("-x", 4), ("right", 5), ("max_z", 1),
+            ("min_z", 0), ("max_x", 5), ("min_x", 4), ("max_y", 3), ("min_y", 2), ("tag:back", 3),
+        ]
+        for w in want {
+            let got = faces(w.0, m)?
+            assert got.len() == 1 && got[0] == w.1
+        }
+        assert faces("sides", m)?.len() == 4 && faces("*", m)?.len() == 6 && faces("nothing", m)?.len() == 0
+        assert faces("X>0", m)?[0] == 5 && faces("y< 0", m)?[0] == 2
+        assert faces("slope(80, 100)", m)?.len() == 4 && faces("slope(0,0)", m)?[0] == 1
+    }
+}
+
+test "edge words pick the edges of a cube" {
+    let m = cube(2.0, 1)
+    let want: Vec<(str, u64)> = [
+        ("all", 12), ("vertical", 4), ("horizontal", 8), ("top_rim", 4), ("bottom", 4), ("rim", 8), ("sharp", 12),
+        ("sharp:90", 12), ("dihedral>91", 0), ("seam", 0), ("boundary", 0), ("between:top,sides", 4),
+        ("between(front, left)", 1), ("on:top", 4), ("on(tag:left)", 4), ("between:top,bottom", 0),
+    ]
+    for w in want { assert edges(w.0, m)? == w.1 }
+    let e = EdgeSelector.TopRim.select(m)
+    assert e == [(4, 5), (4, 7), (5, 6), (6, 7)]
+}
+
+test "seam lies between new and old faces, boundary on open edges" {
+    let m = cube(2.0, 1)
+    m.faces[1].op_id = 9
+    assert edges("seam", m)? == 4
+    m.faces.truncate(5)
+    assert edges("boundary", m)? == 4 && edges("sharp", m)? == 8 && edges("all", m)? == 12
+    assert edges("between:front,right", m)? == 0
+}
+
+test "selectors combine" {
+    let m = cube(2.0, 1)
+    let s = FaceSelector.And(Box.new(FaceSelector.Sides), Box.new(FaceSelector.Not(Box.new(FaceSelector.Left))))
+    assert s.select(m) == [2, 3, 5]
+    assert FaceSelector.Or(Box.new(FaceSelector.Top), Box.new(FaceSelector.Op(7))).select(m) == [1]
+    let e = EdgeSelector.Or(Box.new(EdgeSelector.Vertical), Box.new(EdgeSelector.TopRim))
+    assert e.select(m).len() == 8
+    assert EdgeSelector.Not(Box.new(EdgeSelector.Vertical)).select(m).len() == 8
+    assert EdgeSelector.And(Box.new(EdgeSelector.Vertical), Box.new(EdgeSelector.TopRim)).select(m).len() == 0
+}
+
+test "bad selectors say what is wrong" {
+    assert face_error("slope(1)") == "slope selector expects slope(min_deg, max_deg), got 'slope(1)'"
+    assert face_error("slope(a, 2)") == "invalid slope min_deg in 'slope(a, 2)'"
+    assert face_error("slope(1, )") == "invalid slope max_deg in 'slope(1, )'"
+    assert face_error("slope(50,10.5)") == "slope(min_deg, max_deg) requires 0 <= min_deg <= max_deg <= 180 (got 50, 10.5)"
+    assert face_error("z>") == "cannot parse float from empty string"
+    assert face_error("x<abc") == "invalid float literal"
+    assert edge_error("sharp:x") == "invalid float literal"
+    assert edge_error("between:top") == "between selector requires two face selectors 'between:a,b', got 'between:top'"
+    assert edge_error("between(top)") == "between selector requires two face selectors 'between(a,b)', got 'between(top)'"
+    assert edge_error("foo") == "unknown edge selector 'foo' (valid: all, vertical, horizontal, top_rim, bottom_rim, outer_rim, sharp, sharp:<deg>, seam, between:<a>,<b>, on:<face>, boundary)"
+}
+
+test "empty meshes select nothing and a busy vertex stays sorted" {
+    let none = sculta.mesh.PolyMesh.new()
+    assert FaceSelector.All.select(none).len() == 0 && EdgeSelector.All.select(none).len() == 0
+    let fan = sculta.mesh.PolyMesh.new()
+    let _ = fan.add_vert(sculta.math.ZERO)
+    let n: u32 = 100
+    for i in 0..n {
+        let (s, c) = std.f64.sin_cos(i.to_f64() * 0.06)
+        let _ = fan.add_vert(sculta.math.v3(c, s, 0.0))
+    }
+    // Added backwards, so the star of vertex 0 arrives unsorted.
+    for i in 1..n { let _ = fan.add_face([0, n - i, n - i + 1], 1) }
+    let e = EdgeSelector.Boundary.select(fan)
+    assert e.len() == 101 && e[0] == (0, 1) && e[1] == (0, 100) && e[2] == (1, 2)
+}

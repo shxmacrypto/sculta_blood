@@ -1,0 +1,155 @@
+namespace sculta.ops
+
+/// Catmull-Clark subdivision, `levels` times (at most 4).
+pub fn subsurf_catmull_clark(m: sculta.mesh.PolyMesh, levels: u64, op_id: u32) -> sculta.mesh.PolyMesh {
+    subsurf_catmull_clark_with_seam_creases(m, levels, .None, false, op_id)
+}
+
+/// Catmull-Clark subdivision that keeps edges bent by `crease_deg` or more sharp, so rims and
+/// dimensions do not shrink.
+pub fn subsurf_catmull_clark_creased(m: sculta.mesh.PolyMesh, levels: u64, crease_deg: Option<f64>, op_id: u32) -> sculta.mesh.PolyMesh {
+    subsurf_catmull_clark_with_seam_creases(m, levels, crease_deg, false, op_id)
+}
+
+/// With `crease_seams`, concave edges and edges between different surfaces stay sharp from 20
+/// degrees on.
+pub fn subsurf_catmull_clark_with_seam_creases(m: sculta.mesh.PolyMesh, levels: u64, crease_deg: Option<f64>, crease_seams: bool, op_id: u32) -> sculta.mesh.PolyMesh {
+    if levels == 0 { return m.clone() }
+    let crease = if crease_deg is .Some(d) { sculta.math.to_radians(d).cos() } else { -2.0 }
+    let out = catmull_clark(m, crease, crease_seams && crease_deg.is_some(), op_id)
+    for i in 1..std.num.min(levels, 4) { out = catmull_clark(out, crease, crease_seams && crease_deg.is_some(), op_id) }
+    out.surfaces = m.surfaces.clone()
+    out.pivot = m.pivot
+    out.tangent_mode = m.tangent_mode
+    out.decal_anchors = m.decal_anchors.clone()
+    out.smooth_spans = m.smooth_spans.clone()
+    out
+}
+
+/// One step. The vertices of the result are the moved old ones, then a point per face, then a
+/// point per edge. Edges bent past the cosine `crease` are sharp; so are open and non-manifold
+/// ones. The faces have no surfaces, so the next step tells sides apart by tags only.
+priv fn catmull_clark(m: sculta.mesh.PolyMesh, crease: f64, seams: bool, op_id: u32) -> sculta.mesh.PolyMesh {
+    let nv = m.verts.len()
+    let nf = m.faces.len()
+    let vs: [sculta.math.Vec3] = m.verts
+    let corners: [u32] = m.corners
+    let normals: Vec<sculta.math.Vec3> = if crease > -2.0 { Vec.from_fn(nf) { f => m.face_normal(f) } } else { [] }
+    let centres: Vec<sculta.math.Vec3> = Vec.with_capacity(nf)
+    let star: Vec<Star> = Vec.filled(nv, Star { faces: sculta.math.ZERO, edges: sculta.math.ZERO, rim: sculta.math.ZERO, nf: 0, ne: 0, nr: 0 })
+    let total: u64 = 0
+    for fi in 0..nf {
+        let l = m.loop_of(fi)
+        let c = sculta.math.ZERO
+        for v in l { c = c.add(vs[v.to_u64()]) }
+        if l.len() > 0 { c = c.div(l.len().to_f64()) }
+        centres.push(c)
+        total += l.len()
+        for v in l {
+            star[v.to_u64()].faces = star[v.to_u64()].faces.add(c)
+            star[v.to_u64()].nf += 1
+        }
+    }
+
+    let edge_of: Vec<u32> = Vec.filled(corners.len(), NONE)
+    let mids: Vec<sculta.math.Vec3> = Vec.with_capacity(total / 2 + 1)
+    let first_edge = (nv + nf).to_u32()
+    let seam_cos = 0.9396926207859084
+    sculta.selector.EdgeTable.of(m, .None).each { u, v, uses =>
+        let (iu, iv) = (u.to_u64(), v.to_u64())
+        let sum = vs[iu].add(vs[iv])
+        let mid = sum.mul(0.5)
+        let sharp = uses.len() != 2
+        if !sharp && crease > -2.0 {
+            let (a, b) = (uses[0].face.to_u64(), uses[1].face.to_u64())
+            let dot = normals[a].dot(normals[b])
+            if dot < crease {
+                sharp = true
+            } else if seams && dot < seam_cos {
+                let d = centres[b].sub(centres[a])
+                let (fa, fb) = (m.faces[a], m.faces[b])
+                sharp = d.dot(normals[a]) > 1e-6 * d.len() || fa.surf != fb.surf || fa.same_sense != fb.same_sense || fa.tags != fb.tags
+            }
+        }
+        let id = first_edge + mids.len().to_u32()
+        for e in uses { edge_of[e.corner.to_u64()] = id }
+        mids.push(if sharp { mid } else { sum.add(centres[uses[0].face.to_u64()]).add(centres[uses[1].face.to_u64()]).mul(0.25) })
+        star[iu].join(mid, sharp)
+        star[iv].join(mid, sharp)
+    }
+
+    let out = sculta.mesh.PolyMesh.new()
+    out.tagsets = m.tagsets.clone()
+    out.materials = m.materials.clone()
+    out.smooth_angle_deg = m.smooth_angle_deg
+    out.weighted_normals = m.weighted_normals
+    out.next_lineage = m.next_lineage
+    out.verts = Vec.with_capacity(nv + nf + mids.len())
+    for i in 0..nv { out.verts.push(moved_vertex(star[i], vs[i])) }
+    for c in centres { out.verts.push(c) }
+    for e in mids { out.verts.push(e) }
+    out.corners = Vec.with_capacity(total * 4)
+    out.faces = Vec.with_capacity(total)
+    for fi in 0..nf {
+        let f = m.faces[fi]
+        let (s, n) = (f.start.to_u64(), f.n.to_u64())
+        if n == 0 { continue }
+        let prev = edge_of[s + n - 1]
+        for i in 0..n {
+            let next = edge_of[s + i]
+            if next != NONE && prev != NONE {
+                let start = out.corners.len().to_u32()
+                out.corners.push(corners[s + i])
+                out.corners.push(next)
+                out.corners.push((nv + fi).to_u32())
+                out.corners.push(prev)
+                out.faces.push(sculta.mesh.Face { start, n: 4, tags: f.tags, lineage: f.lineage, op_id, mat_id: f.mat_id })
+            }
+            prev = next
+        }
+    }
+    out
+}
+
+/// Sums over the faces, edges and sharp edges around a vertex.
+@derive(Copy)
+priv struct Star { faces: sculta.math.Vec3, edges: sculta.math.Vec3, rim: sculta.math.Vec3, nf: u32, ne: u32, nr: u32 }
+
+@inline priv fn Star.join(mut s: Star, mid: sculta.math.Vec3, sharp: bool) {
+    s.edges = s.edges.add(mid)
+    s.ne += 1
+    if sharp {
+        s.rim = s.rim.add(mid)
+        s.nr += 1
+    }
+}
+
+priv fn moved_vertex(s: Star, p: sculta.math.Vec3) -> sculta.math.Vec3 {
+    if s.nr >= 3 { return p }
+    if s.nr == 2 { return s.rim.mul(0.25).add(p.mul(0.5)) }
+    if s.nr == 1 { return s.rim.add(p).mul(0.5) }
+    if s.nf == 0 || s.ne != s.nf { return p }
+    let n = s.nf.to_f64()
+    let inv = 1.0 / n
+    s.faces.add(s.edges.mul(2.0)).mul(inv * inv).add(p.mul((n - 3.0) * inv))
+}
+
+/// Number of convex and of concave edges bent by more than `deg` degrees.
+pub fn count_sharp_dihedral_edges(m: sculta.mesh.PolyMesh, deg: f64) -> (u64, u64) {
+    let limit = sculta.math.to_radians(deg).cos()
+    let normals: Vec<sculta.math.Vec3> = Vec.from_fn(m.faces.len()) { f => m.face_normal(f) }
+    let convex: u64 = 0
+    let concave: u64 = 0
+    sculta.selector.EdgeTable.of(m, .None).each { u, v, uses =>
+        if uses.len() == 2 {
+            let a = normals[uses[0].face.to_u64()]
+            let b = normals[uses[1].face.to_u64()]
+            if a.len_sq() > 1e-18 && b.len_sq() > 1e-18 && a.dot(b) < limit {
+                let e = m.verts[v.to_u64()].sub(m.verts[u.to_u64()])
+                let along = if m.corners[uses[0].corner.to_u64()] == u { e } else { e.neg() }
+                if a.cross(b).dot(along) < 0.0 { concave += 1 } else { convex += 1 }
+            }
+        }
+    }
+    (convex, concave)
+}

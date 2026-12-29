@@ -1,0 +1,7 @@
+namespace sculta.ops
+
+test "numbers print as in Rust" {
+    let xs: Vec<f64> = [1.0, 0.25, -0.0, 1e21, 1e-7, 1.5e-9, 123456789012345680.0, -3.25e18, 1.05e20, std.f64.NAN, std.f64.INFINITY]
+    let out: Vec<str> = [fmt_num(x) for x in xs]
+    assert std.text.join(out, " ") == "1 0.25 -0 1000000000000000000000 0.0000001 0.0000000015 123456789012345680 -3250000000000000000 105000000000000000000 NaN inf"
+}
