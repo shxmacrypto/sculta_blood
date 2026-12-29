@@ -129,8 +129,7 @@ fn Trim.write(mut t: Trim, mut m: sculta.mesh.PolyMesh, chart: Chart, patch: Opt
     let tris: Vec<[u32; 3]> = Vec.with_capacity(t.outer.len() + t.inside.len() * 2)
     ear_clip(t.outer, t.outer_ids, mut tris)
     if tris.len() == 0 { return false }
-    let eval = Eval.new()
-    for k in 0..t.inside.len() { t.refine(mut m, mut tris, t.inside[k], chart, patch, split_edges, mut eval) }
+    for k in 0..t.inside.len() { t.refine(mut m, mut tris, t.inside[k], chart, patch, split_edges) }
     t.flip_edges(mut tris)
     let any = false
     for i in 0..tris.len() {
@@ -152,7 +151,6 @@ priv fn Trim.refine(
     chart: Chart,
     patch: Option<view NurbsSurface>,
     split_edges: bool,
-    mut eval: Eval,
 ) {
     let inside = NONE
     let edge: Option<(u64, u32, u32)> = .None
@@ -194,7 +192,7 @@ priv fn Trim.refine(
         }
         .Patch => {
             let .Some(s) = patch else { return }
-            eval.partials(s, p.0, p.1).0
+            s.eval_point_and_partials(p.0, p.1).0
         }
     }
     if !q.is_finite() { return }

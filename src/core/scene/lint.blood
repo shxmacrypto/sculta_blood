@@ -1,0 +1,238 @@
+/// Craftsmanship checks of every part, and how parts and instances touch each other.
+namespace sculta.scene
+
+const MAX_CONTACT_PAIRS: u64 = 4096
+/// Comparisons spent on counting the pairs beyond the limit.
+const MAX_EXTRA_COMPARISONS: u64 = 65536
+
+/// A placed mesh in the contact sweep.
+struct Placed {
+    name: str
+    id: u32
+    trs: Option<sculta.instancing.Trs> = .None
+    bounds: sculta.math.Aabb
+    /// Where its world mesh and search tree are in the prepared lists, once some pair needed them.
+    slot: u64 = std.u64.MAX
+}
+
+priv fn finding(mut out: Vec<sculta.invariants.LintFinding>, severity: sculta.invariants.LintSeverity, code: str, part: str, message: str) {
+    out.push(sculta.invariants.LintFinding { severity, code: code.clone(), part: part.clone(), message: message.clone() })
+}
+
+/// Number whose order is that of Rust's `total_cmp`.
+priv fn order_key(x: f64) -> u64 {
+    let b = x.to_bits()
+    if b >> 63 == 1 { ~b } else { b | 0x8000_0000_0000_0000 }
+}
+
+priv fn by_name(a: str, b: str) -> std.Ordering { if a < b { .Less } else if b < a { .Greater } else { .Equal } }
+
+pub fn Scene.lint(s: Scene, opts: sculta.invariants.LintOptions) -> sculta.invariants.LintReport {
+    let fresh: Vec<((u64, u64), (sculta.spatial.ContactKind, f64))> = []
+    s.lint_into(opts, mut fresh)
+}
+
+/// `lint` that keeps its contact checks in the scene's cache, for sessions that lint every edit.
+pub fn Scene.lint_and_remember(mut s: Scene, opts: sculta.invariants.LintOptions) -> sculta.invariants.LintReport {
+    let fresh: Vec<((u64, u64), (sculta.spatial.ContactKind, f64))> = []
+    let report = s.lint_into(opts, mut fresh)
+    for f in fresh { s.cache.put_contact(f.0, f.1) }
+    report
+}
+
+priv fn Scene.lint_into(s: Scene, opts: sculta.invariants.LintOptions, mut fresh: Vec<((u64, u64), (sculta.spatial.ContactKind, f64))>) -> sculta.invariants.LintReport {
+    let out: Vec<sculta.invariants.LintFinding> = []
+    if s.now.boolean_approximate {
+        finding(mut out, .Warn, sculta.boolean.BOOLEAN_APPROXIMATE_CODE, "scene", "A Boolean used a shifted tool. Its displacement does not bound the output error.")
+    }
+    for w in s.subsurf_seam_warnings { finding(mut out, .Warn, "SUBSURF_SEAM_WRINKLE", "scene", w) }
+    let placed: Vec<Placed> = []
+    for p in s.now.parts {
+        if !opts.include_consumed_helpers && s.is_consumed_operand(p.0) { continue }
+        let inv: view sculta.invariants.MeshInvariants = s.entries[p.1.to_u64()].inv
+        placed.push(Placed { name: p.0.clone(), id: p.1, bounds: sculta.math.Aabb {
+            min: sculta.math.v3(inv.bbox_min[0], inv.bbox_min[1], inv.bbox_min[2]),
+            max: sculta.math.v3(inv.bbox_max[0], inv.bbox_max[1], inv.bbox_max[2]),
+        } })
+    }
+    let total = placed.len() + s.now.instances.len()
+    if total == 0 { finding(mut out, .Warn, "EMPTY_SCENE", "scene", "no parts or instances to check") }
+    for i in 0..placed.len() { s.lint_entry(placed[i].name, s.entries[placed[i].id.to_u64()], false, total, opts, mut out) }
+    for set in s.now.instances {
+        if set.1.is_empty() { continue }
+        let proto: view Entry = s.entries[set.1[0].mesh.to_u64()]
+        s.lint_entry(set.0, proto, true, total, opts, mut out)
+        let local = proto.mesh.aabb()
+        for inst in set.1 {
+            placed.push(Placed {
+                name: inst.name.clone(), id: inst.mesh, trs: if inst.trs.is_identity() { .None } else { .Some(inst.trs) },
+                bounds: inst.trs.transform_aabb(local),
+            })
+        }
+    }
+    let contacts = s.lint_contacts(mut placed, opts, mut out, mut fresh)
+    let clean = true
+    for f in out { if f.severity == .Warn || !f.message.contains("intended:") { clean = false } }
+    sculta.invariants.LintReport { clean, findings: out, contacts }
+}
+
+/// Checks of one mesh: a part, or the shared mesh of an instance set.
+priv fn Scene.lint_entry(s: Scene, name: str, e: Entry, instanced: bool, total: u64, opts: sculta.invariants.LintOptions, mut out: Vec<sculta.invariants.LintFinding>) {
+    sculta.invariants.lint_part(name, e.inv, e.mesh.placement_count, e.mesh.intents, { => e.sealed_cavities() }, total, opts, mut out)
+    if !e.inv.is_valid_solid() { return }
+    if e.overlap_check() == .Overlap {
+        finding(mut out, .Warn, "OVERLAPPING_SHELLS", name, if instanced {
+            "instance prototype has overlapping shells (${e.inv.components} components)"
+        } else {
+            "overlapping multi-shell mesh (${e.inv.components} components overlap; boolean-union or split)"
+        })
+    } else if e.self_ix_check() == .Overlap {
+        finding(mut out, .Warn, "SELF_INTERSECTION", name, if instanced { "self-intersecting instance prototype" } else { "self-intersecting surface (faces of one shell pass through each other)" })
+    }
+}
+
+/// Every pair of placed meshes that touch, overlap or leave a gap too small to be meant.
+priv fn Scene.lint_contacts(
+    s: Scene,
+    mut placed: Vec<Placed>,
+    opts: sculta.invariants.LintOptions,
+    mut out: Vec<sculta.invariants.LintFinding>,
+    mut fresh: Vec<((u64, u64), (sculta.spatial.ContactKind, f64))>,
+) -> Vec<sculta.spatial.PartContact> {
+    placed.sort_by { a, b =>
+        let ka = order_key(a.bounds.min.x)
+        let kb = order_key(b.bounds.min.x)
+        if ka < kb { .Less } else if kb < ka { .Greater } else { by_name(a.name, b.name) }
+    }
+    let all = sculta.math.Aabb.empty()
+    for p in placed {
+        all.include(p.bounds.min)
+        all.include(p.bounds.max)
+    }
+    // Every contact window lies within this margin, so box distance alone rules pairs out.
+    let margin = std.f64.INFINITY
+    if !opts.report_disjoint {
+        margin = if opts.contact_tolerance is .Some(t) { t.max(1e-12) } else { opts.grazing_ratio * all.size().len().max(1e-9) }
+    }
+    let n = placed.len()
+    let pairs: Vec<(u64, u64)> = []
+    // Beyond the limit pairs are only counted, and that for a bounded time.
+    let skipped: u64 = 0
+    let counted_all = true
+    let left = MAX_EXTRA_COMPARISONS
+    for i in 0..n {
+        if !counted_all { break }
+        for j in i + 1..n {
+            if skipped > 0 {
+                if left == 0 {
+                    counted_all = false
+                    break
+                }
+                left -= 1
+            }
+            if placed[j].bounds.min.x > placed[i].bounds.max.x + margin { break }
+            if !opts.report_disjoint && !placed[i].bounds.overlaps(placed[j].bounds, margin) { continue }
+            if pairs.len() == MAX_CONTACT_PAIRS {
+                skipped += 1
+                continue
+            }
+            pairs.push(if placed[j].name < placed[i].name { (j, i) } else { (i, j) })
+        }
+        if opts.report_disjoint && skipped > 0 {
+            // Every pair is a candidate.
+            skipped = n * (n - 1) / 2 - MAX_CONTACT_PAIRS
+            counted_all = true
+            break
+        }
+    }
+    pairs.sort_by { a, b =>
+        let first = by_name(placed[a.0].name, placed[b.0].name)
+        if first == .Equal { by_name(placed[a.1].name, placed[b.1].name) } else { first }
+    }
+    let views: Vec<MeshView> = []
+    let trees: Vec<sculta.spatial.ContactAccel> = []
+    let contacts: Vec<sculta.spatial.PartContact> = []
+    for pair in pairs {
+        let (ia, ib) = pair
+        let key: Option<(u64, u64)> = .None
+        if s.cache.enabled && placed[ia].trs.is_none() && placed[ib].trs.is_none() {
+            let ca = s.entries[placed[ia].id.to_u64()].content
+            let cb = s.entries[placed[ib].id.to_u64()].content
+            if ca is .Some(a) && cb is .Some(b) { key = .Some(sculta.op_cache.contact_key(a, b, opts.grazing_ratio, opts.contact_tolerance)) }
+        }
+        let known: Option<(sculta.spatial.ContactKind, f64)> = .None
+        if key is .Some(k) { known = s.cache.contact(k) }
+        if known.is_none() {
+            let far = apart(placed[ia].bounds, placed[ib].bounds, opts)
+            if far.is_some() { known = far } else {
+                for i in [ia, ib] {
+                    if placed[i].slot != std.u64.MAX { continue }
+                    placed[i].slot = views.len()
+                    let source: view sculta.mesh.PolyMesh = s.mesh_by_id(placed[i].id)
+                    views.push(if placed[i].trs is .Some(t) { MeshView { lent: [], own: [t.transform_mesh(source)] } } else { MeshView { lent: [source], own: [] } })
+                    trees.push(sculta.spatial.ContactAccel.build(views[views.len() - 1].mesh(), placed[i].bounds))
+                }
+                let a = placed[ia].slot
+                let b = placed[ib].slot
+                known = .Some(sculta.spatial.classify_contact_with_accel(
+                    views[a].mesh(), trees[a], views[b].mesh(), trees[b], opts.grazing_ratio, opts.contact_tolerance,
+                    opts.report_disjoint || key.is_some(),
+                ))
+            }
+            if key is .Some(k) && known is .Some(found) { fresh.push((k, found)) }
+        }
+        let .Some((kind, dist)) = known else { continue }
+        if kind != .Disjoint || opts.report_disjoint {
+            contacts.push(sculta.spatial.PartContact { a: placed[ia].name.clone(), b: placed[ib].name.clone(), kind, min_distance: dist })
+        }
+        if kind != .Intersecting && kind != .NearGap { continue }
+        let where_ = "${placed[ia].name}<->${placed[ib].name}"
+        let want = if kind == .Intersecting { "seated" } else { "reveal" }
+        let meant = s.mesh_by_id(placed[ia].id).intents.contains(want) || s.mesh_by_id(placed[ib].id).intents.contains(want)
+        if kind == .NearGap {
+            if meant {
+                finding(mut out, .Info, "GRAZING_GAP", where_, "micro-gap (min_dist=${fx(dist, 5)}; intended: reveal)")
+            } else {
+                finding(mut out, .Warn, "GRAZING_GAP", where_, "unintended micro-gap (min_dist=${fx(dist, 5)}); seat flush with on()/align() or widen clearance")
+            }
+        } else if meant {
+            finding(mut out, .Info, "PART_INTERSECTION", where_, "parts volumetrically interpenetrate (intended: seated)")
+        } else {
+            // Small hardware sunk into a bigger part is normal in visual assets.
+            let va = s.placed_volume(placed[ia])
+            let vb = s.placed_volume(placed[ib])
+            if !(opts.allow_seated_hardware_overlaps && va.max(vb) > 1e-12 && va.min(vb) < 0.15 * va.max(vb)) {
+                finding(mut out, .Warn, "PART_INTERSECTION", where_, "parts volumetrically interpenetrate (add clearance or boolean-union)")
+            }
+        }
+    }
+    if skipped > 0 {
+        let counts = if counted_all {
+            "$MAX_CONTACT_PAIRS of ${MAX_CONTACT_PAIRS + skipped} candidate pairs checked, $skipped skipped"
+        } else {
+            "$MAX_CONTACT_PAIRS candidate pairs checked, at least $skipped skipped"
+        }
+        finding(mut out, .Warn, "CONTACT_CHECK_INCOMPLETE", "scene", "$counts. Contacts may be missing; lint fewer parts at a time")
+    }
+    contacts
+}
+
+priv fn Scene.placed_volume(s: Scene, p: Placed) -> f64 {
+    let m: view sculta.mesh.PolyMesh = s.mesh_by_id(p.id)
+    let v = if p.trs is .Some(t) { t.transform_mesh(m).signed_volume() } else { m.signed_volume() }
+    std.f64.abs(v)
+}
+
+/// The verdict on two boxes too far apart for their meshes to matter.
+priv fn apart(a: sculta.math.Aabb, b: sculta.math.Aabb, opts: sculta.invariants.LintOptions) -> Option<(sculta.spatial.ContactKind, f64)> {
+    if !a.is_valid() || !b.is_valid() { return .Some((.Disjoint, std.f64.INFINITY)) }
+    let both = a
+    both.include(b.min)
+    both.include(b.max)
+    let near = if opts.contact_tolerance is .Some(t) { t.max(1e-12) } else { opts.grazing_ratio * both.size().len().max(1e-9) }
+    let dx = (a.min.x - b.max.x).max(b.min.x - a.max.x).max(0.0)
+    let dy = (a.min.y - b.max.y).max(b.min.y - a.max.y).max(0.0)
+    let dz = (a.min.z - b.max.z).max(b.min.z - a.max.z).max(0.0)
+    let d2 = dx * dx + dy * dy + dz * dz
+    if d2 > near * near { .Some((.Disjoint, std.f64.sqrt(d2))) } else { .None }
+}

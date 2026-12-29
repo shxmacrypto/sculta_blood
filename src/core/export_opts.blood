@@ -1,0 +1,208 @@
+namespace sculta.export_opts
+
+/// Scene-wide glTF export defaults (`pivot("base")`, `smooth(50)`, `--pivot`, `--smooth`).
+pub struct ExportSettings {
+    /// Pivot for parts that did not set their own.
+    pub pivot: sculta.mesh.Pivot = .Origin
+    /// Auto-smooth angle for parts still on the built-in default; `.Some(0.0)` makes them flat.
+    pub smooth_deg: Option<f64> = .None
+}
+
+pub fn ExportSettings.default() -> ExportSettings { ExportSettings {} }
+
+/// Options for the glTF writers.
+pub struct GlbOptions {
+    pub yup: bool
+    /// Model unit; glTF positions are written in metres.
+    pub unit: sculta.units.Unit
+    pub settings: ExportSettings
+}
+
+pub fn GlbOptions.new(yup: bool, unit: sculta.units.Unit) -> GlbOptions {
+    GlbOptions { yup, unit, settings: ExportSettings.default() }
+}
+
+pub fn GlbOptions.with_settings(move o: GlbOptions, move settings: ExportSettings) -> GlbOptions {
+    GlbOptions { yup: o.yup, unit: o.unit, settings: move settings }
+}
+
+/// One node of a multi-node glTF export.
+pub struct GlbNode {
+    pub name: str
+    pub mesh: view sculta.mesh.PolyMesh
+    /// Extra translation in model units, on top of the part's pivot.
+    pub translation: [f64; 3]
+    /// JSON for the node's `extras`.
+    pub extras: Option<str> = .None
+}
+
+/// (auto-smooth angle, weighted normals) used at export. A part still on the built-in default
+/// takes the scene default when one is set.
+pub fn effective_smoothing(m: sculta.mesh.PolyMesh, settings: ExportSettings) -> (Option<f64>, bool) {
+    let on_default = m.smooth_spans.len() == 0 && m.smooth_angle_deg == .Some(sculta.mesh.DEFAULT_SMOOTH_ANGLE_DEG) && m.weighted_normals
+    if settings.smooth_deg is .Some(a) && on_default { return (positive(.Some(a)), true) }
+    (positive(m.smooth_angle_deg), m.weighted_normals)
+}
+
+priv fn positive(a: Option<f64>) -> Option<f64> {
+    if a is .Some(v) && v > 0.0 { .Some(v) } else { .None }
+}
+
+/// The part's own pivot, else the scene default, in model units.
+pub fn effective_pivot(m: sculta.mesh.PolyMesh, settings: ExportSettings) -> sculta.math.Vec3 {
+    let p = m.pivot ?? settings.pivot
+    p.resolve(m)
+}
+
+priv fn moved_by(p: sculta.math.Vec3) -> bool {
+    !(abs(p.x) <= 1e-12 && abs(p.y) <= 1e-12 && abs(p.z) <= 1e-12)
+}
+
+priv fn abs(v: f64) -> f64 { if v < 0.0 { -v } else { v } }
+
+/// The mesh to write for a part, with its pivot at the origin and the effective smoothing set,
+/// and where its node goes. `.None` when the part can be written as it is.
+pub fn prepare_part(m: sculta.mesh.PolyMesh, settings: ExportSettings) -> Option<(sculta.mesh.PolyMesh, sculta.math.Vec3)> {
+    let pivot = effective_pivot(m, settings)
+    let (angle, weighted) = effective_smoothing(m, settings)
+    let moved = moved_by(pivot)
+    if !moved && positive(m.smooth_angle_deg) == angle && m.weighted_normals == weighted { return .None }
+    let out = m.clone()
+    if moved { out.translate(pivot.neg()) }
+    out.smooth_angle_deg = angle
+    out.weighted_normals = weighted
+    .Some((move out, if moved { pivot } else { sculta.math.ZERO }))
+}
+
+priv fn decal_list(m: sculta.mesh.PolyMesh, yup: bool, mpu: f64, part: str, named: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..m.decal_anchors.len() { out.push(sculta.export.decal_json(m.decal_anchors[i], yup, mpu, part, named)) }
+    out
+}
+
+/// GLB for several nodes, each written relative to its pivot, every node keeping its own mesh.
+pub fn write_glb_nodes(nodes: [GlbNode], opts: GlbOptions) -> Vec<u8> fails { sculta.Error } {
+    write_nodes(nodes, opts, false, [])?
+}
+
+/// Like `write_glb_nodes`, but distinct faces never share vertices.
+pub fn write_glb_nodes_by_corner(nodes: [GlbNode], opts: GlbOptions) -> Vec<u8> fails { sculta.Error } {
+    write_nodes(nodes, opts, true, [])?
+}
+
+priv fn write_nodes(nodes: [GlbNode], opts: GlbOptions, by_corner: bool, move decals: Vec<str>) -> Vec<u8> fails { sculta.Error } {
+    let moved: Vec<sculta.mesh.PolyMesh> = []
+    let pivots: Vec<sculta.math.Vec3> = Vec.with_capacity(nodes.len())
+    let slot: Vec<i64> = Vec.with_capacity(nodes.len())
+    for i in 0..nodes.len() {
+        match prepare_part(nodes[i].mesh, opts.settings) {
+            .Some((m, p)) => {
+                slot.push(moved.len().to_i64())
+                pivots.push(p)
+                moved.push(m.clone())
+            },
+            .None => {
+                slot.push(-1)
+                pivots.push(sculta.math.ZERO)
+            },
+        }
+    }
+    let wrapped: Vec<sculta.instancing.SceneExportNode> = Vec.with_capacity(nodes.len())
+    let extras: Vec<(str, str)> = []
+    for i in 0..nodes.len() {
+        let t = sculta.math.v3(nodes[i].translation[0] + pivots[i].x, nodes[i].translation[1] + pivots[i].y, nodes[i].translation[2] + pivots[i].z)
+        let trs = sculta.instancing.Trs.from_translation(t)
+        if slot[i] >= 0 {
+            wrapped.push(sculta.instancing.SceneExportNode { name: nodes[i].name.clone(), mesh: moved[slot[i].to_u64()], key: i, trs })
+        } else {
+            wrapped.push(sculta.instancing.SceneExportNode { name: nodes[i].name.clone(), mesh: nodes[i].mesh, key: i, trs })
+        }
+        if nodes[i].extras is .Some(e) { extras.push((nodes[i].name.clone(), e.clone())) }
+    }
+    sculta.export.write_glb_plan(wrapped, opts.unit, sculta.export.GlbPlan {
+        opts: sculta.instancing.GlbSceneOptions { yup: opts.yup, deduplicate: false, preserve_node_names: true, by_corner },
+        single: false,
+        frames: [],
+        provenance: .Some(sculta.export.Provenance { unit: opts.unit, node_extras: move extras, decals: move decals }),
+    })?
+}
+
+/// One mesh as a `sculta_mesh` node, honouring the export settings.
+pub fn write_glb_bytes_opts(m: sculta.mesh.PolyMesh, opts: GlbOptions) -> Vec<u8> fails { sculta.Error } {
+    write_glb_bytes_opts_named(m, opts, "sculta_mesh")?
+}
+
+/// `write_glb_bytes_opts` with the node and mesh named `name`.
+pub fn write_glb_bytes_opts_named(m: sculta.mesh.PolyMesh, opts: GlbOptions, name: str) -> Vec<u8> fails { sculta.Error } {
+    let stamp = sculta.export.Provenance { unit: opts.unit, node_extras: [], decals: [] }
+    match prepare_part(m, opts.settings) {
+        .None => sculta.export.write_single_glb(m, opts.yup, opts.unit, name, .Some(move stamp))?,
+        .Some((moved, pivot)) => {
+            if pivot.x == 0.0 && pivot.y == 0.0 && pivot.z == 0.0 {
+                return sculta.export.write_single_glb(moved, opts.yup, opts.unit, name, .Some(move stamp))?
+            }
+            let mpu = opts.unit.meters_per_unit()
+            let extras: Option<str> = .None
+            if moved.decal_anchors.len() > 0 {
+                let local = decal_list(moved, opts.yup, mpu, "", false)
+                extras = .Some("{\"sculta\":{\"decal_anchors\":[${std.text.join(local, ",")}]}}")
+            }
+            let nodes: Vec<GlbNode> = []
+            nodes.push(GlbNode { name: name.clone(), mesh: m, translation: [0.0, 0.0, 0.0], extras: move extras })
+            write_nodes(nodes, opts, false, decal_list(m, opts.yup, mpu, name, true)) catch {
+                sculta.Error { msg } => {
+                    if msg.starts_with("scene had no") || msg == "cannot export empty scene to GLB" { fail sculta.Error { msg: "cannot export empty mesh to GLB" } }
+                    fail sculta.Error { msg: msg.clone() }
+                },
+            }
+        },
+    }
+}
+
+/// OBJ with the settings' default smoothing; per-part overrides stay.
+pub fn write_obj_bytes_with_settings(m: sculta.mesh.PolyMesh, yup: bool, settings: ExportSettings) -> Vec<u8> fails { sculta.Error } {
+    let (angle, weighted) = effective_smoothing(m, settings)
+    if positive(m.smooth_angle_deg) == angle && m.weighted_normals == weighted { return sculta.export.write_obj_bytes_with_yup(m, yup)? }
+    let copy = m.clone()
+    copy.smooth_angle_deg = angle
+    copy.weighted_normals = weighted
+    sculta.export.write_obj_bytes_with_yup(copy, yup)?
+}
+
+/// Bytes by extension; `.glb`, `.gltf` and `.obj` honour `opts.settings`.
+pub fn export_mesh_bytes_opts(m: sculta.mesh.PolyMesh, ext: str, opts: GlbOptions) -> Vec<u8> fails { sculta.Error } {
+    let e = ext.trim().lower()
+    let start: u64 = 0
+    while start < e.len() && e.byte(start) == '.' { start += 1 }
+    let e = e[start..e.len()].clone()
+    if e == "glb" { return write_glb_bytes_opts(m, opts)? }
+    if e == "gltf" {
+        let glb = write_glb_bytes_opts(m, opts)?
+        return sculta.formats.glb_to_gltf_bytes(glb.view_of())?
+    }
+    if e == "obj" { return write_obj_bytes_with_settings(m, false, opts.settings)? }
+    sculta.export.export_mesh_bytes_with_unit(m, ext, opts.unit)?
+}
+
+/// Write `path` by its extension; `.glb`, `.gltf`, `.obj` and `.blend` honour `opts.settings`.
+pub fn export_mesh_with_options(m: sculta.mesh.PolyMesh, path: str, opts: GlbOptions) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { sculta.Error } {
+    export_mesh_with_options_named(m, path, opts, "sculta_mesh")?
+}
+
+/// `export_mesh_with_options` with the `.glb` node or `.blend` object named `name`.
+pub fn export_mesh_with_options_named(m: sculta.mesh.PolyMesh, path: str, opts: GlbOptions, name: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { sculta.Error } {
+    let ext = sculta.export.path_extension(path).lower()
+    if ext == "glb" {
+        sculta.export.save_file(path, write_glb_bytes_opts_named(m, opts, name)?)?
+    } else if ext == "gltf" {
+        let glb = write_glb_bytes_opts_named(m, opts, name)?
+        sculta.export.save_file(path, sculta.formats.glb_to_gltf_bytes(glb.view_of())?)?
+    } else if ext == "obj" {
+        sculta.export.save_file(path, write_obj_bytes_with_settings(m, false, opts.settings)?)?
+    } else if ext == "blend" {
+        let glb = write_glb_bytes_opts_named(m, opts, name)?
+        sculta.export.write_blend_from_glb_bytes(glb.view_of(), path)?
+    } else {
+        sculta.export.export_mesh_with_unit(m, path, opts.unit)?
+    }
+}

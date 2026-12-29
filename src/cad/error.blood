@@ -24,3 +24,6 @@ pub fn Error.new(kind: ErrorKind, what: str) -> Error {
     }
     Error { kind, msg: "$prefix: $what" }
 }
+
+/// A NaN gives the lower bound.
+@inline fn clamp_f(x: f64, lo: f64, hi: f64) -> f64 { x.max(lo).min(hi) }

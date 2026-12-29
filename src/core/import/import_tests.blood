@@ -1,0 +1,214 @@
+namespace sculta.import
+
+priv fn inv_for(m: sculta.mesh.PolyMesh) -> sculta.invariants.MeshInvariants { sculta.invariants.MeshInvariants.compute(m) }
+
+priv fn obj_error(text: str) -> str {
+    try {
+        let _ = read_obj_bytes(std.bytes.of_str(text))?
+        return ""
+    } catch { sculta.Error { msg } => return msg.clone() }
+}
+
+priv fn parts_error(text: str) -> str {
+    try {
+        let _ = read_obj_parts(std.bytes.of_str(text))?
+        return ""
+    } catch { sculta.Error { msg } => return msg.clone() }
+}
+
+priv fn read_text_obj(text: str) -> sculta.mesh.PolyMesh fails { sculta.Error } { read_obj_bytes(std.bytes.of_str(text))? }
+
+priv fn ring_is(m: sculta.mesh.PolyMesh, fi: u64, want: [u32]) -> bool {
+    let ring = m.loop_of(fi)
+    if ring.len() != want.len() { return false }
+    for i in 0..ring.len() {
+        if ring[i] != want[i] { return false }
+    }
+    true
+}
+
+test "OBJ comments may follow any record" {
+    let mesh = read_text_obj("# a triangle\nv 0 0 0\nv 1 0 0 # right corner\nv 0 1 0\nf -3 -2 -1 # all of it\n")?
+    assert mesh.verts.len() == 3 && mesh.faces.len() == 1
+}
+
+test "OBJ trailing backslash continues a record" {
+    // The backslash in the first comment is part of the comment and joins nothing.
+    let obj = "v 0 0 0 # origin \\\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf -4 \\\n -3 -2 \\\n -1 # closes the quad\n"
+    let texts: Vec<str> = [obj.clone(), obj.replace("\n", "\r\n")]
+    for text in texts {
+        let mesh = read_text_obj(text)?
+        assert mesh.faces.len() == 1
+        assert ring_is(mesh, 0, [0, 1, 2, 3])
+    }
+    assert read_text_obj("v 0 0 0\nv 1 0 \\\n0\nv 0 1 0\nf 1 2 3\n")?.verts.len() == 3
+}
+
+test "OBJ continuation at the end of the file is an error" {
+    assert obj_error("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3 \\").contains("OBJ unfinished line continuation")
+}
+
+test "OBJ part reader joins continued records" {
+    let obj = "o left\\\n  wing # two words\nv 0 0 \\\n0\nv 2 0 0\nv 2 3 0\nv 0 3 0\nf 1\\\n2 \\\n\\\n 3 4\n"
+    let texts: Vec<str> = [obj.clone(), obj.replace("\n", "\r\n")]
+    for text in texts {
+        let parts = read_obj_parts(std.bytes.of_str(text))?
+        assert parts.len() == 1 && parts[0].0 == "left_wing"
+        assert ring_is(parts[0].1, 0, [0, 1, 2, 3])
+    }
+    let ends: Vec<str> = ["\\", "\\\n"]
+    for end in ends {
+        assert parts_error("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3 $end").contains("OBJ unfinished line continuation")
+    }
+}
+
+/// A ramp-shaped prism, 1.6 wide, 0.7 high and 4.2 long, with no up-axis comment.
+priv const LONG_RAMP: str = "v 0 0 0\nv 0 4.2 0\nv 1.6 0 0\nv 1.6 4.2 0\nv 0 0 0.7\nv 0 4.2 0.7\nf 1 2 4 3\nf 1 5 6 2\nf 3 4 6 5\nf 1 3 5\nf 2 6 4\n"
+
+priv fn size_is(m: sculta.mesh.PolyMesh, x: f64, y: f64, z: f64) -> bool {
+    let s = m.aabb().size()
+    (s.x - x).abs() < 1.0e-6 && (s.y - y).abs() < 1.0e-6 && (s.z - z).abs() < 1.0e-6
+}
+
+test "OBJ loads Y-up on request and by its header" {
+    let bytes = std.bytes.of_str(LONG_RAMP)
+    assert size_is(read_obj_bytes(bytes)?, 1.6, 4.2, 0.7)
+    let yup = read_obj_bytes_with_opts(bytes, .Some(true))?
+    assert size_is(yup, 1.6, 0.7, 4.2)
+    assert yup.signed_volume() > 0.0
+    assert size_is(read_obj_bytes_with_opts(bytes, .Some(false))?, 1.6, 4.2, 0.7)
+
+    let tall = sculta.primitives.make_box(1.0, 1.0, 3.0, 1)
+    let z_bytes = sculta.export.write_obj_bytes(tall)?
+    assert std.text.from_utf8_slice(z_bytes)?.contains("# up: Z")
+    assert size_is(read_obj_bytes(z_bytes)?, 1.0, 1.0, 3.0)
+    let y_bytes = sculta.export.write_obj_bytes_with_yup(tall, true)?
+    assert std.text.from_utf8_slice(y_bytes)?.contains("# up: Y")
+    assert size_is(read_obj_bytes(y_bytes)?, 1.0, 1.0, 3.0)
+
+    let parts = read_obj_parts_with_opts(bytes, .Some(true))?
+    assert parts.len() == 1
+    assert (parts[0].1.aabb().size().z - 4.2).abs() < 1.0e-6
+}
+
+test "weld table grows, clears and folds negative zero" {
+    let weld = sculta.formats.Weld.new(8)
+    for i in 0..256 {
+        let x = i.to_f64()
+        let p = sculta.math.v3(x, x * 3.0 * 0.25, -x * 0.5)
+        assert weld.find(sculta.formats.exact_key(p), i.to_u32()) == i.to_u32()
+    }
+    assert weld.find(sculta.formats.exact_key(sculta.math.v3(-0.0, -0.0, -0.0)), 9999) == 0
+    weld.clear()
+    assert weld.find(sculta.formats.exact_key(sculta.math.v3(1.0, 2.0, 3.0)), 42) == 42
+}
+
+test "OBJ face indices parse with their suffixes" {
+    assert read_text_obj("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1/1/1 2//2 -1/3\n")?.faces.len() == 1
+    assert obj_error("v 0 0 0\nv 1 0 0\nv 0 1 0\nf abc 2 3\n") != ""
+}
+
+test "closed inverted shells turn outward, open ones stay" {
+    let ok = sculta.primitives.make_box(2.0, 2.0, 2.0, 1)
+    sculta.formats.ensure_outward(mut ok)
+    assert inv_for(ok).signed_volume > 7.9
+
+    let inverted = sculta.primitives.make_box(2.0, 2.0, 2.0, 1)
+    inverted.flip_winding()
+    assert inv_for(inverted).signed_volume < -7.9
+    sculta.formats.ensure_outward(mut inverted)
+    assert inv_for(inverted).signed_volume > 7.9
+
+    let open = sculta.primitives.make_box(2.0, 2.0, 2.0, 1)
+    open.flip_winding()
+    let _ = open.faces.pop()?
+    let before = inv_for(open).signed_volume
+    assert before < 0.0
+    sculta.formats.ensure_outward(mut open)
+    assert inv_for(open).signed_volume == before
+
+    let source = sculta.primitives.make_box(1.5, 2.0, 0.8, 1)
+    source.flip_winding()
+    let imported: Vec<sculta.mesh.PolyMesh> = []
+    imported.push(read_obj_bytes(sculta.export.write_obj_bytes(source)?)?)
+    imported.push(read_stl_bytes(sculta.export.write_stl_binary_bytes(source)?)?)
+    imported.push(read_glb_bytes(sculta.export.write_glb_bytes(source, true)?)?)
+    for m in imported {
+        let inv = inv_for(m)
+        assert inv.watertight && inv.signed_volume > 2.3
+    }
+}
+
+priv fn glb_with_json(doc: str, bin: [u8]) -> Vec<u8> {
+    let json = doc.clone()
+    while json.len() % 4 != 0 { json.push(" ") }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(0x46546C67)
+    out.push_u32_le(2)
+    out.push_u32_le((12 + 8 + json.len() + 8 + bin.len()).to_u32())
+    out.push_u32_le(json.len().to_u32())
+    out.push_u32_le(0x4E4F534A)
+    out.push_str(json)
+    out.push_u32_le(bin.len().to_u32())
+    out.push_u32_le(0x004E4942)
+    out.push_bytes(bin)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn asset_warning(s: sculta.scene.Scene, name: str) -> str needs { std.sys.Fs } fails { sculta.Error } {
+    let w = GlbImportWarnings.default()
+    let _ = s.load_asset_mesh_with_warnings(name, .None, mut w)?
+    w.message() ?? ""
+}
+
+test "a GLB reports each dropped texture feature once, for used materials only" {
+    provide { std.sys.Host } {
+        let s = sculta.scene.Scene.new()
+        let _ = s.add_box("b", 1.0, 1.0, 1.0, sculta.math.ZERO)?
+        let glb = s.export_mesh_bytes(s.get_part("b")?, "glb")?
+        s.insert_asset("plain.glb", glb.clone())
+        assert asset_warning(s, "plain.glb")? == ""
+
+        let json_len = sculta.formats.u32_at(glb, 12)
+        let bin_at = 20 + json_len
+        let bin_len = sculta.formats.u32_at(glb, bin_at)
+        let bin: Vec<u8> = []
+        for i in 0..bin_len { bin.push(glb[bin_at + 8 + i]) }
+        let json = std.text.from_utf8_slice(glb[20..bin_at])?.trim().clone()
+        let materials = "\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0,\"texCoord\":1},\"metallicRoughnessTexture\":{\"index\":0}},\"normalTexture\":{\"index\":0},\"occlusionTexture\":{\"index\":0}}],"
+        assert json.contains("\"attributes\":{")
+        // Drop the writer's own materials by renaming their key.
+        let base = json.replace("\"materials\":", "\"unusedMaterials\":").replace("\"material\":", "\"noMaterial\":")
+        let with_list = "{$materials${base[1..base.len()]}"
+        s.insert_asset("unused.glb", glb_with_json(with_list, bin))
+        assert asset_warning(s, "unused.glb")? == ""
+
+        let used = with_list.replace("\"attributes\":{", "\"material\":0,\"attributes\":{\"TEXCOORD_1\":0,")
+        s.insert_asset("dropped.glb", glb_with_json(used, bin))
+        assert asset_warning(s, "dropped.glb")? == "GLB features not kept on import: normal maps, occlusion maps, metallic-roughness maps, textures sampled from TEXCOORD_1+, extra UV sets TEXCOORD_1+"
+    }
+}
+
+test "a stray quote in one USDA mesh leaves the others readable" {
+    let mesh = "int[] faceVertexCounts = [3, 3, 3, 3]\n point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)]\n int[] faceVertexIndices = [0, 2, 1, 0, 1, 3, 1, 2, 3, 0, 3, 2"
+    let text = "#usda 1.0\ndef Mesh \"a\" {\n $mesh\"]\n}\ndef Mesh \"b\" {\n $mesh]\n}\n"
+    let (_, _, parts) = read_usda_parts(std.bytes.of_str(text))?
+    assert parts.len() == 1 && parts[0].0 == "b"
+}
+
+test "an unnamed parent node needs no name unless frames are kept" {
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"children\":[1]},{\"mesh\":0,\"name\":\"tri\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":36}],\"buffers\":[{\"byteLength\":36}]}"
+    let bin = std.bytes.Bytes.new()
+    let coords: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    for i in 0..9 { bin.push_u32_le(std.f32.to_bits(coords[i])) }
+    let glb = glb_with_json(json, bin.view_of())
+    let w = GlbImportWarnings.default()
+    let parts = read_glb_geometry_unframed(glb, .None, true, mut w)?
+    assert parts.len() == 1 && parts[0].0 == "tri"
+    let frames: Vec<(str, sculta.instancing.Trs)> = []
+    let message: str = ""
+    try {
+        let _ = read_glb_geometry(glb, .None, true, mut frames, mut w)?
+    } catch { sculta.Error { msg } => message = msg.clone() }
+    assert message == "frames=true needs named parents without '/'"
+}

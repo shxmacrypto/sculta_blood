@@ -60,7 +60,7 @@ pub fn import_step_bytes(bytes: [u8]) -> StepImportedScene fails { Error } {
         for e in d.ents {
             if e.kind != .SurfaceSpline && !(e.kind == .Complex && d.mentions(e, "B_SPLINE_SURFACE_WITH_KNOTS")) { continue }
             let .Some(s) = d.spline_surface(e.id) else { continue }
-            let mesh = s.tessellate(NurbsTessOptions.default())?
+            let mesh = s.tessellate(NurbsTessOptions {}) catch { sculta.Error { msg } => fail Error { kind: .Nurbs, msg } }
             b.spend(mesh)?
             let _ = put_part(mut out.scene, "nurbs_${e.id}", move mesh)?
             added = true
@@ -262,8 +262,8 @@ priv fn Step.spline_surface(d: Step, id: u64) -> Option<NurbsSurface> {
         if pts.len() == 0 { return .None }
         ctrl.push(pts)
     }
-    let ws: Option<[Vec<f64>]> = if rational { .Some(weights.view_of()) } else { .None }
-    let s = NurbsSurface.from_step_knots(du, dv, d.counts(knots[0]), d.floats(knots[2]), d.counts(knots[1]), d.floats(knots[3]), ctrl, ws) catch { Error { .. } => return .None }
+    let ws: Option<Vec<Vec<f64>>> = if rational { .Some(weights) } else { .None }
+    let s = NurbsSurface.from_step_knots(du, dv, d.counts(knots[0]), d.floats(knots[2]), d.counts(knots[1]), d.floats(knots[3]), ctrl, ws) catch { sculta.Error { .. } => return .None }
     .Some(s)
 }
 

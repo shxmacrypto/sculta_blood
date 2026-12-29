@@ -1,0 +1,59 @@
+namespace sculta.dev
+
+priv fn ball() -> sculta.mesh.PolyMesh { sculta.primitives.make_sphere(1.0, 96, 48, 1) }
+priv fn gear() -> sculta.mesh.PolyMesh { must(try sculta.primitives.make_gear(40, 0.5, 1.0, 20.0, 0.0, 1)) }
+
+priv fn must(move r: Result<sculta.mesh.PolyMesh, sculta.Error>) -> sculta.mesh.PolyMesh {
+    match move r { .Ok(m) => m, .Err(e) => sculta.mesh.PolyMesh.new() }
+}
+
+priv fn faces(move r: Result<sculta.mesh.PolyMesh, sculta.Error>) -> u64 { must(move r).faces.len() }
+
+pub fn bench_bevel_gear_all(mut b: std.perf.Bencher) -> u64 {
+    let m = gear()
+    let n: u64 = 0
+    while b.step() { n += faces(try sculta.ops.bevel_edges(m, .All, 0.02, 1, 2)) }
+    n
+}
+
+pub fn bench_bevel_gear_all_3(mut b: std.perf.Bencher) -> u64 {
+    let m = gear()
+    let n: u64 = 0
+    while b.step() { n += faces(try sculta.ops.bevel_edges(m, .All, 0.02, 3, 2)) }
+    n
+}
+
+pub fn bench_bevel_box_vertical(mut b: std.perf.Bencher) -> u64 {
+    let m = sculta.primitives.make_box(4.0, 3.0, 2.0, 1)
+    let n: u64 = 0
+    while b.step() { n += faces(try sculta.ops.bevel_edges(m, .Vertical, 0.2, 8, 2)) }
+    n
+}
+
+pub fn bench_shell_gear(mut b: std.perf.Bencher) -> u64 {
+    let m = gear()
+    let n: u64 = 0
+    while b.step() { n += faces(try sculta.ops.shell_solid(m, 0.1, true, 2)) }
+    n
+}
+
+pub fn bench_subsurf_ball_2(mut b: std.perf.Bencher) -> u64 {
+    let m = ball()
+    let n: u64 = 0
+    while b.step() { n += sculta.ops.subsurf_catmull_clark(m, 2, 2).faces.len() }
+    n
+}
+
+pub fn bench_inset_ball(mut b: std.perf.Bencher) -> u64 {
+    let m = ball()
+    let n: u64 = 0
+    while b.step() { n += faces(try sculta.ops.inset_faces(m, .All, 0.001, 0.0, 2)) }
+    n
+}
+
+pub fn bench_hull_ball(mut b: std.perf.Bencher) -> u64 {
+    let m = ball()
+    let n: u64 = 0
+    while b.step() { n += faces(try sculta.ops.convex_hull_points(m.verts, 2)) }
+    n
+}

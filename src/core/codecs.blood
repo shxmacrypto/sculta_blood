@@ -1,0 +1,299 @@
+namespace sculta.codecs
+
+/// Standard RFC 4648 Base64 with `=` padding.
+pub fn base64_encode(input: [u8]) -> str { std.enc.base64_str(input, .Standard) }
+
+@cold
+priv fn err(msg: str) -> sculta.Error { sculta.Error { msg: msg.clone() } }
+
+/// Decode standard or URL-safe Base64, skipping ASCII whitespace, up to `max_output` bytes.
+pub fn base64_decode(input: str, max_output: u64) -> Vec<u8> fails { sculta.Error } {
+    let out: Vec<u8> = Vec.with_capacity(std.num.min(input.len() / 4 * 3, max_output))
+    let acc: u32 = 0
+    let n: u32 = 0
+    let pad: u32 = 0
+    for i in 0..input.len() {
+        let b = input.byte(i)
+        let v: u8 = 0
+        if b == ' ' || b == '\n' || b == '\r' || b == '\t' || b == 12 { continue }
+        if b == '=' {
+            pad += 1
+        } else {
+            if pad > 0 { fail err("invalid base64: data after padding") }
+            if b >= 'A' && b <= 'Z' { v = b - 'A' }
+            else if b >= 'a' && b <= 'z' { v = b - 'a' + 26 }
+            else if b >= '0' && b <= '9' { v = b - '0' + 52 }
+            else if b == '+' || b == '-' { v = 62 }
+            else if b == '/' || b == '_' { v = 63 }
+            else { fail sculta.Error { msg: "invalid base64 byte 0x${hex(b.to_u32(), 2)}" } }
+        }
+        acc = (acc << 6) | v.to_u32()
+        n += 1
+        if n == 4 {
+            emit(acc, pad, mut out, max_output)?
+            acc = 0
+            n = 0
+        }
+    }
+    if n == 0 { return out }
+    if pad > 0 || n == 1 { fail err("invalid base64: truncated final quantum") }
+    // An unpadded tail of 2 or 3 characters.
+    emit(acc << (6 * (4 - n)), 4 - n, mut out, max_output)?
+    out
+}
+
+priv fn emit(acc: u32, pad: u32, mut out: Vec<u8>, max_output: u64) fails { sculta.Error } {
+    if pad > 2 { fail err("invalid base64: unexpected padding") }
+    let add = 3 - pad
+    if out.len() + add.to_u64() > max_output {
+        fail sculta.Error { msg: "base64 payload exceeds max size ($max_output bytes)" }
+    }
+    out.push((acc >> 16).to_u8())
+    if add >= 2 { out.push((acc >> 8).to_u8()) }
+    if add == 3 { out.push(acc.to_u8()) }
+}
+
+/// Upper-case hexadecimal, zero-padded to `width` digits.
+pub fn hex(v: u32, width: u32) -> str {
+    let digits: str = "0123456789ABCDEF"
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8)
+    for k in 0..width {
+        let shift = (width - 1 - k) * 4
+        out.push_byte(digits.byte(((v >> shift) & 15).to_u64()))
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// IEEE 802.3 CRC-32 (ZIP and PNG).
+@inline pub fn crc32(data: [u8]) -> u32 { std.hash.crc32(data) }
+
+/// Raw RFC 1951 DEFLATE, decoding at most `max_output` bytes.
+pub fn inflate_raw(data: [u8], max_output: u64) -> Vec<u8> fails { sculta.Error } {
+    try {
+        std.compress.deflate.inflate(data, std.compress.deflate.Options { max_out: max_output })?
+    } catch {
+        std.compress.deflate.Error.OutputTooLarge => fail sculta.Error { msg: "DEFLATE output exceeds max size ($max_output bytes)" },
+        std.compress.deflate.Error.Truncated => fail err("unexpected end of DEFLATE stream"),
+        e => fail sculta.Error { msg: "invalid DEFLATE stream: ${e}" },
+    }
+}
+
+/// zlib-wrapped (RFC 1950) DEFLATE with Adler-32 verification.
+pub fn inflate_zlib(data: [u8], max_output: u64) -> Vec<u8> fails { sculta.Error } {
+    let n = data.len()
+    if n < 6 { fail err("zlib stream too short") }
+    let cmf = data[0].to_u32()
+    let flg = data[1].to_u32()
+    if (cmf & 15) != 8 { fail sculta.Error { msg: "unsupported zlib compression method ${cmf & 15}" } }
+    if ((cmf << 8) | flg) % 31 != 0 { fail err("invalid zlib header checksum") }
+    let start: u64 = if (flg & 0x20) != 0 { 6 } else { 2 }
+    if n < start + 4 { fail err("truncated zlib stream") }
+    let out = inflate_raw(data[start..n - 4], max_output)?
+    let expected = (data[n - 4].to_u32() << 24) | (data[n - 3].to_u32() << 16) | (data[n - 2].to_u32() << 8) | data[n - 1].to_u32()
+    let actual = std.compress.deflate.adler32(out)
+    if actual != expected {
+        fail sculta.Error { msg: "zlib Adler-32 mismatch (expected 0x${hex(expected, 8)}, got 0x${hex(actual, 8)})" }
+    }
+    out
+}
+
+const LOCAL_SIG: u32 = 0x0403_4B50
+const CENTRAL_SIG: u32 = 0x0201_4B50
+const EOCD_SIG: u32 = 0x0605_4B50
+
+/// An owned copy of `b`.
+pub fn to_vec(b: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    out.push_bytes(b)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub struct ZipEntry {
+    pub name: str
+    pub data: Vec<u8>
+}
+
+priv fn u16_at(b: [u8], off: u64) -> u64 fails { sculta.Error } {
+    if off + 2 > b.len() { fail err("truncated ZIP header") }
+    b[off].to_u64() | (b[off + 1].to_u64() << 8)
+}
+
+priv fn u32_at(b: [u8], off: u64) -> u64 fails { sculta.Error } {
+    u16_at(b, off)? | (u16_at(b, off + 2)? << 16)
+}
+
+/// Every regular file of a ZIP archive (Stored and DEFLATE), with CRC-32 checks and a cap on
+/// the total decompressed size against zip bombs.
+pub fn read_zip_entries(bytes: [u8], max_total_bytes: u64) -> Vec<ZipEntry> fails { sculta.Error } {
+    let len = bytes.len()
+    if len < 22 { fail err("ZIP archive too short") }
+    let min_eocd: u64 = if len > 22 + 65_535 { len - 22 - 65_535 } else { 0 }
+    let pos: u64 = len - 22
+    let eocd: u64 = loop {
+        if u32_at(bytes, pos)? == EOCD_SIG.to_u64() && pos + 22 + u16_at(bytes, pos + 20)? == len { break pos }
+        if pos == min_eocd { fail err("ZIP missing End of Central Directory record") }
+        pos -= 1
+    }
+    let count = u16_at(bytes, eocd + 10)?
+    let cd_size = u32_at(bytes, eocd + 12)?
+    let cd_off = u32_at(bytes, eocd + 16)?
+    let cd_end = cd_off + cd_size
+    if cd_end > len { fail err("ZIP central directory out of bounds") }
+    let entries: Vec<ZipEntry> = Vec.with_capacity(std.num.min(count, 256))
+    let total: u64 = 0
+    let cur = cd_off
+    for _ in 0..count {
+        if cur + 46 > cd_end || u32_at(bytes, cur)? != CENTRAL_SIG.to_u64() {
+            fail err("ZIP corrupt central directory entry")
+        }
+        let method = u16_at(bytes, cur + 10)?
+        let want_crc = u32_at(bytes, cur + 16)?
+        let comp = u32_at(bytes, cur + 20)?
+        let uncomp = u32_at(bytes, cur + 24)?
+        let name_len = u16_at(bytes, cur + 28)?
+        let extra_len = u16_at(bytes, cur + 30)?
+        let comment_len = u16_at(bytes, cur + 32)?
+        let local = u32_at(bytes, cur + 42)?
+        let name_end = cur + 46 + name_len
+        if name_end > cd_end { fail err("ZIP entry filename out of bounds") }
+        let name: str = try {
+            std.text.from_utf8_slice(bytes[cur + 46..name_end])?
+        } catch {
+            std.Malformed => fail err("ZIP filename invalid UTF-8"),
+        }
+        cur = name_end + extra_len + comment_len
+        if name.ends_with("/") { continue }
+        let budget: u64 = if max_total_bytes > total { max_total_bytes - total } else { 0 }
+        if uncomp > budget {
+            fail sculta.Error { msg: "ZIP entry '$name' exceeds decompressed size budget ($max_total_bytes bytes)" }
+        }
+        if local + 30 > len || u32_at(bytes, local)? != LOCAL_SIG.to_u64() {
+            fail sculta.Error { msg: "ZIP corrupt local header for '$name'" }
+        }
+        let start = local + 30 + u16_at(bytes, local + 26)? + u16_at(bytes, local + 28)?
+        if start + comp > len { fail sculta.Error { msg: "ZIP data slice out of bounds for '$name'" } }
+        let raw = bytes[start..start + comp]
+        let data: Vec<u8> = []
+        if method == 0 {
+            data = to_vec(raw)
+        } else if method == 8 {
+            data = inflate_raw(raw, budget)?
+        } else {
+            fail sculta.Error { msg: "ZIP entry '$name' uses unsupported compression method $method (supported: Store=0, Deflate=8)" }
+        }
+        if data.len() != uncomp {
+            fail sculta.Error { msg: "ZIP entry '$name' size mismatch: expected $uncomp, got ${data.len()}" }
+        }
+        let got = crc32(data)
+        if got.to_u64() != want_crc {
+            fail sculta.Error { msg: "ZIP entry '$name' CRC-32 mismatch (expected 0x${hex(want_crc.to_u32(), 8)}, got 0x${hex(got, 8)})" }
+        }
+        total += data.len()
+        entries.push(ZipEntry { name: name.clone(), data })
+    }
+    entries
+}
+
+/// Builds a ZIP of uncompressed (stored) files. With `align > 1` every payload starts on a
+/// multiple of `align` bytes (64 for USDZ).
+pub struct ZipWriter {
+    pub out: std.bytes.Bytes
+    priv central: std.bytes.Bytes
+    priv count: u64
+    priv align: u64
+    priv entry_off: u64
+    priv entry_start: u64
+}
+
+pub fn ZipWriter.new(capacity: u64, align: u64) -> ZipWriter {
+    ZipWriter { out: std.bytes.Bytes.with_capacity(capacity), central: std.bytes.Bytes.with_capacity(256), count: 0, align, entry_off: 0, entry_start: 0 }
+}
+
+/// Write the local header of `name`; append the payload to `z.out`, then call `finish_entry`.
+pub fn ZipWriter.start_entry(mut z: ZipWriter, name: str) {
+    let off = z.out.len()
+    let extra: u64 = 0
+    if z.align > 1 {
+        let rem = (off + 30 + name.len()) % z.align
+        if rem != 0 {
+            let need = z.align - rem
+            extra = if need >= 4 { need } else { need + z.align }
+        }
+    }
+    z.entry_off = off
+    z.out.push_u32_le(LOCAL_SIG)
+    z.out.push_u16_le(20)
+    for _ in 0..4 { z.out.push_u16_le(0) }
+    // CRC and sizes are patched by `finish_entry`.
+    z.out.push_u32_le(0)
+    z.out.push_u32_le(0)
+    z.out.push_u32_le(0)
+    z.out.push_u16_le(name.len().to_u16())
+    z.out.push_u16_le(extra.to_u16())
+    z.out.push_str(name)
+    if extra >= 4 {
+        z.out.push_u16_le(0x1986)
+        z.out.push_u16_le((extra - 4).to_u16())
+        for _ in 0..extra - 4 { z.out.push_byte(0) }
+    }
+    z.entry_start = z.out.len()
+}
+
+pub fn ZipWriter.finish_entry(mut z: ZipWriter, name: str) {
+    let len = (z.out.len() - z.entry_start).to_u32()
+    let crc = crc32(z.out.view_of()[z.entry_start..z.out.len()])
+    patch_u32(mut z.out, z.entry_off + 14, crc)
+    patch_u32(mut z.out, z.entry_off + 18, len)
+    patch_u32(mut z.out, z.entry_off + 22, len)
+    z.central.push_u32_le(CENTRAL_SIG)
+    z.central.push_u16_le(20)
+    z.central.push_u16_le(20)
+    for _ in 0..4 { z.central.push_u16_le(0) }
+    z.central.push_u32_le(crc)
+    z.central.push_u32_le(len)
+    z.central.push_u32_le(len)
+    z.central.push_u16_le(name.len().to_u16())
+    for _ in 0..4 { z.central.push_u16_le(0) }
+    z.central.push_u32_le(0)
+    z.central.push_u32_le(z.entry_off.to_u32())
+    z.central.push_str(name)
+    z.count += 1
+}
+
+pub fn ZipWriter.add(mut z: ZipWriter, name: str, data: [u8]) {
+    z.start_entry(name)
+    z.out.push_bytes(data)
+    z.finish_entry(name)
+}
+
+/// Append the central directory and return the archive.
+pub fn ZipWriter.finish(move z: ZipWriter) -> Vec<u8> {
+    let cd_off = z.out.len().to_u32()
+    let cd_len = z.central.len().to_u32()
+    z.out.push_bytes(z.central)
+    z.out.push_u32_le(EOCD_SIG)
+    z.out.push_u16_le(0)
+    z.out.push_u16_le(0)
+    z.out.push_u16_le(z.count.to_u16())
+    z.out.push_u16_le(z.count.to_u16())
+    z.out.push_u32_le(cd_len)
+    z.out.push_u32_le(cd_off)
+    z.out.push_u16_le(0)
+    let ZipWriter { out, .. } = z
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Overwrite 4 little-endian bytes at `at`.
+pub fn patch_u32(mut b: std.bytes.Bytes, at: u64, v: u32) {
+    let s = b.slice_mut(at, at + 4)
+    for k in 0..4u64 { s[k] = (v >> (8 * k.to_u32())).to_u8() }
+}
+
+/// An archive of `entries`, each payload on an `align`-byte boundary.
+pub fn write_zip_aligned_stored(entries: [ZipEntry], align: u64) -> Vec<u8> {
+    let est: u64 = 64
+    for e in entries { est += e.name.len() * 2 + e.data.len() + 128 }
+    let z = ZipWriter.new(est, align)
+    for e in entries { z.add(e.name, e.data) }
+    ZipWriter.finish(move z)
+}

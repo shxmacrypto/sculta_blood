@@ -1,0 +1,290 @@
+namespace sculta.boolean
+
+/// Corner positions and weights that reproduce `p` on face `fi`, and the squared distance to it.
+priv fn sample_face(m: sculta.mesh.PolyMesh, fi: u64, p: sculta.math.Vec3) -> (CornerSample, f64) {
+    let l = m.loop_of(fi)
+    let tris: Vec<[u32; 3]> = []
+    split_loop(m.verts, l, mut tris)
+    let best = CornerSample { indices: [0; 3], weights: [1.0, 0.0, 0.0] }
+    let dist = std.f64.INFINITY
+    for t in tris {
+        let (w, d) = closest_weights(p, m.verts[l[t[0].to_u64()].to_u64()], m.verts[l[t[1].to_u64()].to_u64()], m.verts[l[t[2].to_u64()].to_u64()])
+        if d < dist {
+            dist = d
+            best = CornerSample { indices: [t[0].to_u64(), t[1].to_u64(), t[2].to_u64()], weights: w }
+        }
+    }
+    (best, dist)
+}
+
+/// Barycentric weights of the point of triangle `a`, `b`, `c` closest to `p`, and its squared distance.
+priv fn closest_weights(p: sculta.math.Vec3, a: sculta.math.Vec3, b: sculta.math.Vec3, c: sculta.math.Vec3) -> ([f64; 3], f64) {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let n = ab.cross(ac)
+    let area = n.len_sq()
+    if area > 0.0 {
+        let ap = p.sub(a)
+        let v = ap.cross(ac).dot(n) / area
+        let w = ab.cross(ap).dot(n) / area
+        let u = 1.0 - v - w
+        if u >= 0.0 && v >= 0.0 && w >= 0.0 {
+            let q = a.mul(u).add(b.mul(v)).add(c.mul(w))
+            return ([u, v, w], p.sub(q).len_sq())
+        }
+    }
+    let pts: [sculta.math.Vec3; 3] = [a, b, c]
+    let best: [f64; 3] = [1.0, 0.0, 0.0]
+    let dist = std.f64.INFINITY
+    for i in 0..3 {
+        let j: u64 = if i == 2 { 0 } else { i + 1 }
+        let d = pts[j].sub(pts[i])
+        let l = d.len_sq()
+        let t = if l > 0.0 { (p.sub(pts[i]).dot(d) / l).max(0.0).min(1.0) } else { 0.0 }
+        let e = p.sub(pts[i].add_scaled(d, t)).len_sq()
+        if e < dist {
+            dist = e
+            best = [0.0; 3]
+            best[i] = 1.0 - t
+            best[j] = t
+        }
+    }
+    (best, dist)
+}
+
+priv fn same_material(a: sculta.mesh.Material, b: sculta.mesh.Material) -> bool {
+    a.name == b.name && a.color == b.color && a.metallic == b.metallic && a.roughness == b.roughness && a.emissive == b.emissive
+        && a.emissive_strength == b.emissive_strength && a.transmission == b.transmission && a.ior == b.ior
+        && a.double_sided == b.double_sided && a.base_color_tex == b.base_color_tex && a.emissive_tex == b.emissive_tex
+}
+
+/// Append faces of operand `b` and corners to a result that started from operand `a`.
+pub struct Writer {
+    out: sculta.mesh.PolyMesh
+    /// `b`'s tag sets, materials and surfaces in the result. Tag sets are translated on first use.
+    tags: Vec<u32>
+    mats: Vec<u16>
+    surf_base: u32
+    tag: Option<str>
+    op_id: u32
+    flip: bool
+    uvs: bool
+    colors: bool
+}
+
+/// A result without faces that carries the attributes of `a` followed, when `with_b`, by those of `b`.
+pub fn Writer.new(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, with_b: bool, b_name: Option<str>, op_id: u32, flip: bool) -> Writer {
+    let out = shell_of(a)
+    let mats: Vec<u16> = []
+    if with_b && out.materials.len() == 0 && a.faces.len() > 0 && b.materials.len() > 0 { out.materials.push(sculta.mesh.Material.default()) }
+    for bm in b.materials {
+        if !with_b { break }
+        let at = out.materials.len()
+        for i in 0..out.materials.len() {
+            if same_material(out.materials[i], bm) {
+                at = i
+                break
+            }
+        }
+        if at == out.materials.len() { out.materials.push(bm.clone()) }
+        mats.push(at.to_u16())
+    }
+    let surf_base = a.surfaces.len().to_u32()
+    if with_b {
+        out.surfaces.append_copy(b.surfaces)
+        if out.tangent_mode.is_none() { out.tangent_mode = b.tangent_mode }
+        out.decal_anchors.append_cloned(b.decal_anchors)
+    }
+    out.next_lineage = if a.next_lineage > b.next_lineage { a.next_lineage } else { b.next_lineage }
+    out.nudges.append_copy(b.nudges)
+    let tag: Option<str> = .None
+    if b_name is .Some(n) { tag = .Some("bool:$n") }
+    Writer {
+        out, tags: Vec.filled<u32>(b.tagsets.len(), NONE), mats, surf_base, tag, op_id, flip,
+        uvs: a.uvs.len() > 0 || b.uvs.len() > 0, colors: a.colors.len() > 0 || b.colors.len() > 0,
+    }
+}
+
+/// Everything of `m` except its vertices and faces.
+priv fn shell_of(m: sculta.mesh.PolyMesh) -> sculta.mesh.PolyMesh {
+    let out = sculta.mesh.PolyMesh.new()
+    out.tagsets = m.tagsets.clone()
+    out.materials = m.materials.clone()
+    out.surfaces = m.surfaces.clone()
+    out.smooth_angle_deg = m.smooth_angle_deg
+    out.weighted_normals = m.weighted_normals
+    out.pivot = m.pivot
+    out.tangent_mode = m.tangent_mode
+    out.decal_anchors = m.decal_anchors.clone()
+    out.smooth_spans = m.smooth_spans.clone()
+    out.placement_count = m.placement_count
+    out.intents = m.intents.clone()
+    out.next_lineage = m.next_lineage
+    out.nudges = m.nudges.clone()
+    out
+}
+
+/// The attributes face `f` of `b` has in the result.
+pub fn Writer.tool_face(mut w: Writer, b: sculta.mesh.PolyMesh, f: sculta.mesh.Face) -> sculta.mesh.Face {
+    let t = f.tags.to_u64()
+    if w.tags[t] == NONE {
+        let names = b.tagsets[t].names.clone()
+        if w.tag is .Some(name) { if !names.contains(name) { names.push(name.clone()) } }
+        w.tags[t] = w.out.intern_tags(names)
+    }
+    let g = f
+    g.tags = w.tags[t]
+    g.op_id = w.op_id
+    g.mat_id = if f.mat_id.to_u64() < w.mats.len() { w.mats[f.mat_id.to_u64()] } else { 0 }
+    if f.surf != sculta.mesh.NO_SURF { g.surf = f.surf + w.surf_base }
+    if w.flip { g.same_sense = !f.same_sense }
+    g
+}
+
+const NO_UV: [f32; 2] = [std.f32.NAN, std.f32.NAN]
+const NO_COLOR: [f32; 4] = [std.f32.NAN, std.f32.NAN, std.f32.NAN, std.f32.NAN]
+
+/// Close the face whose corners were pushed since `start`.
+@inline pub fn Writer.finish_face(mut w: Writer, attrs: sculta.mesh.Face, start: u64) {
+    let f = attrs
+    f.start = start.to_u32()
+    f.n = (w.out.corners.len() - start).to_u32()
+    w.out.faces.push(f)
+}
+
+/// Copy the UV and colour of corner `c` (an index into `m.corners`).
+@inline pub fn Writer.copy_corner(mut w: Writer, m: sculta.mesh.PolyMesh, c: u64) {
+    if w.uvs { w.out.uvs.push(if m.uvs.len() > 0 { m.uvs[c] } else { NO_UV }) }
+    if w.colors { w.out.colors.push(if m.colors.len() > 0 { m.colors[c] } else { NO_COLOR }) }
+}
+
+/// Weighted UV and colour at `p` on face `fi`.
+priv fn Writer.blend_corner(mut w: Writer, m: sculta.mesh.PolyMesh, fi: u64, p: sculta.math.Vec3) {
+    let (s, _) = sample_face(m, fi, p)
+    let start = m.faces[fi].start.to_u64()
+    if w.uvs {
+        let uv = NO_UV
+        if m.uvs.len() > 0 {
+            for k in 0..2 {
+                let x: f64 = 0.0
+                for i in 0..3 { if s.weights[i] != 0.0 { x += s.weights[i] * m.uvs[start + s.indices[i]][k].to_f64() } }
+                uv[k] = x.to_f32()
+            }
+        }
+        w.out.uvs.push(uv)
+    }
+    if w.colors {
+        let c = NO_COLOR
+        if m.colors.len() > 0 {
+            for k in 0..4 {
+                let x: f64 = 0.0
+                for i in 0..3 { if s.weights[i] != 0.0 { x += s.weights[i] * m.colors[start + s.indices[i]][k].to_f64() } }
+                c[k] = x.to_f32()
+            }
+        }
+        w.out.colors.push(c)
+    }
+}
+
+/// Write the result: untouched faces in their order, then rebuilt ones, `a` before `b`. `near_a` and
+/// `near_b` tell which faces took part in the arrangement, `keep_a` and `keep_b` whether the others stay.
+/// Also returns how many of the first faces are exact copies of faces of `a`.
+pub fn Arr.write(k: Arr, a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, near_a: [bool], near_b: [bool], keep_a: bool, keep_b: bool, built: Built, b_name: Option<str>, op_id: u32, flip: bool) -> (sculta.mesh.PolyMesh, u64) {
+    let from_b = keep_b
+    for o in built.faces { if o.side == 1 { from_b = true } }
+    let w = Writer.new(a, b, from_b, b_name, op_id, flip)
+    let slot = Vec.filled<u32>(k.pos.len(), NONE)
+    for v in built.corners { slot[v.to_u64()] = 0 }
+    let corner_count = built.corners.len()
+    let face_count = built.faces.len()
+    for side in 0..2 {
+        if if side == 0 { keep_a } else { keep_b } {
+            let base = if side == 0 { 0 } else { k.nb0 }
+            let near = if side == 0 { near_a } else { near_b }
+            let n = if side == 0 { a.faces.len() } else { b.faces.len() }
+            for fi in 0..n {
+                if !near[fi] {
+                    let l = if side == 0 { a.loop_of(fi) } else { b.loop_of(fi) }
+                    for v in l { slot[(v + base).to_u64()] = 0 }
+                    corner_count += l.len()
+                    face_count += 1
+                }
+            }
+        }
+    }
+    let used: u32 = 0
+    w.out.verts.reserve(k.pos.len())
+    for v in 0..slot.len() {
+        if slot[v] == 0 {
+            slot[v] = used
+            used += 1
+            w.out.verts.push(k.pos[v])
+        }
+    }
+    w.out.corners.reserve(corner_count)
+    w.out.faces.reserve(face_count)
+    let at: u64 = 0
+    let copied: u64 = 0
+    let exact = true
+    for side in 0..2 {
+        let base = if side == 0 { 0 } else { k.nb0 }
+        let keep = if side == 0 { keep_a } else { keep_b }
+        let n = if side == 0 { a.faces.len() } else { b.faces.len() }
+        for fi in 0..n {
+            let src = if side == 0 { a.faces[fi] } else { b.faces[fi] }
+            let near = if side == 0 { near_a[fi] } else { near_b[fi] }
+            if near {
+                while at < built.kept && built.faces[at].side.to_u64() == side && built.faces[at].face.to_u64() == fi {
+                    let o = built.faces[at]
+                    let attrs = if side == 0 { src } else { w.tool_face(b, src) }
+                    if side == 0 { w.put_built(k, a, 0, attrs, o, built.corners, slot) } else { w.put_built(k, b, base, attrs, o, built.corners, slot) }
+                    at += 1
+                    if o.n != src.n || side == 1 { exact = false }
+                    if exact { copied += 1 }
+                }
+            } else if keep {
+                let start = w.out.corners.len()
+                let attrs = if side == 0 { src } else { w.tool_face(b, src) }
+                for c in src.start.to_u64()..(src.start + src.n).to_u64() {
+                    if side == 0 {
+                        w.out.corners.push(slot[a.corners[c].to_u64()])
+                        w.copy_corner(a, c)
+                    } else {
+                        w.out.corners.push(slot[(b.corners[c] + base).to_u64()])
+                        w.copy_corner(b, c)
+                    }
+                }
+                w.finish_face(attrs, start)
+                if side == 1 { exact = false }
+                if exact { copied += 1 }
+            }
+        }
+    }
+    while at < built.faces.len() {
+        let o = built.faces[at]
+        if o.side == 0 {
+            w.put_built(k, a, 0, a.faces[o.face.to_u64()], o, built.corners, slot)
+        } else {
+            let attrs = w.tool_face(b, b.faces[o.face.to_u64()])
+            w.put_built(k, b, k.nb0, attrs, o, built.corners, slot)
+        }
+        at += 1
+    }
+    (std.mem.replace(mut w.out, sculta.mesh.PolyMesh.new()), copied)
+}
+
+pub fn Writer.put_built(mut w: Writer, k: Arr, m: sculta.mesh.PolyMesh, base: u32, attrs: sculta.mesh.Face, o: OutFace, corners: [u32], slot: [u32]) {
+    let start = w.out.corners.len()
+    let src = m.faces[o.face.to_u64()]
+    for i in 0..o.n {
+        let v = corners[(o.c0 + i).to_u64()]
+        w.out.corners.push(slot[v.to_u64()])
+        if w.uvs || w.colors {
+            // An original corner keeps its exact values.
+            let hit = NONE
+            for j in 0..src.n { if hit == NONE && k.weld[(m.corners[(src.start + j).to_u64()] + base).to_u64()] == v { hit = src.start + j } }
+            if hit != NONE { w.copy_corner(m, hit.to_u64()) } else { w.blend_corner(m, o.face.to_u64(), k.point(v)) }
+        }
+    }
+    w.finish_face(attrs, start)
+}

@@ -1,0 +1,125 @@
+namespace sculta.boolean
+
+priv fn draw(mut s: u64) -> f64 {
+    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    let x = s ^ (s >> 29)
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    ((x ^ (x >> 32)) >> 11).to_f64() / 9007199254740992.0
+}
+priv fn draw_int(mut s: u64, n: u64) -> u64 { (draw(mut s) * n.to_f64()).to_u64() }
+
+/// Prism with `n` sides around z, centred on the origin.
+priv fn cylinder(r: f64, h: f64, n: u32) -> sculta.mesh.PolyMesh {
+    let m = sculta.mesh.PolyMesh.new()
+    for z in [-0.5 * h, 0.5 * h] {
+        for i in 0..n {
+            let (s, c) = std.f64.sin_cos(std.f64.TAU * i.to_f64() / n.to_f64())
+            let _ = m.add_vert(sculta.math.v3(r * c, r * s, z))
+        }
+    }
+    let bottom: Vec<u32> = []
+    let top: Vec<u32> = []
+    for i in 0..n {
+        bottom.push(n - 1 - i)
+        top.push(n + i)
+    }
+    let _ = m.add_face_with_tag(bottom, 1, "bottom")
+    let _ = m.add_face_with_tag(top, 1, "top")
+    for i in 0..n {
+        let j = (i + 1) % n
+        let _ = m.add_face_with_tag([i, j, n + j, n + i], 1, "side")
+    }
+    m
+}
+
+/// Ball of `n` sectors and `rings` bands, with triangles at the poles.
+priv fn ball(r: f64, n: u32, rings: u32) -> sculta.mesh.PolyMesh {
+    let m = sculta.mesh.PolyMesh.new()
+    let _ = m.add_vert(sculta.math.v3(0.0, 0.0, -r))
+    for k in 1..rings {
+        let (sp, cp) = std.f64.sin_cos(std.f64.PI * k.to_f64() / rings.to_f64())
+        for i in 0..n {
+            let (s, c) = std.f64.sin_cos(std.f64.TAU * i.to_f64() / n.to_f64())
+            let _ = m.add_vert(sculta.math.v3(r * sp * c, r * sp * s, -r * cp))
+        }
+    }
+    let last = m.add_vert(sculta.math.v3(0.0, 0.0, r))
+    for i in 0..n {
+        let j = (i + 1) % n
+        let _ = m.add_face([0, 1 + j, 1 + i], 1)
+        for k in 0..rings - 2 { let _ = m.add_face([1 + k * n + i, 1 + k * n + j, 1 + (k + 1) * n + j, 1 + (k + 1) * n + i], 1) }
+        let _ = m.add_face([last, last - n + i, last - n + j], 1)
+    }
+    m
+}
+
+priv fn placed(move m: sculta.mesh.PolyMesh, deg: sculta.math.Vec3, by: sculta.math.Vec3) -> sculta.mesh.PolyMesh {
+    let out = m
+    let rot = sculta.math.euler_xyz_deg_matrix(deg.x, deg.y, deg.z)
+    for i in 0..out.verts.len() { out.verts[i] = out.verts[i].mul_mat3(rot).add(by) }
+    out
+}
+
+/// `kind` 0: free position and turn. 1: on a coarse grid, so that faces, edges and corners meet.
+priv fn random_solid(mut s: u64, kind: u64) -> sculta.mesh.PolyMesh {
+    let shape = draw_int(mut s, 3)
+    let at = sculta.math.v3(draw(mut s) * 2.0 - 1.0, draw(mut s) * 2.0 - 1.0, draw(mut s) * 2.0 - 1.0)
+    let deg = sculta.math.v3(draw(mut s) * 360.0, draw(mut s) * 360.0, draw(mut s) * 360.0)
+    let a = 0.3 + draw(mut s)
+    let b = 0.3 + 1.5 * draw(mut s)
+    let n = 3 + draw_int(mut s, 22).to_u32()
+    if kind == 1 {
+        at = sculta.math.v3((at.x * 4.0).round() * 0.25, (at.y * 4.0).round() * 0.25, (at.z * 4.0).round() * 0.25)
+        deg = sculta.math.v3((deg.x / 90.0).round() * 90.0, (deg.y / 90.0).round() * 90.0, (deg.z / 90.0).round() * 90.0)
+        a = 0.25 * (1 + draw_int(mut s, 4)).to_f64()
+        b = 0.25 * (1 + draw_int(mut s, 6)).to_f64()
+        n = 4 * (1 + draw_int(mut s, 5).to_u32())
+    }
+    let m = if shape == 0 { cube(sculta.math.ZERO, 1.0) } else if shape == 1 { cylinder(a, b, n) } else { ball(a, n, 3 + draw_int(mut s, 8).to_u32()) }
+    if shape == 0 { for i in 0..8 { m.verts[i] = sculta.math.v3(m.verts[i].x * 2.0 * a, m.verts[i].y * b, m.verts[i].z * (a + b)) } }
+    placed(move m, deg, at)
+}
+
+priv fn part_fault(name: str, m: sculta.mesh.PolyMesh) -> str {
+    if !is_closed(m) { return "$name open; " }
+    if m.nudges.len() > 0 { return "$name nudged; " }
+    ""
+}
+
+/// Check one pair in all three operations. Returns what is wrong, or "".
+priv fn pair_fault(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh) -> str {
+    let u = combine(a, b, .Union, .None, 2)
+    let d = combine(a, b, .Difference, .None, 2)
+    let i = combine(a, b, .Intersect, .None, 2)
+    let e = combine(b, a, .Difference, .None, 2)
+    let f = part_fault("union", u.mesh)
+    f.push(part_fault("cut", d.mesh))
+    f.push(part_fault("common", i.mesh))
+    f.push(part_fault("reverse cut", e.mesh))
+    if f != "" { return f }
+    let va = a.signed_volume()
+    let vb = b.signed_volume()
+    let vu = u.mesh.signed_volume()
+    let vd = d.mesh.signed_volume()
+    let vi = i.mesh.signed_volume()
+    let ve = e.mesh.signed_volume()
+    if (va + vb - vu - vi).abs() > 1e-8 || (va - vd - vi).abs() > 1e-8 || (vb - ve - vi).abs() > 1e-8 || vi < -1e-9 { return "volume $va $vb: union $vu cut $vd common $vi reverse $ve" }
+    ""
+}
+
+priv fn pair_faults(kind: u64, first: u64, count: u64) -> str {
+    let out: str = ""
+    for seed in first..first + count {
+        let s = seed.wrapping_mul(7919)
+        let a = random_solid(mut s, kind)
+        let b = random_solid(mut s, kind)
+        let f = pair_fault(a, b)
+        if f != "" { out.push("\n$seed: $f") }
+    }
+    out
+}
+
+test "random pairs in free positions 1" { assert pair_faults(0, 1, 400) == "" }
+test "random pairs in free positions 2" { assert pair_faults(0, 401, 400) == "" }
+test "random pairs on a grid 1" { assert pair_faults(1, 1, 400) == "" }
+test "random pairs on a grid 2" { assert pair_faults(1, 401, 400) == "" }

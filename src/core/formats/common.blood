@@ -1,0 +1,325 @@
+namespace sculta.formats
+
+pub const MAX_IMPORT_BYTES: u64 = 33554432
+pub const MAX_IMPORT_FACES: u64 = 200000
+pub const MAX_IMPORT_VERTS: u64 = 600000
+
+// ---- text tokenizer, shared by every text format ----
+
+@inline pub fn is_space(c: u8) -> bool { c == ' ' || c == 9 || c == 10 || c == 12 || c == 13 || c == 11 }
+
+/// Bytes of the white space character that starts at `i`, or 0.
+pub fn space_len(s: [u8], i: u64) -> u64 {
+    let c = s[i]
+    if c < 128 { return if is_space(c) { 1 } else { 0 } }
+    if c == 0xC2 && i + 1 < s.len() && (s[i + 1] == 0x85 || s[i + 1] == 0xA0) { return 2 }
+    if i + 2 >= s.len() { return 0 }
+    let d = s[i + 1]
+    let e = s[i + 2]
+    if c == 0xE1 && d == 0x9A && e == 0x80 { return 3 }
+    if c == 0xE2 && d == 0x80 && (e <= 0x8A && e >= 0x80 || e == 0xA8 || e == 0xA9 || e == 0xAF) { return 3 }
+    if c == 0xE2 && d == 0x81 && e == 0x9F { return 3 }
+    if c == 0xE3 && d == 0x80 && e == 0x80 { return 3 }
+    0
+}
+
+/// Replace `out` with the `(start, end)` spans of the words of `s[from..to]`. Bytes in `seps` also separate words.
+pub fn words(s: [u8], from: u64, to: u64, seps: u8, mut out: Vec<(u64, u64)>) {
+    out.clear()
+    let i = from
+    while i < to {
+        let k = if s[i] == seps { 1 } else { space_len(s, i) }
+        if k > 0 {
+            i += k
+            continue
+        }
+        let a = i
+        while i < to && s[i] != seps && space_len(s, i) == 0 { i += 1 }
+        out.push((a, i))
+    }
+}
+
+/// `s[a..b]` without leading and trailing white space.
+pub fn trimmed(s: [u8], a: u64, b: u64) -> (u64, u64) {
+    let x = a
+    let y = b
+    while x < y && space_len(s, x) > 0 { x += space_len(s, x) }
+    while y > x {
+        if is_space(s[y - 1]) {
+            y -= 1
+        } else if y >= x + 2 && s[y - 1] >= 128 && space_len(s, y - 2) == 2 {
+            y -= 2
+        } else if y >= x + 3 && s[y - 1] >= 128 && space_len(s, y - 3) == 3 {
+            y -= 3
+        } else {
+            break
+        }
+    }
+    (x, y)
+}
+
+/// End of the line that starts at `at`, and the start of the next one. `cr` makes a lone CR a line break too.
+pub fn line_at(s: [u8], at: u64, cr: bool) -> (u64, u64) {
+    let i = at
+    while i < s.len() {
+        let c = s[i]
+        if c == 10 {
+            let e = if i > at && s[i - 1] == 13 { i - 1 } else { i }
+            return (e, i + 1)
+        }
+        if cr && c == 13 {
+            return (i, if i + 1 < s.len() && s[i + 1] == 10 { i + 2 } else { i + 1 })
+        }
+        i += 1
+    }
+    (i, i)
+}
+
+pub fn eq_lit(s: [u8], lit: str) -> bool {
+    if s.len() != lit.len() { return false }
+    for i in 0..s.len() {
+        if s[i] != lit.byte(i) { return false }
+    }
+    true
+}
+
+@inline pub fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// ASCII case-insensitive equality; `lit` is lower case.
+pub fn eq_nocase(s: [u8], lit: str) -> bool {
+    if s.len() != lit.len() { return false }
+    for i in 0..s.len() {
+        if lower(s[i]) != lit.byte(i) { return false }
+    }
+    true
+}
+
+pub fn lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() { out.push_byte(lower(s.byte(i))) }
+    out.to_str() ?? ""
+}
+
+/// Owned text of a byte span. Invalid UTF-8 becomes U+FFFD.
+pub fn text_of(s: [u8]) -> str {
+    std.text.from_utf8_slice(s) catch { std.Malformed => std.text.from_utf8_lossy(s) }
+}
+
+/// The span as text, or `Error` with `what` in front.
+pub fn utf8(s: [u8], what: str) -> str fails { sculta.Error } {
+    std.text.from_utf8_slice(s) catch { std.Malformed { at } => fail sculta.Error { msg: "$what invalid UTF-8: invalid utf-8 sequence starting at byte $at" } }
+}
+
+pub fn parse_f64(s: [u8]) -> Option<f64> {
+    .Some(std.num.parse_f64_bytes(s) catch { std.Malformed => return .None })
+}
+
+pub fn parse_finite(s: [u8]) -> Option<f64> {
+    let v = parse_f64(s) ?? return .None
+    if v.is_finite() { .Some(v) } else { .None }
+}
+
+pub fn parse_i64(s: [u8]) -> Option<i64> {
+    .Some(std.num.parse_i64_bytes(s) catch { std.Malformed => return .None, std.Overflow => return .None })
+}
+
+pub fn parse_u64(s: [u8]) -> Option<u64> {
+    let i: u64 = if s.len() > 1 && s[0] == '+' { 1 } else { 0 }
+    if i >= s.len() { return .None }
+    let v: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if c < '0' || c > '9' || v > 1844674407370955160 { return .None }
+        v = v * 10 + (c - '0').to_u64()
+        i += 1
+    }
+    .Some(v)
+}
+
+/// The number in word `s`, or `Error` "`what`: invalid float literal".
+pub fn need_f64(s: [u8], what: str) -> f64 fails { sculta.Error } {
+    std.num.parse_f64_bytes(s) catch { _ => {
+        let why = if s.len() == 0 { "cannot parse float from empty string" } else { "invalid float literal" }
+        fail sculta.Error { msg: "$what: $why" }
+    } }
+}
+
+pub fn need_u64(s: [u8], what: str) -> u64 fails { sculta.Error } {
+    parse_u64(s) ?? {
+        let why = if s.len() == 0 { "cannot parse integer from empty string" } else { "invalid digit found in string" }
+        fail sculta.Error { msg: "$what: $why" }
+    }
+}
+
+// ---- binary reader, shared by every binary format; the caller checks bounds ----
+
+/// `n` bytes at `at` as an unsigned number.
+@inline pub fn uint_at(b: [u8], at: u64, n: u64, le: bool) -> u64 {
+    let v: u64 = 0
+    for k in 0..n {
+        v = v << 8 | b[at + if le { n - 1 - k } else { k }].to_u64()
+    }
+    v
+}
+
+@inline pub fn u32_at(b: [u8], at: u64) -> u64 { uint_at(b, at, 4, true) }
+@inline pub fn f32_at(b: [u8], at: u64) -> f64 { std.f32.from_bits(uint_at(b, at, 4, true).to_u32()).to_f64() }
+@inline pub fn f64_at(b: [u8], at: u64) -> f64 { std.f64.from_bits(uint_at(b, at, 8, true)) }
+
+/// A signed number of `bits` bits stored in `v`.
+@overflow(wrap)
+@inline pub fn signed(v: u64, bits: u64) -> i64 {
+    let shift = 64 - bits
+    (v << shift).to_i64() >> shift.to_i64()
+}
+
+// ---- output ----
+
+pub fn line(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(s)
+    out.push_byte(10)
+}
+
+pub fn fixed(v: f64, decimals: u64) -> str { std.text.fmt_f64_fixed_ties_even(v, decimals) }
+pub fn fixed32(v: f32, decimals: u64) -> str { std.text.fmt_f64_fixed_ties_even(v.to_f64(), decimals) }
+
+pub fn fmt_coord(v: f64) -> str {
+    if v == 0.0 { return "0.000000" }
+    let a = v.abs()
+    fixed(v, if a < 0.01 || a >= 10000000.0 { 9 } else { 6 })
+}
+
+/// A number the way Rust's `{}` writes it.
+pub fn num(v: f64) -> str {
+    let s: str = ""
+    std.text.push_f64_shortest(mut s, v)
+    if s.ends_with(".0") { s[0..s.len() - 2].clone() } else { s.clone() }
+}
+
+pub fn push_point(mut out: std.bytes.Bytes, p: sculta.math.Vec3, sep: str) {
+    out.push_str(fmt_coord(p.x))
+    out.push_str(sep)
+    out.push_str(fmt_coord(p.y))
+    out.push_str(sep)
+    out.push_str(fmt_coord(p.z))
+}
+
+/// Keep ASCII letters, digits and `_`; every other character becomes `_`.
+pub fn ident(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' {
+            out.push_byte(c)
+        } else if c < 0x80 || c >= 0xC0 {
+            out.push_byte('_')
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn push_unique_name(base: str, mut used: Set<str>) -> str {
+    let bytes = std.bytes.of_str(base)
+    let (a, b) = trimmed(bytes, 0, bytes.len())
+    let root: str = if a == b { "part" } else { text_of(bytes[a..b]) }
+    if used.insert(root.clone()) { return root }
+    let suffix: u64 = 2
+    loop {
+        let candidate = "${root}_$suffix"
+        if used.insert(candidate.clone()) { break candidate }
+        suffix += 1
+        continue()
+    }
+}
+
+// ---- 4x4 matrices, row major ----
+
+pub const IDENTITY: [[f64; 4]; 4] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+]
+
+pub fn mat4_mul(a: [[f64; 4]; 4], b: [[f64; 4]; 4]) -> [[f64; 4]; 4] {
+    let out = IDENTITY
+    for r in 0..4 {
+        for c in 0..4 {
+            out[r][c] = a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c] + a[r][3] * b[3][c]
+        }
+    }
+    out
+}
+
+pub fn mat4_det3(m: [[f64; 4]; 4]) -> f64 {
+    m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+}
+
+pub fn mat4_apply(m: [[f64; 4]; 4], p: sculta.math.Vec3) -> sculta.math.Vec3 {
+    sculta.math.v3(
+        m[0][0] * p.x + m[0][1] * p.y + m[0][2] * p.z + m[0][3],
+        m[1][0] * p.x + m[1][1] * p.y + m[1][2] * p.z + m[1][3],
+        m[2][0] * p.x + m[2][1] * p.y + m[2][2] * p.z + m[2][3],
+    )
+}
+
+pub fn mat4_translate(t: sculta.math.Vec3) -> [[f64; 4]; 4] {
+    let m = IDENTITY
+    m[0][3] = t.x
+    m[1][3] = t.y
+    m[2][3] = t.z
+    m
+}
+
+pub fn mat4_scale(s: sculta.math.Vec3) -> [[f64; 4]; 4] {
+    let m = IDENTITY
+    m[0][0] = s.x
+    m[1][1] = s.y
+    m[2][2] = s.z
+    m
+}
+
+pub fn mat4_axis_angle(axis: sculta.math.Vec3, rad: f64) -> [[f64; 4]; 4] {
+    let len = axis.len()
+    if len <= 1e-12 { return IDENTITY }
+    let u = axis.mul(1.0 / len)
+    let (s, c) = std.f64.sin_cos(rad)
+    let t = 1.0 - c
+    [
+        [t * u.x * u.x + c, t * u.x * u.y - s * u.z, t * u.x * u.z + s * u.y, 0.0],
+        [t * u.x * u.y + s * u.z, t * u.y * u.y + c, t * u.y * u.z - s * u.x, 0.0],
+        [t * u.x * u.z - s * u.y, t * u.y * u.z + s * u.x, t * u.z * u.z + c, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+/// Sculta is Z-up: `(x, y, z) -> (x, -z, y)`.
+@inline pub fn yup_to_zup(v: sculta.math.Vec3) -> sculta.math.Vec3 { sculta.math.v3(v.x, -v.z, v.y) }
+@inline pub fn zup_to_yup(v: sculta.math.Vec3) -> sculta.math.Vec3 { sculta.math.v3(v.x, v.z, -v.y) }
+
+/// Put a point of a Y-up file (1) or an X-up file (0) into Sculta's Z-up frame.
+pub fn to_zup(v: sculta.math.Vec3, up: u64) -> sculta.math.Vec3 {
+    if up == 1 {
+        yup_to_zup(v)
+    } else if up == 0 {
+        sculta.math.v3(-v.z, v.y, v.x)
+    } else {
+        v
+    }
+}
+
+pub fn unit_from_meters(mpu: f64) -> sculta.units.Unit {
+    let all: [sculta.units.Unit; 6] = [.Micrometer, .Millimeter, .Centimeter, .Meter, .Inch, .Foot]
+    let best: sculta.units.Unit = .Meter
+    let best_err = std.f64.INFINITY
+    for u in all {
+        let rel = ((mpu - u.meters_per_unit()) / u.meters_per_unit()).abs()
+        if rel < best_err {
+            best_err = rel
+            best = u
+        }
+    }
+    best
+}

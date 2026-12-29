@@ -723,7 +723,7 @@ priv fn open_profile(mut m: sculta.mesh.PolyMesh, pts: [sculta.math.Vec3], ax: s
 /// A spline patch trimmed to its loops, or the whole patch when it has none.
 fn spline_face(mut m: sculta.mesh.PolyMesh, s: NurbsSurface, loops: [Loop], same_sense: bool, paint: Paint) fails { Error } {
     if loops.len() == 0 {
-        s.tessellate_into(mut m, NurbsTessOptions { u_segs: 16, v_segs: 16 }, Paint { flip: paint.flip != !same_sense, ..paint })?
+        s.tessellate_into(mut m, NurbsTessOptions { u_segs: 16, v_segs: 16 }, Paint { flip: paint.flip != !same_sense, ..paint }) catch { sculta.Error { msg } => fail Error { kind: .Nurbs, msg } }
         return
     }
     let project = Projector.new(s)

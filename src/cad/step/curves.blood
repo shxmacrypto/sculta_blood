@@ -209,8 +209,13 @@ priv fn Step.sample_spline(d: Step, c: Entity, mut out: Vec<sculta.math.Vec3>) {
     let segs = std.num.clamp(ctrl.len() * 4, 16, 48)
     if degree is .Some(p) {
         if p >= 2 {
-            let ws: Option<[f64]> = if rational { .Some(weights.view_of()) } else { .None }
-            if push_bspline_curve(p, mults, knots, ctrl, ws, segs, mut out) { return }
+            // A rational curve without weights is malformed.
+            if !(rational && weights.len() == 0) {
+                if eval_bspline_curve_step(p, mults, knots, ctrl, weights, segs) is .Some(pts) {
+                    out.append_move(move pts)
+                    return
+                }
+            }
         }
     }
     out.append_copy(ctrl)

@@ -1,0 +1,21 @@
+namespace sculta.deform
+
+// Shared by the tests of the modifier modules.
+
+/// `make_box` of the reference: same vertex order, face order and corner order.
+pub fn test_box(x: f64, y: f64, z: f64) -> sculta.mesh.PolyMesh {
+    let m = sculta.mesh.PolyMesh.new()
+    let sx: [f64; 8] = [-1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0]
+    let sy: [f64; 8] = [-1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0]
+    for i in 0..8 {
+        m.verts.push(sculta.math.v3(sx[i] * x * 0.5, sy[i] * y * 0.5, if i < 4 { -z * 0.5 } else { z * 0.5 }))
+    }
+    let quads: [[u32; 4]; 6] = [[4, 5, 6, 7], [0, 3, 2, 1], [0, 1, 5, 4], [2, 3, 7, 6], [3, 0, 4, 7], [1, 2, 6, 5]]
+    let names: [str; 6] = ["top", "bottom", "front", "back", "left", "right"]
+    for i in 0..6 {
+        let fi = m.add_face(quads[i], 1)
+        m.add_tag(fi, names[i])
+    }
+    m
+}
+

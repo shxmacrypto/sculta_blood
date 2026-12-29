@@ -1,0 +1,192 @@
+namespace sculta.fem
+
+priv fn cube(x: f64, y: f64, z: f64) -> sculta.mesh.PolyMesh { sculta.primitives.make_box(x, y, z, 1) }
+
+priv fn x_cantilever(mat: str, fx: f64, fz: f64) -> FemOptions {
+    FemOptions {
+        material: mat.clone(),
+        fixed: .MinX,
+        load_face: .MaxX,
+        force_n: [fx, 0.0, fz],
+        max_grid_cells: 24,
+        min_grid_cells: 4,
+    }
+}
+
+priv fn refusal(m: sculta.mesh.PolyMesh, o: FemOptions) -> str {
+    try {
+        let _ = solve_static_fem(m, o)?
+        "ok"
+    } catch {
+        sculta.Error { msg } => msg
+    }
+}
+
+// 100 x 10 x 10 mm Al 6061 cantilever, 100 N down: tip 0.5806 mm, root stress 60 MPa, SF 4.6.
+test "cantilever beam matches Euler-Bernoulli and the safety factor" {
+    assert list_materials().len() >= 9
+    let alu = lookup_material("alu6061")?
+    let beam = cube(100.0, 10.0, 10.0)
+    let rep = solve_static_fem(beam, x_cantilever("alu6061", 0.0, -100.0))?
+    assert rep.pass
+    assert rep.relative_residual < 1e-6
+    assert rep.max_displacement_mm >= 0.56 && rep.max_displacement_mm <= 0.60
+    assert rep.max_von_mises_mpa >= 57.0 && rep.max_von_mises_mpa <= 63.0
+    assert (rep.safety_factor - alu.yield_strength_mpa / rep.max_von_mises_mpa).abs() < 1e-6
+    let pla = solve_static_fem(beam, x_cantilever("pla", 0.0, -100.0))?
+    assert !pla.pass
+    assert pla.max_displacement_mm > rep.max_displacement_mm * 15.0
+}
+
+// 50 x 10 x 10 mm steel bar, 10 kN: stress F/A = 100 MPa, stretch FL/EA = 0.02439 mm.
+test "bar in tension matches the closed form" {
+    let o = x_cantilever("steel1018", 10000.0, 0.0)
+    o.max_grid_cells = 10
+    o.min_grid_cells = 2
+    let rep = solve_static_fem(cube(50.0, 10.0, 10.0), o)?
+    assert rep.pass
+    assert (rep.max_displacement_mm - 0.02439).abs() < 0.0005
+    assert (rep.max_von_mises_mpa - 100.0).abs() < 15.0
+}
+
+test "a load on a detached piece never passes" {
+    let parts = cube(20.0, 10.0, 10.0)
+    let loaded = parts.clone()
+    loaded.translate(sculta.math.v3(60.0, 0.0, 0.0))
+    parts.append_mesh(loaded)
+    let forces: [f64; 4] = [1e-6, 1e-3, 1.0, 1000.0]
+    for mat in ["steel1018", "pla"] {
+        for force in forces {
+            for down in [false, true] {
+                let o = x_cantilever(mat, if down { 0.0 } else { force }, if down { -force } else { 0.0 })
+                o.displacement_limit_mm = .Some(1.7976931348623157e308)
+                o.target_safety_factor = 1e-300
+                o.max_grid_cells = 12
+                o.min_grid_cells = 2
+                let rep = solve_static_fem(parts, o)?
+                assert !rep.converged
+                assert !rep.pass
+                assert rep.summary.contains("did not converge")
+            }
+        }
+    }
+}
+
+test "a strong but flexible beam fails on displacement" {
+    let beam = cube(100.0, 10.0, 10.0)
+    let o = x_cantilever("pla", 0.0, -30.0)
+    let rep = solve_static_fem(beam, o)?
+    assert rep.converged && rep.safety_factor >= 2.0
+    assert (rep.displacement_limit_mm - 1.0).abs() < 1e-9
+    assert rep.max_displacement_mm > 1.0
+    assert !rep.pass
+    assert rep.summary.ends_with("FAIL (displacement)")
+    let relaxed = x_cantilever("pla", 0.0, -30.0)
+    relaxed.displacement_limit_mm = .Some(5.0)
+    assert solve_static_fem(beam, relaxed)?.pass
+}
+
+test "the default displacement limit follows the millimetre scale" {
+    let o = x_cantilever("alu6061", 0.0, -100.0)
+    o.scale_to_mm = 1000.0
+    let rep = solve_static_fem(cube(0.1, 0.01, 0.01), o)?
+    assert (rep.displacement_limit_mm - 1.0).abs() < 1e-9
+    assert rep.pass
+}
+
+test "light loads converge and scale linearly" {
+    let beam = cube(100.0, 10.0, 10.0)
+    let full = solve_static_fem(beam, x_cantilever("steel1018", 0.0, -1.0))?
+    let forces: [f64; 3] = [1e-2, 1e-5, 1e-8]
+    for force in forces {
+        let rep = solve_static_fem(beam, x_cantilever("steel1018", 0.0, -force))?
+        assert rep.converged && rep.pass
+        assert (rep.max_displacement_mm / (full.max_displacement_mm * force) - 1.0).abs() < 1e-4
+    }
+}
+
+test "invalid displacement limits are rejected" {
+    let beam = cube(100.0, 10.0, 10.0)
+    let limits: [f64; 4] = [0.0, -1.0, 0.0f64 / 0.0, std.f64.INFINITY]
+    for limit in limits {
+        let o = x_cantilever("steel1018", 0.0, -1.0)
+        o.displacement_limit_mm = .Some(limit)
+        assert refusal(beam, o) == "invalid FEM parameter: displacement_limit_mm must be > 0"
+    }
+}
+
+// Peak stress 6FL/(bh^2), tip deflection 4FL^3/(Ebh^3), in PLA.
+test "thin beams match bending theory on default and coarse grids" {
+    let heights: [f64; 3] = [10.0, 5.0, 3.0]
+    for h in heights {
+        let beam = cube(100.0, 10.0, h)
+        let stress = 6.0 * 5.0 * 100.0 / (10.0 * h * h)
+        let sag = 4.0 * 5.0 * 1000000.0 / (3500.0 * 10.0 * h * h * h)
+        for grid in [20u64, DEFAULT_GRID_CELLS] {
+            let o = x_cantilever("pla", 0.0, -5.0)
+            o.max_grid_cells = grid
+            o.min_grid_cells = DEFAULT_MIN_GRID_CELLS
+            let rep = solve_static_fem(beam, o)?
+            assert rep.converged
+            assert (rep.max_von_mises_mpa / stress - 1.0).abs() < 0.06
+            assert (rep.max_displacement_mm / sag - 1.0).abs() < 0.06
+        }
+    }
+}
+
+test "a part too weak in bending fails on safety factor" {
+    let o = x_cantilever("pla", 0.0, -60.0)
+    o.max_grid_cells = DEFAULT_GRID_CELLS
+    o.min_grid_cells = DEFAULT_MIN_GRID_CELLS
+    o.displacement_limit_mm = .Some(100.0)
+    let rep = solve_static_fem(cube(100.0, 10.0, 10.0), o)?
+    assert rep.safety_factor >= 1.3 && rep.safety_factor <= 1.5
+    assert rep.summary.ends_with("FAIL (safety factor)")
+}
+
+test "bad input is refused with the sentence of what is wrong" {
+    let beam = cube(10.0, 10.0, 10.0)
+    let o = x_cantilever("pla", 0.0, -1.0)
+    assert refusal(sculta.mesh.PolyMesh.new(), o) == "invalid FEM parameter: mesh has no faces"
+    o.load_face = .MinX
+    assert refusal(beam, o) == "invalid FEM parameter: fixed support face and load face must be different"
+    assert refusal(beam, x_cantilever("pla", 0.0, 0.0)) == "invalid FEM parameter: applied force cannot be zero"
+    assert refusal(beam, x_cantilever("pla", 0.0f64 / 0.0, 0.0)) == "invalid FEM parameter: force_n must be finite"
+    assert refusal(beam, x_cantilever("cheese", 0.0, -1.0)) == "unknown material 'cheese'"
+    let flat = x_cantilever("pla", 0.0, -1.0)
+    flat.scale_to_mm = 0.0
+    assert refusal(beam, flat) == "invalid FEM parameter: scale_to_mm must be > 0"
+    let tiny = x_cantilever("pla", 0.0, -1.0)
+    tiny.scale_to_mm = 2e-9
+    assert refusal(beam, tiny) == "invalid FEM parameter: degenerate zero-size mesh"
+}
+
+test "planes parse with their aliases" {
+    assert BoundaryPlane.parse(" LEFT ")? == .MinX
+    assert BoundaryPlane.parse("+x")? == .MaxX
+    assert BoundaryPlane.parse("top")? == .MaxZ
+    assert (try BoundaryPlane.parse("diagonal")).is_err()
+}
+
+test "a huge load never passes and never traps" {
+    let rep = solve_static_fem(cube(10.0, 10.0, 10.0), x_cantilever("pla", 0.0, -1e200))?
+    assert !rep.pass
+}
+
+test "an open sheet has no solid cells" {
+    let m = sculta.mesh.PolyMesh.new()
+    let a = m.add_vert(sculta.math.v3(0.0, 0.0, 0.0))
+    let b = m.add_vert(sculta.math.v3(10.0, 0.0, 0.0))
+    let c = m.add_vert(sculta.math.v3(10.0, 10.0, 1.0))
+    let _ = m.add_face([a, b, c], 1)
+    let msg = refusal(m, x_cantilever("pla", 0.0, -1.0))
+    assert msg.starts_with("solver error:")
+}
+
+test "the mcp lists its tools and reports a missing path" {
+    provide { std.sys.MemFs } {
+        assert (mcp_reply("{\"id\":1,\"method\":\"tools/list\"}") ?? "").contains("fem_check")
+        let got = mcp_reply("{\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"fem_check\",\"arguments\":{}}}") ?? ""
+        assert got.contains("missing path")
+    }
+}

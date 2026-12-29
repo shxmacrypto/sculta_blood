@@ -1,0 +1,543 @@
+namespace sculta.export
+
+/// One glTF primitive: the triangles of one material with their own compact vertex arrays.
+pub struct PackedPrim {
+    /// Material index (0 when the mesh has none).
+    pub gid: u64
+    pub positions: Vec<[f32; 3]>
+    pub normals: Vec<[f32; 3]>
+    pub uvs: Vec<[f32; 2]>
+    pub tangents: Vec<[f32; 4]>
+    pub colors: Vec<[u16; 4]>
+    pub indices: Vec<u32>
+    /// Per triangle `surface index + 1`, negative when the sense is reversed, 0 for none.
+    pub tri_surfaces: Vec<i64>
+    pub quad_tri_starts: Vec<u32>
+    pub bmin: [f32; 3]
+    pub bmax: [f32; 3]
+}
+
+/// Whether any vertex colour is see-through.
+pub fn PackedPrim.translucent_colors(p: PackedPrim) -> bool {
+    for c in p.colors { if c[3] < 0xFFFF { return true } }
+    false
+}
+
+/// Position bits, normal, UV and colour of a corner; equal keys share a vertex.
+@derive(Copy)
+priv struct WeldKey {
+    a: u64
+    b: u64
+    n: u64
+    uv: u64
+    col: u64
+}
+
+/// The buffers of one material while faces are visited.
+priv struct Group {
+    out: PackedPrim
+    keys: Vec<WeldKey>
+    /// Open addressing; 0 is free, else vertex index + 1.
+    slots: Vec<u32>
+    tris: u64
+    quads: u64
+    has_uvs: bool
+    has_colors: bool
+}
+
+/// The last corner welded at a mesh vertex: most faces around a vertex agree.
+@derive(Copy)
+priv struct Memo {
+    nx: f64
+    ny: f64
+    nz: f64
+    uv: u64
+    col: u64
+    /// Group + 1, 0 when unset.
+    gid: u32
+    index: u32
+}
+
+@inline priv fn face_has(uvs: [[f32; 2]], start: u64, n: u64) -> bool {
+    if start + n > uvs.len() { return false }
+    for c in start..start + n { if !uvs[c][0].is_nan() { return true } }
+    false
+}
+
+priv fn face_has_color(colors: [[f32; 4]], start: u64, n: u64) -> bool {
+    if start + n > colors.len() { return false }
+    for c in start..start + n { if !colors[c][0].is_nan() { return true } }
+    false
+}
+
+/// Unit-length `n` as `f32`, or `.None` when too short or not finite.
+@inline priv fn unit3(n: sculta.math.Vec3) -> Option<[f32; 3]> {
+    let x = n.x.to_f32().to_f64()
+    let y = n.y.to_f32().to_f64()
+    let z = n.z.to_f32().to_f64()
+    let len = (x * x + y * y + z * z).sqrt()
+    if len.is_finite() && len > 1e-6 { .Some([(x / len).to_f32(), (y / len).to_f32(), (z / len).to_f32()]) } else { .None }
+}
+
+@inline priv fn conv(p: sculta.math.Vec3, yup: bool) -> sculta.math.Vec3 {
+    if yup { sculta.math.v3(p.x, p.z, -p.y) } else { p }
+}
+
+@inline priv fn pos_bits(x: f32) -> u64 { if x == 0.0 { 0 } else { x.to_bits().to_u64() } }
+@inline priv fn normal_bits(x: f32) -> u64 { (x.to_f64() * 1e4).round().to_i64().to_u64() & 0xFFFF }
+
+@overflow(wrap)
+@inline priv fn hash_key(k: WeldKey) -> u64 {
+    let h = k.a * 0x9E37_79B9_7F4A_7C15
+    h ^= k.b.rotate_left(34) * 0x94D0_49BB_1331_11EB
+    h ^= k.n * 0xD6E8_FEB8_6659_FD93
+    h ^= k.uv * 0x8EBC_6AF0_9C88_C6E3
+    h ^= k.col * 0x5899_65CC_7537_4CC3
+    // Round coordinates leave their low bits zero, so mix the high bits back down twice.
+    h ^= h >> 32
+    h *= 0xD6E8_FEB8_6659_FD93
+    h ^ (h >> 29)
+}
+
+@cold
+priv fn grow(mut g: Group) {
+    let cap = g.slots.len() * 2
+    let slots: Vec<u32> = Vec.filled(cap, 0u32)
+    let mask = cap - 1
+    for id in 0..g.keys.len() {
+        let at = hash_key(g.keys[id]) & mask
+        while slots[at] != 0 { at = (at + 1) & mask }
+        slots[at] = (id + 1).to_u32()
+    }
+    g.slots = slots
+}
+
+/// The vertex of `key`; the first corner with a key supplies its data.
+@inline priv fn weld(mut g: Group, key: WeldKey, p: [f32; 3], n: [f32; 3], uv: [f32; 2], col: [u16; 4]) -> u32 {
+    if (g.keys.len() + 1) * 2 > g.slots.len() { grow(mut g) }
+    let mask = g.slots.len() - 1
+    let at = hash_key(key) & mask
+    loop {
+        let found = g.slots[at]
+        if found == 0 { break }
+        let id = (found - 1).to_u64()
+        let k = g.keys[id]
+        if k.a == key.a && k.b == key.b && k.n == key.n && k.uv == key.uv && k.col == key.col { return found - 1 }
+        at = (at + 1) & mask
+    }
+    let added = g.keys.len().to_u32()
+    g.slots[at] = added + 1
+    g.keys.push(key)
+    g.out.positions.push(p)
+    g.out.normals.push(n)
+    if g.has_uvs { g.out.uvs.push(uv) }
+    if g.has_colors { g.out.colors.push(col) }
+    for k in 0..3u64 {
+        g.out.bmin[k] = g.out.bmin[k].min(p[k])
+        g.out.bmax[k] = g.out.bmax[k].max(p[k])
+    }
+    added
+}
+
+/// The corners (local indices) of the two triangles of a quad: the diagonal that stays inside
+/// the face, else the shorter one.
+pub fn quad_split(v0: sculta.math.Vec3, v1: sculta.math.Vec3, v2: sculta.math.Vec3, v3: sculta.math.Vec3) -> bool {
+    let e1 = v1.sub(v0)
+    let e2 = v2.sub(v0)
+    let e3 = v3.sub(v0)
+    let c012 = e1.cross(e2)
+    let c023 = e2.cross(e3)
+    let c130 = e1.cross(e3)
+    let approx = c012.add(c023)
+    let sq = approx.len_sq()
+    let d0 = c012.dot(approx)
+    let d1 = sq - d0
+    let d3 = c130.dot(approx)
+    let d2 = sq - d3
+    let eps = 1e-12 * sq
+    let ok02 = d0 >= 0.0 && d1 >= 0.0
+    let ok13 = d2 >= 0.0 && d3 >= 0.0
+    if !(sq > 1e-24 && d0.abs() > eps && d1.abs() > eps && d2.abs() > eps && d3.abs() > eps) {
+        // Newell normal of the quad.
+        let normal = newell4(v0, v1, v2, v3).normalized()
+        ok02 = c012.dot(normal) >= 0.0 && c023.dot(normal) >= 0.0
+        ok13 = v2.sub(v1).cross(v3.sub(v1)).dot(normal) >= 0.0 && v3.sub(v1).cross(v0.sub(v1)).dot(normal) >= 0.0
+    }
+    if ok02 != ok13 { ok02 } else { e2.len_sq() <= v1.sub(v3).len_sq() }
+}
+
+@inline priv fn edge(a: sculta.math.Vec3, b: sculta.math.Vec3) -> sculta.math.Vec3 {
+    sculta.math.v3((a.y - b.y) * (a.z + b.z), (a.z - b.z) * (a.x + b.x), (a.x - b.x) * (a.y + b.y))
+}
+priv fn newell4(a: sculta.math.Vec3, b: sculta.math.Vec3, c: sculta.math.Vec3, d: sculta.math.Vec3) -> sculta.math.Vec3 {
+    let o = sculta.math.ZERO
+    let b = b.sub(a)
+    let c = c.sub(a)
+    let d = d.sub(a)
+    edge(o, b).add(edge(b, c)).add(edge(c, d)).add(edge(d, o))
+}
+
+/// Push the local corner triples of face `fi` onto `out` (flat, three per triangle).
+pub fn face_triangles(m: sculta.mesh.PolyMesh, fi: u64, mut out: Vec<u32>) {
+    let f = m.faces[fi]
+    let n = f.n.to_u64()
+    if n < 3 { return }
+    if n == 3 {
+        out.push(0)
+        out.push(1)
+        out.push(2)
+    } else if n == 4 {
+        let s = f.start.to_u64()
+        let v0 = m.verts[m.corners[s].to_u64()]
+        let v1 = m.verts[m.corners[s + 1].to_u64()]
+        let v2 = m.verts[m.corners[s + 2].to_u64()]
+        let v3 = m.verts[m.corners[s + 3].to_u64()]
+        if quad_split(v0, v1, v2, v3) {
+            for c in [0u32, 1, 2, 0, 2, 3] { out.push(c) }
+        } else {
+            for c in [1u32, 2, 3, 1, 3, 0] { out.push(c) }
+        }
+    } else {
+        for t in m.triangulate_face_corners(fi) {
+            out.push(t[0])
+            out.push(t[1])
+            out.push(t[2])
+        }
+    }
+}
+
+priv struct Radial {
+    origin: sculta.math.Vec3
+    axis: sculta.math.Vec3
+    e1: sculta.math.Vec3
+    e2: sculta.math.Vec3
+}
+
+priv fn radial_frame(m: sculta.mesh.PolyMesh, scale: f64) -> Option<Radial> {
+    if m.tangent_mode is .Some(.Radial { origin, axis }) {
+        let ax = if axis.len_sq() > 1e-18 { axis.normalized() } else { sculta.math.Z }
+        let seed = if ax.x.abs() < 0.9 { sculta.math.X } else { sculta.math.Y }
+        let e1 = seed.cross(ax).normalized()
+        .Some(Radial { origin: origin.mul(scale), axis: ax, e1, e2: ax.cross(e1).normalized() })
+    } else {
+        .None
+    }
+}
+
+/// Box projection of `p` on a face with normal `n`.
+@inline priv fn triplanar(p: sculta.math.Vec3, n: sculta.math.Vec3) -> (f32, f32) {
+    let ax = n.x.abs()
+    let ay = n.y.abs()
+    let az = n.z.abs()
+    if az >= ax && az >= ay { (p.x.to_f32(), p.y.to_f32()) }
+    else if ax >= ay { (p.y.to_f32(), p.z.to_f32()) }
+    else { (p.x.to_f32(), p.z.to_f32()) }
+}
+
+@inline priv fn finite_or(v: f32, d: f32) -> f32 { if v.is_finite() { v } else { d } }
+@inline priv fn q16(x: f32) -> u16 { (x.max(0.0).min(1.0) * 65535.0).round().to_u16() }
+
+/// Pack `m` into one primitive per used material, in material order, welding corners that agree
+/// in position, normal, UV and colour. Positions are scaled by `scale` (metres per unit).
+pub fn pack_primitives(m: sculta.mesh.PolyMesh, yup: bool, scale: f64, by_corner: bool) -> Vec<PackedPrim> {
+    let verts: [sculta.math.Vec3] = m.verts
+    let corners: [u32] = m.corners
+    let faces: [sculta.mesh.Face] = m.faces
+    let muvs: [[f32; 2]] = m.uvs
+    let mcols: [[f32; 4]] = m.colors
+    let nf = faces.len()
+    let num_groups = std.num.max(m.materials.len(), 1)
+    let forced_tangents = m.tangent_mode.is_some()
+    let radial = radial_frame(m, scale)
+    let groups: Vec<Group> = Vec.with_capacity(num_groups)
+    for gid in 0..num_groups {
+        groups.push(Group {
+            out: PackedPrim {
+                gid, positions: [], normals: [], uvs: [], tangents: [], colors: [], indices: [],
+                tri_surfaces: [], quad_tri_starts: [],
+                bmin: [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY],
+                bmax: [-std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY],
+            },
+            keys: [], slots: [], tris: 0, quads: 0, has_uvs: forced_tangents, has_colors: false,
+        })
+    }
+    let face_gid: Vec<u32> = Vec.with_capacity(nf)
+    for fi in 0..nf {
+        let f = faces[fi]
+        let gid = std.num.min(f.mat_id.to_u64(), num_groups - 1)
+        face_gid.push(gid.to_u32())
+        let n = f.n.to_u64()
+        let start = f.start.to_u64()
+        if n >= 3 { groups[gid].tris += n - 2 }
+        if n == 4 { groups[gid].quads += 1 }
+        if muvs.len() > 0 && !groups[gid].has_uvs && face_has(muvs, start, n) { groups[gid].has_uvs = true }
+        if mcols.len() > 0 && !groups[gid].has_colors && face_has_color(mcols, start, n) { groups[gid].has_colors = true }
+    }
+    for gid in 0..num_groups {
+        let tris = groups[gid].tris
+        let est = std.num.max(std.num.min(tris / 2 + 2, std.num.max(verts.len(), 1)), 4)
+        let cap: u64 = 64
+        while cap < est * 2 { cap *= 2 }
+        groups[gid].slots = Vec.filled(cap, 0u32)
+        groups[gid].keys = Vec.with_capacity(est)
+        groups[gid].out.positions = Vec.with_capacity(est)
+        groups[gid].out.normals = Vec.with_capacity(est)
+        groups[gid].out.indices = Vec.with_capacity(tris * 3)
+        if groups[gid].has_uvs { groups[gid].out.uvs = Vec.with_capacity(est) }
+        if groups[gid].has_colors { groups[gid].out.colors = Vec.with_capacity(est) }
+        if m.surfaces.len() > 0 { groups[gid].out.tri_surfaces = Vec.with_capacity(tris) }
+        groups[gid].out.quad_tri_starts = Vec.with_capacity(groups[gid].quads)
+    }
+
+    let (cn, offs) = m.compute_corner_normals_flat()
+    let surf_ok: Vec<bool> = Vec.with_capacity(m.surfaces.len())
+    for s in m.surfaces { surf_ok.push(surface_is_valid(s)) }
+    let memo: Vec<Memo> = if by_corner { [] } else { Vec.filled(verts.len(), Memo { nx: 0.0, ny: 0.0, nz: 0.0, uv: 0, col: 0, gid: 0u32, index: 0u32 }) }
+    // Colour conversion costs a `powf`: most meshes repeat few colours.
+    let last_rgba: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+    let last_q: [u16; 4] = [0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF]
+    let tri: Vec<u32> = Vec.with_capacity(12)
+    let local: [u32; 3] = [0; 3]
+
+    for fi in 0..nf {
+        let f = faces[fi]
+        let n = f.n.to_u64()
+        if n < 3 { continue }
+        let gid = face_gid[fi].to_u64()
+        let start = f.start.to_u64()
+        let has_face_uvs = groups[gid].has_uvs && face_has(muvs, start, n)
+        let has_face_cols = groups[gid].has_colors && face_has_color(mcols, start, n)
+        let project = groups[gid].has_uvs && !has_face_uvs && radial.is_none()
+        let face_n = if project { m.face_normal(fi) } else { sculta.math.ZERO }
+        let surf: u64 = f.surf.to_u64()
+        let surf_code: i64 = if surf < surf_ok.len() && surf_ok[surf] {
+            if f.same_sense { surf.to_i64() + 1 } else { -(surf.to_i64() + 1) }
+        } else { 0 }
+        tri.clear()
+        if n == 3 {
+            tri.push(0)
+            tri.push(1)
+            tri.push(2)
+        } else {
+            face_triangles(m, fi, mut tri)
+        }
+        let before = (groups[gid].out.indices.len() / 3).to_u32()
+        let emitted: u32 = 0
+        let t: u64 = 0
+        while t + 2 < tri.len() {
+            let proj_n = face_n
+            if project && !(face_n.len_sq() > 1e-18) {
+                let n2 = triangle_normal(verts, corners, start, tri[t], tri[t + 1], tri[t + 2])
+                proj_n = if n2.len_sq() > 1e-18 { n2 } else { sculta.math.Z }
+            }
+            for k in 0..3u64 {
+                let ci = tri[t + k].to_u64()
+                let c = start + ci
+                let vi = corners[c].to_u64()
+                let nc = cn[offs[fi] + ci]
+                let v = verts[vi].mul(scale)
+                let uv: [f32; 2] = [0.0, 0.0]
+                let uv_key: u64 = 0
+                if groups[gid].has_uvs {
+                    let u: f32 = 0.0
+                    let w: f32 = 0.0
+                    if has_face_uvs {
+                        u = finite_or(muvs[c][0], 0.0)
+                        w = finite_or(muvs[c][1], 0.0)
+                    } else if radial is .Some(r) {
+                        let rel = v.sub(r.origin)
+                        let x = rel.dot(r.e1)
+                        let y = rel.dot(r.e2)
+                        let z = rel.dot(r.axis)
+                        let radius = std.f64.hypot(x, y)
+                        let theta = if radius > 1e-9 { (std.f64.atan2(y, x) + 3.141592653589793) / 6.283185307179586 } else { 0.0 }
+                        u = radius.to_f32()
+                        w = (theta + z).to_f32()
+                    } else {
+                        let pair = triplanar(v, proj_n)
+                        u = pair.0
+                        w = pair.1
+                    }
+                    // glTF's V axis points down.
+                    uv = [u, 1.0 - w]
+                    uv_key = pos_bits(uv[0]) | (pos_bits(uv[1]) << 32)
+                }
+                let col: [u16; 4] = [0u16, 0, 0, 0]
+                let col_key: u64 = 0
+                if groups[gid].has_colors {
+                    let rgba: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+                    if has_face_cols {
+                        rgba = [finite_or(mcols[c][0], 1.0), finite_or(mcols[c][1], 1.0), finite_or(mcols[c][2], 1.0), finite_or(mcols[c][3], 1.0)]
+                    }
+                    if rgba != last_rgba {
+                        let lin = srgb_rgba_to_linear(rgba)
+                        last_rgba = rgba
+                        last_q = [q16(lin[0]), q16(lin[1]), q16(lin[2]), q16(lin[3])]
+                    }
+                    col = last_q
+                    col_key = col[0].to_u64() | (col[1].to_u64() << 16) | (col[2].to_u64() << 32) | (col[3].to_u64() << 48)
+                }
+                if !by_corner {
+                    let hit = memo[vi]
+                    if hit.gid.to_u64() == gid + 1 && hit.nx == nc.x && hit.ny == nc.y && hit.nz == nc.z && hit.uv == uv_key && hit.col == col_key {
+                        local[k] = hit.index
+                        continue
+                    }
+                }
+                let pc = conv(v, yup)
+                let p: [f32; 3] = [pc.x.to_f32(), pc.y.to_f32(), pc.z.to_f32()]
+                let normal = unit3(conv(nc, yup)) ?? fallback_normal(m, fi, verts, corners, start, tri[t], tri[t + 1], tri[t + 2], yup)
+                let key = WeldKey {
+                    a: if by_corner { fi } else { pos_bits(p[0]) | (pos_bits(p[1]) << 32) },
+                    b: if by_corner { ci + (1 << 63) } else { pos_bits(p[2]) },
+                    n: normal_bits(normal[0]) | (normal_bits(normal[1]) << 16) | (normal_bits(normal[2]) << 32),
+                    uv: uv_key,
+                    col: col_key,
+                }
+                let index = weld(mut groups[gid], key, p, normal, uv, col)
+                if !by_corner {
+                    memo[vi] = Memo { nx: nc.x, ny: nc.y, nz: nc.z, uv: uv_key, col: col_key, gid: (gid + 1).to_u32(), index }
+                }
+                local[k] = index
+            }
+            // A triangle that welding collapsed is left out.
+            if local[0] != local[1] && local[1] != local[2] && local[2] != local[0] {
+                groups[gid].out.indices.push(local[0])
+                groups[gid].out.indices.push(local[1])
+                groups[gid].out.indices.push(local[2])
+                if m.surfaces.len() > 0 { groups[gid].out.tri_surfaces.push(surf_code) }
+                emitted += 1
+            }
+            t += 3
+        }
+        if n == 4 && tri.len() == 6 && emitted == 2 { groups[gid].out.quad_tri_starts.push(before) }
+    }
+
+    let packed: Vec<PackedPrim> = Vec.with_capacity(num_groups)
+    for g in move groups {
+        let Group { out, .. } = g
+        if out.indices.is_empty() { continue }
+        if !out.uvs.is_empty() { out.tangents = group_tangents(out, m.tangent_mode, yup, scale) }
+        packed.push(out)
+    }
+    packed
+}
+
+priv fn triangle_normal(verts: [sculta.math.Vec3], corners: [u32], start: u64, a: u32, b: u32, c: u32) -> sculta.math.Vec3 {
+    let va = verts[corners[start + a.to_u64()].to_u64()]
+    let vb = verts[corners[start + b.to_u64()].to_u64()]
+    let vc = verts[corners[start + c.to_u64()].to_u64()]
+    vb.sub(va).cross(vc.sub(va)).normalized()
+}
+
+/// The triangle's normal, else the face's, else the export up axis.
+@cold
+priv fn fallback_normal(m: sculta.mesh.PolyMesh, fi: u64, verts: [sculta.math.Vec3], corners: [u32], start: u64, a: u32, b: u32, c: u32, yup: bool) -> [f32; 3] {
+    let n = triangle_normal(verts, corners, start, a, b, c)
+    let n = if n.len_sq() > 1e-18 { n } else { m.face_normal(fi) }
+    unit3(conv(n, yup)) ?? (if yup { [0.0f32, 1.0, 0.0] } else { [0.0f32, 0.0, 1.0] })
+}
+
+/// Whether the parameters of an analytic surface are usable.
+pub fn surface_is_valid(s: sculta.analytic.Surface) -> bool {
+    if !(s.origin.is_finite() && s.axis.is_finite() && s.ref_dir.is_finite() && s.axis.len_sq() > 0.5) { return false }
+    match s.kind {
+        .Plane => s.ref_dir.len_sq() > 0.5,
+        .Cylinder | .Sphere => s.r0.is_finite() && s.r0 > 1e-9,
+        .Cone => s.r0.is_finite() && s.r0 >= 0.0 && s.r1.is_finite() && s.r1 > 1e-7 && s.r1 < 1.5707962,
+        .Torus => s.r0.is_finite() && s.r1.is_finite() && s.r1 > 1e-9 && s.r0 > s.r1,
+    }
+}
+
+priv fn ortho_unit(n: sculta.math.Vec3) -> [f32; 4] {
+    let a = if n.x.abs() < 0.9 { sculta.math.X } else { sculta.math.Y }
+    let t = a.cross(n)
+    let len = t.len().max(1e-12)
+    [(t.x / len).to_f32(), (t.y / len).to_f32(), (t.z / len).to_f32(), 1.0]
+}
+
+@inline priv fn d3(a: [f32; 3]) -> sculta.math.Vec3 { sculta.math.v3(a[0].to_f64(), a[1].to_f64(), a[2].to_f64()) }
+
+priv fn corner_angle(a: sculta.math.Vec3, b: sculta.math.Vec3, c: sculta.math.Vec3) -> f64 {
+    let e1 = b.sub(a)
+    let e2 = c.sub(a)
+    let l1 = e1.len()
+    let l2 = e2.len()
+    if l1 <= 1e-15 || l2 <= 1e-15 { return 0.0 }
+    std.f64.acos((e1.dot(e2) / (l1 * l2)).max(-1.0).min(1.0))
+}
+
+/// `TANGENT` vectors: around an axis for spun metal, else from the UV derivatives weighted by
+/// corner angle (MikkTSpace style).
+priv fn group_tangents(p: PackedPrim, mode: Option<sculta.mesh.TangentMode>, yup: bool, scale: f64) -> Vec<[f32; 4]> {
+    let count = p.positions.len()
+    let out: Vec<[f32; 4]> = []
+    if count == 0 || p.uvs.len() != count || p.normals.len() != count { return out }
+    out = Vec.with_capacity(count)
+    if mode is .Some(.Radial { origin, axis }) {
+        let center = conv(origin.mul(scale), yup)
+        let raw = conv(axis, yup)
+        let ax = if raw.len() > 1e-12 { raw.div(raw.len()) } else if yup { sculta.math.Y } else { sculta.math.Z }
+        for k in 0..count {
+            let n = d3(p.normals[k])
+            let circ = ax.cross(d3(p.positions[k]).sub(center))
+            let tp = circ.sub(n.mul(n.dot(circ)))
+            let l2 = tp.len_sq()
+            if l2 > 1e-14 {
+                let t = tp.mul(1.0 / l2.sqrt())
+                out.push([t.x.to_f32(), t.y.to_f32(), t.z.to_f32(), 1.0])
+            } else {
+                out.push(ortho_unit(n))
+            }
+        }
+        return out
+    }
+    let tan1: Vec<sculta.math.Vec3> = Vec.filled(count, sculta.math.ZERO)
+    let tan2: Vec<sculta.math.Vec3> = Vec.filled(count, sculta.math.ZERO)
+    let t: u64 = 0
+    while t + 2 < p.indices.len() {
+        let i0 = p.indices[t].to_u64()
+        let i1 = p.indices[t + 1].to_u64()
+        let i2 = p.indices[t + 2].to_u64()
+        t += 3
+        let p0 = d3(p.positions[i0])
+        let p1 = d3(p.positions[i1])
+        let p2 = d3(p.positions[i2])
+        let dp1 = p1.sub(p0)
+        let dp2 = p2.sub(p0)
+        let du1 = p.uvs[i1][0].to_f64() - p.uvs[i0][0].to_f64()
+        let dv1 = p.uvs[i1][1].to_f64() - p.uvs[i0][1].to_f64()
+        let du2 = p.uvs[i2][0].to_f64() - p.uvs[i0][0].to_f64()
+        let dv2 = p.uvs[i2][1].to_f64() - p.uvs[i0][1].to_f64()
+        let det = du1 * dv2 - du2 * dv1
+        if det.abs() <= 1e-14 { continue }
+        let s = dp1.mul(dv2).sub(dp2.mul(dv1)).mul(1.0 / det)
+        let q = dp2.mul(du1).sub(dp1.mul(du2)).mul(1.0 / det)
+        let sl = s.len()
+        let ql = q.len()
+        let s = if sl > 1e-15 { s.div(sl) } else { s }
+        let q = if ql > 1e-15 { q.div(ql) } else { q }
+        let w0 = corner_angle(p0, p1, p2)
+        let w1 = corner_angle(p1, p2, p0)
+        let w2 = corner_angle(p2, p0, p1)
+        tan1[i0] = tan1[i0].add_scaled(s, w0)
+        tan1[i1] = tan1[i1].add_scaled(s, w1)
+        tan1[i2] = tan1[i2].add_scaled(s, w2)
+        tan2[i0] = tan2[i0].add_scaled(q, w0)
+        tan2[i1] = tan2[i1].add_scaled(q, w1)
+        tan2[i2] = tan2[i2].add_scaled(q, w2)
+    }
+    for k in 0..count {
+        let n = d3(p.normals[k])
+        let tp = tan1[k].sub(n.mul(n.dot(tan1[k])))
+        let l2 = tp.len_sq()
+        if l2 > 1e-16 {
+            let tu = tp.mul(1.0 / l2.sqrt())
+            let w: f32 = if n.cross(tu).dot(tan2[k]) < 0.0 { -1.0 } else { 1.0 }
+            out.push([tu.x.to_f32(), tu.y.to_f32(), tu.z.to_f32(), w])
+        } else {
+            out.push(ortho_unit(n))
+        }
+    }
+    out
+}

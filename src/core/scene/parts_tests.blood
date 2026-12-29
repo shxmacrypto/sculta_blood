@@ -1,0 +1,227 @@
+namespace sculta.scene
+
+priv fn strict() -> Scene {
+    let s = Scene.new()
+    s.strict_manifold = true
+    s
+}
+
+priv fn refusal(m: sculta.mesh.PolyMesh) -> str {
+    let s = strict()
+    match try s.set_part("p", m.clone()) {
+        .Ok(_) => "accepted",
+        .Err(e) => e.text(),
+    }
+}
+
+test "scene parts: look-ups by name" {
+    let s = Scene.new()
+    assert !s.has_part("missing") && s.try_get_part("missing").is_none() && s.last_part_name().is_none()
+    assert (try s.get_part("x")) is .Err(e) && e.text() == "unknown part 'x' (existing parts: none)"
+    let _ = s.set_part("box1", sculta.primitives.make_box(2.0, 3.0, 4.0, 1))?
+    assert s.has_part("box1") && s.try_get_part("box1").is_some() && !s.has_part("missing")
+    assert s.get_part("box1")?.verts.len() == 8
+    assert s.get_invariants("box1")?.volume == 24.0
+    let checks = s.part_checks("box1").unwrap_or(Checks {})
+    assert checks.overlap == .Some(.Clear) && checks.self_ix == .Some(.Clear)
+    let cyl = sculta.primitives.make_cylinder(1.0, 4.0, 24, 2)
+    cyl.add_certificates(true, true)
+    let prev = s.observe_snapshot()
+    s.set_part_certified_stamped("cyl1", cyl, .Some((true, true)), true)?
+    assert s.get_part("cyl1")?.manifold_certified() && s.get_part("cyl1")?.self_intersection_certified()
+    assert s.part_certificates("cyl1") == .Some((true, true))
+    assert s.observe_with_snapshot(1.0, prev).text.contains("+cyl1 (vol=")
+    let again = sculta.primitives.make_cylinder(1.5, 4.0, 24, 3)
+    s.set_part_certified_stamped("box1", again, .Some((true, true)), true)?
+    assert s.last_part_name() == .Some("box1")
+    s.remove_part("box1")?
+    assert s.last_part_name() == .Some("cyl1") && s.part_names() == ["cyl1"]
+    assert (try s.remove_part("box1")).is_err()
+}
+
+test "scene parts: strict mode refuses what is not a solid and changes nothing" {
+    let hole = sculta.primitives.make_box(2.0, 2.0, 2.0, 1)
+    let last = hole.faces.pop()?
+    for _ in 0..last.n { let _ = hole.corners.pop()? }
+    let why = refusal(hole)
+    assert why.starts_with("invariant violation on 'p': non-manifold result (WT=false, CW=") && why.ends_with("(auto-rolled back)")
+    assert why.contains("B=4")
+    assert refusal(sculta.mesh.PolyMesh.new()).contains("empty result: no geometry is left")
+    assert refusal(t_crossed()).contains("self-intersecting surface on result")
+    let nan = sculta.primitives.make_box(1.0, 1.0, 1.0, 1)
+    nan.verts[0].x = std.f64.NAN
+    assert refusal(nan).contains("NaN=1")
+
+    let s = strict()
+    let _ = s.add_box("p", 1.0, 1.0, 1.0, sculta.math.ZERO)?
+    let rev = s.revision()
+    assert (try s.set_part("p", hole.clone())).is_err()
+    assert s.revision() == rev && s.get_invariants("p")?.volume == 1.0
+    let loose = Scene.new()
+    let _ = loose.set_part("p", hole)?
+    let _ = loose.set_part("q", t_crossed())?
+    let o = loose.observe(0.0, .None)
+    assert !o.ok
+    let all = std.text.join(o.warnings, " | ")
+    assert all.contains("invalid solid") && all.contains("self-intersecting")
+}
+
+test "scene parts: a pinched vertex has no bad edges to name" {
+    let m = sculta.primitives.make_box(1.0, 1.0, 1.0, 1)
+    let other = sculta.primitives.make_box(1.0, 1.0, 1.0, 1)
+    other.translate(sculta.math.v3(1.0, 1.0, 1.0))
+    m.append_mesh(other)
+    let _ = m.weld_and_clean(1e-9)
+    let why = refusal(m)
+    assert why.contains("NMV=1") && why.contains("B=0") && why.contains("NM=0") && !why.contains("bad edge")
+    let loose = Scene.new()
+    let _ = loose.set_part("p", m)?
+    let o = loose.observe(0.0, .None)
+    let all = std.text.join(o.warnings, " | ")
+    assert !o.ok && all.contains("invalid solid") && !all.contains("bad edge")
+}
+
+test "scene parts: the smallest volume allowed follows the size of the part" {
+    for size in [1e-5f64, 1e-4, 1e-2, 1.0, 1e3, 1e30] {
+        assert refusal(sculta.primitives.make_box(size, size, size, 1)) == "accepted"
+    }
+    for d in [[1000.0f64, 1.0, 0.001], [1e5, 1.0, 1.0], [1e6, 1e-3, 1e-3]] {
+        assert refusal(sculta.primitives.make_box(d[0], d[1], d[2], 1)) == "accepted"
+    }
+    for gap in [1e3f64, 1e6, 1e9, 1e12] {
+        let s = strict()
+        let _ = s.add_box("b", 1.0, 1.0, 1.0, sculta.math.ZERO)?
+        assert s.array_linear("b", 2, sculta.math.v3(gap, 0.0, 0.0), false)?.components == 2
+    }
+    // A sheet is refused once it is thinner than about a billionth of its width.
+    for d in [[1000.0f64, 1e-5], [1e4, 1e-4], [100.0, 1e-6], [1000.0, 5e-6]] {
+        assert refusal(sculta.primitives.make_box(d[0], d[0], d[1], 1)) == "accepted"
+    }
+    for d in [[1000.0f64, 1e-6], [1e4, 1e-5], [100.0, 1e-7], [1000.0, 2e-6]] {
+        assert refusal(sculta.primitives.make_box(d[0], d[0], d[1], 1)).contains("negligible volume")
+    }
+    assert refusal(sculta.primitives.make_box(1000.0, 1000.0, 1e-6, 1)) == "invariant violation on 'p': zero or negligible volume result (vol=1.000e0, vol/area^1.5=3.5e-10, minimum 1e-9) (auto-rolled back)"
+    // Without strict the part is kept, and only the sheet is warned about.
+    let s = Scene.new()
+    let _ = s.set_part("cube", sculta.primitives.make_box(1e-4, 1e-4, 1e-4, 1))?
+    let _ = s.set_part("sheet", sculta.primitives.make_box(1e3, 1e3, 1e-6, 1))?
+    let o = s.observe(0.0, .None)
+    let all = std.text.join(o.warnings, " | ")
+    assert all.contains("part 'sheet' invalid solid") && !all.contains("part 'cube'")
+}
+
+test "scene parts: overlapping and inside-out shells are refused, voids are not" {
+    let big = sculta.primitives.make_box(4.0, 4.0, 4.0, 1)
+    let small = sculta.primitives.make_box(1.0, 1.0, 1.0, 2)
+    small.translate(sculta.math.v3(2.0, 0.0, 0.0))
+    let crossing = big.clone()
+    crossing.append_mesh(small)
+    assert refusal(crossing).contains("overlapping/self-intersecting multi-shell result (2 components overlap). $OVERLAP_HINT")
+    small.translate(sculta.math.v3(4.0, 0.0, 0.0))
+    small.flip_winding()
+    let stray = big.clone()
+    stray.append_mesh(small)
+    assert refusal(stray).contains("inside-out")
+}
+
+test "scene parts: an inside-out part is turned" {
+    let s = strict()
+    let m = sculta.primitives.make_box(1.0, 1.0, 1.0, 1)
+    m.flip_winding()
+    let inv = s.set_part("p", m)?
+    assert inv.signed_volume == 1.0
+}
+
+test "scene parts: the face budget" {
+    let s = Scene.new()
+    s.max_faces_per_part = 5
+    assert (try s.add_box("b", 1.0, 1.0, 1.0, sculta.math.ZERO)) is .Err(e) && e.text().contains("part 'b' has 6 faces, exceeding safety budget (5)")
+    s.max_faces_per_part = 0
+    let _ = s.add_box("b", 1.0, 1.0, 1.0, sculta.math.ZERO)?
+}
+
+test "scene parts: a part takes over the name of a scalar, and helpers are remembered" {
+    let s = Scene.new()
+    s.set_scalar("w", 2.0)
+    let _ = s.add_box("w", 1.0, 1.0, 1.0, sculta.math.ZERO)?
+    assert s.get_scalar("w").is_none()
+    s.mark_consumed_operand("w")
+    assert s.is_consumed_operand("w") && s.consumed_helper_names() == ["w"]
+    let _ = s.add_box("w", 1.0, 1.0, 1.0, sculta.math.ZERO)?
+    assert !s.is_consumed_operand("w")
+}
+
+test "scene parts: mesh views borrow what they can" {
+    let s = Scene.new()
+    assert (try s.mesh_view(.None)) is .Err(e) && e == .EmptyScene
+    assert (try s.merged_scene_mesh()) is .Err(e) && e == .EmptyScene
+    let _ = s.add_box("a", 1.0, 1.0, 1.0, sculta.math.ZERO)?
+    s.checkpoint("one")
+    let _ = s.add_box("b", 2.0, 2.0, 2.0, sculta.math.v3(5.0, 0.0, 0.0))?
+    {
+        let (v, inv) = s.mesh_view_with_invariants(.Some("a"))?
+        assert v.mesh().aabb().max.x == 0.5 && inv.volume == 1.0
+        let (last, last_inv) = s.mesh_view_with_invariants(.None)?
+        assert last.mesh().aabb().max.x == 6.0 && last_inv.volume == 8.0
+        assert s.scene_mesh_view()?.mesh().verts.len() == 16
+    }
+    let copy = s.merged_mesh(.None)?
+    copy.verts.clear()
+    assert s.mesh_view(.None)?.mesh().verts.len() == 8
+    s.rollback("one")?
+    assert s.merged_mesh(.None)?.aabb().max.x == 0.5
+    assert (try s.merged_mesh(.Some("b"))) is .Err(e) && e == .UnknownPart { name: "b", existing: "a" }
+    s.now.boolean_approximate = true
+    s.strict_manifold = true
+    assert (try s.merged_mesh(.Some("a"))) is .Err(e) && e is .InvariantViolation { .. }
+    assert (try s.merged_scene_mesh()) is .Err(e) && e is .InvariantViolation { .. }
+}
+
+test "scene parts: a merged scene keeps the materials" {
+    let s = Scene.new()
+    for (name, x, red) in [("part_red", -3.0f64, 0.95f32), ("part_green", 3.0f64, 0.12f32)] {
+        let m = sculta.primitives.make_box(2.0, 2.0, 2.0, 1)
+        m.translate(sculta.math.v3(x, 0.0, 0.0))
+        let mat = sculta.mesh.Material.default()
+        mat.name = name.clone()
+        mat.color[0] = red
+        m.assign_material(mat, .None)
+        let _ = s.set_part(name, m)?
+    }
+    let last = s.merged_mesh(.None)?.aabb()
+    assert last.min.x == 2.0 && last.max.x == 4.0
+    let all = s.merged_scene_mesh()?
+    assert all.aabb().min.x == -4.0 && all.aabb().max.x == 4.0
+    assert all.materials.len() == 2
+    let first: u64 = 0
+    for f in all.faces { if all.materials[f.mat_id.to_u64()].name == "part_red" { first += 1 } }
+    assert first == 6
+}
+
+test "scene parts: a rollback brings back the last part" {
+    let s = strict()
+    let _ = s.add_box("base", 2.0, 2.0, 1.0, sculta.math.ZERO)?
+    let _ = s.add_cyl("pin", 0.3, 1.5, 16, sculta.math.ZERO, 'z')?
+    s.checkpoint("v1")
+    let _ = s.add_sphere("temp", 0.5, 16, 12, sculta.math.v3(3.0, 0.0, 0.0))?
+    assert s.last_part_name() == .Some("temp")
+    s.rollback("v1")?
+    assert s.last_part_name() == .Some("pin")
+    assert s.merged_mesh(.None)?.faces.len() == s.get_part("pin")?.faces.len()
+    s.undo()?
+    assert s.last_part_name() == .Some("temp")
+}
+
+test "scene parts: a shifted Boolean tool is refused in strict mode and marked otherwise" {
+    let events = [sculta.boolean.ToolNudge { op_id: 1, attempt: 0, kind: .Global, displacement: .None, failure_centroid: .None, coplanar_plane: .None, suggested_delta: .None, op: .None }]
+    let s = strict()
+    assert (try s.accept_boolean_nudges("line 1: | cut()", "a", events)) is .Err(e) && e is .InvariantViolation { .. }
+    assert !s.boolean_approximate()
+    let loose = Scene.new()
+    let _ = loose.add_box("a", 1.0, 1.0, 1.0, sculta.math.ZERO)?
+    loose.accept_boolean_nudges("line 1: | cut()", "a", events)?
+    assert loose.boolean_approximate() && loose.eval_warnings.len() == 1
+    assert loose.observe(0.0, .None).boolean_approximate
+    loose.strict_manifold = true
+    assert (try loose.set_part("b", sculta.primitives.make_box(1.0, 1.0, 1.0, 1))).is_err()
+}

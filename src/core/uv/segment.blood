@@ -1,0 +1,163 @@
+namespace sculta.uv
+
+// Cut the faces into smooth charts by dihedral angle.
+
+/// Seed charts from the largest faces and flood them while the normals stay close, absorb tiny
+/// fold-free islands, then halve any closed shell so that every chart has an outline.
+pub fn segment_charts(m: sculta.mesh.PolyMesh, prep: Prep, claimed: [bool], angle_deg: f64, seed_dot_min: f64, absorb_small: bool) -> Vec<Vec<u64>> {
+    let nf = m.faces.len()
+    let cos_thresh = sculta.math.to_radians(std.f64.min(std.f64.max(angle_deg, 5.0), 179.0)).cos()
+
+    let order: Vec<u64> = []
+    for fi in 0..nf {
+        if !is_claimed(claimed, fi) { order.push(fi) }
+    }
+    order.sort_by { a, b => cmp_f64(prep.face_a[b], prep.face_a[a]).then(a.cmp(b)) }
+
+    let face_chart: Vec<u64> = Vec.filled(nf, NONE)
+    let raw: Vec<Vec<u64>> = []
+    let avg: Vec<sculta.math.Vec3> = []
+    for start in order {
+        if face_chart[start] != NONE || prep.face_n[start].len_sq() <= 1e-18 { continue }
+        let cid = raw.len()
+        face_chart[start] = cid
+        let chart: Vec<u64> = []
+        let queue: Vec<u64> = [start]
+        let head: u64 = 0
+        let seed_n = prep.face_n[start]
+        let avg_n = sculta.math.ZERO
+        while head < queue.len() {
+            let fi = queue[head]
+            head += 1
+            chart.push(fi)
+            let n = prep.face_n[fi]
+            avg_n = avg_n.add_scaled(n, std.f64.max(prep.face_a[fi], 1e-12))
+            let cur_n = if avg_n.len_sq() > 1e-18 { avg_n.normalized() } else { seed_n }
+            for nb in prep.nbrs[fi].view_of() {
+                if is_claimed(claimed, nb) || face_chart[nb] != NONE { continue }
+                let nn = prep.face_n[nb]
+                // A face without a usable normal rides along and does not spread the flood.
+                if nn.len_sq() <= 1e-18 {
+                    face_chart[nb] = cid
+                    chart.push(nb)
+                    continue
+                }
+                if n.dot(nn) >= cos_thresh && seed_n.dot(nn) >= seed_dot_min && cur_n.dot(nn) >= seed_dot_min * 0.90 {
+                    face_chart[nb] = cid
+                    queue.push(nb)
+                }
+            }
+        }
+        raw.push(chart)
+        avg.push(avg_n)
+    }
+    // Faces no flood reached become charts of their own.
+    for start in 0..nf {
+        if !is_claimed(claimed, start) && face_chart[start] == NONE {
+            face_chart[start] = raw.len()
+            raw.push([start])
+            avg.push(prep.face_n[start].mul(std.f64.max(prep.face_a[start], 1e-12)))
+        }
+    }
+
+    if absorb_small { absorb(prep, mut face_chart, mut raw, mut avg, cos_thresh, seed_dot_min) }
+
+    // A closed shell has no outline to flatten, so halve it until every part has a border.
+    let out: Vec<Vec<u64>> = []
+    let work: Vec<(Vec<u64>, u64)> = []
+    for c in raw {
+        if !c.is_empty() { work.push((c.clone(), 0)) }
+    }
+    let head: u64 = 0
+    while head < work.len() {
+        let (chart, depth) = work[head].clone()
+        head += 1
+        if chart.len() <= 2 || depth >= 2 || has_boundary(m, chart.view_of()) {
+            out.push(chart)
+            continue
+        }
+        let sum = sculta.math.ZERO
+        for fi in chart { sum = sum.add(prep.face_c[fi]) }
+        let mid = sum.div(chart.len().to_f64())
+        let left: Vec<u64> = []
+        let right: Vec<u64> = []
+        for fi in chart {
+            if prep.face_c[fi].x <= mid.x { left.push(fi) } else { right.push(fi) }
+        }
+        for comp in split_components(left.view_of(), prep.nbrs.view_of()) { work.push((comp.clone(), depth + 1)) }
+        for comp in split_components(right.view_of(), prep.nbrs.view_of()) { work.push((comp.clone(), depth + 1)) }
+    }
+    out
+}
+
+@inline priv fn is_claimed(claimed: [bool], fi: u64) -> bool { fi < claimed.len() && claimed[fi] }
+
+/// Every face of `chart` keeps its front side towards `dir`.
+priv fn faces_up(prep: Prep, chart: [u64], dir: sculta.math.Vec3) -> bool {
+    for fi in chart {
+        if !(prep.face_n[fi].len_sq() <= 1e-18 || prep.face_n[fi].dot(dir) > 0.25) { return false }
+    }
+    true
+}
+
+/// Merge charts of at most 4 faces or under 1.5 % of the area into their best aligned neighbour.
+priv fn absorb(prep: Prep, mut face_chart: Vec<u64>, mut raw: Vec<Vec<u64>>, mut avg: Vec<sculta.math.Vec3>, cos_thresh: f64, seed_dot_min: f64) {
+    let min_area = prep.total_area * 0.015
+    let absorb_cos = std.f64.max(seed_dot_min * 0.70, 0.35)
+    for _ in 0..3 {
+        let merged_any = false
+        for cid in 0..raw.len() {
+            if raw[cid].is_empty() { continue }
+            let area = 0.0
+            for fi in raw[cid].view_of() { area += prep.face_a[fi] }
+            if raw[cid].len() > 4 && area >= min_area { continue }
+            if !(avg[cid].len_sq() > 1e-18) { continue }
+            let my_n = avg[cid].normalized()
+            let best: u64 = NONE
+            let best_d = 0.0
+            for fi in raw[cid].view_of() {
+                for nb in prep.nbrs[fi].view_of() {
+                    let c = face_chart[nb]
+                    if c == cid || c == NONE || raw[c].is_empty() || avg[c].len_sq() <= 1e-18 { continue }
+                    let a = prep.face_n[fi]
+                    let b = prep.face_n[nb]
+                    // Never merge across a sharp crease.
+                    if a.len_sq() > 1e-18 && b.len_sq() > 1e-18 && a.dot(b) < cos_thresh { continue }
+                    let d = my_n.dot(avg[c].normalized())
+                    if d > absorb_cos && (best == NONE || d > best_d) {
+                        best = c
+                        best_d = d
+                    }
+                }
+            }
+            if best == NONE { continue }
+            let sum = avg[best].add(avg[cid])
+            if sum.len_sq() <= 1e-18 { continue }
+            let cand = sum.normalized()
+            if faces_up(prep, raw[cid].view_of(), cand) && faces_up(prep, raw[best].view_of(), cand) {
+                let moved = raw[cid].clone()
+                raw[cid].clear()
+                let moved_n = avg[cid]
+                for fi in moved {
+                    face_chart[fi] = best
+                    raw[best].push(fi)
+                }
+                avg[best] = avg[best].add(moved_n)
+                merged_any = true
+            }
+        }
+        if !merged_any { break }
+    }
+}
+
+/// Whether some edge is used by only one of the listed faces.
+pub fn has_boundary(m: sculta.mesh.PolyMesh, faces: [u64]) -> bool {
+    let links = edge_links(m, faces)
+    let i: u64 = 0
+    while i < links.len() {
+        let j = run_end(links.view_of(), i)
+        if j - i == 1 { return true }
+        i = j
+    }
+    false
+}

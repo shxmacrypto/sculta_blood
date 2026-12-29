@@ -1,0 +1,326 @@
+namespace sculta.render
+
+fn shot(m: sculta.mesh.PolyMesh, size: u64, view: str) -> Fb fails { sculta.Error } { view_fb(m, size, view, PreviewOptions.default())? }
+
+fn mode_opts(mode: RenderMode) -> PreviewOptions { PreviewOptions { mode, unit_label: .Some("mm") } }
+
+test "label characters are all distinct and stay in their cell" {
+    let seen: Vec<Vec<u32>> = []
+    let chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-.:/ "
+    for i in 0..chars.len() {
+        let fb = Fb.new(8, 8, true)
+        fb.label(1, 1, chars[i..i + 1], 1, INK)
+        let ink: Vec<u32> = []
+        for p in 0..64 {
+            if fb.px[p] == 0 { continue }
+            let x = p % 8
+            let y = p / 8
+            assert x >= 1 && x < 4 && y >= 1 && y < 6
+            ink.push(p.to_u32())
+        }
+        assert ink.len() > 0 || chars[i..i + 1] == " "
+        for s in seen { assert s != ink }
+        seen.push(ink)
+    }
+}
+
+test "a PNG decodes to the pixels it was made from" {
+    let noise: u32 = 1
+    for alpha in [false, true] {
+        let fb = Fb.new(37, 11, true)
+        for i in 0..37 * 11 {
+            noise = ((noise.to_u64() * 1664525 + 1013904223) % 4294967296).to_u32()
+            // Runs, noise and repeated rows.
+            fb.px[i] = if i < 100 { 0xFF10_2030 } else if i < 300 { noise | OPAQUE } else { fb.px[i - 37] }
+        }
+        let img = decode_png(encode_png(fb, alpha))
+        assert img.w == 37 && img.h == 11 && img.bpp == (if alpha { 4 } else { 3 })
+        for i in 0..37 * 11 {
+            for k in 0..img.bpp { assert img.data[i * img.bpp + k].to_u32() == (fb.px[i] >> (8 * k.to_u32())) & 255 }
+        }
+    }
+}
+
+fn labels(x: f64, y: f64, z: f64) -> str {
+    let s = ""
+    for v in quad_views(sculta.math.v3(x, y, z), 512) { s.push("${v.label} ") }
+    s
+}
+
+test "quad panels swap only when edge-on" {
+    assert labels(1.0, 1.0, 1.0) == "F R T ISO "
+    // Exactly 8 to 1 is not past the threshold.
+    assert labels(8.0, 8.0, 1.0) == "F R T ISO "
+    assert labels(10.0, 10.0, 0.1) == "ISO-B ISO-L T ISO "
+    assert labels(8.0, 0.4, 0.4) == "ISO-B R ISO-L ISO "
+    assert labels(10.0, 0.1, 5.0) == "F ISO-B ISO-L ISO "
+    assert labels(0.0, 0.0, 0.0) == "F R T ISO "
+    assert edge_on(10.0, 0.0) && !edge_on(0.0, 0.0)
+    let png = render_quad_png_bytes(test_box([10.0, 10.0, 0.1], [0.0, 0.0, 0.0]), 256)?
+    assert decode_png(png).w == 256 && png.len() > 1000
+}
+
+test "triangles that share an edge leave no hole between them" {
+    // The diagonal of a face lies exactly on pixel centres in the right view.
+    let box = test_box([1.0, 1.0, 1.0], [0.0, 0.0, 0.0])
+    assert pinholes(shot(box, 512, "quad")?) == 0
+    for size in [128u64, 131, 256, 333] {
+        for view in ["quad", "iso", "front"] { assert pinholes(shot(test_sphere(1.0, 24, 16), size, view)?) == 0 }
+    }
+}
+
+test "a translucent diagonal is blended exactly once in either winding" {
+    let vp = Rect { x0: 0, y0: 0, x1: 9, y1: 9 }
+    let a = sculta.math.v3(0.0, 0.0, 0.5)
+    let b = sculta.math.v3(9.0, 0.0, 0.5)
+    let c = sculta.math.v3(9.0, 9.0, 0.5)
+    let d = sculta.math.v3(0.0, 9.0, 0.5)
+    let tris: [[sculta.math.Vec3; 3]; 4] = [[a, b, c], [a, c, d], [c, b, a], [d, c, a]]
+    for w in 0..2 {
+        let fb = Fb.new(9, 9, true)
+        for i in 0..81 { fb.px[i] = rgb(200, 200, 200) }
+        for k in 0..2 {
+            let t = tris[w * 2 + k]
+            let s: Setup = Setup.new()
+            assert setup(t[0], t[1], t[2], vp, mut s)
+            fb.fill(s, Paint { alpha: 0.5, ..flat_paint(f3(0.0, 0.0, 0.0)) })
+        }
+        // Uncovered pixels stay at 200 and pixels blended twice fall to 50.
+        for i in 0..81 { assert (red(fb.px[i]) - 100).abs() <= 1 }
+    }
+}
+
+test "the isometric view has plus X on the right" {
+    let m = test_box([1.0, 1.0, 1.0], [0.0, 0.0, 0.0])
+    test_add(mut m, test_box([0.3, 0.3, 0.3], [3.0, 0.0, 0.0]), test_color(0.8, 0.8, 0.8, 1.0))
+    let fb = shot(m, 256, "iso")?
+    let left: u64 = 0
+    let right: u64 = 0
+    for i in 0..fb.w * fb.h { if fb.z[i] < 2.0 { if i % fb.w < fb.w / 2 { left += 1 } else { right += 1 } } }
+    assert right > 100 && left > 4 * right
+}
+
+test "vertex colors blend across a face" {
+    let m = test_box([1.0, 1.0, 1.0], [0.0, 0.0, 0.0])
+    for v in m.corners { m.colors.push(if m.verts[v.to_u64()].z > 0.0 { [1.0, 0.0, 0.0, 1.0] } else { [0.0, 0.0, 1.0, 1.0] }) }
+    let fb = shot(m, 256, "front")?
+    let rows: Vec<u64> = [y for y in 0..fb.h if fb.z[y * fb.w + fb.w / 2] < 2.0]
+    let top = fb.px[rows[4] * fb.w + fb.w / 2]
+    let bottom = fb.px[rows[rows.len() - 5] * fb.w + fb.w / 2]
+    assert red(top) > red(bottom) + 60 && blue(bottom) > blue(top) + 60
+}
+
+test "flat faces away from the key light fall off like smooth ones" {
+    let flat = test_sphere(1.0, 16, 8)
+    flat.materials.push(test_color(0.8, 0.8, 0.8, 1.0))
+    flat.smooth_angle_deg = .Some(0.0)
+    let round = flat.clone()
+    round.smooth_angle_deg = .Some(180.0)
+    let a = shot(flat, 512, "front")?
+    let b = shot(round, 512, "front")?
+    let away = red(a.px[382 * 512 + 88])
+    assert away < red(a.px[180 * 512 + 340]) - 80
+    assert (away - red(b.px[382 * 512 + 88])).abs() <= 15
+}
+
+/// Darkest and brightest pixel of a gray sphere.
+fn lum_range(metallic: f32, roughness: f32) -> (i64, i64) {
+    let m = test_sphere(1.0, 32, 20)
+    let mat = test_color(0.55, 0.58, 0.62, 1.0)
+    mat.metallic = metallic
+    mat.roughness = roughness
+    m.materials.push(mat)
+    let fb = shot(m, 192, "iso") catch { _ => Fb.new(1, 1, true) }
+    let lo: i64 = 255
+    let hi: i64 = 0
+    for i in 0..fb.w * fb.h {
+        if fb.z[i] >= 2.0 { continue }
+        let l = (red(fb.px[i]) + green(fb.px[i]) + blue(fb.px[i])) / 3
+        lo = std.num.min(lo, l)
+        hi = std.num.max(hi, l)
+    }
+    (lo, hi)
+}
+
+test "metal and matte differ in highlight and contrast" {
+    let (mlo, mhi) = lum_range(0.95, 0.14)
+    let (dlo, dhi) = lum_range(0.0, 0.90)
+    assert mhi > dhi + 20 && mhi - mlo > dhi - dlo + 25
+}
+
+test "emissive parts glow" {
+    let dark = test_box([1.0, 1.0, 1.0], [0.0, 0.0, 0.0])
+    let lit = dark.clone()
+    let mat = test_color(0.1, 0.1, 0.1, 1.0)
+    dark.materials.push(mat.clone())
+    mat.emissive = [1.0, 0.4, 0.0]
+    mat.emissive_strength = 2.0
+    lit.materials.push(mat)
+    let at: u64 = 64 * 128 + 64
+    let a = shot(dark, 128, "front")?.px[at]
+    let b = shot(lit, 128, "front")?.px[at]
+    assert red(b) > red(a) + 100 && red(b) > blue(b) + 100
+}
+
+test "glass shows the part behind it" {
+    let at: u64 = 64 * 128 + 64
+    let m = sculta.mesh.PolyMesh.new()
+    test_add(mut m, test_box([1.0, 0.2, 1.0], [0.0, 1.0, 0.0]), test_color(0.9, 0.05, 0.05, 1.0))
+    let solid = m.clone()
+    test_add(mut m, test_box([1.0, 0.2, 1.0], [0.0, 0.0, 0.0]), test_color(0.1, 0.2, 0.9, 0.3))
+    test_add(mut solid, test_box([1.0, 0.2, 1.0], [0.0, 0.0, 0.0]), test_color(0.1, 0.2, 0.9, 1.0))
+    let through = shot(m, 128, "front")?.px[at]
+    let front = shot(solid, 128, "front")?.px[at]
+    assert red(through) > blue(through) && blue(front) > red(front)
+}
+
+test "a clear background has no alpha and labels can be hidden" {
+    let m = test_box([1.0, 1.0, 1.0], [0.0, 0.0, 0.0])
+    let img = decode_png(render_view_png_with_options(m, 128, "iso", PreviewOptions { transparent: true, hide_labels: true })?)
+    assert img.bpp == 4 && img.data[3] == 0 && img.data[(64 * 128 + 64) * 4 + 3] == 255
+    let shown = render_view_png_with_options(m, 128, "iso", PreviewOptions { transparent: true })?
+    assert shown != render_view_png_with_options(m, 128, "iso", PreviewOptions { transparent: true, hide_labels: true })?
+    let half = decode_png(render_view_png_with_options(m, 128, "iso", PreviewOptions { transparent: true, hide_labels: true, aa: true })?)
+    let soft: u64 = 0
+    for i in 0..128 * 128 { if half.data[i * 4 + 3] > 0 && half.data[i * 4 + 3] < 255 { soft += 1 } }
+    assert soft > 50
+}
+
+test "every mode gives its own picture in every view" {
+    let m = test_cylinder(2.0, 3.0, 24)
+    for view in ["quad", "front", "back", "right", "left", "top", "iso"] {
+        let all: Vec<Vec<u8>> = []
+        for mode in ["shaded", "section", "wire", "scale"] {
+            let png = render_view(m, 192, view, mode_opts(RenderMode.parse(mode)?), .Png)?
+            assert decode_png(png).h == 192
+            for p in all { assert p != png }
+            all.push(png)
+        }
+        let aa = render_view(m, 192, view, PreviewOptions { aa: true }, .Png)?
+        assert decode_png(aa).w == 192 && aa != all[0]
+    }
+}
+
+test "a section shows a hatched cap" {
+    let fb = view_fb(test_box([2.0, 2.0, 2.0], [5.0, 0.0, -3.0]), 256, "front", mode_opts(.Section))?
+    let cap: u64 = 0
+    let hatch: u64 = 0
+    for i in 0..256 * 256 {
+        if red(fb.px[i]) > blue(fb.px[i]) + 60 { cap += 1 }
+        if fb.px[i] == HATCH { hatch += 1 }
+    }
+    assert cap > 5000 && hatch > 500
+}
+
+test "pictures repeat byte for byte" {
+    let m = test_sphere(0.6, 16, 12)
+    test_add(mut m, test_sphere(0.8, 12, 8), test_color(0.3, 0.7, 0.9, 0.45))
+    for view in ["iso", "quad"] {
+        for transparent in [false, true] {
+            let o = PreviewOptions { transparent }
+            let first = render_view(m, 192, view, o, .Png)?
+            let _ = render_view(test_box([3.0, 1.0, 1.0], [0.0, 0.0, 0.0]), 300, view, o, .Png)?
+            assert first == render_view(m, 192, view, o, .Png)?
+        }
+    }
+}
+
+test "view names and sizes" {
+    let m = test_box([1.0, 1.0, 1.0], [0.0, 0.0, 0.0])
+    for pair in [("f", "FRONT"), ("b", "back"), ("r", "Right"), ("l", "left"), ("t", "top"), ("hero", "iso"), ("all", "quad")] {
+        assert render_view_png_bytes(m, 128, pair.0)? == render_view_png_bytes(m, 128, pair.1)?
+    }
+    let msg = try render_view_png_bytes(m, 128, "below")
+    assert msg is .Err(e) && e.msg == "unknown render view 'below' (expected quad|front|back|right|left|top|iso)"
+    assert decode_png(render_view_png_bytes(m, 0, "iso")?).w == 128
+    assert decode_png(render_view_png_bytes(m, 5000, "f")?).w == 2048
+    assert RenderMode.parse("cutaway")? == .Section && RenderMode.parse("wireframe")? == .Wire && RenderMode.parse("ruler")? == .Scale
+    assert (try RenderMode.parse("xray")).is_err()
+    assert PreviewFormat.from_path("a/b.PNG") == .Some(.Png) && PreviewFormat.from_path("a.svg").is_none()
+}
+
+test "an empty mesh is refused" {
+    let empty = sculta.mesh.PolyMesh.new()
+    for view in ["quad", "iso"] {
+        let r = try render_view_png_bytes(empty, 128, view)
+        assert r is .Err(e) && e.msg == "cannot render empty mesh"
+    }
+    let loose = test_box([1.0, 1.0, 1.0], [0.0, 0.0, 0.0])
+    loose.faces = []
+    assert (try render_view_png_bytes(loose, 128, "iso")).is_err()
+}
+
+test "size does not change the picture" {
+    let base = render_view_png_bytes(test_sphere(1.0, 16, 10), 192, "iso")?
+    let want = decode_png(base)
+    for r in [0.0009765625f64, 1048576.0] {
+        let got = decode_png(render_view_png_bytes(test_sphere(r, 16, 10), 192, "iso")?)
+        let off: u64 = 0
+        for i in 0..got.data.len() { if (got.data[i].to_i64() - want.data[i].to_i64()).abs() > 2 { off += 1 } }
+        assert off < got.data.len() / 500
+    }
+}
+
+test "flat, single point and broken meshes still give a picture" {
+    let sheet = sculta.mesh.PolyMesh.new()
+    for p in [[0.0f64, 0.0], [2.0, 0.0], [2.0, 1.0], [0.0, 1.0]] { let _ = sheet.add_vert(sculta.math.v3(p[0], p[1], 0.0)) }
+    test_quad(mut sheet, 0, 1, 2, 3)
+    assert drawn(shot(sheet, 128, "top")?) > 1000
+    let dot = test_box([0.0, 0.0, 0.0], [1.0, 1.0, 1.0])
+    let bad = test_box([1.0, 1.0, 1.0], [0.0, 0.0, 0.0])
+    bad.verts[3] = sculta.math.v3(std.f64.NAN, 0.0, 0.0)
+    let far = test_box([1.0, 1.0, 1.0], [0.0, 0.0, 0.0])
+    far.verts[5] = sculta.math.v3(std.f64.INFINITY, 0.0, 0.0)
+    let paint = test_box([1.0, 1.0, 1.0], [0.0, 0.0, 0.0])
+    for _ in paint.corners { paint.colors.push([std.f32.NAN, 0.0, 0.0, 0.0]) }
+    let twin = test_box([1.0, 1.0, 1.0], [0.0, 0.0, 0.0])
+    test_add(mut twin, test_box([1.0, 1.0, 1.0], [1.0, 0.0, 0.0]), test_color(1.0, 0.0, 0.0, 0.5))
+    for m in [sheet, dot, bad, far, paint, twin] {
+        for mode in ["shaded", "section", "wire", "scale"] {
+            for view in ["quad", "front", "iso"] {
+                let r = try render_view(m, 128, view, mode_opts(RenderMode.parse(mode)?), .Png)
+                assert r is .Ok(png) && decode_png(png).w == 128
+            }
+        }
+    }
+}
+
+fn next(lo: f64, hi: f64, mut seed: u64) -> f64 {
+    seed = (seed * 48271) % 2147483647
+    lo + (hi - lo) * seed.to_f64() / 2147483647.0
+}
+
+test "modes hold over scales, shapes and views" {
+    let seed: u64 = 77
+    let views = ["quad", "front", "back", "right", "left", "top", "iso"]
+    let modes = ["shaded", "section", "wire", "scale"]
+    for i in 0..40 {
+        let k = [0.001f64, 1.0, 25.0, 500.0][i % 4]
+        let m = if i % 3 == 0 {
+            test_box([k * next(0.2, 4.0, mut seed), k * next(0.2, 4.0, mut seed), k * next(0.2, 4.0, mut seed)], [k, -k, 0.5 * k])
+        } else if i % 3 == 1 {
+            test_cylinder(k * next(0.3, 2.0, mut seed), k * next(0.5, 5.0, mut seed), 16)
+        } else {
+            test_sphere(k * next(0.5, 2.5, mut seed), 16, 10)
+        }
+        let fb = view_fb(m, 128 + 128 * (i % 3), views[(i * 5) % 7], mode_opts(RenderMode.parse(modes[(i / 7) % 4])?))?
+        assert drawn(fb) > 200
+    }
+}
+
+fn groups(m: sculta.mesh.PolyMesh, n: [sculta.math.Vec3], faces: [u32]) -> Vec<u32> { [p.group for p in panes(m, n, faces)] }
+
+test "translucent patches follow connectivity, material and creases" {
+    let m = sculta.mesh.PolyMesh.new()
+    for p in [[0.0f64, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0], [2.0, 0.0, 0.0], [0.0, 0.0, 1.0]] {
+        let _ = m.add_vert(sculta.math.v3(p[0], p[1], p[2]))
+    }
+    let faces: [[u32; 3]; 4] = [[0, 1, 2], [1, 4, 3], [2, 1, 3], [1, 0, 5]]
+    for f in faces { let _ = m.add_face(f, 0) }
+    let normals: Vec<sculta.math.Vec3> = [m.face_normal(i) for i in 0..4]
+    // Face 2 connects the coplanar faces 0 and 1. Face 3 folds down at the edge.
+    assert groups(m, normals, [0, 1, 2, 3]) == [0, 0, 0, 3]
+    assert groups(m, normals, [0, 1]) == [0, 1]
+    m.faces[1].mat_id = 1
+    assert groups(m, normals, [0, 1, 2, 3]) == [0, 1, 0, 3]
+}

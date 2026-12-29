@@ -1,0 +1,411 @@
+namespace sculta.bvh4
+
+/// Marks an unused lane of a `BvhNode4`.
+pub const EMPTY_CHILD: u32 = 0xFFFF_FFFF
+
+const MAX_LEAF: u64 = 4
+
+/// Four child boxes, rounded outward to `f32` and stored by component so one SIMD test covers all.
+/// Lane `k` is a leaf `indices[child[k]..child[k] + count[k]]` when `count[k] > 0`, the node
+/// `child[k]` when `count[k] == 0`, and unused when `child[k] == EMPTY_CHILD`.
+@derive(Copy)
+pub struct BvhNode4 {
+    pub min_x: [f32; 4]
+    pub max_x: [f32; 4]
+    pub min_y: [f32; 4]
+    pub max_y: [f32; 4]
+    pub min_z: [f32; 4]
+    pub max_z: [f32; 4]
+    pub child: [u32; 4]
+    pub count: [u32; 4]
+}
+
+/// Bounding volume hierarchy over numbered primitives. Its depth is logarithmic for any input.
+pub struct Bvh4 {
+    pub nodes: Vec<BvhNode4>
+    pub indices: Vec<u32>
+    pub root_aabb: sculta.math.Aabb
+}
+
+@derive(Copy)
+priv struct Item { c: sculta.math.Vec3, idx: u32 }
+
+/// Round toward negative infinity.
+@inline pub fn f64_to_f32_down(v: f64) -> f32 { -f64_to_f32_up(-v) }
+
+/// Round toward positive infinity. Exact values stay unchanged.
+@inline pub fn f64_to_f32_up(v: f64) -> f32 {
+    let f = v.to_f32()
+    if f.to_f64() < v {
+        let bits = f.to_bits()
+        std.f32.from_bits(if bits >= 0x8000_0000 { bits - 1 } else { bits + 1 })
+    } else {
+        f
+    }
+}
+
+pub fn Bvh4.empty() -> Bvh4 { Bvh4 { nodes: [], indices: [], root_aabb: sculta.math.Aabb.empty() } }
+
+@inline pub fn Bvh4.is_empty(b: Bvh4) -> bool { b.nodes.len() == 0 }
+
+/// Build over `n` primitives. `center_key_of` may be any positive multiple of the centroid.
+pub fn Bvh4.build(n: u64, aabb_of: (u64) -> sculta.math.Aabb, center_key_of: (u64) -> sculta.math.Vec3) -> Bvh4 {
+    let boxes = Vec.with_capacity<sculta.math.Aabb>(n)
+    let items = Vec.with_capacity<Item>(n)
+    for i in 0..n {
+        boxes.push(aabb_of(i))
+        let c = center_key_of(i)
+        items.push(Item { c: if c.is_finite() { c } else { sculta.math.ZERO }, idx: i.to_u32() })
+    }
+    from_items(boxes, move items)
+}
+
+/// Build over the given boxes, split at their centres.
+pub fn Bvh4.from_boxes(boxes: [sculta.math.Aabb]) -> Bvh4 {
+    let items = Vec.with_capacity<Item>(boxes.len())
+    for i in 0..boxes.len() {
+        let c = boxes[i].min.add(boxes[i].max)
+        items.push(Item { c: if c.is_finite() { c } else { sculta.math.ZERO }, idx: i.to_u32() })
+    }
+    from_items(boxes, move items)
+}
+
+priv fn from_items(boxes: [sculta.math.Aabb], move items: Vec<Item>) -> Bvh4 {
+    let n = items.len()
+    if n == 0 { return Bvh4.empty() }
+    let nodes = Vec.with_capacity<BvhNode4>(n / 8 + 2)
+    let root = build_node(mut nodes, mut items, 0, n, boxes)
+    let indices = Vec.with_capacity<u32>(n)
+    for it in items { indices.push(it.idx) }
+    Bvh4 { nodes, indices, root_aabb: root }
+}
+
+priv fn build_node(mut nodes: Vec<BvhNode4>, mut items: Vec<Item>, lo: u64, hi: u64, boxes: [sculta.math.Aabb]) -> sculta.math.Aabb {
+    let at = nodes.len()
+    let inf = std.f32.INFINITY
+    let node = BvhNode4 {
+        min_x: [inf; 4], max_x: [-inf; 4], min_y: [inf; 4], max_y: [-inf; 4], min_z: [inf; 4], max_z: [-inf; 4],
+        child: [EMPTY_CHILD; 4], count: [0; 4],
+    }
+    nodes.push(node)
+    let total = sculta.math.Aabb.empty()
+    let mid = split(mut items, lo, hi)
+    let ends: [u64; 5] = [lo, split(mut items, lo, mid), mid, split(mut items, mid, hi), hi]
+    for lane in 0..4 {
+        let a = ends[lane]
+        let b = ends[lane + 1]
+        if a < b {
+            let bb = sculta.math.Aabb.empty()
+            if b - a <= MAX_LEAF {
+                for k in a..b {
+                    let t = boxes[items[k].idx.to_u64()]
+                    bb.min = bb.min.min(t.min)
+                    bb.max = bb.max.max(t.max)
+                }
+                node.child[lane] = a.to_u32()
+                node.count[lane] = (b - a).to_u32()
+            } else {
+                node.child[lane] = nodes.len().to_u32()
+                bb = build_node(mut nodes, mut items, a, b, boxes)
+            }
+            node.min_x[lane] = f64_to_f32_down(bb.min.x)
+            node.max_x[lane] = f64_to_f32_up(bb.max.x)
+            node.min_y[lane] = f64_to_f32_down(bb.min.y)
+            node.max_y[lane] = f64_to_f32_up(bb.max.y)
+            node.min_z[lane] = f64_to_f32_down(bb.min.z)
+            node.max_z[lane] = f64_to_f32_up(bb.max.z)
+            total.min = total.min.min(bb.min)
+            total.max = total.max.max(bb.max)
+        }
+    }
+    nodes[at] = node
+    total
+}
+
+/// Order `items[lo..hi]` around its median on the longest axis. Returns the middle.
+priv fn split(mut items: Vec<Item>, lo: u64, hi: u64) -> u64 {
+    let mid = lo + (hi - lo) / 2
+    if hi - lo < 2 { return mid }
+    let b = sculta.math.Aabb.empty()
+    for k in lo..hi { b.include(items[k].c) }
+    let e = b.max.sub(b.min)
+    let axis: u64 = if e.x >= e.y && e.x >= e.z { 0 } else if e.y >= e.z { 1 } else { 2 }
+    let a = lo
+    let z = hi - 1
+    while a < z {
+        let p = items[a + (z - a) / 2]
+        let key = p.c.at(axis)
+        let i = a
+        let j = z
+        loop {
+            while before(items[i], axis, key, p.idx) { i += 1 }
+            while after(items[j], axis, key, p.idx) { j -= 1 }
+            if i >= j { break }
+            let t = items[i]
+            items[i] = items[j]
+            items[j] = t
+            i += 1
+            if j == 0 { break }
+            j -= 1
+            if i > j { break }
+        }
+        // Items up to `j` are not after the pivot, items from `i` on are not before it.
+        if mid <= j && j < z { z = j } else if mid >= i && i > a { a = i } else { break }
+    }
+    mid
+}
+
+@inline priv fn before(it: Item, axis: u64, key: f64, idx: u32) -> bool {
+    let k = it.c.at(axis)
+    k < key || (k == key && it.idx < idx)
+}
+@inline priv fn after(it: Item, axis: u64, key: f64, idx: u32) -> bool {
+    let k = it.c.at(axis)
+    k > key || (k == key && it.idx > idx)
+}
+
+/// Visit the leaves touching the box `lo..hi`, whose sides may be infinite. `visit` returns `false`
+/// to stop, which makes this return `false` too.
+pub fn Bvh4.visit_box(b: Bvh4, lo: sculta.math.Vec3, hi: sculta.math.Vec3, visit: ([u32]) -> bool) -> bool {
+    if b.nodes.len() == 0 || !(lo.x <= hi.x && lo.y <= hi.y && lo.z <= hi.z) { return true }
+    let r = b.root_aabb
+    if r.max.x < lo.x || r.min.x > hi.x || r.max.y < lo.y || r.min.y > hi.y || r.max.z < lo.z || r.min.z > hi.z { return true }
+    let lx = std.simd.f32x4.splat(f64_to_f32_down(lo.x))
+    let ly = std.simd.f32x4.splat(f64_to_f32_down(lo.y))
+    let lz = std.simd.f32x4.splat(f64_to_f32_down(lo.z))
+    let hx = std.simd.f32x4.splat(f64_to_f32_up(hi.x))
+    let hy = std.simd.f32x4.splat(f64_to_f32_up(hi.y))
+    let hz = std.simd.f32x4.splat(f64_to_f32_up(hi.z))
+    let nodes = b.nodes.view_of()
+    let indices = b.indices.view_of()
+    let stack: [u32; 64] = [0; 64]
+    let top: u64 = 1
+    while top > 0 {
+        top -= 1
+        let n = nodes[stack[top].to_u64()]
+        let hx_ok = (std.simd.f32x4.from_array(n.max_x) >= lx) & (std.simd.f32x4.from_array(n.min_x) <= hx)
+        let hy_ok = (std.simd.f32x4.from_array(n.max_y) >= ly) & (std.simd.f32x4.from_array(n.min_y) <= hy)
+        let hz_ok = (std.simd.f32x4.from_array(n.max_z) >= lz) & (std.simd.f32x4.from_array(n.min_z) <= hz)
+        let hit = (hx_ok & hy_ok & hz_ok).bitmask()
+        for lane in 0..4 {
+            if (hit >> lane.to_u32()) & 1 == 1 && n.child[lane] != EMPTY_CHILD {
+                let c = n.child[lane]
+                let count = n.count[lane].to_u64()
+                if count > 0 {
+                    if !visit(indices[c.to_u64()..c.to_u64() + count]) { return false }
+                } else {
+                    stack[top] = c
+                    top += 1
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Visit the leaves within `eps` of `q`.
+pub fn Bvh4.for_each_aabb_overlap(b: Bvh4, q: sculta.math.Aabb, eps: f64, visit_leaf: ([u32]) -> ()) {
+    if !q.is_valid() { return }
+    let e = sculta.math.Vec3.splat(eps)
+    let _ = b.visit_box(q.min.sub(e), q.max.add(e), { leaf => visit_leaf(leaf); true })
+}
+
+/// Replace `out` with the primitives of all leaves within `eps` of `q`.
+pub fn Bvh4.query_aabb(b: Bvh4, q: sculta.math.Aabb, eps: f64, mut out: Vec<u32>) {
+    out.clear()
+    b.for_each_aabb_overlap(q, eps, { leaf => for i in leaf { out.push(i) } })
+}
+
+/// Visit the leaves near a ray along `+axis` or `-axis` (0 = x, 1 = y, 2 = z). `visit` returns
+/// `false` to stop, which makes this return `false` too.
+pub fn Bvh4.traverse_axis_ray(b: Bvh4, origin: sculta.math.Vec3, axis: u64, positive: bool, pad: f64, visit: ([u32]) -> bool) -> bool {
+    let lo = origin.sub(sculta.math.Vec3.splat(pad))
+    let hi = origin.add(sculta.math.Vec3.splat(pad))
+    let inf = std.f64.INFINITY
+    if positive {
+        if axis == 0 { hi.x = inf } else if axis == 1 { hi.y = inf } else { hi.z = inf }
+    } else {
+        if axis == 0 { lo.x = -inf } else if axis == 1 { lo.y = -inf } else { lo.z = -inf }
+    }
+    b.visit_box(lo, hi, { leaf => visit(leaf) })
+}
+
+@inline priv fn gap_sq(a: sculta.math.Aabb, b: sculta.math.Aabb) -> f64 {
+    let dx = (a.min.x - b.max.x).max(b.min.x - a.max.x).max(0.0)
+    let dy = (a.min.y - b.max.y).max(b.min.y - a.max.y).max(0.0)
+    let dz = (a.min.z - b.max.z).max(b.min.z - a.max.z).max(0.0)
+    dx * dx + dy * dy + dz * dz
+}
+
+@inline priv fn lane_box(n: BvhNode4, lane: u64) -> sculta.math.Aabb {
+    sculta.math.Aabb {
+        min: sculta.math.v3(n.min_x[lane].to_f64(), n.min_y[lane].to_f64(), n.min_z[lane].to_f64()),
+        max: sculta.math.v3(n.max_x[lane].to_f64(), n.max_y[lane].to_f64(), n.max_z[lane].to_f64()),
+    }
+}
+
+@inline priv fn beaten(bound: f64, best: f64, allow_equal: bool) -> bool { if allow_equal { bound > best } else { bound >= best } }
+
+/// Nearest-first search around `q`. `visit` may lower `best_d2`, and returns `true` to stop.
+/// Boxes farther than `best_d2` are skipped, and those at the same distance unless `allow_equal`.
+pub fn Bvh4.traverse_closest(b: Bvh4, q: sculta.math.Aabb, mut best_d2: f64, allow_equal: bool, visit: ([u32], mut f64) -> bool) -> bool {
+    if b.nodes.len() == 0 || !q.is_valid() { return false }
+    let first = gap_sq(q, b.root_aabb)
+    if beaten(first, best_d2, allow_equal) { return false }
+    let nodes = b.nodes.view_of()
+    let indices = b.indices.view_of()
+    let stack: [(f64, u32); 64] = [(first, 0); 64]
+    let top: u64 = 1
+    while top > 0 {
+        top -= 1
+        let (d, ni) = stack[top]
+        if beaten(d, best_d2, allow_equal) { continue }
+        let n = nodes[ni.to_u64()]
+        let base = top
+        for lane in 0..4 {
+            let c = n.child[lane]
+            if c != EMPTY_CHILD {
+                let lb = gap_sq(q, lane_box(n, lane)) * (1.0 - 1e-14)
+                if !beaten(lb, best_d2, allow_equal) {
+                    let count = n.count[lane].to_u64()
+                    if count > 0 {
+                        if visit(indices[c.to_u64()..c.to_u64() + count], mut best_d2) { return true }
+                    } else {
+                        push_far_first(mut stack, base, top, (lb, c))
+                        top += 1
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Insert into `stack[base..top]`, kept with the nearest entry last.
+@inline priv fn push_far_first(mut stack: [(f64, u32); 64], base: u64, top: u64, e: (f64, u32)) {
+    let k = top
+    while k > base && stack[k - 1].0 < e.0 {
+        stack[k] = stack[k - 1]
+        k -= 1
+    }
+    stack[k] = e
+}
+
+/// Nearest-first search over leaf pairs of two trees. `visit` may lower `best_d2`, and returns
+/// `true` to stop.
+pub fn Bvh4.traverse_closest_pair(a: Bvh4, b: Bvh4, mut best_d2: f64, visit: ([u32], [u32], mut f64) -> bool) -> bool {
+    if a.nodes.len() == 0 || b.nodes.len() == 0 { return false }
+    let heap: Vec<PairRef> = [PairRef { bound: gap_sq(a.root_aabb, b.root_aabb), a: Ref.root(a), b: Ref.root(b) }]
+    while heap.len() > 0 {
+        let e = heap_pop(mut heap)
+        if e.bound >= best_d2 { return false }
+        if e.a.count > 0 && e.b.count > 0 {
+            if visit(a.leaf(e.a), b.leaf(e.b), mut best_d2) { return true }
+        } else {
+            let open_a = e.b.count > 0 || (e.a.count == 0 && extent(e.a.bb) >= extent(e.b.bb))
+            let n = if open_a { a.nodes[e.a.child.to_u64()] } else { b.nodes[e.b.child.to_u64()] }
+            for lane in 0..4 {
+                if n.child[lane] != EMPTY_CHILD {
+                    let r = Ref { child: n.child[lane], count: n.count[lane], bb: lane_box(n, lane) }
+                    let bound = gap_sq(r.bb, if open_a { e.b.bb } else { e.a.bb }) * (1.0 - 1e-14)
+                    if bound < best_d2 {
+                        heap_push(mut heap, if open_a { PairRef { bound, a: r, b: e.b } } else { PairRef { bound, a: e.a, b: r } })
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+@derive(Copy)
+priv struct Ref { child: u32, count: u32, bb: sculta.math.Aabb }
+@derive(Copy)
+priv struct PairRef { bound: f64, a: Ref, b: Ref }
+
+priv fn Ref.root(b: Bvh4) -> Ref { Ref { child: 0, count: 0, bb: b.root_aabb } }
+priv fn extent(b: sculta.math.Aabb) -> f64 { (b.max.x - b.min.x) + (b.max.y - b.min.y) + (b.max.z - b.min.z) }
+@inline priv fn Bvh4.leaf(b: Bvh4, r: Ref) -> [u32] { b.indices[r.child.to_u64()..r.child.to_u64() + r.count.to_u64()] }
+
+priv fn heap_push(mut h: Vec<PairRef>, e: PairRef) {
+    h.push(e)
+    let i = h.len() - 1
+    while i > 0 && h[(i - 1) / 2].bound > e.bound {
+        h[i] = h[(i - 1) / 2]
+        i = (i - 1) / 2
+    }
+    h[i] = e
+}
+
+priv fn heap_pop(mut h: Vec<PairRef>) -> PairRef {
+    let first = h[0]
+    let e = h[h.len() - 1]
+    h.truncate(h.len() - 1)
+    let n = h.len()
+    if n > 0 {
+        let i: u64 = 0
+        loop {
+            let c = 2 * i + 1
+            if c >= n { break }
+            if c + 1 < n && h[c + 1].bound < h[c].bound { c += 1 }
+            if h[c].bound >= e.bound { break }
+            h[i] = h[c]
+            i = c
+        }
+        h[i] = e
+    }
+    first
+}
+
+/// Distance at which the ray enters `bb` grown by `pad`, or `.None` when it misses before `best_t`.
+priv fn ray_enter(o: sculta.math.Vec3, d: sculta.math.Vec3, bb: sculta.math.Aabb, best_t: f64, pad: f64) -> f64 {
+    let near: f64 = 0.0
+    let far = best_t
+    for k in 0..3 {
+        let lo = bb.min.at(k) - pad - o.at(k)
+        let hi = bb.max.at(k) + pad - o.at(k)
+        let dk = d.at(k)
+        if dk.abs() < 1e-15 {
+            if lo > 0.0 || hi < 0.0 { return std.f64.INFINITY }
+        } else {
+            let t0 = lo / dk
+            let t1 = hi / dk
+            near = near.max(t0.min(t1))
+            far = far.min(t0.max(t1))
+        }
+    }
+    if near <= far { near * (1.0 - 1e-14) } else { std.f64.INFINITY }
+}
+
+/// Nearest-first search along a ray. `visit` lowers `best_t` when it finds a closer hit.
+pub fn Bvh4.traverse_ray_ordered(b: Bvh4, origin: sculta.math.Vec3, dir: sculta.math.Vec3, pad: f64, mut best_t: f64, visit: ([u32], mut f64) -> ()) {
+    if b.nodes.len() == 0 { return }
+    let first = ray_enter(origin, dir, b.root_aabb, best_t, pad)
+    if first == std.f64.INFINITY { return }
+    let nodes = b.nodes.view_of()
+    let indices = b.indices.view_of()
+    let stack: [(f64, u32); 64] = [(first, 0); 64]
+    let top: u64 = 1
+    while top > 0 {
+        top -= 1
+        let (d, ni) = stack[top]
+        if d > best_t { continue }
+        let n = nodes[ni.to_u64()]
+        let base = top
+        for lane in 0..4 {
+            let c = n.child[lane]
+            if c != EMPTY_CHILD {
+                let t = ray_enter(origin, dir, lane_box(n, lane), best_t, pad)
+                if t != std.f64.INFINITY && t <= best_t {
+                    let count = n.count[lane].to_u64()
+                    if count > 0 {
+                        visit(indices[c.to_u64()..c.to_u64() + count], mut best_t)
+                    } else {
+                        push_far_first(mut stack, base, top, (t, c))
+                        top += 1
+                    }
+                }
+            }
+        }
+    }
+}

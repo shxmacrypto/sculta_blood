@@ -1,0 +1,192 @@
+namespace sculta.ops
+
+pub fn at(m: sculta.mesh.PolyMesh, x: f64, y: f64, z: f64) -> sculta.mesh.PolyMesh {
+    let r = m.clone()
+    r.translate(sculta.math.v3(x, y, z))
+    r
+}
+
+pub fn is_solid(m: sculta.mesh.PolyMesh) -> bool { !counts(m).contains("BAD") }
+
+pub fn cut(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    sculta.boolean.boolean_op(a, b, .Difference, .None, 3)?
+}
+
+pub fn joined(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    sculta.boolean.boolean_op(a, b, .Union, .None, 3)?
+}
+
+pub fn tris(m: sculta.mesh.PolyMesh) -> u64 { sculta.invariants.MeshInvariants.compute(m).tris }
+
+pub fn solid_props() -> Vec<sculta.mesh.PolyMesh> fails { sculta.Error } {
+    let block = sculta.primitives.make_box(3.0, 2.4, 0.8, 1)
+    let boss = at(sculta.primitives.make_box(1.4, 1.2, 0.8, 2), 0.2, 0.0, 0.7)
+    let bored = cut(sculta.primitives.make_box(3.0, 2.4, 1.2, 1), sculta.primitives.make_cylinder(0.6, 3.0, 28, 2))?
+    [sculta.primitives.make_cylinder(1.3, 1.6, 36, 1), joined(block, boss)?, bored, sculta.primitives.make_box(3.0, 2.4, 1.8, 1)]
+}
+
+test "every rim and edge bevel of four props is solid" {
+    let props = solid_props()?
+    let bare: u64 = 0
+    for p in 0..props.len() {
+        let words: Vec<sculta.selector.EdgeSelector> = [.OuterRim, .BottomRim, .TopRim, .Sharp { min_deg: 50.0 }, .Vertical, .All]
+        for sel in words {
+            if sel.select(props[p]).len() == 0 {
+                bare += 1
+                continue
+            }
+            for n in 1..4 {
+                let m = bevel_edges(props[p], sel, 0.07, n, 10)?
+                assert is_solid(m)
+                assert !sculta.boolean.has_self_intersections(m)
+            }
+        }
+    }
+    assert bare <= 1
+}
+
+test "box bevels add a known number of triangles" {
+    let b = sculta.primitives.make_box(2.0, 2.0, 2.0, 1)
+    for s in 1..4 {
+        let n: u64 = s
+        assert tris(bevel_edges(b, .Vertical, 0.05, n, 10)?) == 12 + 16 * n
+        assert tris(bevel_edges(b, .All, 0.05, n, 10)?) == 12 + 24 * n + 8 * n * n
+    }
+}
+
+test "top then bottom rim equals both rims" {
+    let nut = sculta.primitives.make_cylinder(1.0, 0.8, 6, 1)
+    let both = bevel_edges(nut, .OuterRim, 0.1, 1, 2)?
+    let a = bevel_edges(bevel_edges(nut, .TopRim, 0.1, 1, 2)?, .BottomRim, 0.1, 1, 3)?
+    let b = bevel_edges(bevel_edges(nut, .BottomRim, 0.1, 1, 2)?, .TopRim, 0.1, 1, 3)?
+    for m in [a.clone(), b] {
+        assert is_solid(m) && near(m.signed_volume(), both.signed_volume(), 1e-9)
+        assert near(m.aabb().max.x, 1.0, 1e-9) && near(m.aabb().min.x, -1.0, 1e-9)
+    }
+    let bore = sculta.primitives.make_cylinder(0.5, 1.2, 32, 4)
+    assert near(cut(a, bore)?.signed_volume(), cut(both, bore)?.signed_volume(), 1e-9)
+}
+
+test "wide bevels on thin parts are held back" {
+    let bar = bevel_edges(sculta.primitives.make_box(0.2, 4.0, 4.0, 1), .TopRim, 0.5, 3, 2)?
+    assert is_solid(bar) && !sculta.boolean.has_self_intersections(bar)
+    let rod = bevel_edges(sculta.primitives.make_cylinder(0.5, 4.0, 24, 1), .OuterRim, 0.9, 3, 2)?
+    assert is_solid(rod) && !sculta.boolean.has_self_intersections(rod)
+    let tiny = bevel_edges(sculta.primitives.make_box(0.002, 0.002, 0.001, 1), .OuterRim, 0.0002, 2, 2)?
+    assert is_solid(tiny) && is_solid(shell_solid(tiny, 0.0002, true, 3)?)
+}
+
+test "corners bevel the same before and after a hole" {
+    let plate = sculta.primitives.make_box(4.0, 2.0, 0.4, 1)
+    let hole = sculta.primitives.make_cylinder(0.5, 1.0, 32, 2)
+    let after = bevel_edges(cut(plate, hole)?, .Vertical, 0.2, 3, 4)?
+    let before = cut(bevel_edges(plate, .Vertical, 0.2, 3, 4)?, hole)?
+    assert counts(after).ends_with("g=1")
+    assert near(after.signed_volume(), before.signed_volume(), 1e-3)
+    assert (try bevel_edges(sculta.primitives.make_cylinder(1.0, 0.4, 32, 1), .Vertical, 0.1, 1, 2)).is_err()
+}
+
+test "a rounded edge keeps more than a flat one" {
+    let b = sculta.primitives.make_box(2.0, 2.0, 2.0, 1)
+    let (flat, w1) = bevel_edges_with_warning(b, .All, 0.3, 1, 2)?
+    let (round, w4) = bevel_edges_with_warning(b, .All, 0.3, 4, 3)?
+    assert is_solid(flat) && is_solid(round) && w1.is_none() && w4.is_none()
+    assert round.faces.len() > 4 * flat.faces.len()
+    assert round.signed_volume() > flat.signed_volume()
+}
+
+test "bevels do not vary between runs" {
+    let b = sculta.primitives.make_box(2.0, 1.0, 1.0, 1)
+    let first = bevel_edges(b, .All, 0.1, 3, 2)?
+    for _ in 0..8 {
+        let again = bevel_edges(b, .All, 0.1, 3, 2)?
+        assert again.corners == first.corners && again.verts == first.verts
+    }
+}
+
+test "all skips flat diagonals and rims tell of holes" {
+    let plate = sculta.curves.make_extrude_2d_with_holes([(0.0f64, 0.0f64), (3.0, 0.0), (3.0, 1.25), (0.0, 1.25)], [[(0.5f64, 0.375f64), (0.5, 0.875), (1.25, 0.875), (1.25, 0.375)]], 0.0, 0.2, 1)?
+    let removed = 0.02 * 0.02 * (8.5 + 2.5)
+    let whole = plate.signed_volume()
+    let all = bevel_edges(plate, .All, 0.02, 1, 2)?
+    let sharp = bevel_edges(plate, .Sharp { min_deg: 35.0 }, 0.02, 1, 2)?
+    assert counts(all) == counts(sharp) && is_solid(all)
+    assert near(all.signed_volume(), sharp.signed_volume(), 1e-9)
+    assert near(whole - all.signed_volume(), removed, 1e-4)
+    let level = bevel_edges(plate, .Horizontal, 0.02, 1, 3)?
+    assert is_solid(level) && near(whole - level.signed_volume(), removed, 1e-4)
+    let rims: Vec<(sculta.selector.EdgeSelector, str, str)> = [(.TopRim, "top_rim", "between(top, sides)"), (.BottomRim, "bottom_rim", "between(bottom, sides)"), (.OuterRim, "outer_rim", "between(top, sides)")]
+    for r in rims {
+        let (m, warning) = bevel_edges_with_warning(plate, r.0, 0.02, 1, 4)?
+        assert is_solid(m)
+        let said = warning ?? "nothing"
+        assert said.contains(r.1) && said.contains("skipped 1 hole rim") && said.contains(r.2)
+    }
+}
+
+test "a bevel on a bored plate is solid" {
+    let bored = cut(sculta.primitives.make_box(4.0, 2.0, 0.4, 1), sculta.primitives.make_cylinder(0.45, 1.0, 24, 2))?
+    assert is_solid(bevel_edges(bored, .All, 0.03, 1, 4)?)
+    assert is_solid(bevel_edges(sculta.primitives.make_box(2.0, 2.0, 2.0, 5), .Vertical, 0.15, 2, 6)?)
+}
+
+/// A box with a red top.
+priv fn red_top(x: f64, y: f64, z: f64) -> sculta.mesh.PolyMesh {
+    let m = sculta.primitives.make_box(x, y, z, 1)
+    if m.materials.len() == 0 { m.materials.push(sculta.mesh.Material.default()) }
+    m.materials.push(sculta.mesh.Material { name: "red", color: [1.0, 0.0, 0.0, 1.0], ..sculta.mesh.Material.default() })
+    for f in 0..m.faces.len() { if m.face_normal(f).z > 0.9 { m.faces[f].mat_id = 1 } }
+    m
+}
+
+test "bevels keep the material of each side" {
+    let m = bevel_edges(red_top(2.0, 2.0, 1.0), .Vertical, 0.1, 1, 2)?
+    assert m.materials.len() == 2
+    for f in 0..m.faces.len() { assert (m.materials[m.faces[f].mat_id.to_u64()].name == "red") == (m.face_normal(f).z > 0.9) }
+    let r = bevel_edges(red_top(2.0, 2.0, 1.0), .TopRim, 0.1, 1, 2)?
+    assert is_solid(r) && r.materials.len() == 2
+    for f in 0..r.faces.len() { if r.face_normal(f).z > 0.9 { assert r.materials[r.faces[f].mat_id.to_u64()].name == "red" } }
+}
+
+test "a squeezed bevel says that faces fold" {
+    let g = subsurf_catmull_clark(sculta.primitives.make_gear(17, 0.21, 0.72, 20.0, 0.0, 1)?, 1, 2)
+    assert refusal(try bevel_edges(g, .All, 0.16, 1, 3)).contains("folds faces through each other")
+    assert is_solid(bevel_edges(sculta.primitives.make_gear(12, 0.5, 0.5, 20.0, 0.0, 1)?, .All, 0.05, 1, 2)?)
+    assert is_solid(bevel_edges(sculta.primitives.make_box(2.0, 2.0, 1.0, 1), .All, 0.2, 1, 2)?)
+}
+
+test "a bevel never opens a closed solid" {
+    let g = sculta.primitives.make_gear(22, 0.64, 0.14, 20.0, 0.0, 1)?
+    let twice = bevel_edges(bevel_edges(g, .All, 0.24, 1, 2)?, .All, 0.22, 1, 3)?
+    match try bevel_edges(twice, .TopRim, 0.29, 1, 4) {
+        .Ok(m) => { assert is_solid(m) },
+        .Err(e) => { assert e.msg.contains("would leave an open surface") },
+    }
+    assert refusal(try bevel_edges(twice, sculta.selector.EdgeSelector.parse_simple("on:z>0.069")?, 0.29, 1, 4)).contains("would leave an open surface")
+}
+
+test "a bevel cuts the corner off a side made of several faces" {
+    // The floor around the boss is split into triangles that meet at the corners of the block.
+    let step = solid_props()?[1].clone()
+    for n in [1u64, 2, 3] {
+        let m = bevel_edges(step, .Vertical, 0.07, n, 10)?
+        assert is_solid(m) && !sculta.boolean.has_self_intersections(m)
+        let i = sculta.invariants.MeshInvariants.compute(m)
+        assert near(i.signed_volume, 6.923, 0.003)
+        for f in 0..m.faces.len() {
+            let c = m.face_normal(f)
+            if near(c.z.abs(), 1.0, 1e-6) {
+                let z = m.verts[m.loop_of(f)[0].to_u64()].z
+                assert if z < 0.0 { c.z < 0.0 } else { c.z > 0.0 }
+            }
+        }
+    }
+}
+
+test "a bevel on a cut torus is solid or refused" {
+    let t = cut(sculta.primitives.make_torus(0.69, 0.39, 32, 16, 1), at(sculta.primitives.make_torus(0.7, 0.2, 32, 16, 2), -0.89, -1.57, -0.02))?
+    match try bevel_edges(t, .All, 0.1, 1, 4) {
+        .Ok(m) => { assert is_solid(m) },
+        .Err(e) => { assert e.msg.contains("would leave an open surface") },
+    }
+}

@@ -1,0 +1,73 @@
+namespace sculta.ops
+
+test "imprints match the reference" {
+    let slab = sculta.primitives.make_box(20.0, 20.0, 4.0, 1)
+    let square = imprint_curves_on_faces(slab, [.Poly2D { pts: [(-4.0f64, -4.0f64), (4.0, -4.0), (4.0, 4.0), (-4.0, 4.0)], closed: true }], .Some(.Top), "imprint", 2)?
+    assert summary(square) == "V=12 F=15 g=0 vol=1600.000 back(1) bottom(1) front(1) imprint(2) left(1) right(1) top(10)"
+    let area: f64 = 0.0
+    for f in 0..square.faces.len() { if square.has_tag(f, "imprint") { area += square.face_area(f) } }
+    assert near(area, 64.0, 1e-9)
+    let line: Vec<sculta.math.Vec3> = [sculta.math.v3(-10.0, 0.0, 2.0), sculta.math.v3(10.0, 0.0, 2.0)]
+    let split = imprint_curves_on_faces(slab, [.Poly3D { pts: line, closed: false }], .None, "imprint", 2)?
+    assert summary(split) == "V=10 F=9 g=0 vol=1600.000 back(1) bottom(1) front(1) imprint_split(2) left(1) right(1) top(4)"
+    let over = imprint_curves_on_faces(slab, [.Poly2D { pts: [(-4.0f64, -4.0f64), (14.0, -4.0), (14.0, 4.0), (-4.0, 4.0)], closed: true }], .Some(.Top), "imprint", 2)?
+    assert summary(over) == "V=12 F=13 g=0 vol=1600.000 back(1) bottom(1) front(1) imprint(2) left(1) right(1) top(8)"
+}
+
+test "imprinted text matches the reference" {
+    let slab = sculta.primitives.make_box(120.0, 40.0, 10.0, 1)
+    let outline = extract_mesh_imprint_segments(sculta.primitives.make_text_3d("PART 01", 12.0, 1.0, 2)?)?
+    let m = imprint_curves_on_faces(slab, [.Segments2D(outline)], .Some(.Top), "imprint", 3)?
+    assert summary(m) == "V=248 F=487 g=0 vol=48000.000 back(1) bottom(1) front(1) imprint(120) left(1) right(1) top(482)"
+}
+
+test "the outline of a disc has one segment per side" {
+    let disc = sculta.primitives.make_cylinder(1.0, 0.5, 24, 1)
+    let a = extract_mesh_imprint_segments(disc)?
+    assert a.len() == 24
+    assert a == extract_mesh_imprint_segments(disc)?
+}
+
+test "imprint refusals" {
+    let slab = sculta.primitives.make_box(20.0, 20.0, 4.0, 1)
+    let away: ImprintCurve = .Poly2D { pts: [(30.0f64, 30.0f64), (40.0, 30.0), (40.0, 40.0)], closed: true }
+    assert refusal(try imprint_curves_on_faces(slab, [away.clone()], .Some(.Top), "imprint", 2)) == "imprint: curves did not intersect any selected planar face"
+    assert refusal(try imprint_curves_on_faces(slab, [], .Some(.Top), "imprint", 2)) == "imprint: no curves provided"
+    assert refusal(try imprint_curves_on_faces(sculta.mesh.PolyMesh.new(), [away], .None, "imprint", 2)) == "imprint: target mesh is empty"
+}
+
+priv fn spacing(du: Option<f64>, dv: Option<f64>, d: f64) -> FaceGridOptions { FaceGridOptions { du, dv, width: 0.1, depth: d, ..FaceGridOptions.default() } }
+
+test "face grids match the reference" {
+    let slab = sculta.primitives.make_box(6.0, 4.0, 1.0, 1)
+    assert summary(grid_on_faces(slab, .Top, spacing(.Some(1.5), .Some(1.0), 0.1), 2)?) == "V=200 F=360 g=16 vol=0.384 bottom(130) grid(360) hole(64) side(36) top(130)"
+    let disc = sculta.primitives.make_cylinder(2.0, 1.0, 24, 1)
+    assert summary(grid_on_faces(disc, .Top, spacing(.Some(0.7), .Some(0.9), 0.2), 2)?) == "V=256 F=428 g=12 vol=0.589 bottom(150) grid(428) hole(48) side(80) top(150)"
+    assert summary(grid_on_faces(slab, .All, spacing(.Some(1.0), .Some(1.0), 0.1), 2)?) == "V=944 F=1224 g=48 vol=1.292 bottom(376) grid(1224) hole(192) side(280) top(376)"
+}
+
+test "a grid goes around a window" {
+    let plate = sculta.curves.make_extrude_2d_with_holes([(0.0f64, 0.0f64), (6.0, 0.0), (6.0, 4.0), (0.0, 4.0)], [[(2.0f64, 1.0f64), (2.0, 3.0), (4.0, 3.0), (4.0, 1.0)]], 0.0, 0.4, 1)?
+    assert summary(grid_on_faces(plate, .Top, spacing(.Some(1.5), .Some(1.5), 0.1), 2)?) == "V=152 F=244 g=5 vol=0.252 bottom(84) grid(244) hole(38) side(38) top(84)"
+}
+
+test "a grid follows a leaning panel" {
+    let v = [sculta.math.v3(0.0, 0.0, 0.0), sculta.math.v3(6.0, 0.0, 0.0), sculta.math.v3(5.0, 1.0, 6.0), sculta.math.v3(1.0, 1.0, 6.0)]
+    let panel = sculta.primitives.make_facets(v, [[0u64, 1, 2, 3]], .Some(0.1), -1.0, .Some(["facade"]), 1)?
+    let o = FaceGridOptions { du: .Some(1.5), dv: .Some(2.0), width: 0.08, depth: 0.15, origin: sculta.math.ZERO, offset: 1.0 }
+    let bars = grid_on_faces(panel, .Tag("outer"), o, 2)?
+    let i = sculta.invariants.MeshInvariants.compute(bars)
+    assert i.watertight && i.non_manifold_edges == 0 && i.boundary_edges == 0
+    let bb = bars.aabb()
+    assert bb.min.x >= -1e-6 && bb.max.x <= 6.0 + 1e-6
+}
+
+test "grid refusals" {
+    let slab = sculta.primitives.make_box(6.0, 4.0, 1.0, 1)
+    assert refusal(try grid_on_faces(slab, .Top, FaceGridOptions { width: -0.1, ..FaceGridOptions.default() }, 2)) == "grid_on: bar width 'w' must be finite and > 0 (got -0.1)"
+    assert refusal(try grid_on_faces(slab, .Top, spacing(.Some(0.0), .None, 0.1), 2)) == "grid_on: spacing 'du' must be finite and > 0 (got 0)"
+    assert refusal(try grid_on_faces(slab, .Top, spacing(.None, .Some(std.f64.NAN), 0.1), 2)) == "grid_on: spacing 'dv' must be finite and > 0 (got NaN)"
+    assert refusal(try grid_on_faces(slab, .Top, spacing(.Some(1.0), .None, 0.0), 2)) == "grid_on: bar depth 'd' must be finite and > 0 (got 0)"
+    assert refusal(try grid_on_faces(sculta.mesh.PolyMesh.new(), .Top, FaceGridOptions.default(), 2)) == "grid_on: target mesh is empty"
+    assert (try grid_on_faces(slab, .Tag("nope"), FaceGridOptions.default(), 2)).is_err()
+}

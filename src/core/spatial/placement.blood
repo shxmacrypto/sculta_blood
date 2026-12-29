@@ -1,0 +1,151 @@
+namespace sculta.spatial
+
+/// Move `mesh` so that its `min`, `center` or `max` along `axis` ('x', 'y', 'z') is `target`.
+pub fn align_mesh(mut mesh: sculta.mesh.PolyMesh, axis: u32, mode: str, target: f64) fails { sculta.Error } {
+    let bb = mesh.aabb()
+    if !bb.is_valid() { return }
+    let lower = if axis >= 'A' && axis <= 'Z' { axis + 32 } else { axis }
+    if lower < 'x' || lower > 'z' {
+        let name = ""
+        if std.text.Char.check(axis) is .Some(c) { std.text.push_char(mut name, c) } else { name.push("?") }
+        fail sculta.Error { msg: "invalid align axis '$name' (use x, y, z)" }
+    }
+    let ax = (lower - 'x').to_u64()
+    let mn = bb.min.at(ax)
+    let mx = bb.max.at(ax)
+    let m = std.text.lower(mode)
+    let cur = if m == "min" || m == "bottom" || m == "left" || m == "front" || m == "lo" {
+        mn
+    } else if m == "max" || m == "top" || m == "right" || m == "back" || m == "hi" {
+        mx
+    } else if m == "center" || m == "mid" || m == "middle" {
+        0.5 * (mn + mx)
+    } else {
+        fail sculta.Error { msg: "invalid align mode '$mode' (use min, center, max)" }
+    }
+    let d = target - cur
+    mesh.translate(sculta.math.v3(if ax == 0 { d } else { 0.0 }, if ax == 1 { d } else { 0.0 }, if ax == 2 { d } else { 0.0 }))
+}
+
+/// Put `mesh` on top of `base`: `mesh.min.z = base.max.z + gap`.
+pub fn place_on_mesh(mut mesh: sculta.mesh.PolyMesh, base: sculta.mesh.PolyMesh, gap: f64) {
+    let bb_base = base.aabb()
+    let bb = mesh.aabb()
+    if bb_base.is_valid() && bb.is_valid() {
+        mesh.translate(sculta.math.v3(0.0, 0.0, (bb_base.max.z + gap) - bb.min.z))
+    }
+}
+
+/// Result of a revolute or prismatic clearance sweep.
+pub struct SweepClearanceReport {
+    /// Below 0 when some pose penetrates the obstacle.
+    pub min_clearance: f64
+    pub colliding: bool
+    /// Degrees or travel distance at the worst pose.
+    pub worst_param: f64
+    pub hit_point: [f64; 3]
+    pub samples_tested: u64
+}
+
+pub fn SweepClearanceReport.summary(r: SweepClearanceReport, kind: str, moving: str, obstacle: str, unit: str) -> str {
+    let at = "${std.text.fmt_f64_fixed_ties_even(r.worst_param, 2)}$unit"
+    if r.colliding {
+        let s = "$kind($moving, $obstacle): COLLIDING at $at hit="
+        push_fixed(mut s, r.hit_point, 3)
+        s.push(" (samples=${r.samples_tested})")
+        s
+    } else {
+        "$kind($moving, $obstacle): CLEAR min_dist=${std.text.fmt_f64_fixed_ties_even(r.min_clearance, 4)} at $at (samples=${r.samples_tested})"
+    }
+}
+
+/// `steps + 1` poses from 0 to `max`, and the two overtravel extremes.
+priv fn sweep_samples(max: f64, steps: u64, tol: f64) -> Vec<f64> {
+    let n = std.num.clamp(steps, 2, 256)
+    let vals: Vec<f64> = Vec.with_capacity(n + 3)
+    for i in 0..=n { vals.push(max * i.to_f64() / n.to_f64()) }
+    if tol.is_finite() && tol > 0.0 {
+        let sign = if max >= 0.0 { 1.0 } else { -1.0 }
+        vals.push(-sign * tol)
+        vals.push(max + sign * tol)
+    }
+    vals
+}
+
+/// Pose `moving` at each sample and keep the worst clearance against `obstacle`.
+priv fn sweep(
+    moving: sculta.mesh.PolyMesh,
+    obstacle: sculta.mesh.PolyMesh,
+    samples: [f64],
+    pose: (sculta.math.Vec3, f64) -> sculta.math.Vec3,
+) -> SweepClearanceReport {
+    let best = std.f64.INFINITY
+    let worst = 0.0
+    let hit: [f64; 3] = [0.0, 0.0, 0.0]
+    let posed = moving.clone()
+    for t in samples {
+        for i in 0..moving.verts.len() { posed.verts[i] = pose(moving.verts[i], t) }
+        let rep = clearance(posed, obstacle)
+        if rep.intersecting {
+            return SweepClearanceReport {
+                min_clearance: -1e-6, colliding: true, worst_param: t, hit_point: rep.closest_a,
+                samples_tested: samples.len(),
+            }
+        }
+        let d = if rep.flush_contact { 0.0 } else { rep.min_distance }
+        if d < best {
+            best = d
+            worst = t
+            hit = rep.closest_a
+        }
+    }
+    SweepClearanceReport {
+        min_clearance: if best.is_finite() { best } else { 0.0 }, colliding: false, worst_param: worst,
+        hit_point: hit, samples_tested: samples.len(),
+    }
+}
+
+/// Sweep `moving` around `(origin, axis)` from 0 to `deg` degrees.
+pub fn swing_clearance(
+    moving: sculta.mesh.PolyMesh,
+    obstacle: sculta.mesh.PolyMesh,
+    origin: sculta.math.Vec3,
+    axis: sculta.math.Vec3,
+    deg: f64,
+    steps: u64,
+    tol_deg: f64,
+) -> SweepClearanceReport fails { sculta.Error } {
+    if !deg.is_finite() || !tol_deg.is_finite() || tol_deg < 0.0 {
+        fail sculta.Error { msg: "swing_clear: deg must be finite and tol >= 0" }
+    }
+    if axis.len_sq() <= 1e-18 || !axis.is_finite() {
+        fail sculta.Error { msg: "swing_clear: axis must be a non-zero finite vector" }
+    }
+    let k = axis.normalized()
+    let samples = sweep_samples(deg, steps, tol_deg)
+    sweep(moving, obstacle, samples, { p, ang =>
+        let (s, c) = std.f64.sin_cos(sculta.math.to_radians(ang))
+        let v = p.sub(origin)
+        origin.add(v.mul(c)).add_scaled(k.cross(v), s).add_scaled(k, k.dot(v) * (1.0 - c))
+    })
+}
+
+/// Sweep `moving` along `dir` from 0 to `dist`.
+pub fn slide_clearance(
+    moving: sculta.mesh.PolyMesh,
+    obstacle: sculta.mesh.PolyMesh,
+    dir: sculta.math.Vec3,
+    dist: f64,
+    steps: u64,
+    tol_dist: f64,
+) -> SweepClearanceReport fails { sculta.Error } {
+    if !dist.is_finite() || !tol_dist.is_finite() || tol_dist < 0.0 {
+        fail sculta.Error { msg: "slide_clear: dist must be finite and tol >= 0" }
+    }
+    if dir.len_sq() <= 1e-18 || !dir.is_finite() {
+        fail sculta.Error { msg: "slide_clear: dir must be a non-zero finite vector" }
+    }
+    let unit_dir = dir.normalized()
+    let samples = sweep_samples(dist, steps, tol_dist)
+    sweep(moving, obstacle, samples, { p, t => p.add(unit_dir.mul(t)) })
+}

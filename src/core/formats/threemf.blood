@@ -1,0 +1,440 @@
+namespace sculta.formats
+
+priv const MAX_DEPTH: u64 = 32
+/// Vertices, triangles and components one part may walk; stops component graphs that multiply.
+priv const MAX_WORK: u64 = 4000000
+priv const NONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+priv const XF_IDENTITY: [f64; 12] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+
+priv struct Component {
+    object_id: u64
+    path: Option<str>
+    xf: [f64; 12]
+}
+
+priv struct Object {
+    id: u64 = 0
+    name: Option<str> = .None
+    pid: u64 = NONE
+    pindex: u64 = NONE
+    verts: Vec<sculta.math.Vec3> = []
+    /// Three indices per triangle.
+    tris: Vec<u64> = []
+    /// `pid`, `p1` per triangle.
+    paint: Vec<(u64, u64)> = []
+    components: Vec<Component> = []
+}
+
+priv struct Item {
+    object_id: u64
+    xf: [f64; 12]
+    part_number: Option<str>
+}
+
+priv struct Group {
+    names: Vec<str> = []
+    colors: Vec<[f32; 4]> = []
+}
+
+priv struct Model {
+    path: str = ""
+    unit: sculta.units.Unit = .Millimeter
+    group_of: Map<u64, u64> = Map.new()
+    groups: Vec<Group> = []
+    object_of: Map<u64, u64> = Map.new()
+    objects: Vec<Object> = []
+    order: Vec<u64> = []
+    items: Vec<Item> = []
+}
+
+priv fn parse_transform(s: str) -> [f64; 12] fails { sculta.Error } {
+    let m = XF_IDENTITY
+    let b = std.bytes.of_str(s)
+    let spans: Vec<(u64, u64)> = []
+    words(b, 0, b.len(), ' ', mut spans)
+    for i in 0..spans.len() {
+        if i >= 12 { fail sculta.Error { msg: "3MF transform has more than 12 numbers" } }
+        let tok = b[spans[i].0..spans[i].1]
+        let v = parse_f64(tok) ?? fail sculta.Error { msg: "invalid 3MF transform number '${text_of(tok)}': invalid float literal" }
+        if !v.is_finite() { fail sculta.Error { msg: "3MF transform contains non-finite number" } }
+        m[i] = v
+    }
+    if spans.len() != 12 { fail sculta.Error { msg: "3MF transform expected 12 numbers, got ${spans.len()}" } }
+    m
+}
+
+/// `child` followed by `parent`.
+priv fn compose(a: [f64; 12], b: [f64; 12]) -> [f64; 12] {
+    let out = XF_IDENTITY
+    for r in 0..3 {
+        for c in 0..3 { out[r * 3 + c] = a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c] }
+    }
+    for c in 0..3 { out[9 + c] = a[9] * b[c] + a[10] * b[3 + c] + a[11] * b[6 + c] + b[9 + c] }
+    out
+}
+
+priv fn move_point(m: [f64; 12], p: sculta.math.Vec3) -> sculta.math.Vec3 {
+    sculta.math.v3(
+        p.x * m[0] + p.y * m[3] + p.z * m[6] + m[9],
+        p.x * m[1] + p.y * m[4] + p.z * m[7] + m[10],
+        p.x * m[2] + p.y * m[5] + p.z * m[8] + m[11],
+    )
+}
+
+priv fn det(m: [f64; 12]) -> f64 {
+    m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6])
+}
+
+priv fn hex_color(s: str) -> Option<[f32; 4]> {
+    let b = std.bytes.of_str(s)
+    let (x, y) = trimmed(b, 0, b.len())
+    if x >= y || b[x] != '#' { return .None }
+    let n = y - x - 1
+    if n != 6 && n != 8 { return .None }
+    let c: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+    for i in 0..n / 2 {
+        let at = x + 1 + i * 2
+        let v = parse_hex(b[at..at + 2]) ?? return .None
+        c[i] = v.to_f32() / 255.0
+    }
+    .Some(c)
+}
+
+priv fn model_unit(s: str) -> sculta.units.Unit {
+    let name = lower_str(s.trim())
+    match name.clone() {
+        "micron" | "um" => .Micrometer,
+        "centimeter" | "cm" => .Centimeter,
+        "meter" | "m" => .Meter,
+        "inch" | "in" => .Inch,
+        "foot" | "ft" => .Foot,
+        _ => .Millimeter,
+    }
+}
+
+priv fn need_attr(x: Xml, key: str, missing: str) -> str fails { sculta.Error } {
+    x.attr(key) ?? fail sculta.Error { msg: missing.clone() }
+}
+
+priv fn attr_index(x: Xml, key: str) -> u64 { x.attr_u64(key) ?? NONE }
+
+/// An id is a `u32`.
+priv fn attr_id(x: Xml, key: str) -> u64 {
+    let v = x.attr_u64(key) ?? NONE
+    if v > 0xFFFF_FFFF { NONE } else { v }
+}
+
+priv fn need_id(x: Xml, key: str, missing: str, what: str) -> u64 fails { sculta.Error } {
+    let s = need_attr(x, key, missing)?
+    let v = need_u64(std.bytes.of_str(s), what)?
+    if v > 0xFFFF_FFFF { fail sculta.Error { msg: "$what: number too large to fit in target type" } }
+    v
+}
+
+priv fn need_transform(x: Xml) -> [f64; 12] fails { sculta.Error } {
+    if x.attr("transform") is .Some(t) { return parse_transform(t)? }
+    XF_IDENTITY
+}
+
+priv fn keep_object(mut model: Model, move o: Object) {
+    let id = o.id
+    model.object_of.insert(id, model.objects.len())
+    model.objects.push(o)
+    model.order.push(id)
+}
+
+priv fn parse_model(src: [u8], path: str) -> Model fails { sculta.Error } {
+    let model = Model {}
+    model.path = path.clone()
+    let x = Xml.new()
+    let group = NONE
+    let obj = Object {}
+    let open = false
+    let total_verts: u64 = 0
+    let total_tris: u64 = 0
+    while x.next_tag(src)? {
+        let tag = x.local()
+        if x.is_end {
+            if tag == "basematerials" || tag == "colorgroup" {
+                group = NONE
+            } else if tag == "object" && open {
+                keep_object(mut model, std.mem.replace(mut obj, Object {}))
+                open = false
+            }
+            continue
+        }
+        match tag.clone() {
+            "model" => {
+                if x.attr("unit") is .Some(u) { model.unit = model_unit(u) }
+            },
+            "basematerials" | "colorgroup" => {
+                let id = attr_id(x, "id")
+                if id != NONE {
+                    let at = model.group_of.lookup(id) ?? {
+                        model.groups.push(Group {})
+                        model.group_of.insert(id, model.groups.len() - 1)
+                        model.groups.len() - 1
+                    }
+                    if !x.self_closing { group = at }
+                }
+            },
+            "base" => {
+                if group != NONE {
+                    model.groups[group].names.push(x.attr_or("name", "material"))
+                    let c: Option<[f32; 4]> = if x.attr("displaycolor") is .Some(v) { hex_color(v) } else { .None }
+                    model.groups[group].colors.push(c ?? [0.75, 0.78, 0.82, 1.0])
+                }
+            },
+            "color" => {
+                if group != NONE {
+                    let idx = model.groups[group].names.len()
+                    model.groups[group].names.push("color_$idx")
+                    let c: Option<[f32; 4]> = if x.attr("color") is .Some(v) { hex_color(v) } else { .None }
+                    model.groups[group].colors.push(c ?? [0.75, 0.78, 0.82, 1.0])
+                }
+            },
+            "object" => {
+                let id = need_id(x, "id", "3MF <object> missing id", "3MF <object> invalid id")?
+                let o = Object { id: id, name: x.attr("name"), pid: attr_id(x, "pid"), pindex: attr_index(x, "pindex") }
+                if x.self_closing {
+                    keep_object(mut model, move o)
+                } else {
+                    obj = o
+                    open = true
+                }
+            },
+            "vertex" => {
+                if !open { continue }
+                if total_verts >= MAX_IMPORT_VERTS { fail sculta.Error { msg: "3MF exceeds max vertex budget ($MAX_IMPORT_VERTS)" } }
+                let px = need_f64(std.bytes.of_str(need_attr(x, "x", "3MF <vertex> missing x")?), "3MF vertex x")?
+                let py = need_f64(std.bytes.of_str(need_attr(x, "y", "3MF <vertex> missing y")?), "3MF vertex y")?
+                let pz = need_f64(std.bytes.of_str(need_attr(x, "z", "3MF <vertex> missing z")?), "3MF vertex z")?
+                if !px.is_finite() || !py.is_finite() || !pz.is_finite() { fail sculta.Error { msg: "3MF contains non-finite vertex coordinate" } }
+                obj.verts.push(sculta.math.v3(px, py, pz))
+                total_verts += 1
+            },
+            "triangle" => {
+                if !open { continue }
+                if total_tris >= MAX_IMPORT_FACES { fail sculta.Error { msg: "3MF exceeds max face budget ($MAX_IMPORT_FACES)" } }
+                obj.tris.push(need_u64(std.bytes.of_str(need_attr(x, "v1", "3MF <triangle> missing v1")?), "3MF triangle v1")?)
+                obj.tris.push(need_u64(std.bytes.of_str(need_attr(x, "v2", "3MF <triangle> missing v2")?), "3MF triangle v2")?)
+                obj.tris.push(need_u64(std.bytes.of_str(need_attr(x, "v3", "3MF <triangle> missing v3")?), "3MF triangle v3")?)
+                obj.paint.push((attr_id(x, "pid"), attr_index(x, "p1")))
+                total_tris += 1
+            },
+            "component" => {
+                if !open { continue }
+                let id = need_id(x, "objectid", "3MF <component> missing objectid", "3MF component objectid")?
+                let xf = need_transform(x)?
+                let target: Option<str> = .None
+                if x.attr("path") is .Some(p) {
+                    let from: u64 = 0
+                    while from < p.len() && p.byte(from) == '/' { from += 1 }
+                    target = .Some(lower_str(p[from..]))
+                }
+                if obj.components.len() >= MAX_IMPORT_FACES { fail sculta.Error { msg: "3MF exceeds max component budget ($MAX_IMPORT_FACES)" } }
+                obj.components.push(Component { object_id: id, path: target, xf: xf })
+            },
+            "item" => {
+                let id = need_id(x, "objectid", "3MF <item> missing objectid", "3MF build item objectid")?
+                if model.items.len() >= 4096 { fail sculta.Error { msg: "3MF exceeds max build item budget (4096)" } }
+                let xf = need_transform(x)?
+                model.items.push(Item { object_id: id, xf: xf, part_number: x.attr("partnumber") })
+            },
+            _ => {},
+        }
+    }
+    model
+}
+
+priv struct Emitter {
+    out: sculta.mesh.PolyMesh
+    weld: Weld
+    /// `(model, pid, index, slot)` of the materials already added.
+    slots: Vec<(u64, u64, u64, u16)>
+    tags: u32
+    faces: u64
+    work: u64
+}
+
+priv fn find_model(models: [Model], path: str) -> u64 {
+    let found = NONE
+    for i in 0..models.len() {
+        if models[i].path == path { found = i }
+    }
+    found
+}
+
+priv fn material_slot(mut e: Emitter, models: [Model], mi: u64, pid: u64, pindex: u64) -> Option<u16> {
+    if pid == NONE { return .None }
+    let idx = if pindex == NONE { 0 } else { pindex }
+    for s in e.slots {
+        if s.0 == mi && s.1 == pid && s.2 == idx { return .Some(s.3) }
+    }
+    let g = models[mi].group_of.lookup(pid) ?? return .None
+    if idx >= models[mi].groups[g].names.len() || e.out.materials.len() >= 60000 { return .None }
+    if e.out.materials.len() == 0 { e.out.materials.push(sculta.mesh.Material.default()) }
+    let slot = e.out.materials.len().to_u16()
+    add_material(mut e.out, models[mi].groups[g].names[idx], models[mi].groups[g].colors[idx])
+    e.slots.push((mi, pid, idx, slot))
+    .Some(slot)
+}
+
+priv fn spend(mut e: Emitter, n: u64) fails { sculta.Error } {
+    e.work += n
+    if e.work > MAX_WORK { fail sculta.Error { msg: "3MF component hierarchy exceeds the import work budget" } }
+}
+
+priv fn emit(mut e: Emitter, models: [Model], mi: u64, object_id: u64, xf: [f64; 12], depth: u64) fails { sculta.Error } {
+    if depth > MAX_DEPTH { fail sculta.Error { msg: "3MF component hierarchy exceeds maximum nesting depth" } }
+    let oi = models[mi].object_of.lookup(object_id) ?? fail sculta.Error { msg: "3MF object id $object_id not found in '${models[mi].path}'" }
+    let verts: [sculta.math.Vec3] = models[mi].objects[oi].verts
+    let tris: [u64] = models[mi].objects[oi].tris
+    spend(mut e, 1 + verts.len() + tris.len() / 3)?
+    let flip = det(xf) < 0.0
+    let local: Vec<u32> = Vec.with_capacity(verts.len())
+    for v in verts { local.push(e.weld.vertex(mut e.out, move_point(xf, v))) }
+    let n = local.len()
+    for t in 0..tris.len() / 3 {
+        if e.faces >= MAX_IMPORT_FACES { fail sculta.Error { msg: "3MF exceeds max face budget ($MAX_IMPORT_FACES)" } }
+        let i0 = tris[t * 3]
+        let i1 = tris[t * 3 + 1]
+        let i2 = tris[t * 3 + 2]
+        if i0 >= n || i1 >= n || i2 >= n { fail sculta.Error { msg: "3MF triangle vertex index out of bounds" } }
+        let a = local[i0]
+        let b = local[if flip { i2 } else { i1 }]
+        let c = local[if flip { i1 } else { i2 }]
+        if a == b || b == c || c == a { continue }
+        let fi = e.out.faces.len()
+        let _ = push_face(mut e.out, [a, b, c], e.tags)
+        e.faces += 1
+        let paint = models[mi].objects[oi].paint[t]
+        let pid = if paint.0 != NONE { paint.0 } else { models[mi].objects[oi].pid }
+        let pindex = if paint.1 != NONE { paint.1 } else { models[mi].objects[oi].pindex }
+        if material_slot(mut e, models, mi, pid, pindex) is .Some(slot) { e.out.faces[fi].mat_id = slot }
+    }
+    for i in 0..models[mi].objects[oi].components.len() {
+        let target = mi
+        if models[mi].objects[oi].components[i].path is .Some(p) {
+            target = find_model(models, p)
+            if target == NONE { fail sculta.Error { msg: "3MF referenced model '$p' not found in archive" } }
+        }
+        let comp_id = models[mi].objects[oi].components[i].object_id
+        let next = compose(models[mi].objects[oi].components[i].xf, xf)
+        emit(mut e, models, target, comp_id, next, depth + 1)?
+    }
+}
+
+priv fn build_part(models: [Model], mi: u64, object_id: u64, xf: [f64; 12]) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let e = Emitter { out: sculta.mesh.PolyMesh.new(), weld: Weld.new(64), slots: [], tags: 0, faces: 0, work: 0 }
+    e.tags = imported_tags(mut e.out)
+    emit(mut e, models, mi, object_id, xf, 0)?
+    let m = std.mem.replace(mut e.out, sculta.mesh.PolyMesh.new())
+    drop_unused_default_slot(mut m)
+    ensure_outward(mut m)
+    m
+}
+
+/// The model named by the package relationships, else `3D/3dmodel.model`, else the first `.model` (lower case).
+priv fn primary_path(entries: [sculta.codecs.ZipEntry]) -> Option<str> {
+    for i in 0..entries.len() {
+        if !eq_nocase(std.bytes.of_str(entries[i].name), "_rels/.rels") { continue }
+        if relationship_target(entries, entries[i].data) is .Some(t) { return .Some(t) }
+        break
+    }
+    for i in 0..entries.len() {
+        if eq_nocase(std.bytes.of_str(entries[i].name), "3d/3dmodel.model") { return .Some(lower_str(entries[i].name)) }
+    }
+    for i in 0..entries.len() {
+        let lower = lower_str(entries[i].name)
+        if lower.ends_with(".model") { return .Some(lower) }
+    }
+    .None
+}
+
+priv fn relationship_target(entries: [sculta.codecs.ZipEntry], rels: [u8]) -> Option<str> {
+    std.bytes.validate_utf8(rels) catch { std.Malformed { .. } => return .None }
+    let x = Xml.new()
+    // The Rust reader rejects the whole file on bad XML, so scan it all first.
+    let found: Option<str> = .None
+    loop {
+        let more = x.next_tag(rels) catch { sculta.Error { .. } => return .None }
+        if !more { break found }
+        if found.is_none() && !x.is_end && eq_nocase(std.bytes.of_str(x.local()), "relationship") {
+            let kind = lower_str(x.attr_or("type", ""))
+            if kind.ends_with("/3dmodel") && x.has("target") {
+                let target = x.attr_or("target", "")
+                let from: u64 = 0
+                while from < target.len() && target.byte(from) == '/' { from += 1 }
+                let clean = lower_str(target[from..])
+                for i in 0..entries.len() {
+                    if lower_str(entries[i].name) == clean {
+                        found = .Some(clean.clone())
+                        break
+                    }
+                }
+            }
+        }
+        continue()
+    }
+}
+
+/// The parts of a 3MF archive and the unit its coordinates are in.
+pub fn read_3mf_parts(bytes: [u8]) -> (sculta.units.Unit, Vec<(str, sculta.mesh.PolyMesh)>) fails { sculta.Error } {
+    if bytes.len() > MAX_IMPORT_BYTES { fail sculta.Error { msg: "3MF exceeds max size ($MAX_IMPORT_BYTES bytes)" } }
+    let entries = sculta.codecs.read_zip_entries(bytes, MAX_IMPORT_BYTES * 2)?
+    let primary = primary_path(entries) ?? fail sculta.Error { msg: "3MF archive does not contain a .model file" }
+    let models: Vec<Model> = []
+    for i in 0..entries.len() {
+        let name: str = entries[i].name.clone()
+        let from: u64 = 0
+        while from < name.len() && name.byte(from) == '/' { from += 1 }
+        let lower = lower_str(name[from..])
+        if lower.ends_with(".model") || lower == primary {
+            if models.len() >= 256 { fail sculta.Error { msg: "3MF exceeds max model budget (256)" } }
+            let _ = utf8(entries[i].data, "3MF model '$name'")?
+            models.push(parse_model(entries[i].data, lower)?)
+        }
+    }
+    let mi = find_model(models, primary)
+    if mi == NONE { fail sculta.Error { msg: "3MF primary model could not be loaded" } }
+    let unit = models[mi].unit
+    let parts: Vec<(str, sculta.mesh.PolyMesh)> = []
+    let used: Set<str> = Set.new()
+    let by_item = models[mi].items.len() > 0
+    let count = if by_item { models[mi].items.len() } else { models[mi].order.len() }
+    let budget: u64 = 0
+    for k in 0..count {
+        let id: u64 = 0
+        let xf = XF_IDENTITY
+        let raw: Option<str> = .None
+        if by_item {
+            id = models[mi].items[k].object_id
+            xf = models[mi].items[k].xf
+            raw = models[mi].items[k].part_number.clone()
+        } else {
+            id = models[mi].order[k]
+        }
+        if models[mi].object_of.lookup(id) is .Some(oi) {
+            if !by_item && models[mi].objects[oi].tris.len() == 0 && models[mi].objects[oi].components.len() == 0 { continue }
+            if raw.is_none() { raw = models[mi].objects[oi].name.clone() }
+        }
+        let m = build_part(models, mi, id, xf)?
+        if m.faces.len() == 0 { continue }
+        budget += m.faces.len()
+        if budget > MAX_IMPORT_FACES * 4 { fail sculta.Error { msg: "3MF exceeds max face budget ($MAX_IMPORT_FACES)" } }
+        let fallback = "object_${if by_item { k + 1 } else { id }}"
+        let chosen: str = raw ?? fallback.clone()
+        if chosen.trim().is_empty() { chosen = fallback }
+        parts.push((push_unique_name(chosen, mut used), m))
+    }
+    if parts.len() == 0 { fail sculta.Error { msg: "3MF archive contained no valid triangle meshes" } }
+    (unit, parts)
+}
+
+/// A 3MF archive as one mesh, in its own unit.
+pub fn read_3mf_bytes(bytes: [u8]) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let (_, parts) = read_3mf_parts(bytes)?
+    merge_parts(move parts, "3MF archive contained no valid triangle meshes")?
+}

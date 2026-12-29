@@ -1,0 +1,155 @@
+namespace sculta.deform
+
+// Closing a plane cut: stitch the open half-edges into loops and triangulate them.
+
+/// Directed edges `a << 32 | b` of every face, sorted.
+pub fn all_directed_edges(m: sculta.mesh.PolyMesh) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for fi in 0..m.faces.len() {
+        let l = m.loop_of(fi)
+        for ci in 0..l.len() {
+            out.push((l[ci].to_u64() << 32) | l[(ci + 1) % l.len()].to_u64())
+        }
+    }
+    std.slice.sort_u64(mut out.items.slice_mut(0, out.len()))
+    out
+}
+
+/// How often `key` occurs in the sorted list.
+pub fn count_of(sorted: [u64], key: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = sorted.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if sorted[mid] < key { lo = mid + 1 } else { hi = mid }
+    }
+    let n: u64 = 0
+    while lo + n < sorted.len() && sorted[lo + n] == key { n += 1 }
+    n
+}
+
+priv fn self_crossing(pts: [(f64, f64)]) -> bool {
+    let n = pts.len()
+    if n < 4 { return false }
+    for i in 0..n {
+        for j in i + 2..n {
+            if i == 0 && j == n - 1 { continue }
+            let a = pts[i]
+            let b = pts[(i + 1) % n]
+            let c = pts[j]
+            let d = pts[(j + 1) % n]
+            if orient(a, b, c) * orient(a, b, d) < 0.0 && orient(c, d, a) * orient(c, d, b) < 0.0 { return true }
+        }
+    }
+    false
+}
+
+@inline priv fn orient(p: (f64, f64), q: (f64, f64), r: (f64, f64)) -> f64 {
+    (q.0 - p.0) * (r.1 - p.1) - (q.1 - p.1) * (r.0 - p.0)
+}
+
+priv fn loop_points(flat: [(f64, f64)], ring: [u32]) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = Vec.with_capacity(ring.len())
+    for v in ring { out.push(flat[v.to_u64()]) }
+    out
+}
+
+/// Walk sorted `from << 32 | to` pairs into closed loops. At a vertex with several exits the
+/// first one counter-clockwise from the incoming edge is taken.
+priv fn stitch(pairs: [u64], flat: [(f64, f64)]) -> Option<Vec<Vec<u32>>> {
+    let used: Vec<bool> = Vec.filled(pairs.len(), false)
+    let loops: Vec<Vec<u32>> = []
+    for first in 0..pairs.len() {
+        if used[first] { continue }
+        used[first] = true
+        let start = (pairs[first] >> 32).to_u32()
+        let ring: Vec<u32> = [start]
+        let prev = start
+        let cur = pairs[first].to_u32()
+        let guard = pairs.len() + 2
+        while cur != start && guard > 0 {
+            guard -= 1
+            ring.push(cur)
+            let at = flat[cur.to_u64()]
+            let back = flat[prev.to_u64()]
+            let in_ang = std.f64.atan2(back.1 - at.1, back.0 - at.0)
+            let best = pairs.len()
+            let best_ang = std.f64.INFINITY
+            // The exits of `cur` are one run of the sorted pairs.
+            let lo: u64 = 0
+            let hi = pairs.len()
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if (pairs[mid] >> 32).to_u32() < cur { lo = mid + 1 } else { hi = mid }
+            }
+            let i = lo
+            while i < pairs.len() && (pairs[i] >> 32).to_u32() == cur {
+                if !used[i] {
+                    let p = flat[pairs[i].to_u32().to_u64()]
+                    let diff = std.f64.atan2(p.1 - at.1, p.0 - at.0) - in_ang
+                    while diff <= 0.0 { diff += std.f64.TAU }
+                    if diff < best_ang || best == pairs.len() {
+                        best_ang = diff
+                        best = i
+                    }
+                }
+                i += 1
+            }
+            if best == pairs.len() { return .None }
+            used[best] = true
+            prev = cur
+            cur = pairs[best].to_u32()
+        }
+        if cur != start || ring.len() < 3 { return .None }
+        loops.push(ring)
+    }
+    .Some(loops)
+}
+
+/// Triangulate the loops in `pairs` (`from << 32 | to`, sorted) as caps with `tags`, holes
+/// assigned to their smallest enclosing loop. `flat` holds every vertex in plane coordinates.
+/// Returns the number of triangles, or `None` when no cap can be built.
+pub fn cap_loops(mut out: sculta.mesh.PolyMesh, pairs: [u64], flat: [(f64, f64)], strict: bool, tags: u32, mat_id: u16, op_id: u32) -> Option<u64> {
+    let loops = stitch(pairs, flat)?
+    let outers: Vec<Vec<u32>> = []
+    let areas: Vec<f64> = []
+    let holes: Vec<Vec<u32>> = []
+    for i in 0..loops.len() {
+        let pts = loop_points(flat, loops[i])
+        if strict && self_crossing(pts) { return .None }
+        let area = sculta.curves.poly_area_2d(pts)
+        if area > 1e-12 {
+            outers.push(loops[i].clone())
+            areas.push(area)
+        } else if area < -1e-12 {
+            holes.push(loops[i].clone())
+        }
+    }
+    if outers.len() == 0 { return .None }
+    let owner: Vec<u64> = []
+    for h in 0..holes.len() {
+        let probe = flat[holes[h][0].to_u64()]
+        let best = outers.len()
+        for o in 0..outers.len() {
+            if (best == outers.len() || areas[o] < areas[best]) && sculta.curves.pt_in_poly_2d(probe, loop_points(flat, outers[o])) {
+                best = o
+            }
+        }
+        if best == outers.len() { return .None }
+        owner.push(best)
+    }
+    let count: u64 = 0
+    for o in 0..outers.len() {
+        let inner: Vec<(Vec<(f64, f64)>, Vec<u32>)> = []
+        for h in 0..holes.len() {
+            if owner[h] == o { inner.push((loop_points(flat, holes[h]), holes[h].clone())) }
+        }
+        let tris = sculta.curves.triangulate_polygon_with_holes_2d(loop_points(flat, outers[o]), outers[o], inner)
+        if tris.len() == 0 { return .None }
+        for t in tris {
+            push_tri(mut out, t[0], t[1], t[2], tags, mat_id, op_id)
+            count += 1
+        }
+    }
+    .Some(count)
+}

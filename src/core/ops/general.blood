@@ -1,0 +1,551 @@
+namespace sculta.ops
+
+/// One corner of a face at a vertex: the edge arrives from `prev` and leaves to `next`.
+@derive(Copy)
+pub struct Spoke { pub face: u32, pub prev: u32, pub next: u32, pub corner: u32 }
+
+/// The face corners at every vertex, in face order: those of `v` are `spokes[ends[v]..ends[v + 1]]`.
+pub struct Spokes { pub spokes: Vec<Spoke>, pub ends: Vec<u32> }
+
+pub fn Spokes.of(m: sculta.mesh.PolyMesh) -> Spokes {
+    let nv = m.verts.len()
+    // Counts go two places up, so that filling leaves the starts in place.
+    let ends: Vec<u32> = Vec.filled(nv + 2, 0)
+    let total: u64 = 0
+    for fi in 0..m.faces.len() {
+        for v in m.loop_of(fi) { ends[v.to_u64() + 2] += 1 }
+        total += m.faces[fi].n.to_u64()
+    }
+    for v in 0..nv { ends[v + 2] += ends[v + 1] }
+    let spokes: Vec<Spoke> = Vec.filled(total, Spoke { face: 0, prev: 0, next: 0, corner: 0 })
+    for fi in 0..m.faces.len() {
+        let l = m.loop_of(fi)
+        let start = m.faces[fi].start
+        for i in 0..l.len() {
+            let at = l[i].to_u64() + 1
+            let prev = l[if i == 0 { l.len() - 1 } else { i - 1 }]
+            let next = l[if i + 1 < l.len() { i + 1 } else { 0 }]
+            spokes[ends[at].to_u64()] = Spoke { face: fi.to_u32(), prev, next, corner: start + i.to_u32() }
+            ends[at] += 1
+        }
+    }
+    Spokes { spokes, ends }
+}
+
+@inline pub fn Spokes.at(s: Spokes, v: u64) -> [Spoke] { s.spokes[s.ends[v].to_u64()..s.ends[v + 1].to_u64()] }
+
+/// Put the corners `star` of one vertex in order around it. False when they are not one closed fan.
+priv fn walk_fan(star: [Spoke], mut fan: Vec<Spoke>) -> bool {
+    fan.clear()
+    let cur = star[0]
+    for k in 0..star.len() {
+        fan.push(cur)
+        let hit = star.len()
+        for i in 0..star.len() {
+            if star[i].prev == cur.next {
+                if hit < star.len() { return false }
+                hit = i
+            }
+        }
+        if hit == star.len() { return false }
+        cur = star[hit]
+    }
+    cur.face == star[0].face
+}
+
+/// The bevelled mesh while it is being built.
+priv struct Cut {
+    out: sculta.mesh.PolyMesh
+    /// For every new vertex, where it came from, how far it moves, and the normal beside it.
+    orig: Vec<sculta.math.Vec3>
+    disp: Vec<sculta.math.Vec3>
+    nrm: Vec<sculta.math.Vec3>
+    segments: u64
+    op_id: u32
+    corner_tags: u32
+    /// Rails that end on a flat cap, by edge key.
+    straight: Set<u64>
+    rails: Map<u64, Rail>
+}
+
+/// The curve across a bevel between two vertices: `first` is the first of the `segments - 1`
+/// vertices between them, from the lower to the higher index.
+@derive(Copy)
+priv struct Rail { first: u32, ctrl: sculta.math.Vec3, weight: f64 }
+
+priv fn moved_vert(mut c: Cut, orig: sculta.math.Vec3, disp: sculta.math.Vec3, nrm: sculta.math.Vec3) -> u32 {
+    c.orig.push(orig)
+    c.disp.push(disp)
+    c.nrm.push(nrm)
+    c.out.add_vert(orig.add(disp))
+}
+
+/// Control point and weight of the round arc from `p0` to `p1` that starts and ends square to
+/// `n0` and `n1`. Weight 1 with the middle as control point is a straight line.
+priv fn arc_control(p0: sculta.math.Vec3, n0: sculta.math.Vec3, p1: sculta.math.Vec3, n1: sculta.math.Vec3) -> (sculta.math.Vec3, f64) {
+    let mid = p0.add(p1).mul(0.5)
+    if n0.len_sq() < 0.5 || n1.len_sq() < 0.5 { return (mid, 1.0) }
+    let c = n0.dot(n1).clamp(-1.0, 1.0)
+    let denom = 1.0 - c * c
+    if denom <= 1e-4 { return (mid, 1.0) }
+    let diff = p0.sub(p1)
+    let r0 = 0.5 * diff.dot(n0)
+    let r1 = -0.5 * diff.dot(n1)
+    let off = n0.mul((r0 - c * r1) / denom).add(n1.mul((r1 - c * r0) / denom))
+    let most = (diff.len() * 1.5).max(1e-12)
+    let len = off.len()
+    if len > most { off = off.mul(most / len) }
+    (mid.add(off), (0.5 * (1.0 + c)).clamp(0.04, 1.0).sqrt())
+}
+
+/// The rail between `a` and `b`, made on first use. Its ends must differ.
+priv fn rail(mut c: Cut, a: u32, b: u32) -> Rail {
+    let key = edge_key(a, b)
+    if c.rails.lookup(key) is .Some(r) { return r }
+    let (lo, hi) = (key_hi(key).to_u64(), key_lo(key).to_u64())
+    let (p, q) = (c.out.verts[lo], c.out.verts[hi])
+    let straight = c.straight.contains(key)
+    let (ctrl, weight): (sculta.math.Vec3, f64) = if straight { (p.add(q).mul(0.5), 1.0) } else { arc_control(p, c.nrm[lo], q, c.nrm[hi]) }
+    let between = unit_or_zero(c.nrm[lo].add(c.nrm[hi]))
+    let r = Rail { first: c.out.verts.len().to_u32(), ctrl, weight }
+    for s in 1..c.segments {
+        let t = s.to_f64() / c.segments.to_f64()
+        let u = 1.0 - t
+        let (b0, b1, b2) = (u * u, 2.0 * weight * u * t, t * t)
+        c.out.add_vert(if straight { p.lerp(q, t) } else { p.mul(b0).add(ctrl.mul(b1)).add(q.mul(b2)).mul(1.0 / (b0 + b1 + b2).max(1e-12)) })
+        c.nrm.push(between)
+    }
+    c.rails.insert(key, r)
+    r
+}
+
+@inline priv fn unit_or_zero(n: sculta.math.Vec3) -> sculta.math.Vec3 { if n.len_sq() > 1e-12 { n.normalized() } else { sculta.math.ZERO } }
+
+/// Vertex `s` of the rail from `a` to `b`.
+@inline priv fn rail_vert(r: Rail, a: u32, b: u32, s: u64, segments: u64) -> u32 {
+    if s == 0 { return a }
+    if s == segments { return b }
+    r.first + (if a < b { s - 1 } else { segments - 1 - s }).to_u32()
+}
+
+@inline priv fn corner_face(mut c: Cut, l: [u32], mat: u16) {
+    let f = new_face(mut c.out, l, c.op_id, c.corner_tags)
+    c.out.faces[f].mat_id = mat
+}
+
+/// A curved triangle between three rails.
+priv fn corner_patch(mut c: Cut, a: u32, b: u32, d: u32, mat: u16) {
+    if a == b || b == d || d == a { return }
+    let n = c.segments
+    let (ab, bd, da) = (rail(mut c, a, b), rail(mut c, b, d), rail(mut c, d, a))
+    // Row `i` counts steps from the edge b-d towards a, column `j` steps from the edge d-a.
+    let w = n + 1
+    let grid: Vec<u32> = Vec.filled(w * w, 0)
+    for t in 0..w {
+        grid[(n - t) * w + t] = rail_vert(ab, a, b, t, n)
+        grid[n - t] = rail_vert(bd, b, d, t, n)
+        grid[t * w] = rail_vert(da, d, a, t, n)
+    }
+    let (pa, pb, pd) = (c.out.verts[a.to_u64()], c.out.verts[b.to_u64()], c.out.verts[d.to_u64()])
+    let nrm = unit_or_zero(c.nrm[a.to_u64()].add(c.nrm[b.to_u64()]).add(c.nrm[d.to_u64()]))
+    let inv = 1.0 / n.to_f64()
+    for i in 1..n {
+        for j in 1..n - i {
+            let (u, v) = (i.to_f64() * inv, j.to_f64() * inv)
+            let k = (n - i - j).to_f64() * inv
+            let (uu, vv, kk) = (u * u, v * v, k * k)
+            let (uv, vk, ku) = (2.0 * ab.weight * u * v, 2.0 * bd.weight * v * k, 2.0 * da.weight * k * u)
+            let sum = pa.mul(uu).add(pb.mul(vv)).add(pd.mul(kk)).add(ab.ctrl.mul(uv)).add(bd.ctrl.mul(vk)).add(da.ctrl.mul(ku))
+            grid[i * w + j] = c.out.add_vert(sum.mul(1.0 / (uu + vv + kk + uv + vk + ku).max(1e-12)))
+            c.nrm.push(nrm)
+        }
+    }
+    for i in 0..n {
+        for j in 0..n - i {
+            let (x, y, z) = (grid[(i + 1) * w + j], grid[i * w + j + 1], grid[i * w + j])
+            if x != y && y != z && z != x { corner_face(mut c, [x, y, z], mat) }
+            if i + j + 1 < n {
+                let o = grid[(i + 1) * w + j + 1]
+                if x != o && o != y && y != x { corner_face(mut c, [x, o, y], mat) }
+            }
+        }
+    }
+}
+
+pub fn push_new(mut l: Vec<u32>, v: u32) { if l.len() == 0 || l[l.len() - 1] != v { l.push(v) } }
+pub fn close_loop(mut l: Vec<u32>) { if l.len() > 1 && l[0] == l[l.len() - 1] { l.truncate(l.len() - 1) } }
+
+/// Direction a corner moves when the bevelled edges beside its faces, `ein` and `eout`, move
+/// apart by one. `normals` are those of the faces between them.
+priv fn sector_direction(uin: sculta.math.Vec3, uout: sculta.math.Vec3, first: sculta.math.Vec3, last: sculta.math.Vec3, middle: sculta.math.Vec3, flat: bool) -> sculta.math.Vec3 {
+    if flat {
+        let a = uin.cross(middle).normalized()
+        let b = middle.cross(uout).normalized()
+        let sum = a.add(b)
+        let denom = 1.0 + a.dot(b)
+        if denom > 0.15 {
+            let miter = sum.div(denom)
+            let len = miter.len()
+            return if len > 2.5 { miter.mul(2.5 / len) } else { miter }
+        }
+        return if sum.len_sq() > 1e-12 { sum.normalized() } else { uin.add(uout).normalized() }
+    }
+    // Slide along the line where the outer two planes meet.
+    let sum = uin.cross(first).normalized().add(last.cross(uout).normalized())
+    let crease = first.cross(last)
+    if crease.len_sq() > 1e-10 {
+        crease = crease.normalized()
+        if crease.dot(sum) < 0.0 { crease = crease.neg() }
+        let sin = (0.5 * (crease.cross(uin).len() + crease.cross(uout).len())).max(0.4)
+        return crease.mul((1.0 / sin).min(2.5))
+    }
+    unit_or_zero(sum)
+}
+
+/// The faces of a corner across from the one bevelled edge, which leaves `fan[s]`, count from
+/// `s + 2`. When they lie in one plane and the corner points outward there, the place of the face
+/// with the widest angle; else 0. `turn` is the turn from their last edge to the first; a fan runs clockwise.
+priv fn flat_corner(m: sculta.mesh.PolyMesh, normals: [sculta.math.Vec3], fan: [Spoke], s: u64, turn: sculta.math.Vec3) -> u64 {
+    let d = fan.len()
+    let n = normals[fan[(s + 2) % d].face.to_u64()]
+    if !(turn.dot(n) > 1e-3) { return 0 }
+    let best: u64 = 0
+    let least_cos: f64 = 2.0
+    for k in 2..d {
+        let f = fan[(s + k) % d]
+        if !(normals[f.face.to_u64()].dot(n) > 1.0 - 1e-9) { return 0 }
+        let p = m.verts[m.corners[f.corner.to_u64()].to_u64()]
+        let cos = unit_beyond(m.verts[f.prev.to_u64()].sub(p)).dot(unit_beyond(m.verts[f.next.to_u64()].sub(p)))
+        if cos < least_cos {
+            least_cos = cos
+            best = k
+        }
+    }
+    best
+}
+
+/// Bevel any edges of a polyhedron.
+///
+/// Around every vertex with two or more bevelled edges, the faces form groups between them. The
+/// faces of a group share one moved vertex, so flat ends made of triangles never crack. Every
+/// bevelled edge becomes `segments` strips, and corners with three or more of them a patch.
+/// Also returns the width when it had to be reduced.
+priv fn bevel_sectors(m: sculta.mesh.PolyMesh, edges: [u64], width: f64, segments: u64, op_id: u32) -> (sculta.mesh.PolyMesh, Option<f64>) fails { sculta.Error } {
+    let nv = m.verts.len()
+    let touched: Vec<bool> = Vec.filled(nv, false)
+    for e in edges {
+        touched[key_hi(e).to_u64()] = true
+        touched[key_lo(e).to_u64()] = true
+    }
+    let normals: Vec<sculta.math.Vec3> = Vec.from_fn(m.faces.len()) { f => m.face_normal(f) }
+    let around = Spokes.of(m)
+    let c = Cut { out: shell_of(m), orig: Vec.with_capacity(nv * 2), disp: Vec.with_capacity(nv * 2), nrm: Vec.with_capacity(nv * 2), segments, op_id, corner_tags: 0, straight: Set.new(), rails: Map.new() }
+    take_policy(mut c.out, m)
+    // One or two new vertices per face corner.
+    let maps: Vec<(u32, u32)> = Vec.filled(m.corners.len(), (NONE, NONE))
+    let patches: Vec<Vec<u32>> = []
+    let patch_mats: Vec<u16> = []
+    let clamped: Option<f64> = .None
+    let fan: Vec<Spoke> = []
+    let chosen: Vec<u64> = []
+
+    for vi in 0..nv {
+        let p = m.verts[vi]
+        let star = around.at(vi)
+        if touched[vi] && star.len() == 0 { continue }
+        let whole = !touched[vi] || !walk_fan(star, mut fan)
+        chosen.clear()
+        if !whole {
+            for k in 0..fan.len() {
+                if find(edges, edge_key(vi.to_u32(), fan[k].next)).is_some() { chosen.push(k) }
+            }
+        }
+        if whole || chosen.len() == 0 {
+            let v = moved_vert(mut c, p, sculta.math.ZERO, sculta.math.ZERO)
+            for s in star { maps[s.corner.to_u64()] = (v, NONE) }
+            continue
+        }
+        let d = fan.len()
+
+        if chosen.len() == 1 {
+            // The bevel ends here: split the corner along the edges on both sides, so that the
+            // strip ends in the plane of the faces across.
+            let s = chosen[0]
+            let (left, right) = (fan[s], fan[(s + 1) % d])
+            let to = m.verts[left.next.to_u64()].sub(p)
+            let tl = m.verts[left.prev.to_u64()].sub(p)
+            let tr = m.verts[right.next.to_u64()].sub(p)
+            let (ll, lr) = (tl.len(), tr.len())
+            let along = unit_beyond(to)
+            let (ul, ur) = (unit_beyond(tl), unit_beyond(tr))
+            let sl = ul.cross(along).len()
+            let sr = ur.cross(along).len()
+            if ll <= 1e-12 || lr <= 1e-12 || sl <= 1e-3 || sr <= 1e-3 || (d >= 4 && ul.cross(ur).len() <= 1e-3) {
+                // No room to split: the bevel tapers to a point.
+                let v = moved_vert(mut c, p, sculta.math.ZERO, sculta.math.ZERO)
+                for f in fan { maps[f.corner.to_u64()] = (v, NONE) }
+                continue
+            }
+            let dl = (width / sl.max(0.35)).min((if touched[left.prev.to_u64()] { 0.45 } else { 0.85 }) * ll)
+            let dr = (width / sr.max(0.35)).min((if touched[right.next.to_u64()] { 0.45 } else { 0.85 }) * lr)
+            if dl * sl < width - 1e-9 { clamped = least(clamped, dl * sl) }
+            if dr * sr < width - 1e-9 { clamped = least(clamped, dr * sr) }
+            let vl = moved_vert(mut c, p, ul.mul(dl), normals[left.face.to_u64()])
+            let vr = moved_vert(mut c, p, ur.mul(dr), normals[right.face.to_u64()])
+            maps[left.corner.to_u64()] = (vl, NONE)
+            maps[right.corner.to_u64()] = (vr, NONE)
+            if d == 3 {
+                c.straight.insert(edge_key(vr, vl))
+                maps[fan[(s + 2) % 3].corner.to_u64()] = (vr, vl)
+                continue
+            }
+            let split = flat_corner(m, normals, fan, s, ul.cross(ur))
+            if split > 0 {
+                // One flat side in several faces: cut the corner off it as if it were one face.
+                c.straight.insert(edge_key(vr, vl))
+                for k in 2..d {
+                    maps[fan[(s + k) % d].corner.to_u64()] = if k < split { (vr, NONE) } else if k == split { (vr, vl) } else { (vl, NONE) }
+                }
+                continue
+            }
+            let vm = moved_vert(mut c, p, sculta.math.ZERO, sculta.math.ZERO)
+            c.straight.insert(edge_key(vr, vm))
+            c.straight.insert(edge_key(vm, vl))
+            for k in 2..d {
+                maps[fan[(s + k) % d].corner.to_u64()] = if k == 2 { (vr, vm) } else if k == d - 1 { (vm, vl) } else { (vm, NONE) }
+            }
+            patches.push([vl, vm, vr])
+            patch_mats.push(m.faces[left.face.to_u64()].mat_id)
+            continue
+        }
+
+        let n = chosen.len()
+        let ring: Vec<u32> = Vec.with_capacity(n)
+        for s in 0..n {
+            let from = (chosen[s] + 1) % d
+            let count = (chosen[(s + 1) % n] + d - from) % d + 1
+            let (first, last) = (fan[from], fan[(from + count - 1) % d])
+            let vin = m.verts[first.prev.to_u64()].sub(p)
+            let vout = m.verts[last.next.to_u64()].sub(p)
+            let (lin, lout) = (vin.len().max(1e-12), vout.len().max(1e-12))
+            let (uin, uout) = (vin.div(lin), vout.div(lout))
+            let n0 = normals[first.face.to_u64()]
+            let sum = sculta.math.ZERO
+            let flat = true
+            for k in 0..count {
+                let nk = normals[fan[(from + k) % d].face.to_u64()]
+                sum = sum.add(nk)
+                flat = flat && nk.dot(n0) > 0.995
+            }
+            let middle = if sum.len_sq() > 1e-12 { sum.normalized() } else { n0 }
+            let dir = sector_direction(uin, uout, n0, normals[last.face.to_u64()], middle, flat)
+            // Never move past an edge of the group.
+            let w = width
+            if dir.dot(uin) > 1e-6 { w = w.min(0.45 * lin / dir.dot(uin)) }
+            if dir.dot(uout) > 1e-6 { w = w.min(0.45 * lout / dir.dot(uout)) }
+            for k in 0..count - 1 {
+                let far = fan[(from + k) % d].next.to_u64()
+                let e = m.verts[far].sub(p)
+                let len = e.len()
+                if len <= 1e-12 { continue }
+                let toward = dir.dot(e.div(len))
+                if toward > 1e-6 { w = w.min((if touched[far] { 0.45 } else { 0.85 }) * len / toward) }
+            }
+            if w < width - 1e-9 { clamped = least(clamped, w) }
+            let v = moved_vert(mut c, p, dir.mul(w), middle)
+            ring.push(v)
+            for k in 0..count { maps[fan[(from + k) % d].corner.to_u64()] = (v, NONE) }
+        }
+        if n >= 3 {
+            // Against the fan, so that every edge opposes its strip.
+            ring.reverse()
+            patches.push(ring)
+            patch_mats.push(m.faces[fan[0].face.to_u64()].mat_id)
+        }
+    }
+
+    let scale = safe_scale(m, normals, maps, c)
+    if scale < 1.0 - 1e-6 {
+        clamped = least(clamped, width * scale)
+        for i in 0..c.out.verts.len() { c.out.verts[i] = c.orig[i].add_scaled(c.disp[i], scale) }
+    }
+
+    // The old faces on their moved corners.
+    let l: Vec<u32> = []
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        l.clear()
+        for k in f.start.to_u64()..f.start.to_u64() + f.n.to_u64() {
+            let (a, b) = maps[k]
+            if a == NONE { continue }
+            push_new(mut l, a)
+            if b == NONE { continue }
+            if segments > 1 && a != b {
+                let r = rail(mut c, a, b)
+                for s in 1..segments { push_new(mut l, rail_vert(r, a, b, s, segments)) }
+            }
+            push_new(mut l, b)
+        }
+        close_loop(mut l)
+        if l.len() >= 3 { push_face(mut c.out, l, f) }
+    }
+
+    c.corner_tags = c.out.intern_tags(["bevel_corner"])
+    let strip_tags = c.out.intern_tags(["bevel"])
+    let strips: u64 = 0
+    for e in edges {
+        let (u, v) = (key_hi(e), key_lo(e))
+        // The two faces at the edge, and whether the first runs from u to v.
+        let count: u64 = 0
+        let faces: [u64; 2] = [0, 0]
+        let forward = false
+        for s in around.at(u.to_u64()) {
+            if s.next == v {
+                if count < 2 { faces[count] = s.face.to_u64() }
+                if count == 0 { forward = true }
+                count += 1
+            }
+            if s.prev == v {
+                if count < 2 { faces[count] = s.face.to_u64() }
+                count += 1
+            }
+        }
+        if count != 2 { continue }
+        let (a, b) = if forward { (u, v) } else { (v, u) }
+        let (a0, b0) = (corner_at(m, maps, faces[0], a), corner_at(m, maps, faces[0], b))
+        let (b1, a1) = (corner_at(m, maps, faces[1], b), corner_at(m, maps, faces[1], a))
+        if a0.0 == NONE || b0.0 == NONE || b1.0 == NONE || a1.0 == NONE { continue }
+        let (from0, from1) = (if a0.1 != NONE { a0.1 } else { a0.0 }, a1.0)
+        let (to0, to1) = (b0.0, if b1.1 != NONE { b1.1 } else { b1.0 })
+        let none = Rail { first: 0, ctrl: sculta.math.ZERO, weight: 1.0 }
+        let ra = if segments > 1 && from0 != from1 { rail(mut c, from0, from1) } else { none }
+        let rb = if segments > 1 && to0 != to1 { rail(mut c, to0, to1) } else { none }
+        // A rail whose ends meet is a single step.
+        let sa = if from0 == from1 { 1 } else { segments }
+        let sb = if to0 == to1 { 1 } else { segments }
+        for s in 0..std.num.min(sa, sb) {
+            l.clear()
+            push_new(mut l, rail_vert(ra, from0, from1, s, sa))
+            push_new(mut l, rail_vert(ra, from0, from1, s + 1, sa))
+            push_new(mut l, rail_vert(rb, to0, to1, s + 1, sb))
+            push_new(mut l, rail_vert(rb, to0, to1, s, sb))
+            close_loop(mut l)
+            if l.len() < 3 { continue }
+            let f = new_face(mut c.out, l, op_id, strip_tags)
+            c.out.faces[f].mat_id = m.faces[faces[0]].mat_id
+            strips += 1
+        }
+    }
+    if strips == 0 { fail refuse("bevel: selected edges could not be beveled at this width (0 bevel strips emitted)") }
+
+    for i in 0..patches.len() {
+        let l: [u32] = patches[i]
+        let n = l.len()
+        let mat = patch_mats[i]
+        if segments == 1 {
+            corner_face(mut c, l, mat)
+        } else if n == 3 {
+            corner_patch(mut c, l[0], l[1], l[2], mat)
+        } else {
+            let num = sculta.math.ZERO
+            let den: f64 = 0.0
+            let sum = sculta.math.ZERO
+            for k in 0..n {
+                let (a, b) = (l[k], l[(k + 1) % n])
+                let r = if a == b { Rail { first: 0, ctrl: c.out.verts[a.to_u64()], weight: 1.0 } } else { rail(mut c, a, b) }
+                num = num.add(c.out.verts[a.to_u64()].add(r.ctrl.mul(2.0 * r.weight)))
+                den += 1.0 + 2.0 * r.weight
+                sum = sum.add(c.nrm[a.to_u64()])
+            }
+            let middle = c.out.add_vert(num.mul(1.0 / den.max(1e-12)))
+            c.nrm.push(unit_or_zero(sum))
+            for k in 0..n { corner_patch(mut c, middle, l[k], l[(k + 1) % n], mat) }
+        }
+    }
+
+    let out = c.out
+    out.weld_and_clean((m.aabb().size().len() * 1e-8).clamp(1e-12, 1e-7))
+    out.ensure_outward_winding()
+    tag_planar_faces(mut out, (out.aabb().size().len() * 1e-5).max(1e-7))
+    (out, clamped)
+}
+
+@inline priv fn unit_beyond(v: sculta.math.Vec3) -> sculta.math.Vec3 {
+    let l = v.len()
+    if l > 1e-12 { v.div(l) } else { sculta.math.ZERO }
+}
+
+/// The new vertices of the corner of face `fi` at vertex `v`.
+pub fn corner_at(m: sculta.mesh.PolyMesh, maps: [(u32, u32)], fi: u64, v: u32) -> (u32, u32) {
+    let l = m.loop_of(fi)
+    for i in 0..l.len() {
+        if l[i] == v { return maps[m.faces[fi].start.to_u64() + i] }
+    }
+    (NONE, NONE)
+}
+
+/// The part of the movement, up to 1, that turns no triangle of the old faces over and leaves
+/// each a twentieth of its area.
+priv fn safe_scale(m: sculta.mesh.PolyMesh, normals: [sculta.math.Vec3], maps: [(u32, u32)], c: Cut) -> f64 {
+    let scale: f64 = 1.0
+    let tris: Vec<[u32; 3]> = []
+    for fi in 0..m.faces.len() {
+        let nrm = normals[fi]
+        if nrm.len_sq() < 1e-12 { continue }
+        tris.clear()
+        m.triangulate_face_corners_into(fi, mut tris)
+        let start = m.faces[fi].start.to_u64()
+        for t in tris {
+            let (ka, kb, kc) = (start + t[0].to_u64(), start + t[1].to_u64(), start + t[2].to_u64())
+            let (a, b, d) = (maps[ka], maps[kb], maps[kc])
+            if a.0 == NONE || b.0 == NONE || d.0 == NONE { continue }
+            let o = m.verts[m.corners[ka].to_u64()]
+            let area = m.verts[m.corners[kb].to_u64()].sub(o).cross(m.verts[m.corners[kc].to_u64()].sub(o)).dot(nrm)
+            if area <= 1e-12 { continue }
+            for i in 0..8 {
+                // Every choice among the vertices of split corners.
+                let x = if i >= 4 { a.1 } else { a.0 }
+                let y = if i % 4 >= 2 { b.1 } else { b.0 }
+                let z = if i % 2 == 1 { d.1 } else { d.0 }
+                if x == NONE || y == NONE || z == NONE { continue }
+                if scaled_area(c, x, y, z, scale, nrm) >= 0.05 * area { continue }
+                if still(c, x) && still(c, y) && still(c, z) { continue }
+                let (lo, hi): (f64, f64) = (0.0, scale)
+                for step in 0..16 {
+                    let mid = 0.5 * (lo + hi)
+                    if scaled_area(c, x, y, z, mid, nrm) >= 0.05 * area { lo = mid } else { hi = mid }
+                }
+                scale = lo
+            }
+        }
+    }
+    scale
+}
+
+@inline priv fn still(c: Cut, v: u32) -> bool { c.disp[v.to_u64()].len_sq() < 1e-24 }
+
+@inline priv fn scaled_area(c: Cut, x: u32, y: u32, z: u32, t: f64, nrm: sculta.math.Vec3) -> f64 {
+    let a = c.orig[x.to_u64()].add_scaled(c.disp[x.to_u64()], t)
+    let b = c.orig[y.to_u64()].add_scaled(c.disp[y.to_u64()], t)
+    let d = c.orig[z.to_u64()].add_scaled(c.disp[z.to_u64()], t)
+    b.sub(a).cross(d.sub(a)).dot(nrm)
+}
+
+/// Round with `segments`, or cut one flat facet when that folds. Returns whether it had to.
+priv fn bevel_general(m: sculta.mesh.PolyMesh, edges: [u64], width: f64, segments: u64, op_id: u32) -> (sculta.mesh.PolyMesh, Option<f64>, bool) fails { sculta.Error } {
+    if segments > 1 {
+        if (try bevel_sectors(m, edges, width, segments, op_id)) is .Ok(r) {
+            let (out, clamped) = r
+            let (closed, open, bad) = sculta.invariants.MeshInvariants.check_manifold_closure(out)
+            if closed && bad == 0 {
+                let clear = sculta.boolean.check_self_intersections(out, sculta.boolean.SELF_INTERSECTION_BUDGET) == .Clear
+                if clear || sculta.boolean.check_self_intersections(m, sculta.boolean.SELF_INTERSECTION_BUDGET) == .Overlap {
+                    out.add_certificates(clear, out.faces_have_distinct_verts(0))
+                    return (out, clamped, false)
+                }
+            }
+        }
+    }
+    let (out, clamped) = bevel_sectors(m, edges, width, 1, op_id)?
+    (out, clamped, segments > 1)
+}

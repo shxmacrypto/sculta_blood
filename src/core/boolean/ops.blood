@@ -1,0 +1,150 @@
+namespace sculta.boolean
+
+/// `a op b`, checked for a lost result; whether it is proven free of self-intersections and a closed
+/// oriented manifold; and whether every edge the operation made is closed.
+priv fn certified(a0: sculta.mesh.PolyMesh, known: Option<(bool, bool)>, b: sculta.mesh.PolyMesh, op: BoolOp, b_name: Option<str>, op_id: u32) -> (sculta.mesh.PolyMesh, (bool, bool), bool) fails { sculta.Error } {
+    if refine_cylinders(a0, b) is .Some(finer) { return certified_as_is(finer, .None, b, op, b_name, op_id)? }
+    certified_as_is(a0, known, b, op, b_name, op_id)?
+}
+
+priv fn certified_as_is(a: sculta.mesh.PolyMesh, known: Option<(bool, bool)>, b: sculta.mesh.PolyMesh, op: BoolOp, b_name: Option<str>, op_id: u32) -> (sculta.mesh.PolyMesh, (bool, bool), bool) fails { sculta.Error } {
+    let r = combine(a, b, op, b_name, op_id)
+    if lost_result_reason(a, b, op, r.mesh) is .Some(msg) { fail sculta.Error { msg } }
+    let (a_si, a_closed) = known ?? a.certificates()
+    let nf = r.mesh.faces.len()
+    let certs: (bool, bool) = (false, false)
+    if nf > 0 && r.clean {
+        if r.copied == nf { certs = (a_si, a_closed) }
+        if !certs.0 && nf <= SMALL_FACES { certs.0 = crossing_pass(r.mesh, .None, PROBE_BUDGET).0 == .Clear }
+        else if !certs.0 && a_si { certs.0 = new_faces_cross(r.mesh, r.copied) == .Clear }
+        // The operation closed the edges it made. The copied faces count on their operands.
+        if !certs.1 {
+            let sound = (r.copied == 0 || a_closed) && (!r.foreign || b.certificates().1 || closed(b))
+            certs.1 = (sound || closed(r.mesh)) && r.mesh.faces_have_distinct_verts(if a_closed { r.copied } else { 0 })
+        }
+    }
+    (std.mem.replace(mut r.mesh, sculta.mesh.PolyMesh.new()), certs, r.clean)
+}
+
+@inline priv fn closed(m: sculta.mesh.PolyMesh) -> bool { sculta.invariants.MeshInvariants.check_manifold_closure(m).0 }
+
+/// Union, difference or intersection of closed meshes. Faces cut from `b` get the operation number
+/// and the extra tag `bool:NAME`.
+pub fn boolean_op(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op: BoolOp, b_name: Option<str>, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let (m, c, _) = certified(a, .None, b, op, b_name, op_id)?
+    let out = m
+    out.add_certificates(c.0, c.1)
+    out
+}
+
+/// `boolean_op` for a caller that keeps track of certificates: takes those of `a` when known and
+/// returns the result's instead of recording them.
+pub fn boolean_op_certified(a: sculta.mesh.PolyMesh, known: Option<(bool, bool)>, b: sculta.mesh.PolyMesh, op: BoolOp, b_name: Option<str>, op_id: u32) -> (sculta.mesh.PolyMesh, (bool, bool)) fails { sculta.Error } {
+    let (m, c, _) = certified(a, known, b, op, b_name, op_id)?
+    (m, c)
+}
+
+pub fn boolean_op_owned_certified(move a: sculta.mesh.PolyMesh, known: Option<(bool, bool)>, b: sculta.mesh.PolyMesh, op: BoolOp, b_name: Option<str>, op_id: u32) -> (sculta.mesh.PolyMesh, (bool, bool)) fails { sculta.Error } {
+    boolean_op_certified(a, known, b, op, b_name, op_id)?
+}
+
+/// Apply the tools `picks`, whose boxes are apart, in one pass. Halves the group when that does not
+/// give a closed result.
+priv fn apply_group(a: sculta.mesh.PolyMesh, known: (bool, bool), tools: [sculta.mesh.PolyMesh], picks: [u64], op: BoolOp, b_name: Option<str>, op_id: u32) -> (sculta.mesh.PolyMesh, (bool, bool)) fails { sculta.Error } {
+    if picks.len() == 1 { return boolean_op_certified(a, .Some(known), tools[picks[0]], op, b_name, op_id)? }
+    let merged = tools[picks[0]].clone()
+    for i in 1..picks.len() { merged.append_mesh(tools[picks[i]]) }
+    let whole = (try certified(a, .Some(known), merged, op, b_name, op_id)).ok()
+    if whole is .Some((m, c, clean)) { if clean && m.faces.len() > 0 { return (m, c) } }
+    let mid = picks.len() / 2
+    let (left, lc) = apply_group(a, known, tools, picks[0..mid], op, b_name, op_id)?
+    apply_group(left, lc, tools, picks[mid..picks.len()], op, b_name, op_id)?
+}
+
+/// Most tools and tool faces of one pass.
+const GROUP_TOOLS: u64 = 512
+const GROUP_FACES: u64 = 65536
+
+/// Combine `a` with every tool in turn. Tools that are clear of each other share a pass.
+pub fn boolean_batch_certified(a: sculta.mesh.PolyMesh, known: Option<(bool, bool)>, tools: [sculta.mesh.PolyMesh], op: BoolOp, b_name: Option<str>, op_id: u32) -> (sculta.mesh.PolyMesh, (bool, bool)) fails { sculta.Error } {
+    let certs = known ?? a.certificates()
+    if tools.len() == 0 { return (a.clone(), certs) }
+    if tools.len() == 1 { return boolean_op_certified(a, .Some(certs), tools[0], op, b_name, op_id)? }
+    let target = a.aabb()
+    let gap = (1e-4 * target.size().len().max(1e-6)).min(1e-4)
+    let boxes = Vec.with_capacity<sculta.math.Aabb>(tools.len())
+    let left: Vec<u64> = []
+    for i in 0..tools.len() {
+        boxes.push(tools[i].aabb())
+        // A cutter that only touches the part must not count for the bounds of its group.
+        if op != .Difference || share_volume(target, boxes[i]) { left.push(i) }
+    }
+    let out: Option<sculta.mesh.PolyMesh> = .None
+    let rest: Vec<u64> = []
+    let group: Vec<u64> = []
+    while left.len() > 0 {
+        group.clear()
+        rest.clear()
+        let faces: u64 = 0
+        for i in left {
+            let fits = group.len() == 0 || (op != .Intersect && group.len() < GROUP_TOOLS && faces + tools[i].faces.len() <= GROUP_FACES)
+            if fits { for j in group { if boxes[j].overlaps(boxes[i], gap) { fits = false } } }
+            if fits {
+                group.push(i)
+                faces += tools[i].faces.len()
+            } else {
+                rest.push(i)
+            }
+        }
+        let (m, c) = if out is .Some(m0) { apply_group(m0, certs, tools, group, op, b_name, op_id)? } else { apply_group(a, certs, tools, group, op, b_name, op_id)? }
+        out = .Some(m)
+        certs = c
+        left.clear()
+        left.append_copy(rest)
+    }
+    (out ?? a.clone(), certs)
+}
+
+pub fn boolean_batch_owned_certified(move a: sculta.mesh.PolyMesh, known: Option<(bool, bool)>, tools: [sculta.mesh.PolyMesh], op: BoolOp, b_name: Option<str>, op_id: u32) -> (sculta.mesh.PolyMesh, (bool, bool)) fails { sculta.Error } {
+    boolean_batch_certified(a, known, tools, op, b_name, op_id)?
+}
+
+pub fn boolean_batch(a: sculta.mesh.PolyMesh, tools: [sculta.mesh.PolyMesh], op: BoolOp, b_name: Option<str>, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let (m, c) = boolean_batch_certified(a, .None, tools, op, b_name, op_id)?
+    let out = m
+    out.add_certificates(c.0, c.1)
+    out
+}
+
+/// Union all shells of a mesh into one solid.
+pub fn union_components(m: sculta.mesh.PolyMesh, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let (part, count) = face_parts(m)
+    if count <= 1 { return m.clone() }
+    let slot = Vec.filled<u32>(m.verts.len(), NONE)
+    let acc = sculta.mesh.PolyMesh.new()
+    for p in 0..count {
+        let sub = shell_of(m)
+        for v in 0..slot.len() { slot[v] = NONE }
+        for fi in 0..part.len() {
+            if part[fi].to_u64() != p { continue }
+            let f = m.faces[fi]
+            f.start = sub.corners.len().to_u32()
+            for c in m.faces[fi].start.to_u64()..(m.faces[fi].start + f.n).to_u64() {
+                let v = m.corners[c].to_u64()
+                if slot[v] == NONE { slot[v] = sub.add_vert(m.verts[v]) }
+                sub.corners.push(slot[v])
+                if m.uvs.len() > 0 { sub.uvs.push(m.uvs[c]) }
+                if m.colors.len() > 0 { sub.colors.push(m.colors[c]) }
+            }
+            sub.faces.push(f)
+        }
+        let _ = sub.ensure_outward_winding()
+        if p > 0 {
+            let id = op_id.wrapping_add((p - 1).to_u32())
+            acc = boolean_op(acc, sub, .Union, .None, id)?
+        } else {
+            acc = sub
+        }
+    }
+    acc
+}

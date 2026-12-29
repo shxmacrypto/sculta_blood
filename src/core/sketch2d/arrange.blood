@@ -331,10 +331,10 @@ priv fn bar_centers(step: Option<f64>, lo: f64, hi: f64, hw: f64, label: str) ->
 
 /// Grid of bars of width `width`, spaced `du` and/or `dv`, clipped to `region`.
 pub fn clip_grid_on_region_2d(area_loops: [Vec<(f64, f64)>], du: Option<f64>, dv: Option<f64>, width: f64) -> Vec<Vec<(f64, f64)>> fails { sculta.Error } {
-    if !width.is_finite() || width <= 1e-6 { fail sculta.Error { msg: "grid_on: bar width 'w' must be finite and > 0 (got $width)" } }
+    if !width.is_finite() || width <= 1e-6 { fail sculta.Error { msg: "grid_on: bar width 'w' must be finite and > 0 (got ${sculta.mesh.display(width)})" } }
     if du.is_none() && dv.is_none() { fail sculta.Error { msg: "grid_on: specify at least one spacing ('du' and/or 'dv')" } }
-    if du is .Some(s) && (!s.is_finite() || s <= 1e-6) { fail sculta.Error { msg: "grid_on: spacing 'du' must be finite and > 0 (got $s)" } }
-    if dv is .Some(s) && (!s.is_finite() || s <= 1e-6) { fail sculta.Error { msg: "grid_on: spacing 'dv' must be finite and > 0 (got $s)" } }
+    if du is .Some(s) && (!s.is_finite() || s <= 1e-6) { fail sculta.Error { msg: "grid_on: spacing 'du' must be finite and > 0 (got ${sculta.mesh.display(s)})" } }
+    if dv is .Some(s) && (!s.is_finite() || s <= 1e-6) { fail sculta.Error { msg: "grid_on: spacing 'dv' must be finite and > 0 (got ${sculta.mesh.display(s)})" } }
     let clean = cleaned_loops(area_loops, 1e-12)
     if clean.len() == 0 { fail sculta.Error { msg: "grid_on: face region is empty or degenerate" } }
     let u_min: f64 = std.f64.INFINITY

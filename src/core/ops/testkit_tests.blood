@@ -1,0 +1,30 @@
+namespace sculta.ops
+
+/// Corner, edge, face, triangle and hole counts, or what is wrong with the surface.
+pub fn counts(m: sculta.mesh.PolyMesh) -> str {
+    let i = sculta.invariants.MeshInvariants.compute(m)
+    let head = "V=${i.verts} E=${i.edges} F=${i.faces} T=${i.tris} g=${i.genus}"
+    if i.is_valid_solid() && i.signed_volume > 0.0 { return head }
+    "$head BAD B=${i.boundary_edges} NM=${i.non_manifold_edges} CW=${i.consistent_winding} vol=${i.signed_volume}"
+}
+
+/// Like the summary of the reference program: every tag with its face count.
+pub fn tags(m: sculta.mesh.PolyMesh) -> str {
+    let out = ""
+    let all = m.tag_histogram()
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    for t in all {
+        if !out.is_empty() { out.push(" ") }
+        out.push("${t.0}(${t.1})")
+    }
+    out
+}
+
+pub fn near(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() <= tol }
+
+pub fn refusal(r: Result<sculta.mesh.PolyMesh, sculta.Error>) -> str {
+    match r {
+        .Ok(m) => "accepted",
+        .Err(e) => e.msg.clone(),
+    }
+}
