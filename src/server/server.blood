@@ -1,0 +1,295 @@
+/// `sculta serve`: a small HTTP/1.1 server with a bounded pool of workers.
+namespace sculta.server
+
+const MAX_BODY_BYTES: u64 = 16777216
+const MAX_HEADER_LINE_BYTES: u64 = 16384
+const DEADLINE_NS: u64 = 15000000000
+
+struct Config {
+    bind: str
+    workers: u64
+}
+
+/// A worker count clamped to 1..=64; `fallback` when the text is not a number.
+pub fn parse_worker_count(raw: Option<str>, fallback: u64) -> u64 {
+    let n = fallback
+    if raw is .Some(text) {
+        if (try std.num.parse_u64(text)) is .Ok(v) { n = v }
+    }
+    std.num.clamp(n, 1, 64)
+}
+
+priv fn help() -> str {
+    "sculta-server ${sculta.VERSION} — headless pure-Rust 3D HTTP microservice\nUSAGE: sculta-server [--bind 127.0.0.1:8080] [--workers 4]\nENDPOINTS:\nGET  /health\nGET  /spec[?dialect=compact|gbnf=1|topic=patterns|deform|curves|uv|remesh|scene|stdlib|limits]\nPOST /v1/eval\nPOST /v1/process"
+}
+
+/// The configuration, or `None` after printing the help.
+priv fn parse_args(args: [str]) -> Option<Config> needs { std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { sculta.cli.Exit } {
+    let bind: str = std.sys.Env.var("SCULTA_BIND") ?? "127.0.0.1:8080"
+    let fallback = std.num.clamp(std.tasks.Tasks.width(), 1, 8)
+    let workers = parse_worker_count(std.sys.Env.var("SCULTA_WORKERS"), fallback)
+    let i: u64 = 0
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        let has_value = i + 1 < args.len()
+        if (arg == "--bind" || arg == "-b") && has_value {
+            bind = args[i + 1].clone()
+            i += 2
+        } else if (arg == "--workers" || arg == "-w") && has_value {
+            workers = parse_worker_count(.Some(args[i + 1].clone()), fallback)
+            i += 2
+        } else if arg == "-h" || arg == "--help" {
+            let _ = sculta.cli.out_line(help())?
+            return .None
+        } else {
+            i += 1
+        }
+    }
+    .Some(Config { bind: bind, workers: workers })
+}
+
+priv fn parse_address(bind: str) -> std.sys.SocketAddr fails { std.Malformed } {
+    if bind.starts_with("localhost:") { return std.sys.SocketAddr.parse("127.0.0.1:${bind[10..bind.len()]}")? }
+    std.sys.SocketAddr.parse(bind)?
+}
+
+pub fn serve_http(args: Vec<str>) -> u8 needs { std.sys.Host } fails { sculta.cli.Exit } {
+    provide { std.tasks.PoolTasks } { serve(args)? }
+}
+
+priv fn serve(args: [str]) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { sculta.cli.Exit } {
+    let .Some(config) = parse_args(args)? else { return 0 }
+    let listener = try { listen(config.bind)? } catch {
+        sculta.Error { msg } => sculta.cli.die_line(1, "ERR: failed to bind ${config.bind}: $msg")?
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.eprintln("sculta-server ${sculta.VERSION} listening on http://${config.bind} (workers=${config.workers})")
+    let queue: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(config.workers * 8)
+    let workers = config.workers
+    scope {
+        for _ in 0..workers {
+            fork { work(queue, workers) }
+        }
+        loop {
+            let accepted = try std.sys.Net.accept(listener)
+            match move accepted {
+                .Ok(stream) => match queue.try_send(move stream) {
+                    .Ok(_) => {},
+                    .Err(problem) => match move problem {
+                        .Full { item } => send_503(move item, "worker queue saturated"),
+                        .Closed { item } => send_503(move item, "worker pool unavailable"),
+                    },
+                },
+                .Err(_) => {
+                    std.sys.Stdio.eprintln("WARN: accept failed")
+                    std.sys.Clock.sleep(10000000)
+                },
+            }
+        }
+    }
+}
+
+priv fn listen(bind: str) -> std.os.Fd needs { std.sys.Net } fails { sculta.Error } {
+    let address = try { parse_address(bind)? } catch {
+        std.Malformed { .. } => fail sculta.Error { msg: "No such host is known. (os error 11001)" },
+    }
+    try { std.sys.Net.listen(address, std.sys.ListenOptions {})? } catch {
+        std.sys.IoError { kind, .. } => fail sculta.Error { msg: listen_reason(kind) },
+    }
+}
+
+priv fn listen_reason(kind: std.sys.IoKind) -> str {
+    if kind is .Other { code } && code == 10048 {
+        return "Only one usage of each socket address (protocol/network address/port) is normally permitted. (os error 10048)"
+    }
+    sculta.cli.os_reason(kind)
+}
+
+priv fn work(queue: std.sync.Channel<std.os.Fd>, workers: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let stream = try { queue.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        handle_connection(move stream, workers)
+    }
+}
+
+priv fn send_503(move stream: std.os.Fd, reason: str) needs { std.sys.Net } {
+    defer std.sys.Net.close_quiet(move stream)
+    let resp = refusal(503, "Service Unavailable", reason)
+    resp.headers = "Retry-After: 1\r\n"
+    write_response(stream, resp)
+}
+
+priv fn write_response(stream: std.os.Fd, resp: Response) needs { std.sys.Net } {
+    let out = std.bytes.Bytes.with_capacity(resp.body.len() + 256)
+    out.push_str("HTTP/1.1 ${resp.status} ${resp.reason}\r\nContent-Type: ${resp.content_type}\r\nContent-Length: ${resp.body.len()}\r\nConnection: close\r\n${resp.headers}\r\n")
+    out.push_bytes(resp.body.view_of())
+    // The client may be gone already: nothing is left to tell it.
+    let _ = try std.sys.Net.send(stream, out.view_of())
+}
+
+struct ReadFailure {
+    status: u16
+    problem: str
+}
+
+/// Bytes read from one client and not yet used.
+struct Reader {
+    data: std.bytes.Bytes
+    at: u64 = 0
+    eof: bool = false
+    deadline: u64
+}
+
+/// Read once more, waiting no longer than the deadline.
+priv fn fill(mut r: Reader, mut poller: std.sys.Poller, stream: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ReadFailure } {
+    let now = std.sys.Clock.now()
+    if now >= r.deadline { fail ReadFailure { status: 408, problem: "request read timeout" } }
+    let events: Vec<std.sys.PollEvent> = []
+    let ready = (try std.sys.Poll.wait(mut poller, mut events, .Some(r.deadline - now))).ok() ?? 0
+    if ready == 0 {
+        if std.sys.Clock.now() >= r.deadline { fail ReadFailure { status: 408, problem: "request read timeout" } }
+        return
+    }
+    let got = try { std.sys.Net.recv(stream, mut r.data)? } catch {
+        std.sys.IoError { .. } => fail ReadFailure { status: 400, problem: "read error" },
+    }
+    if got == 0 { r.eof = true }
+}
+
+/// The next line with its newline, or what is left at the end of the input.
+priv fn read_line(mut r: Reader, mut poller: std.sys.Poller, stream: std.os.Fd) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ReadFailure } {
+    let scanned: u64 = 0
+    loop {
+        let data = r.data.view_of()
+        let end: Option<u64> = .None
+        while r.at + scanned < data.len() {
+            scanned += 1
+            if data[r.at + scanned - 1] == '\n' {
+                end = .Some(r.at + scanned)
+                break
+            }
+        }
+        if scanned > MAX_HEADER_LINE_BYTES { fail ReadFailure { status: 431, problem: "header line exceeds limit" } }
+        if end.is_none() && r.eof { end = .Some(data.len()) }
+        if end is .Some(stop) {
+            let line = try { std.text.from_utf8_slice(data[r.at..stop])? } catch {
+                std.Malformed { .. } => fail ReadFailure { status: 400, problem: "invalid utf-8 in header" },
+            }
+            r.at = stop
+            return line
+        }
+        fill(mut r, mut poller, stream)?
+    }
+}
+
+priv fn reason_of(status: u16) -> str {
+    match status {
+        408 => "Request Timeout",
+        431 => "Request Header Fields Too Large",
+        _ => "Bad Request",
+    }
+}
+
+/// Read one request, answer it and close.
+pub fn handle_connection(move stream: std.os.Fd, workers: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move stream)
+    let .Ok(opened) = try std.sys.Poll.open() else { return }
+    let poller = opened
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let watched = try std.sys.Poll.register_fd(mut poller, stream.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))
+    if watched.is_err() { return }
+    let reader = Reader { data: std.bytes.Bytes.with_capacity(8192), deadline: std.sys.Clock.now() + DEADLINE_NS }
+    let answered = try answer(mut reader, mut poller, stream, workers)
+    match move answered {
+        .Ok(resp) => if resp is .Some(r) { write_response(stream, r) },
+        .Err(e) => write_response(stream, http_error(e.status, reason_of(e.status), e.problem)),
+    }
+}
+
+/// The response to the request on `stream`; none when the client sent nothing.
+priv fn answer(mut r: Reader, mut poller: std.sys.Poller, stream: std.os.Fd, workers: u64) -> Option<Response> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ReadFailure } {
+    let request = try { read_line(mut r, mut poller, stream)? } catch {
+        // A long request line is a plain bad request, not a header problem.
+        ReadFailure { status, problem } => fail ReadFailure { status: if status == 431 { 400 } else { status }, problem: problem.clone() },
+    }
+    if request.is_empty() { return .None }
+    let words = split_words(request)
+    if words.len() < 2 { return .Some(http_error(400, "Bad Request", "malformed HTTP request")) }
+
+    let names: Vec<str> = []
+    let values: Vec<str> = []
+    let lines: u64 = 0
+    loop {
+        let line = read_line(mut r, mut poller, stream)?
+        let trimmed = line.trim()
+        if trimmed.is_empty() { break }
+        lines += 1
+        if lines > 128 { return .Some(http_error(431, "Request Header Fields Too Large", "too many headers")) }
+        if (try trimmed.find(":")) is .Ok(colon) {
+            let name = sculta.formats.lower_str(trimmed[0..colon].trim())
+            let value: str = trimmed[colon + 1..trimmed.len()].trim().clone()
+            let known = false
+            for i in 0..names.len() {
+                if names[i] == name {
+                    values[i] = value.clone()
+                    known = true
+                }
+            }
+            if !known {
+                names.push(name)
+                values.push(value)
+            }
+        }
+        if names.len() > 64 { return .Some(http_error(431, "Request Header Fields Too Large", "too many headers")) }
+    }
+
+    if header(names, values, "transfer-encoding") is .Some(te) && sculta.formats.lower_str(te).contains("chunked") {
+        return .Some(http_error(501, "Not Implemented", "chunked transfer-encoding not supported; send Content-Length"))
+    }
+    let length: u64 = 0
+    if header(names, values, "content-length") is .Some(text) {
+        let .Ok(n) = try std.num.parse_u64(text) else {
+            return .Some(http_error(400, "Bad Request", "invalid Content-Length header"))
+        }
+        length = n
+    }
+    if length > MAX_BODY_BYTES {
+        return .Some(http_error(413, "Payload Too Large", "payload exceeds $MAX_BODY_BYTES bytes"))
+    }
+    if length > 0 && header(names, values, "expect") is .Some(e) && sculta.formats.lower_str(e) == "100-continue" {
+        if (try std.sys.Net.send(stream, std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n").view_of())).is_err() { return .None }
+    }
+    while r.data.len() - r.at < length {
+        if r.eof { return .Some(http_error(400, "Bad Request", "incomplete request body")) }
+        try { fill(mut r, mut poller, stream)? } catch {
+            ReadFailure { status, .. } => {
+                return .Some(if status == 408 {
+                    http_error(408, "Request Timeout", "request body read timeout")
+                } else {
+                    http_error(400, "Bad Request", "incomplete request body")
+                })
+            },
+        }
+    }
+    .Some(route(words[0], words[1], r.data.view_of()[r.at..r.at + length], workers))
+}
+
+priv fn header(names: [str], values: [str], name: str) -> Option<str> {
+    for i in 0..names.len() {
+        if names[i] == name { return .Some(values[i].clone()) }
+    }
+    .None
+}
+
+priv fn split_words(line: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..=line.len() {
+        let space = i == line.len() || line.byte(i) == ' ' || line.byte(i) == '\t' || line.byte(i) == '\r' || line.byte(i) == '\n'
+        if space {
+            if i > start { words.push(line[start..i].clone()) }
+            start = i + 1
+        }
+    }
+    words
+}

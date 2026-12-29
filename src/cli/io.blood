@@ -122,3 +122,9 @@ pub fn parent_dir(path: str) -> str {
 pub fn is_absolute(path: str) -> bool {
     path.starts_with("/") || path.starts_with("\\") || (path.len() > 1 && path.byte(1) == ':')
 }
+
+/// Print a whole message to standard error and end with `code`.
+pub fn die_line<T>(code: u8, message: str) -> T needs { std.sys.Stdio } fails { Exit } {
+    err_line(message)
+    fail Exit { code: code }
+}

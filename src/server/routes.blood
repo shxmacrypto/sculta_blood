@@ -1,0 +1,299 @@
+/// The routes. Nothing here touches the network or the file system.
+namespace sculta.server
+
+pub struct Response {
+    pub status: u16
+    pub reason: str
+    pub content_type: str
+    /// Extra header lines, each ending with CRLF.
+    pub headers: str = ""
+    pub body: Vec<u8>
+}
+
+pub fn json_response(status: u16, reason: str, body: str) -> Response {
+    Response { status: status, reason: reason.clone(), content_type: "application/json; charset=utf-8", body: std.bytes.of_str(body) }
+}
+
+priv fn text_response(body: str) -> Response {
+    Response { status: 200, reason: "OK", content_type: "text/plain; charset=utf-8", body: std.bytes.of_str(body) }
+}
+
+/// `{"error":...}`, for failures of the HTTP layer.
+pub fn http_error(status: u16, reason: str, problem: str) -> Response {
+    json_response(status, reason, "{\"error\":${sculta.cli.quoted(problem)}}")
+}
+
+/// `{"error":...,"ok":false}`, for failures of a request.
+pub fn refusal(status: u16, reason: str, problem: str) -> Response {
+    json_response(status, reason, "{\"error\":${sculta.cli.quoted(problem)},\"ok\":false}")
+}
+
+priv fn client_error(problem: str) -> Response { refusal(400, "Bad Request", problem) }
+priv fn unprocessable(problem: str) -> Response { refusal(422, "Unprocessable Entity", problem) }
+
+priv fn content_type_for(fmt: str) -> str {
+    match fmt {
+        "glb" => "model/gltf-binary",
+        "obj" => "text/plain; charset=utf-8",
+        "stl" => "model/stl",
+        "3mf" => "model/3mf",
+        "step" | "stp" => "application/step",
+        "png" => "image/png",
+        "svg" => "image/svg+xml",
+        _ => "application/octet-stream",
+    }
+}
+
+/// RFC 4648 or the URL alphabet; white space is skipped and the first `=` ends the data.
+pub fn base64_decode(input: str) -> Vec<u8> fails { sculta.Error } {
+    let out: Vec<u8> = Vec.with_capacity(input.len() / 4 * 3 + 3)
+    let buf: u32 = 0
+    let bits: u32 = 0
+    for i in 0..input.len() {
+        let b = input.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12 { continue }
+        if b == '=' { break }
+        let value: u8 = 0
+        if b >= 'A' && b <= 'Z' {
+            value = b - 'A'
+        } else if b >= 'a' && b <= 'z' {
+            value = b - 'a' + 26
+        } else if b >= '0' && b <= '9' {
+            value = b - '0' + 52
+        } else if b == '+' || b == '-' {
+            value = 62
+        } else if b == '/' || b == '_' {
+            value = 63
+        } else {
+            fail sculta.Error { msg: "invalid base64 byte 0x${hex2(b)}" }
+        }
+        buf = ((buf & 0xFFFF) << 6) | value.to_u32()
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            out.push(((buf >> bits) & 0xFF).to_u8())
+        }
+    }
+    out
+}
+
+priv fn hex2(b: u8) -> str {
+    let digits = "0123456789abcdef"
+    let hi = (b / 16).to_u64()
+    let lo = (b % 16).to_u64()
+    "${digits[hi..hi + 1]}${digits[lo..lo + 1]}"
+}
+
+priv fn request_json(body: [u8]) -> sculta.cli.Json fails { sculta.Error } {
+    try { sculta.cli.parse_json(body)? } catch { sculta.cli.JsonError { msg } => fail sculta.Error { msg: "invalid JSON: $msg" } }
+}
+
+/// `/spec` with its query string.
+priv fn spec_response(query: str) -> Response {
+    let gbnf = false
+    let compact = false
+    let topic = ""
+    let found_topic = false
+    for kv in query.split("&") {
+        if !found_topic && kv.starts_with("topic=") {
+            found_topic = true
+            topic = kv[6..kv.len()].clone()
+        }
+        if kv == "gbnf=1" { gbnf = true }
+        if kv == "dialect=compact" { compact = true }
+    }
+    if !topic.is_empty() {
+        return try { text_response(sculta.lang.spec_topic(topic)?) } catch { sculta.Error { msg } => client_error(msg) }
+    }
+    if gbnf { return text_response(sculta.lang.SPEC_PIPE_GBNF) }
+    if compact { return text_response(sculta.lang.SPEC_COMPACT) }
+    text_response(sculta.lang.SPEC_PIPE)
+}
+
+/// Answer one complete request.
+pub fn route(method: str, target: str, body: [u8], workers: u64) -> Response needs { std.sys.Clock } {
+    let question = target.find("?") ?? target.len()
+    let path = target[0..question]
+    if method == "GET" && path == "/health" {
+        return json_response(200, "OK", "{\"status\":\"ok\",\"version\":\"${sculta.VERSION}\",\"workers\":$workers}")
+    }
+    if method == "GET" && path == "/spec" {
+        return spec_response(if question < target.len() { target[question + 1..target.len()] } else { "" })
+    }
+    if method == "POST" && path == "/v1/eval" { return handle_eval(body) }
+    if method == "POST" && path == "/v1/process" { return handle_process(body) }
+    refusal(404, "Not Found", "unknown route $method $target; valid endpoints: GET /health, GET /spec, POST /v1/eval, POST /v1/process")
+}
+
+priv fn exec_header(ms: f64) -> str { "X-Sculta-Exec-Ms: ${sculta.cli.fixed2(ms)}\r\n" }
+
+priv fn mesh_response(move bytes: Vec<u8>, format: str, inv: sculta.invariants.MeshInvariants, ms: f64) -> Response {
+    Response {
+        status: 200,
+        reason: "OK",
+        content_type: content_type_for(format),
+        headers: "${exec_header(ms)}X-Sculta-Watertight: ${inv.watertight}\r\nX-Sculta-NonManifold: ${inv.non_manifold_edges}\r\nX-Sculta-Verts: ${inv.verts}\r\nX-Sculta-Faces: ${inv.faces}\r\n",
+        body: bytes,
+    }
+}
+
+/// The format name of a request without its leading dots, lower-cased.
+priv fn format_name(req: sculta.cli.Json, key: str, default: str) -> str {
+    let name: str = (sculta.cli.str_at(req, key) ?? default).clone()
+    while name.starts_with(".") { name = name[1..name.len()].clone() }
+    sculta.formats.lower_str(name)
+}
+
+pub fn handle_eval(body: [u8]) -> Response needs { std.sys.Clock } {
+    try { eval_request(body)? } catch { sculta.Error { msg } => client_error(msg) }
+}
+
+/// Failures of this function are the client's (status 400).
+priv fn eval_request(body: [u8]) -> Response needs { std.sys.Clock } fails { sculta.Error } {
+    let t0 = std.sys.Clock.now()
+    let req = request_json(body)?
+    let .Some(code) = sculta.cli.str_at(req, "code") else { return client_error("missing 'code' string") }
+    let strict = sculta.cli.flag_at(req, "strict") ?? true
+    let dialect = sculta.lang.Dialect.parse_name(sculta.cli.str_at(req, "dialect") ?? "pipe")?
+    let format = format_name(req, "format", "json")
+    let size = sculta.cli.count_at(req, "size") ?? 512
+    let part = sculta.cli.str_at(req, "part")
+
+    let scene = sculta.scene.Scene.new()
+    scene.strict_manifold = strict
+    if sculta.cli.str_at(req, "unit") is .Some(name) {
+        scene.set_unit(sculta.units.Unit.parse(name)?)
+    }
+    scene.allow_fs_import = false // No host files in a shared server.
+    scene.max_statements = 1024
+
+    // In-memory assets for `load("item.glb")`.
+    if req.member("assets") is .Some(assets) {
+        if assets.to_owned() is .Obj { keys, vals } {
+            for i in 0..keys.len() {
+                if vals[i].text() is .Some(data) {
+                    let bytes = try { base64_decode(data)? } catch {
+                        sculta.Error { msg } => return client_error("asset '${keys[i]}' base64 decode: $msg")
+                    }
+                    scene.insert_asset(keys[i].clone(), move bytes)
+                }
+            }
+        }
+    }
+
+    let obs = try { sculta.lang.eval_script_typed(mut scene, dialect, code)? } catch {
+        sculta.lang.LangError { msg, .. } => return unprocessable(msg)
+    }
+    let ms = sculta.cli.ms_since(t0)
+
+    if format == "text" {
+        let resp = text_response(obs.text)
+        resp.headers = exec_header(ms)
+        return resp
+    }
+    if format == "json" {
+        let resp = json_response(200, "OK", observation_json(obs, ms))
+        resp.headers = exec_header(ms)
+        return resp
+    }
+    if obs.boolean_approximate {
+        let out = "{\"error\":\"SCULTA_BOOLEAN_APPROXIMATE: request format=json to review the shifted Boolean before exporting\",\"ok\":false,\"warnings\":"
+        sculta.cli.push_list(mut out, obs.warnings)
+        out.push("}")
+        return json_response(422, "Unprocessable Entity", out)
+    }
+    let found = try scene.mesh_view_with_invariants(part)
+    match move found {
+        .Err(e) => unprocessable(e.text()),
+        .Ok(pair) => {
+            let (view, inv) = pair
+            let bytes = match format {
+                "png" => sculta.render.render_quad_png_bytes(view.mesh(), size)?,
+                "svg" => std.bytes.of_str(sculta.render.render_blueprint_svg_string_with_unit(view.mesh(), part ?? "SCULTA PART", scene.unit())?),
+                _ => scene.export_mesh_bytes(view.mesh(), format)?,
+            }
+            mesh_response(move bytes, format, inv, sculta.cli.ms_since(t0))
+        },
+    }
+}
+
+priv fn observation_json(obs: sculta.scene.Observation, ms: f64) -> str {
+    let full = obs.to_json()
+    let value = (try sculta.cli.parse_json(std.bytes.of_str(full))).ok() ?? sculta.cli.Json.Null
+    let member = { key: str => if value.member(key) is .Some(v) { sculta.cli.json_text(v.to_owned()) } else { "null" } }
+    let elapsed = ""
+    sculta.cli.push_num(mut elapsed, std.f64.round(ms * 100.0) / 100.0)
+    let out = "{\"boolean_approximate\":${obs.boolean_approximate},\"diff\":${member("diff")},\"elapsed_ms\":$elapsed,\"ok\":${obs.ok},\"parts\":${member("parts")},\"text\":${sculta.cli.quoted(obs.text)},\"warnings\":"
+    sculta.cli.push_list(mut out, obs.warnings)
+    out.push("}")
+    out
+}
+
+pub fn handle_process(body: [u8]) -> Response needs { std.sys.Clock } {
+    try { process_request(body)? } catch { sculta.Error { msg } => client_error(msg) }
+}
+
+priv fn process_request(body: [u8]) -> Response needs { std.sys.Clock } fails { sculta.Error } {
+    let t0 = std.sys.Clock.now()
+    let req = request_json(body)?
+    let .Some(data) = sculta.cli.str_at(req, "asset_base64") else { return client_error("missing 'asset_base64'") }
+    let in_format: str = (sculta.cli.str_at(req, "input_format") ?? "glb").clone()
+    let out_format = format_name(req, "output_format", "glb")
+    let size = sculta.cli.count_at(req, "size") ?? 512
+
+    let raw = base64_decode(data)?
+    let yup = sculta.cli.flag_at(req, "yup")
+    let mesh = try { sculta.import.import_mesh_bytes_with_opts(raw.view_of(), in_format, yup)? } catch {
+        sculta.Error { msg } => return unprocessable(msg)
+    }
+    let unit: sculta.units.Unit = .Meter
+    if sculta.cli.str_at(req, "unit") is .Some(name) { unit = sculta.units.Unit.parse(name)? }
+    // glTF positions are metres, so convert them to the requested unit like `load()` does.
+    // `.obj` and `.stl` carry no unit and are model units already.
+    let k = unit.meters_per_unit()
+    let bare: str = in_format.clone()
+    while bare.starts_with(".") { bare = bare[1..bare.len()].clone() }
+    if sculta.formats.lower_str(bare) == "glb" && k != 1.0 {
+        mesh.scale(sculta.math.Vec3 { x: 1.0 / k, y: 1.0 / k, z: 1.0 / k })
+    }
+
+    if req.member("scale") is .Some(value) {
+        let scale = value.to_owned()
+        let factors: Option<[f64; 3]> = .None
+        if scale.float() is .Some(s) {
+            factors = .Some([s, s, s])
+        } else if scale is .Arr { items } {
+            if items.len() == 3 {
+                if items[0].float() is .Some(x) && items[1].float() is .Some(y) && items[2].float() is .Some(z) {
+                    factors = .Some([x, y, z])
+                }
+            }
+        }
+        let .Some(f) = factors else { return client_error("'scale' must be a non-zero number or 3-element array [sx, sy, sz]") }
+        for x in f {
+            if !std.f64.is_finite(x) || std.f64.abs(x) <= 1e-9 { return client_error("'scale' values must be finite and non-zero") }
+        }
+        mesh.scale(sculta.math.Vec3 { x: f[0], y: f[1], z: f[2] })
+    }
+    if sculta.cli.flag_at(req, "center_z0") ?? false {
+        let bb = mesh.aabb()
+        let c = bb.center()
+        mesh.translate(sculta.math.Vec3 { x: -c.x, y: -c.y, z: -bb.min.z })
+    }
+    let ratio: Option<f64> = .None
+    if req.member("decimate") is .Some(v) { ratio = v.float() }
+    let target = sculta.cli.count_at(req, "target_faces")
+    if ratio.is_some() || target.is_some() {
+        mesh = try { sculta.remesh.decimate_mesh(mesh, ratio ?? 1.0, target, 1)? } catch {
+            sculta.Error { msg } => return unprocessable(msg)
+        }
+    }
+
+    let inv = sculta.invariants.MeshInvariants.compute(mesh)
+    let bytes = match out_format {
+        "png" => sculta.render.render_quad_png_bytes(mesh, size)?,
+        "svg" => std.bytes.of_str(sculta.render.render_blueprint_svg_string_with_unit(mesh, "PROCESSED ITEM", unit)?),
+        _ => sculta.export.export_mesh_bytes_with_unit(mesh, out_format, unit)?,
+    }
+    mesh_response(move bytes, out_format, inv, sculta.cli.ms_since(t0))
+}
