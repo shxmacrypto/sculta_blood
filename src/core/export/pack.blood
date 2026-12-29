@@ -93,7 +93,10 @@ priv fn face_has_color(colors: [[f32; 4]], start: u64, n: u64) -> bool {
     h ^= k.n * 0xD6E8_FEB8_6659_FD93
     h ^= k.uv * 0x8EBC_6AF0_9C88_C6E3
     h ^= k.col * 0x5899_65CC_7537_4CC3
-    h ^ (h >> 32)
+    // Round coordinates leave their low bits zero, so mix the high bits back down twice.
+    h ^= h >> 32
+    h *= 0xD6E8_FEB8_6659_FD93
+    h ^ (h >> 29)
 }
 
 @cold

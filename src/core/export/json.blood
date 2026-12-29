@@ -22,7 +22,13 @@ pub fn push_json_f32_short(mut o: std.bytes.Bytes, v: f32) {
     }
     let s: str = ""
     std.text.push_f32_shortest(mut s, v)
-    o.push_str(s)
+    // Whole numbers carry no fraction, as Rust's `Display` prints them. A negative zero keeps
+    // it, so it survives a reparse.
+    if s.ends_with(".0") && s != "-0.0" {
+        o.push_str(s[0..s.len() - 2])
+    } else {
+        o.push_str(s)
+    }
 }
 
 pub fn push_json_f32s(mut o: std.bytes.Bytes, v: [f32]) {
