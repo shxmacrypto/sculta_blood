@@ -1,0 +1,167 @@
+namespace sculta.mesh
+
+fn v(x: f64, y: f64, z: f64) -> sculta.math.Vec3 { sculta.math.v3(x, y, z) }
+
+/// An axis box with outward quads tagged by side.
+pub fn test_box(lo: sculta.math.Vec3, hi: sculta.math.Vec3) -> PolyMesh {
+    let m = PolyMesh.new()
+    for z in [lo.z, hi.z] {
+        let _ = m.add_vert(v(lo.x, lo.y, z))
+        let _ = m.add_vert(v(hi.x, lo.y, z))
+        let _ = m.add_vert(v(hi.x, hi.y, z))
+        let _ = m.add_vert(v(lo.x, hi.y, z))
+    }
+    let _ = m.add_face_with_tag([0, 3, 2, 1], 1, "bottom")
+    let _ = m.add_face_with_tag([4, 5, 6, 7], 1, "top")
+    let _ = m.add_face_with_tag([0, 1, 5, 4], 1, "side")
+    let _ = m.add_face_with_tag([1, 2, 6, 5], 1, "side")
+    let _ = m.add_face_with_tag([2, 3, 7, 6], 1, "side")
+    let _ = m.add_face_with_tag([3, 0, 4, 7], 1, "side")
+    m
+}
+
+test "append remaps vertices, tags, materials and lineage" {
+    let a = test_box(v(0.0, 0.0, 0.0), v(1.0, 1.0, 1.0))
+    let b = test_box(v(3.0, 0.0, 0.0), v(4.0, 1.0, 1.0))
+    let red = Material.default()
+    red.name = "red"
+    b.assign_material(red, .None)
+    b.add_tag(0, "extra")
+    a.append_mesh(b)
+    assert a.verts.len() == 16 && a.faces.len() == 12
+    assert (a.signed_volume() - 2.0).abs() < 1e-12
+    assert a.has_tag(6, "extra") && a.has_tag(6, "bottom") && a.has_tag(7, "top")
+    assert a.materials.len() == 2
+    assert a.materials[a.faces[6].mat_id.to_u64()].name == "red"
+    assert a.materials[a.faces[0].mat_id.to_u64()].name == "default"
+    assert a.faces[11].lineage == 12
+    let h = a.tag_histogram()
+    assert h.len() == 4 && h[0].0 == "bottom" && h[0].1 == 2 && h[2].1 == 8
+}
+
+test "append pads uvs for the mesh that had none" {
+    let a = test_box(v(0.0, 0.0, 0.0), v(1.0, 1.0, 1.0))
+    let b = test_box(v(2.0, 0.0, 0.0), v(3.0, 1.0, 1.0))
+    for _ in 0..b.corners.len() { b.uvs.push([0.5, 0.5]) }
+    a.append_mesh(b)
+    assert a.uvs.len() == a.corners.len()
+    assert a.uvs[0][0].is_nan() && a.uvs[24][0] == 0.5
+}
+
+test "transforms keep or restore the volume sign" {
+    let m = test_box(v(0.0, 0.0, 0.0), v(1.0, 2.0, 3.0))
+    m.translate(v(5.0, 0.0, 0.0))
+    assert (m.signed_volume() - 6.0).abs() < 1e-12
+    m.scale(v(-1.0, 1.0, 1.0))
+    assert (m.signed_volume() - 6.0).abs() < 1e-12
+    m.rotate_deg(0.0, 0.0, 90.0)
+    assert (m.signed_volume() - 6.0).abs() < 1e-9
+    m.flip_winding()
+    assert (m.signed_volume() + 6.0).abs() < 1e-9
+    assert m.ensure_outward_winding()
+    assert !m.ensure_outward_winding()
+}
+
+test "concave polygon triangles all face the polygon normal" {
+    // An L shape and an arrow-like quad.
+    let m = PolyMesh.new()
+    let l_shape: [(f64, f64); 6] = [(0.0, 0.0), (2.0, 0.0), (2.0, 1.0), (1.0, 1.0), (1.0, 2.0), (0.0, 2.0)]
+    for p in l_shape {
+        let _ = m.add_vert(v(p.0, p.1, 0.0))
+    }
+    let arrow: [(f64, f64); 4] = [(0.0, 0.0), (2.0, 1.0), (0.0, 2.0), (1.0, 1.0)]
+    for p in arrow {
+        let _ = m.add_vert(v(p.0, p.1, 1.0))
+    }
+    let l = m.add_face([0, 1, 2, 3, 4, 5], 1)
+    let q = m.add_face([6, 7, 8, 9], 1)
+    let cases: [(u64, u64, f64); 2] = [(l, 4, 3.0), (q, 2, 1.0)]
+    for (fi, count, area) in cases {
+        let tris = m.triangulate_face(fi)
+        assert tris.len() == count
+        let sum = 0.0
+        for t in tris {
+            let a = m.verts[t[0].to_u64()]
+            let c = m.verts[t[1].to_u64()].sub(a).cross(m.verts[t[2].to_u64()].sub(a))
+            assert c.z > 0.0
+            sum += c.z * 0.5
+        }
+        assert (sum - area).abs() < 1e-12
+    }
+    let t = m.triangulated()
+    assert t.faces.len() == 6 && t.corners.len() == 18
+}
+
+test "weld merges close vertices, drops collapsed faces and unused vertices" {
+    let a = test_box(v(0.0, 0.0, 0.0), v(1.0, 1.0, 1.0))
+    let b = test_box(v(1.0, 0.0, 0.0), v(2.0, 1.0, 1.0))
+    a.append_mesh(b)
+    a.weld_and_clean(1e-9)
+    assert a.verts.len() == 12 && a.faces.len() == 12
+    let _ = a.add_face([0, 0, 1], 1)
+    let _ = a.add_vert(v(9.0, 9.0, 9.0))
+    a.weld_and_clean(1e-9)
+    assert a.verts.len() == 12 && a.faces.len() == 12
+    // Zero and huge tolerances.
+    a.weld_and_clean(0.0)
+    assert a.verts.len() == 12
+    a.weld_and_clean(100.0)
+    assert a.verts.len() == 0 && a.faces.len() == 0
+}
+
+test "weld on empty and non-finite input" {
+    let m = PolyMesh.new()
+    m.weld_and_clean(1e-6)
+    assert m.verts.len() == 0
+    let w = weld_remap([v(std.f64.NAN, 0.0, 0.0), v(0.0, 0.0, 0.0), v(1e300, 0.0, 0.0), v(1e-9, 0.0, 0.0)], 1e-6)
+    assert w.verts.len() == 3 && w.remap[1] == w.remap[3]
+}
+
+test "certificates follow the geometry" {
+    let m = test_box(v(0.0, 0.0, 0.0), v(1.0, 1.0, 1.0))
+    assert !m.manifold_certified()
+    m.add_certificates(true, true)
+    m.translate(v(1.0, 0.0, 0.0))
+    assert m.self_intersection_certified() && m.manifold_certified()
+    m.verts[0].x += 0.1
+    assert !m.manifold_certified()
+}
+
+test "pivot parses, resolves and labels" {
+    let m = test_box(v(0.0, 0.0, 1.0), v(2.0, 2.0, 3.0))
+    assert Pivot.parse(" Centre ")?.resolve(m) == v(1.0, 1.0, 2.0)
+    assert Pivot.parse("bottom")?.resolve(m) == v(1.0, 1.0, 1.0)
+    assert Pivot.Point { p: v(1.0, -2.5, 0.0) }.label() == "(1, -2.5, 0)"
+    assert Pivot.parse_err("top") == "unknown pivot 'top' (expected origin, center, base, or a point (x,y,z))"
+}
+
+priv fn Pivot.parse_err(name: str) -> str {
+    try { Pivot.parse(name)?.label() } catch { sculta.Error { msg } => msg.clone() }
+}
+
+test "a box shades flat under 35 degrees and blends at 100" {
+    let m = test_box(v(0.0, 0.0, 0.0), v(1.0, 1.0, 1.0))
+    let (n, off) = m.compute_corner_normals_flat()
+    assert n.len() == 24 && off.len() == 7
+    for fi in 0..6 {
+        for i in off[fi]..off[fi + 1] { assert n[i].dot(m.face_normal(fi)) > 1.0 - 1e-9 }
+    }
+    m.smooth_angle_deg = .Some(100.0)
+    let (s, _) = m.compute_corner_normals_flat()
+    for x in s {
+        assert (x.len() - 1.0).abs() < 1e-9 && (x.x.abs() - 0.5773502691896258).abs() < 1e-9
+    }
+    m.smooth_angle_deg = .None
+    m.weighted_normals = false
+    assert m.compute_corner_normals()[1][0] == sculta.math.Z
+}
+
+test "a face without area borrows a unit normal" {
+    let m = test_box(v(0.0, 0.0, 0.0), v(1.0, 1.0, 1.0))
+    let _ = m.add_face([0, 1, 1], 1)
+    let _ = m.add_vert(v(5.0, 5.0, 5.0))
+    let _ = m.add_face([8, 8, 8], 1)
+    let (n, off) = m.compute_corner_normals_flat()
+    for x in n { assert (x.len() - 1.0).abs() < 1e-9 }
+    assert n[off[7]] == sculta.math.Z
+}

@@ -1,0 +1,259 @@
+namespace sculta.mesh
+
+/// Undirected edges of a polygon mesh with the faces using each, in flat arrays sorted by
+/// `(lower vertex, higher vertex)`. Faces of an edge are in face order.
+pub struct EdgeAdjacency {
+    pub edges: Vec<(u32, u32)>
+    /// Faces of edge `i` are `faces[start[i]..start[i + 1]]`.
+    pub start: Vec<u32>
+    pub faces: Vec<u32>
+    /// Uses of edge `i` running from its lower to its higher vertex.
+    pub forward: Vec<u32>
+}
+
+/// Defects of an indexed surface; all zero and no fans on a closed, consistently wound manifold.
+pub struct SurfaceReport {
+    /// Edges with exactly one incident face.
+    pub boundary_edges: u64
+    /// Edges with two faces that do not run along it in opposite directions.
+    pub inconsistent_edges: u64
+    /// Edges with three or more faces.
+    pub overused_edges: u64
+    /// Vertices whose faces form groups not joined by any shared edge, ascending.
+    pub disconnected_fans: Vec<u32>
+}
+
+pub fn SurfaceReport.is_closed(r: SurfaceReport) -> bool {
+    r.boundary_edges == 0 && r.inconsistent_edges == 0 && r.overused_edges == 0 && r.disconnected_fans.len() == 0
+}
+
+/// Adjacency of face loops given as `corners[start..start + n]`. Repeated neighbours are skipped.
+pub fn EdgeAdjacency.from_faces(corners: [u32], faces: [Face]) -> EdgeAdjacency {
+    let top: u64 = 0
+    let total: u64 = 0
+    for f in faces {
+        total += f.n.to_u64()
+        for k in f.start.to_u64()..f.start.to_u64() + f.n.to_u64() { top = std.num.max(top, corners[k].to_u64() + 1) }
+    }
+    // Bucket uses by their lower vertex, then sort each small bucket.
+    let ptr: Vec<u32> = Vec.filled(top + 2, 0)
+    for f in faces {
+        let s = f.start.to_u64()
+        let n = f.n.to_u64()
+        for k in 0..n {
+            let u = corners[s + k]
+            let v = corners[s + (if k + 1 == n { 0 } else { k + 1 })]
+            if u != v { ptr[std.num.min(u, v).to_u64() + 2] += 1 }
+        }
+    }
+    for i in 2..top + 2 { ptr[i] += ptr[i - 1] }
+    let uses: Vec<u64> = Vec.filled(total, 0)
+    for fi in 0..faces.len() {
+        let s = faces[fi].start.to_u64()
+        let n = faces[fi].n.to_u64()
+        for k in 0..n {
+            let u = corners[s + k]
+            let v = corners[s + (if k + 1 == n { 0 } else { k + 1 })]
+            if u == v { continue }
+            let lo = std.num.min(u, v).to_u64()
+            let at = ptr[lo + 1].to_u64()
+            uses[at] = (std.num.max(u, v).to_u64() << 32) | (fi << 1) | (if u < v { 1 } else { 0 })
+            ptr[lo + 1] = (at + 1).to_u32()
+        }
+    }
+    let out = EdgeAdjacency { edges: Vec.with_capacity(total / 2), start: Vec.with_capacity(total / 2 + 1), faces: Vec.with_capacity(total), forward: Vec.with_capacity(total / 2) }
+    for lo in 0..top {
+        let from = ptr[lo].to_u64()
+        let to = ptr[lo + 1].to_u64()
+        if to - from > 1 { std.slice.sort_u64(mut uses.items.slice_mut(from, to)) }
+        for k in from..to {
+            let hi = (uses[k] >> 32).to_u32()
+            if k == from || (uses[k - 1] >> 32).to_u32() != hi {
+                out.edges.push((lo.to_u32(), hi))
+                out.start.push(out.faces.len().to_u32())
+                out.forward.push(0)
+            }
+            out.faces.push(((uses[k] & 0xFFFF_FFFF) >> 1).to_u32())
+            out.forward[out.forward.len() - 1] += (uses[k] & 1).to_u32()
+        }
+    }
+    out.start.push(out.faces.len().to_u32())
+    out
+}
+
+pub fn PolyMesh.build_adjacency(m: PolyMesh) -> EdgeAdjacency { EdgeAdjacency.from_faces(m.corners, m.faces) }
+
+pub fn EdgeAdjacency.len(a: EdgeAdjacency) -> u64 { a.edges.len() }
+
+/// Number of the edge between `u` and `v`.
+pub fn EdgeAdjacency.find(a: EdgeAdjacency, u: u64, v: u64) -> Option<u64> {
+    let x = std.num.min(u, v)
+    let y = std.num.max(u, v)
+    let lo: u64 = 0
+    let hi = a.edges.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let e = a.edges[mid]
+        if e.0.to_u64() < x || (e.0.to_u64() == x && e.1.to_u64() < y) { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < a.edges.len() && a.edges[lo].0.to_u64() == x && a.edges[lo].1.to_u64() == y { .Some(lo) } else { .None }
+}
+
+/// Faces of edge number `i`.
+@inline pub fn EdgeAdjacency.faces_of(a: EdgeAdjacency, i: u64) -> [u32] {
+    a.faces[a.start[i].to_u64()..a.start[i + 1].to_u64()]
+}
+
+/// How many faces run from `u` to `v`.
+pub fn EdgeAdjacency.directed_count(a: EdgeAdjacency, u: u64, v: u64) -> u64 {
+    if a.find(u, v) is .Some(i) {
+        if u < v { a.forward[i].to_u64() } else { a.faces_of(i).len() - a.forward[i].to_u64() }
+    } else {
+        0
+    }
+}
+
+priv fn root(mut p: Vec<u32>, from: u64) -> u64 {
+    let i = from
+    while p[i].to_u64() != i {
+        p[i] = p[p[i].to_u64()]
+        i = p[i].to_u64()
+    }
+    i
+}
+
+/// Count open, mis-wound and overused edges, and vertices where separate fans of faces touch.
+pub fn EdgeAdjacency.surface_report(a: EdgeAdjacency) -> SurfaceReport {
+    let r = SurfaceReport { boundary_edges: 0, inconsistent_edges: 0, overused_edges: 0, disconnected_fans: [] }
+    let top: u64 = 0
+    for e in a.edges { top = std.num.max(top, e.1.to_u64() + 1) }
+    // Edges around each vertex.
+    let ptr: Vec<u32> = Vec.filled(top + 2, 0)
+    for e in a.edges {
+        ptr[e.0.to_u64() + 2] += 1
+        ptr[e.1.to_u64() + 2] += 1
+    }
+    for i in 2..top + 2 { ptr[i] += ptr[i - 1] }
+    let around: Vec<u32> = Vec.filled(a.edges.len() * 2, 0)
+    for i in 0..a.edges.len() {
+        let n = a.faces_of(i).len()
+        if n == 1 {
+            r.boundary_edges += 1
+        } else if n == 2 {
+            if a.forward[i] != 1 { r.inconsistent_edges += 1 }
+        } else {
+            r.overused_edges += 1
+        }
+        for v in [a.edges[i].0, a.edges[i].1] {
+            let at = ptr[v.to_u64() + 1].to_u64()
+            around[at] = i.to_u32()
+            ptr[v.to_u64() + 1] = (at + 1).to_u32()
+        }
+    }
+    let ids: Vec<u32> = []
+    let parent: Vec<u32> = []
+    for v in 0..top {
+        ids.clear()
+        parent.clear()
+        for k in ptr[v].to_u64()..ptr[v + 1].to_u64() {
+            for f in a.faces_of(around[k].to_u64()) { ids.push(f) }
+        }
+        if ids.len() == 0 { continue }
+        ids.sort()
+        let n: u64 = 1
+        for i in 1..ids.len() {
+            if ids[i] != ids[n - 1] {
+                ids[n] = ids[i]
+                n += 1
+            }
+        }
+        ids.truncate(n)
+        for i in 0..n { parent.push(i.to_u32()) }
+        let groups = n
+        for k in ptr[v].to_u64()..ptr[v + 1].to_u64() {
+            let faces = a.faces_of(around[k].to_u64())
+            let first = index_in(ids, faces[0])
+            for f in faces {
+                let x = root(mut parent, first)
+                let y = root(mut parent, index_in(ids, f))
+                if x != y {
+                    parent[std.num.max(x, y)] = std.num.min(x, y).to_u32()
+                    groups -= 1
+                }
+            }
+        }
+        if groups > 1 { r.disconnected_fans.push(v.to_u32()) }
+    }
+    r
+}
+
+priv fn index_in(ids: [u32], x: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = ids.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if ids[mid] < x { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// True if any index occurs twice.
+/// True if `ring` holds `x`.
+pub fn ring_has(ring: [u32], x: u32) -> bool {
+    for v in ring {
+        if v == x { return true }
+    }
+    false
+}
+
+pub fn has_repeat(ring: [u32]) -> bool {
+    for i in 1..ring.len() {
+        for k in 0..i {
+            if ring[i] == ring[k] { return true }
+        }
+    }
+    false
+}
+
+/// Finds which source face is the same directed vertex loop as a query, whatever corner each
+/// starts at, and hands every source face out at most once.
+pub struct DirectedFaceIndex {
+    /// Loop from its smallest vertex -> source face and that corner; `.None` once ambiguous or used.
+    slots: Map<str, Option<(u64, u64)>>
+}
+
+priv fn rotated_key(ring: [u32]) -> Option<(str, u64)> {
+    if ring.len() < 3 || has_repeat(ring) { return .None }
+    let first: u64 = 0
+    for i in 1..ring.len() {
+        if ring[i] < ring[first] { first = i }
+    }
+    let key = ""
+    for k in 0..ring.len() {
+        std.text.push_u64(mut key, ring[(first + k) % ring.len()].to_u64())
+        key.push(",")
+    }
+    .Some((key, first))
+}
+
+pub fn DirectedFaceIndex.new(m: PolyMesh) -> DirectedFaceIndex {
+    let out = DirectedFaceIndex { slots: Map.new() }
+    for fi in 0..m.faces.len() {
+        if rotated_key(m.loop_of(fi)) is .Some(k) {
+            let slot: Option<(u64, u64)> = if out.slots.contains(k.0) { .None } else { .Some((fi, k.1)) }
+            out.slots.insert(k.0.clone(), slot)
+        }
+    }
+    out
+}
+
+/// The source face with the same directed loop, and `shift` such that corner `j` of `face` is
+/// corner `(j + shift) % n` of the source.
+pub fn DirectedFaceIndex.take(mut index: DirectedFaceIndex, face: [u32]) -> Option<(u64, u64)> {
+    let .Some(k) = rotated_key(face) else { return .None }
+    let .Some(slot) = index.slots.lookup(k.0) else { return .None }
+    let .Some(src) = slot else { return .None }
+    index.slots.insert(k.0.clone(), .None)
+    let n = face.len()
+    .Some((src.0, (src.1 + n - k.1) % n))
+}

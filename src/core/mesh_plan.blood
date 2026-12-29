@@ -1,0 +1,266 @@
+namespace sculta.mesh
+
+/// Vertices left after each pass, and the quads left after the last one.
+pub struct UnsubdividePlan {
+    pub survivors: Vec<Vec<u64>>
+    pub quads: Vec<[u32; 4]>
+}
+
+/// Two adjacent triangles that make one convex quad; the shared diagonal is at `verts[0]`, `[2]`.
+/// `corners` are `(face, corner number)` pairs in the order of `verts`.
+pub struct PlanarTriangleJoin {
+    pub faces: [u64; 2]
+    pub verts: [u32; 4]
+    pub corners: [(u64, u64); 4]
+}
+
+/// The quad made by triangles `t0`, `t1` when convex, with `uvs` matching across the diagonal.
+/// Returns vertex numbers and which of the six input corners (0..3, 3..6) fills each slot.
+pub fn merge_quad_tris(verts: [sculta.math.Vec3], uvs: [[f32; 2]], t0: [u32; 3], t1: [u32; 3]) -> Option<([u32; 4], [u64; 4])> {
+    for k0 in 0..3u64 {
+        let a = t0[k0]
+        let b = t0[(k0 + 1) % 3]
+        let c = t0[(k0 + 2) % 3]
+        for k1 in 0..3u64 {
+            if t1[k1] != b || t1[(k1 + 1) % 3] != a { continue }
+            let d = t1[(k1 + 2) % 3]
+            if c == d || a == b || a == c || b == c || a == d || b == d { return .None }
+            if uvs.len() == 6 {
+                let p = uvs[k0]
+                let q = uvs[3 + (k1 + 1) % 3]
+                let r = uvs[(k0 + 1) % 3]
+                let s = uvs[3 + k1]
+                if (p[0] - q[0]).abs() > 1e-6 || (p[1] - q[1]).abs() > 1e-6 || (r[0] - s[0]).abs() > 1e-6 || (r[1] - s[1]).abs() > 1e-6 { return .None }
+            }
+            let pa = verts[a.to_u64()]
+            let pb = verts[b.to_u64()]
+            let pc = verts[c.to_u64()]
+            let pd = verts[d.to_u64()]
+            let n0 = pb.sub(pa).cross(pc.sub(pa))
+            let n1 = pa.sub(pb).cross(pd.sub(pb))
+            let n = n0.add(n1)
+            if n0.len_sq() <= 1e-24 || n1.len_sq() <= 1e-24 || n.len_sq() <= 1e-24 { return .None }
+            if pd.sub(pa).cross(pc.sub(pa)).dot(n) <= 0.0 || pc.sub(pb).cross(pd.sub(pb)).dot(n) <= 0.0 { return .None }
+            let qv: [u32; 4] = [a, d, b, c]
+            let qc: [u64; 4] = [k0, 3 + (k1 + 2) % 3, (k0 + 1) % 3, (k0 + 2) % 3]
+            return .Some((qv, qc))
+        }
+    }
+    .None
+}
+
+priv struct Candidate {
+    angle: f64
+    f0: u64
+    f1: u64
+    verts: [u32; 4]
+    corners: [u64; 4]
+}
+
+priv fn candidate_before(a: (f64, u64, u64, u64), b: (f64, u64, u64, u64)) -> std.Ordering {
+    if a.0 < b.0 || (a.0 == b.0 && (a.1 < b.1 || (a.1 == b.1 && a.2 < b.2))) { std.Ordering.Less } else { std.Ordering.Greater }
+}
+
+priv fn join_corner(f0: u64, f1: u64, k: u64) -> (u64, u64) { if k < 3 { (f0, k) } else { (f1, k - 3) } }
+
+/// Deterministic, disjoint, angle-limited joins of adjacent selected triangles into convex quads.
+pub fn PolyMesh.planar_triangle_joins(m: PolyMesh, faces: [u64], max_angle_rad: f64) -> Vec<PlanarTriangleJoin> fails { sculta.Error } {
+    if !max_angle_rad.is_finite() || max_angle_rad < 0.0 {
+        let a = display(max_angle_rad)
+        fail sculta.Error { msg: "planar_triangle_joins: max_angle_rad must be finite and >= 0 (got $a)" }
+    }
+    let nf = m.faces.len()
+    let selected: Vec<bool> = Vec.filled(nf, false)
+    for fi in faces {
+        if fi >= nf { fail sculta.Error { msg: "planar_triangle_joins: face index $fi out of range (mesh has $nf faces)" } }
+        selected[fi] = true
+    }
+    let plans: Vec<PlanarTriangleJoin> = []
+    if max_angle_rad == 0.0 || faces.len() < 2 { return plans }
+    let adj = m.build_adjacency()
+    let found: Vec<Candidate> = []
+    for e in 0..adj.len() {
+        let inc = adj.faces_of(e)
+        if inc.len() != 2 { continue }
+        let f0 = std.num.min(inc[0], inc[1]).to_u64()
+        let f1 = std.num.max(inc[0], inc[1]).to_u64()
+        if f0 == f1 || !selected[f0] || !selected[f1] { continue }
+        let a = m.faces[f0]
+        let b = m.faces[f1]
+        if a.n != 3 || b.n != 3 || a.mat_id != b.mat_id { continue }
+        let s0 = a.start.to_u64()
+        let s1 = b.start.to_u64()
+        let t0: [u32; 3] = [m.corners[s0], m.corners[s0 + 1], m.corners[s0 + 2]]
+        let t1: [u32; 3] = [m.corners[s1], m.corners[s1 + 1], m.corners[s1 + 2]]
+        let uvs: Vec<[f32; 2]> = []
+        if m.uvs.len() > 0 {
+            let has0 = !m.uvs[s0][0].is_nan()
+            if has0 != !m.uvs[s1][0].is_nan() { continue }
+            if has0 {
+                for k in 0..3u64 { uvs.push(m.uvs[s0 + k]) }
+                for k in 0..3u64 { uvs.push(m.uvs[s1 + k]) }
+            }
+        }
+        let .Some(quad) = merge_quad_tris(m.verts, uvs, t0, t1) else { continue }
+        let angle = std.f64.acos(m.face_normal(f0).dot(m.face_normal(f1)).max(-1.0).min(1.0))
+        if !angle.is_finite() || angle >= max_angle_rad { continue }
+        found.push(Candidate { angle, f0, f1, verts: quad.0, corners: quad.1 })
+    }
+    let order: Vec<(f64, u64, u64, u64)> = [(found[i].angle, found[i].f0, found[i].f1, i) for i in 0..found.len()]
+    order.sort_by { a, b => candidate_before(a, b) }
+    let used: Vec<bool> = Vec.filled(nf, false)
+    for o in order {
+        let i = o.3
+        let f0 = found[i].f0
+        let f1 = found[i].f1
+        if used[f0] || used[f1] { continue }
+        used[f0] = true
+        used[f1] = true
+        let c = found[i].corners
+        let corners: [(u64, u64); 4] = [join_corner(f0, f1, c[0]), join_corner(f0, f1, c[1]), join_corner(f0, f1, c[2]), join_corner(f0, f1, c[3])]
+        plans.push(PlanarTriangleJoin { faces: [f0, f1], verts: found[i].verts, corners })
+    }
+    plans
+}
+
+@cold priv fn plan_error(msg: str) -> sculta.Error { sculta.Error { msg: "unsubdivide_plan: $msg" } }
+
+/// Check that `quads` form one closed, consistently wound piece containing `seed`.
+priv fn check_quad_surface(quads: [[u32; 4]], vert_count: u64, seed: u64) fails { sculta.Error } {
+    let corners: Vec<u32> = Vec.with_capacity(quads.len() * 4)
+    let faces: Vec<Face> = Vec.with_capacity(quads.len())
+    for q in quads {
+        faces.push(Face { start: corners.len().to_u32(), n: 4 })
+        for v in q { corners.push(v) }
+    }
+    let adj = EdgeAdjacency.from_faces(corners, faces)
+    if !adj.surface_report().is_closed() { fail plan_error("the quads do not form a closed, consistently wound surface") }
+    let used: Vec<bool> = Vec.filled(vert_count, false)
+    for v in corners { used[v.to_u64()] = true }
+    if seed >= vert_count || !used[seed] { fail plan_error("vertex $seed is not on the surface") }
+    let next = neighbours(quads, vert_count)
+    let reached: Vec<bool> = Vec.filled(vert_count, false)
+    reached[seed] = true
+    let stack: Vec<u64> = [seed]
+    while (try stack.pop()).ok() is .Some(v) {
+        for k in next.0[v].to_u64()..next.0[v + 1].to_u64() {
+            let w = next.1[k].to_u64()
+            if !reached[w] {
+                reached[w] = true
+                stack.push(w)
+            }
+        }
+    }
+    for v in 0..vert_count {
+        if used[v] && !reached[v] { fail plan_error("the surface has more than one piece") }
+    }
+}
+
+/// Outgoing neighbours of every vertex as `(start, list)`; the reverse direction of each edge
+/// comes from the quad on its other side.
+priv fn neighbours(quads: [[u32; 4]], vert_count: u64) -> (Vec<u32>, Vec<u32>) {
+    let ptr: Vec<u32> = Vec.filled(vert_count + 2, 0)
+    for q in quads {
+        for v in q { ptr[v.to_u64() + 2] += 1 }
+    }
+    for i in 2..vert_count + 2 { ptr[i] += ptr[i - 1] }
+    let list: Vec<u32> = Vec.filled(quads.len() * 4, 0)
+    for q in quads {
+        for i in 0..4u64 {
+            let v = q[i].to_u64()
+            list[ptr[v + 1].to_u64()] = q[(i + 1) % 4]
+            ptr[v + 1] += 1
+        }
+    }
+    (ptr, list)
+}
+
+/// Class of each used vertex relative to `seed`: 1 the seed's, 2 the other, 0 unused.
+priv fn two_colour(quads: [[u32; 4]], vert_count: u64, seed: u64) -> Vec<u8> fails { sculta.Error } {
+    check_quad_surface(quads, vert_count, seed)?
+    let next = neighbours(quads, vert_count)
+    let class: Vec<u8> = Vec.filled(vert_count, 0)
+    class[seed] = 1
+    let stack: Vec<u64> = [seed]
+    while (try stack.pop()).ok() is .Some(v) {
+        let other: u8 = 3 - class[v]
+        for k in next.0[v].to_u64()..next.0[v + 1].to_u64() {
+            let w = next.1[k].to_u64()
+            if class[w] == 0 {
+                class[w] = other
+                stack.push(w)
+            } else if class[w] != other {
+                fail plan_error("edge ($v, $w) closes an odd loop, so the vertices do not alternate")
+            }
+        }
+    }
+    class
+}
+
+/// Merge the four quads around each vertex of class 2.
+priv fn merge_around(quads: [[u32; 4]], class: [u8]) -> Vec<[u32; 4]> fails { sculta.Error } {
+    let steps: Vec<(u32, u32, u32)> = []
+    for q in quads {
+        for i in 0..4u64 {
+            if class[q[i].to_u64()] == 2 { steps.push((q[i], q[(i + 1) % 4], q[(i + 3) % 4])) }
+        }
+    }
+    // Stable by removed vertex: quad order within a vertex is kept.
+    steps.sort_by { a, b => a.0.cmp(b.0) }
+    let merged: Vec<[u32; 4]> = Vec.with_capacity(steps.len() / 4)
+    let from: u64 = 0
+    while from < steps.len() {
+        let v = steps[from].0
+        let to = from
+        while to < steps.len() && steps[to].0 == v { to += 1 }
+        let around = to - from
+        if around != 4 { fail plan_error("vertex $v would be removed but has $around quads around it, not 4") }
+        let ring: [u32; 4] = [steps[from].1, steps[from].1, steps[from].1, steps[from].1]
+        for i in 0..4u64 {
+            let found = false
+            let onward: u32 = 0
+            for k in from..to {
+                if steps[k].1 == ring[i] {
+                    onward = steps[k].2
+                    found = true
+                    break
+                }
+            }
+            // The fourth step must lead back to the start.
+            if found && i < 3 {
+                ring[i + 1] = onward
+            } else if !found || onward != ring[0] {
+                fail plan_error("the quads around vertex $v do not form one ring")
+            }
+        }
+        if has_repeat(ring) { fail plan_error("merging around vertex $v gives a quad with a repeated vertex") }
+        merged.push(ring)
+        from = to
+    }
+    merged
+}
+
+/// Plan how to undo a regular quad refinement from connectivity alone.
+pub fn PolyMesh.unsubdivide_plan(m: PolyMesh, keep_vert: u64, iterations: u64) -> UnsubdividePlan fails { sculta.Error } {
+    if m.faces.len() == 0 { fail plan_error("empty mesh") }
+    let nv = m.verts.len()
+    let quads: Vec<[u32; 4]> = Vec.with_capacity(m.faces.len())
+    for fi in 0..m.faces.len() {
+        let l = m.loop_of(fi)
+        if l.len() != 4 { fail plan_error("face $fi is not a quad") }
+        let bad = has_repeat(l)
+        for v in l { if v.to_u64() >= nv { bad = true } }
+        if bad { fail plan_error("face $fi repeats a vertex or refers to a missing one") }
+        quads.push([l[0], l[1], l[2], l[3]])
+    }
+    let survivors: Vec<Vec<u64>> = []
+    for _ in 0..iterations {
+        let class = two_colour(quads, nv, keep_vert)?
+        quads = merge_around(quads, class)?
+        let left: Vec<u64> = []
+        for v in 0..nv { if class[v] == 1 { left.push(v) } }
+        survivors.push(left)
+    }
+    check_quad_surface(quads, nv, keep_vert)?
+    UnsubdividePlan { survivors, quads }
+}
