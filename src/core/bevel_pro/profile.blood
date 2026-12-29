@@ -1,0 +1,77 @@
+namespace sculta.bevel_pro
+
+/// Points of the bevel profile `x^r + y^r = 1` from `(1, 0)` to `(0, 1)`, evenly spaced by arc
+/// length, `segments + 1` of them.
+///
+/// `shape` from 0 to 1 sets where the curve meets the diagonal: both coordinates are
+/// `sqrt(shape)`. So 0.5 is a circular arc and 0.25 a straight line. The limits are the paths
+/// through the corners `(0, 0)` for 0 and `(1, 1)` for 1. The second half mirrors the first, so
+/// a strip looks the same from either side.
+pub fn sample_superellipse_2d(segments: u64, shape: f64) -> Vec<(f64, f64)> {
+    let n = std.num.max(segments, 1)
+    let out: Vec<(f64, f64)> = [(1.0, 0.0)]
+    let curve: Vec<f64> = if shape > 0.0 && shape < 1.0 && (shape - 0.5).abs() > 1e-12 { half_lengths(shape) } else { [] }
+    for i in 1..n / 2 + 1 {
+        let t = 2.0 * i.to_f64() / n.to_f64()
+        out.push(
+            if i * 2 == n {
+                // The middle sample lies on the diagonal exactly.
+                let d = shape.clamp(0.0, 1.0).sqrt()
+                (d, d)
+            } else if shape <= 0.0 {
+                (1.0 - t, 0.0)
+            } else if shape >= 1.0 {
+                (1.0, t)
+            } else if curve.len() == 0 {
+                let (s, c) = std.f64.sin_cos(t * std.f64.PI / 4.0)
+                (c, s)
+            } else {
+                at_length(curve, shape, t)
+            },
+        )
+    }
+    let i = (n + 1) / 2
+    while i > 0 {
+        i -= 1
+        out.push((out[i].1, out[i].0))
+    }
+    out
+}
+
+const STEPS: u64 = 256
+
+/// Exponent `r` of the profile: from `2 * shape^(r / 2) = 1`.
+pub fn superellipse_exponent(shape: f64) -> f64 { -2.0 * 0.6931471805599453 / shape.ln() }
+
+/// The point at `t` from `(1, 0)`, 0, to the diagonal, 1. It follows the coordinate that the
+/// curve is a gentle function of on this half: y if the curve starts upright (`r >= 1`), x if it
+/// starts along the axis.
+priv fn half_point(shape: f64, t: f64) -> (f64, f64) {
+    let r = superellipse_exponent(shape)
+    if r >= 1.0 {
+        let y = t * shape.sqrt()
+        return ((1.0 - y.pow(r)).pow(1.0 / r), y)
+    }
+    let x = 1.0 - t * (1.0 - shape.sqrt())
+    (x, (-(r * x.ln()).expm1()).pow(1.0 / r))
+}
+
+/// Lengths of the half profile up to every step.
+priv fn half_lengths(shape: f64) -> Vec<f64> {
+    let out: Vec<f64> = [0.0]
+    let last = half_point(shape, 0.0)
+    for i in 1..STEPS + 1 {
+        let next = half_point(shape, i.to_f64() / STEPS.to_f64())
+        out.push(out[i - 1] + (next.0 - last.0).hypot(next.1 - last.1))
+        last = next
+    }
+    out
+}
+
+priv fn at_length(lengths: [f64], shape: f64, fraction: f64) -> (f64, f64) {
+    let target = fraction * lengths[STEPS]
+    let i: u64 = 1
+    while i < STEPS && lengths[i] < target { i += 1 }
+    let within = (target - lengths[i - 1]) / (lengths[i] - lengths[i - 1])
+    half_point(shape, (i.to_f64() - 1.0 + within) / STEPS.to_f64())
+}

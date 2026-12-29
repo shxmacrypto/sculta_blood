@@ -113,6 +113,8 @@ pub fn FaceSelector.parse_simple(text: str) -> FaceSelector fails { sculta.Error
     .Tag(s)
 }
 
+pub fn FaceSelector.is_all(s: FaceSelector) -> bool { s is .All }
+
 /// Tolerance along one axis of the bounding box, the same for a part in metres and in millimetres.
 @inline priv fn axis_tol(span: f64, max_extent: f64) -> f64 { (span * 1e-5).max(max_extent * 1e-9).max(1e-12) }
 

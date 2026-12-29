@@ -6,7 +6,7 @@ pub fn fmt_num(x: f64) -> str {
     s.push_f64_shortest(x)
     let e = s.find("e") catch { NotFound { .. } => s.len() }
     if e == s.len() { return if s.ends_with(".0") { s[..s.len() - 2].clone() } else { s } }
-    let exp = std.num.parse_i64(s[e + 1..]) catch { _ => 0 }
+    let exp = std.num.parse_i64(s[e + 1..]) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
     let neg = s.starts_with("-")
     let digits = s[(if neg { 1 } else { 0 })..e].clone().replace(".", "")
     let out: str = if neg { "-" } else { "" }
