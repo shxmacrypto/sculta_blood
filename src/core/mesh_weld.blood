@@ -25,56 +25,108 @@ priv fn before(a: sculta.math.Vec3, ai: u64, b: sculta.math.Vec3, bi: u64) -> bo
     ai < bi
 }
 
-/// Vertex numbers ordered by (x, y, z, index). Sorts packed `(x bucket, index)` words, then
-/// settles the few vertices sharing a bucket.
+/// Maps a coordinate to a bucket that never decreases along the total order. Infinities and NaNs
+/// go to the end their sign puts them at; the run sort orders them.
+@inline priv fn bucket(x: f64, lo: f64, scale: f64, last: u64) -> u64 {
+    if !x.is_finite() {
+        if (std.f64.to_bits(x) >> 63) == 1 { 0 } else { last }
+    } else if x > lo {
+        std.num.min(((x - lo) * scale).to_u64(), last)
+    } else {
+        0
+    }
+}
+
+priv fn span_scale(lo: f64, hi: f64, last: u64) -> f64 {
+    let scale = if hi > lo { (last - 1).to_f64() / (hi - lo) } else { 0.0 }
+    if scale.is_finite() { scale } else { 0.0 }
+}
+
+/// Sort words whose low `skip` bits already ascend, by the bits above them.
+priv fn radix_sort_above(mut keys: Vec<u64>, skip: u64) {
+    let n = keys.len()
+    if n < 256 {
+        keys.sort()
+        return
+    }
+    let other: Vec<u64> = Vec.filled(n, 0)
+    let count: Vec<u32> = Vec.filled(4096, 0)
+    let shift = skip
+    while shift < 64 {
+        for i in 0..4096u64 { count[i] = 0 }
+        for k in keys { count[(k >> shift) & 4095] += 1 }
+        // A pass over one digit value changes nothing.
+        if count[(keys[0] >> shift) & 4095].to_u64() != n {
+            let at: u32 = 0
+            for i in 0..4096u64 {
+                let c = count[i]
+                count[i] = at
+                at += c
+            }
+            for k in keys {
+                let d = (k >> shift) & 4095
+                other[count[d].to_u64()] = k
+                count[d] += 1
+            }
+            let t = std.mem.take(mut keys)
+            keys = std.mem.replace(mut other, move t)
+        }
+        shift += 12
+    }
+}
+
+/// Vertex numbers ordered by (x, y, z, index). Sorts packed `(x bucket, y bucket, index)` words,
+/// then settles the runs of one x bucket that the y bucket left out of order.
 priv fn sorted_by_position(vs: [sculta.math.Vec3]) -> Vec<u32> {
     let n = vs.len()
-    let lo = std.f64.INFINITY
-    let hi = std.f64.NEG_INFINITY
+    let lo_x = std.f64.INFINITY
+    let hi_x = std.f64.NEG_INFINITY
+    let lo_y = std.f64.INFINITY
+    let hi_y = std.f64.NEG_INFINITY
     for v in vs {
         if v.x.is_finite() {
-            lo = lo.min(v.x)
-            hi = hi.max(v.x)
+            lo_x = lo_x.min(v.x)
+            hi_x = hi_x.max(v.x)
+        }
+        if v.y.is_finite() {
+            lo_y = lo_y.min(v.y)
+            hi_y = hi_y.max(v.y)
         }
     }
-    let scale = if hi > lo { 4294967040.0 / (hi - lo) } else { 0.0 }
-    if !scale.is_finite() { scale = 0.0 }
+    let index_bits: u64 = 1
+    while (1 << index_bits) < n { index_bits += 1 }
+    let y_bits = std.num.min((64 - index_bits) / 2, 24)
+    let x_bits = std.num.min(64 - index_bits - y_bits, 32)
+    let last_x = (1 << x_bits) - 1
+    let last_y = (1 << y_bits) - 1
+    let sx = span_scale(lo_x, hi_x, last_x)
+    let sy = span_scale(lo_y, hi_y, last_y)
     let keys: Vec<u64> = Vec.with_capacity(n)
     for i in 0..n {
-        // Infinities and NaNs go to the end their sign puts them at; the run sort orders them.
-        let x = vs[i].x
-        let b: u32 = if !x.is_finite() {
-            if (std.f64.to_bits(x) >> 63) == 1 { 0 } else { std.u32.MAX }
-        } else if x > lo {
-            ((x - lo) * scale).to_u32()
-        } else {
-            0
-        }
-        keys.push((b.to_u64() << 32) | i)
+        let bx = bucket(vs[i].x, lo_x, sx, last_x)
+        let by = bucket(vs[i].y, lo_y, sy, last_y)
+        keys.push((bx << (y_bits + index_bits)) | (by << index_bits) | i)
     }
-    keys.sort()
+    radix_sort_above(mut keys, index_bits)
+    let index_mask = (1 << index_bits) - 1
     let out: Vec<u32> = Vec.with_capacity(n)
-    for k in keys { out.push((k & 0xFFFF_FFFF).to_u32()) }
-    // Runs of one bucket: insertion sort when short, comparison sort when long.
+    for k in keys { out.push((k & index_mask).to_u32()) }
+    let shift = y_bits + index_bits
     let start: u64 = 0
     while start < n {
         let end = start + 1
-        let b = keys[start] >> 32
-        while end < n && keys[end] >> 32 == b { end += 1 }
-        if end - start > 32 {
+        let b = keys[start] >> shift
+        let sorted = true
+        while end < n && keys[end] >> shift == b {
+            let i = out[end - 1].to_u64()
+            let j = out[end].to_u64()
+            if sorted && !before(vs[i], i, vs[j], j) { sorted = false }
+            end += 1
+        }
+        if !sorted {
             std.slice.sort_by(mut out.items.slice_mut(start, end), { i, j =>
                 if before(vs[i.to_u64()], i.to_u64(), vs[j.to_u64()], j.to_u64()) { std.Ordering.Less } else { std.Ordering.Greater }
             })
-        } else {
-            for i in start + 1..end {
-                let x = out[i]
-                let j = i
-                while j > start && before(vs[x.to_u64()], x.to_u64(), vs[out[j - 1].to_u64()], out[j - 1].to_u64()) {
-                    out[j] = out[j - 1]
-                    j -= 1
-                }
-                out[j] = x
-            }
         }
         start = end
     }

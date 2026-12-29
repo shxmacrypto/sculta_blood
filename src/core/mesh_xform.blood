@@ -66,7 +66,7 @@ pub fn PolyMesh.append_mesh(mut m: PolyMesh, o: PolyMesh) {
         append_policy(mut m, o)
     }
     let voff = m.verts.len().to_u32()
-    for v in o.verts { m.verts.push(v) }
+    m.verts.append_copy(o.verts)
     let soff = m.surfaces.len().to_u32()
     for s in o.surfaces { m.surfaces.push(s) }
 
@@ -84,6 +84,7 @@ pub fn PolyMesh.append_mesh(mut m: PolyMesh, o: PolyMesh) {
     for i in 0..o.tagsets.len() { tags.push(m.intern_tags(o.tagsets[i].names)) }
 
     let coff = m.corners.len()
+    m.corners.reserve(o.corners.len())
     for c in o.corners { m.corners.push(c + voff) }
     if o.uvs.len() > 0 || m.uvs.len() > 0 {
         pad_uvs(mut m.uvs, coff)
@@ -96,6 +97,7 @@ pub fn PolyMesh.append_mesh(mut m: PolyMesh, o: PolyMesh) {
         pad_colors(mut m.colors, m.corners.len())
     }
     let coff32 = coff.to_u32()
+    m.faces.reserve(o.faces.len())
     for f in o.faces {
         let g = f
         g.start += coff32
