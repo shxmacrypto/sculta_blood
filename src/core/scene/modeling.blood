@@ -1,0 +1,266 @@
+/// Modeling commands of the scene: make a mesh, or change one part and store the result.
+namespace sculta.scene
+
+priv fn op_failed(e: sculta.Error) -> SceneError { .OpFailed { msg: e.msg.clone() } }
+
+@inline priv fn positive(x: f64) -> bool { std.f64.is_finite(x) && x > 1e-9 }
+
+/// A number as Rust prints it.
+priv fn show_num(x: f64) -> str { sculta.mesh.display(x) }
+
+/// Lay a primitive built along Z along another axis.
+priv fn turn(mut m: sculta.mesh.PolyMesh, axis: u8) {
+    match axis {
+        'x' | 'X' => m.rotate_deg(0.0, 90.0, 0.0),
+        'y' | 'Y' => m.rotate_deg(90.0, 0.0, 0.0),
+        _ => {},
+    }
+}
+
+pub fn Scene.add_box(mut s: Scene, name: str, sx: f64, sy: f64, sz: f64, at: sculta.math.Vec3) -> sculta.invariants.MeshInvariants fails { SceneError } {
+    if !(positive(sx) && positive(sy) && positive(sz)) {
+        fail SceneError.OpFailed { msg: "box requires finite dimensions > 1e-9 (got sx=${show_num(sx)}, sy=${show_num(sy)}, sz=${show_num(sz)})" }
+    }
+    let m = sculta.primitives.make_box(sx, sy, sz, s.next_op())
+    m.translate(at)
+    s.set_part(name, m)?
+}
+
+pub fn Scene.add_cyl(mut s: Scene, name: str, r: f64, h: f64, segs: u64, at: sculta.math.Vec3, axis: u8) -> sculta.invariants.MeshInvariants fails { SceneError } {
+    if !(positive(r) && positive(h)) {
+        fail SceneError.OpFailed { msg: "cyl requires positive radius and height (r=${show_num(r)}, h=${show_num(h)})" }
+    }
+    let m = sculta.primitives.make_cylinder(r, h, segs, s.next_op())
+    turn(mut m, axis)
+    m.translate(at)
+    s.set_part(name, m)?
+}
+
+pub fn Scene.add_cone(mut s: Scene, name: str, r_bot: f64, r_top: f64, h: f64, segs: u64, at: sculta.math.Vec3, axis: u8) -> sculta.invariants.MeshInvariants fails { SceneError } {
+    let radii = std.f64.is_finite(r_bot) && std.f64.is_finite(r_top) && r_bot >= 0.0 && r_top >= 0.0 && (r_bot > 1e-9 || r_top > 1e-9)
+    if !positive(h) || !radii {
+        fail SceneError.OpFailed { msg: "cone requires positive height and at least one positive radius (r0=${show_num(r_bot)}, r1=${show_num(r_top)}, h=${show_num(h)})" }
+    }
+    let m = sculta.primitives.make_cone(r_bot, r_top, h, segs, s.next_op())
+    turn(mut m, axis)
+    m.translate(at)
+    s.set_part(name, m)?
+}
+
+pub fn Scene.add_sphere(mut s: Scene, name: str, r: f64, u: u64, v: u64, at: sculta.math.Vec3) -> sculta.invariants.MeshInvariants fails { SceneError } {
+    if !positive(r) { fail SceneError.OpFailed { msg: "sphere requires positive radius (r=${show_num(r)})" } }
+    let m = sculta.primitives.make_sphere(r, u, v, s.next_op())
+    m.translate(at)
+    s.set_part(name, m)?
+}
+
+pub fn Scene.add_torus(mut s: Scene, name: str, major: f64, minor: f64, maj_s: u64, min_s: u64, at: sculta.math.Vec3) -> sculta.invariants.MeshInvariants fails { SceneError } {
+    sculta.primitives.validate_torus_radii(major, minor) catch { e => fail op_failed(e) }
+    let m = sculta.primitives.make_torus(major, minor, maj_s, min_s, s.next_op())
+    m.translate(at)
+    s.set_part(name, m)?
+}
+
+pub fn Scene.add_revolve(mut s: Scene, name: str, profile: [(f64, f64)], segs: u64, at: sculta.math.Vec3) -> sculta.invariants.MeshInvariants fails { SceneError } {
+    let (m, warning) = sculta.primitives.make_revolve_with_warning(profile, segs, s.next_op()) catch { e => fail op_failed(e) }
+    m.translate(at)
+    let inv = s.set_part(name, m)?
+    if warning is .Some(w) { s.push_warning(w) }
+    inv
+}
+
+pub fn Scene.add_arc_tube(mut s: Scene, name: str, center: sculta.math.Vec3, rx: f64, rz: f64, start_deg: f64, end_deg: f64, tube_r: f64, arc_segs: u64, ring_segs: u64) -> sculta.invariants.MeshInvariants fails { SceneError } {
+    let m = sculta.primitives.make_arc_tube(center, rx, rz, start_deg, end_deg, tube_r, arc_segs, ring_segs, s.next_op()) catch { e => fail op_failed(e) }
+    s.set_part(name, m)?
+}
+
+pub fn Scene.add_tube(mut s: Scene, name: str, pts: [sculta.math.Vec3], r: f64, ring_segs: u64, closed: bool) -> sculta.invariants.MeshInvariants fails { SceneError } {
+    let m = sculta.primitives.make_tube(pts, r, ring_segs, closed, s.next_op()) catch { e => fail op_failed(e) }
+    s.set_part(name, m)?
+}
+
+pub fn Scene.add_extrude_2d(mut s: Scene, name: str, pts: [(f64, f64)], z0: f64, z1: f64) -> sculta.invariants.MeshInvariants fails { SceneError } {
+    let m = sculta.primitives.make_extrude_2d(pts, z0, z1, s.next_op()) catch { e => fail op_failed(e) }
+    s.set_part(name, m)?
+}
+
+/// Combine `other` into `target`. The tool part goes away unless `keep_other`.
+pub fn Scene.boolean_parts(mut s: Scene, target: str, other: str, op_kind: sculta.boolean.BoolOp, keep_other: bool) -> sculta.invariants.MeshInvariants fails { SceneError } {
+    let certs = s.part_entry(target)?.certs
+    let _ = s.part_entry(other)?
+    let op = s.next_op()
+    let a = s.get_part(target)?
+    let b = s.get_part(other)?
+    let ((res, known), events) = sculta.boolean.with_tool_nudge_report<(sculta.mesh.PolyMesh, (bool, bool)), sculta.Error>({ =>
+        sculta.boolean.boolean_op_certified(a, .Some(certs), b, op_kind, .Some(other.clone()), op)?
+    }) catch { e => fail op_failed(e) }
+    let word = match op_kind { .Union => "add", .Difference => "cut", .Intersect => "intersect" }
+    let pair: Option<str> = if events.is_empty() { .None } else { .Some("$target $word $other") }
+    let inv = s.set_reported_part(target, pair, res, .Some(known), events)?
+    if !keep_other && target != other {
+        let _ = drop_key(mut s.now.parts, other)
+        s.forget_order(other)
+    }
+    inv
+}
+
+pub fn Scene.extrude(mut s: Scene, target: str, sel: sculta.selector.FaceSelector, dist: f64, dir: Option<sculta.math.Vec3>) -> sculta.invariants.MeshInvariants fails { SceneError } {
+    let op = s.start_edit(target)?
+    let m = s.get_part(target)?
+    let (res, events) = sculta.boolean.with_tool_nudge_report<sculta.mesh.PolyMesh, sculta.Error>({ => sculta.ops.extrude_faces(m, sel, dist, dir, op)? }) catch { e => fail op_failed(e) }
+    s.set_reported_part(target, .None, res, .None, events)?
+}
+
+pub fn Scene.inset(mut s: Scene, target: str, sel: sculta.selector.FaceSelector, amount: f64, depth: f64) -> sculta.invariants.MeshInvariants fails { SceneError } {
+    let op = s.start_edit(target)?
+    let m = s.get_part(target)?
+    let (res, events) = sculta.boolean.with_tool_nudge_report<sculta.mesh.PolyMesh, sculta.Error>({ => sculta.ops.inset_faces(m, sel, amount, depth, op)? }) catch { e => fail op_failed(e) }
+    s.set_reported_part(target, .None, res, .None, events)?
+}
+
+pub fn Scene.bevel(mut s: Scene, target: str, sel: sculta.selector.EdgeSelector, width: f64, segments: u64) -> sculta.invariants.MeshInvariants fails { SceneError } {
+    let op = s.start_edit(target)?
+    let m = s.get_part(target)?
+    let ((res, warning), events) = sculta.boolean.with_tool_nudge_report<(sculta.mesh.PolyMesh, Option<str>), sculta.Error>({ => sculta.ops.bevel_edges_with_warning(m, sel, width, segments, op)? }) catch { e => fail op_failed(e) }
+    let inv = s.set_reported_part(target, .None, res, .None, events)?
+    if warning is .Some(w) { s.push_warning(w) }
+    inv
+}
+
+pub fn Scene.subsurf(mut s: Scene, target: str, levels: u64) -> sculta.invariants.MeshInvariants fails { SceneError } {
+    let _ = s.part_entry(target)?
+    if levels > 4 { s.push_warning("subsurf: levels=$levels clamped to 4 (supported range 0..=4)") }
+    let op = s.next_op()
+    let m = sculta.ops.subsurf_catmull_clark(s.get_part(target)?, levels, op)
+    s.set_part(target, m)?
+}
+
+pub fn Scene.shell(mut s: Scene, target: str, thickness: f64, open_top: bool) -> sculta.invariants.MeshInvariants fails { SceneError } {
+    let op = s.start_edit(target)?
+    let m = s.get_part(target)?
+    let (res, events) = sculta.boolean.with_tool_nudge_report<sculta.mesh.PolyMesh, sculta.Error>({ => sculta.ops.shell_solid(m, thickness, open_top, op)? }) catch { e => fail op_failed(e) }
+    s.set_reported_part(target, .None, res, .None, events)?
+}
+
+pub fn Scene.mirror(mut s: Scene, target: str, axis: u8, union_with_orig: bool) -> sculta.invariants.MeshInvariants fails { SceneError } {
+    let op = s.start_edit(target)?
+    let m = s.get_part(target)?
+    let (res, events) = sculta.boolean.with_tool_nudge_report<sculta.mesh.PolyMesh, sculta.Error>({ => sculta.ops.mirror_mesh(m, axis, union_with_orig, op)? }) catch { e => fail op_failed(e) }
+    s.set_reported_part(target, .None, res, .None, events)?
+}
+
+pub fn Scene.array_linear(mut s: Scene, target: str, count: u64, step: sculta.math.Vec3, union_all: bool) -> sculta.invariants.MeshInvariants fails { SceneError } {
+    let cap = s.max_faces_per_part
+    let op = s.start_edit(target)?
+    let m = s.get_part(target)?
+    let (res, events) = sculta.boolean.with_tool_nudge_report<sculta.mesh.PolyMesh, sculta.Error>({ => sculta.ops.array_linear_bounded(m, count, step, union_all, cap, op)? }) catch { e => fail op_failed(e) }
+    s.set_reported_part(target, .None, res, .None, events)?
+}
+
+pub fn Scene.array_radial(mut s: Scene, target: str, count: u64, union_all: bool) -> sculta.invariants.MeshInvariants fails { SceneError } {
+    let cap = s.max_faces_per_part
+    let op = s.start_edit(target)?
+    let m = s.get_part(target)?
+    let (res, events) = sculta.boolean.with_tool_nudge_report<sculta.mesh.PolyMesh, sculta.Error>({ => sculta.ops.array_radial_ex_bounded(m, count, 0.0, 'z', union_all, cap, op)? }) catch { e => fail op_failed(e) }
+    s.set_reported_part(target, .None, res, .None, events)?
+}
+
+/// A fresh operation id, once the part is known to exist.
+priv fn Scene.start_edit(mut s: Scene, target: str) -> u32 fails { SceneError } {
+    let _ = s.part_entry(target)?
+    s.next_op()
+}
+
+pub fn Scene.transform(mut s: Scene, target: str, translate: sculta.math.Vec3, rotate_deg: sculta.math.Vec3, scale: sculta.math.Vec3) -> sculta.invariants.MeshInvariants fails { SceneError } {
+    if !(scale.is_finite() && scale.x.abs() > 1e-9 && scale.y.abs() > 1e-9 && scale.z.abs() > 1e-9) {
+        fail SceneError.OpFailed { msg: "scale requires non-zero finite axes (sx=${show_num(scale.x)}, sy=${show_num(scale.y)}, sz=${show_num(scale.z)})" }
+    }
+    let m = s.get_part(target)?.to_owned()
+    if (scale.x - 1.0).abs() > 1e-12 || (scale.y - 1.0).abs() > 1e-12 || (scale.z - 1.0).abs() > 1e-12 { m.scale(scale) }
+    if rotate_deg.len_sq() > 1e-12 { m.rotate_deg(rotate_deg.x, rotate_deg.y, rotate_deg.z) }
+    if translate.len_sq() > 1e-12 { m.translate(translate) }
+    s.set_part(target, m)?
+}
+
+/// Move `target` so that its lowest point is at `z_val`.
+pub fn Scene.align_bottom_z(mut s: Scene, target: str, z_val: f64) -> sculta.invariants.MeshInvariants fails { SceneError } {
+    let m = s.get_part(target)?.to_owned()
+    let b = m.aabb()
+    if b.is_valid() { m.translate(sculta.math.v3(0.0, 0.0, z_val - b.min.z)) }
+    s.set_part(target, m)?
+}
+
+/// Put `target` on top of `base`.
+pub fn Scene.place_on(mut s: Scene, target: str, base: str) -> sculta.invariants.MeshInvariants fails { SceneError } {
+    let top = s.get_part(base)?.aabb().max.z
+    s.align_bottom_z(target, top)?
+}
+
+pub fn Scene.clearance(s: Scene, a: str, b: str) -> sculta.spatial.ClearanceReport fails { SceneError } {
+    sculta.spatial.clearance(s.get_part(a)?, s.get_part(b)?)
+}
+
+/// Exact clearance of a coaxial bore and shaft, else that of the meshes.
+pub fn Scene.clearance_analytic(s: Scene, a: str, b: str) -> sculta.spatial.AnalyticClearanceReport fails { SceneError } {
+    sculta.spatial.clearance_analytic(s.get_part(a)?, s.get_part(b)?)
+}
+
+pub fn Scene.section_z(s: Scene, part: str, z: f64) -> sculta.spatial.SectionReport fails { SceneError } {
+    sculta.spatial.section_z(s.get_part(part)?, z)
+}
+
+/// Geometric features of a part or instance node, or of the last part, with its name.
+pub fn Scene.features(s: Scene, part: Option<str>) -> (str, sculta.features.MeshFeatures) fails { SceneError } {
+    let name: str = if part is .Some(p) { p.clone() } else { "" }
+    if name.is_empty() {
+        let .Some(last) = s.last_part_name() else { fail SceneError.EmptyScene }
+        name = last
+    }
+    if s.part_id(name) is .Some(id) { return (name, sculta.features.extract_features(s.entries[id.to_u64()].mesh)) }
+    let .Some(m) = s.resolve_instance_mesh(name) else { fail s.unknown_part(name) }
+    (name, sculta.features.extract_features(m))
+}
+
+/// The same as `features`: nothing is borrowed here.
+pub fn Scene.features_owned(s: Scene, part: Option<str>) -> (str, sculta.features.MeshFeatures) fails { SceneError } { s.features(part)? }
+
+/// A new scene of parts whose vertices went through `map` in world space. Instances become parts;
+/// groups and the last part stay.
+pub fn Scene.map_world_vertices(s: Scene, map: sculta.math.Vec3 -> sculta.math.Vec3) -> Scene {
+    let out = Scene.new()
+    // Open meshes must stay available for diagnosis, and face counts do not change.
+    out.max_faces_per_part = 0
+    out.allow_fs_import = s.allow_fs_import
+    out.fs_import_root = s.fs_import_root.clone()
+    out.set_fs_import_roots(s.fs_import_roots())
+    out.set_script_dir(s.script_dir())
+    out.max_statements = s.max_statements
+    out.assets = s.assets.clone()
+    out.query_notes = s.query_notes.clone()
+    out.eval_warnings = s.eval_warnings.clone()
+    out.now.boolean_approximate = s.now.boolean_approximate
+    out.now.unit = s.now.unit
+    out.now.group_pivots = s.now.group_pivots.clone()
+    out.now.group_frames = s.now.group_frames.clone()
+    for node in s.placed_nodes() {
+        let m = node.world_mesh()
+        for i in 0..m.verts.len() { m.verts[i] = map(m.verts[i]) }
+        // An instance can have the name of a part.
+        let name = node.name.clone()
+        let suffix: u64 = 2
+        while out.has_part(name) {
+            name = "${node.name}_$suffix"
+            suffix += 1
+        }
+        if node.group is .Some(g) { let _ = put(mut out.now.part_groups, name, g.clone()) }
+        // Cannot fail: neither strict checks nor a face budget are on.
+        let _ = try out.set_part(name, m)
+    }
+    // Former instances stay behind the parts, the last part stays last.
+    let order: Vec<str> = [n.clone() for n in out.now.part_order if !s.has_part(n)]
+    for n in s.now.part_order { order.push(n.clone()) }
+    out.now.part_order = order
+    out.strict_manifold = s.strict_manifold
+    out.max_faces_per_part = s.max_faces_per_part
+    out
+}

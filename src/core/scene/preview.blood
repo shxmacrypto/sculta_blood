@@ -1,0 +1,79 @@
+namespace sculta.scene
+
+// Pictures and drawings of one part or of the whole scene. The Rust caches between requests are
+// left out: a full render takes milliseconds.
+
+@inline fn lift<T>(move r: Result<T, sculta.Error>) -> T fails { SceneError } {
+    match r {
+        .Ok(v) => v,
+        .Err(e) => fail SceneError.OpFailed { msg: e.msg.clone() },
+    }
+}
+
+/// `options` with lengths labeled in the scene unit unless the caller named one.
+fn Scene.preview_options(s: Scene, options: sculta.render.PreviewOptions) -> sculta.render.PreviewOptions {
+    let o = options.clone()
+    if o.unit_label.is_none() { o.unit_label = .Some(s.now.unit.symbol()) }
+    o
+}
+
+fn Scene.drawing_title(s: Scene, part: Option<str>) -> str {
+    if part is .Some(name) { return name.clone() }
+    s.last_part_name() ?? "sculta_part"
+}
+
+/// All parts and instances in one picture.
+pub fn Scene.render_scene_preview(s: Scene, size: u64, view: str, options: sculta.render.PreviewOptions, format: sculta.render.PreviewFormat) -> Vec<u8> fails { SceneError } {
+    lift(try sculta.render.render_view(s.scene_mesh_view()?.mesh(), size, view, options, format))?
+}
+
+/// One part, or the last modified one.
+pub fn Scene.render_preview_view_bytes(s: Scene, part: Option<str>, size: u64, view: str) -> Vec<u8> fails { SceneError } {
+    lift(try sculta.render.render_view_png_bytes(s.mesh_view(part)?.mesh(), size, view))?
+}
+
+pub fn Scene.render_preview_scene_bytes(s: Scene, size: u64) -> Vec<u8> fails { SceneError } { s.render_preview_scene_view_bytes(size, "quad")? }
+
+pub fn Scene.render_preview_scene_view_bytes(s: Scene, size: u64, view: str) -> Vec<u8> fails { SceneError } {
+    s.render_scene_preview(size, view, sculta.render.PreviewOptions.default(), .Png)?
+}
+
+pub fn Scene.render_preview_view_with_options(s: Scene, path: str, part: Option<str>, size: u64, view: str, options: sculta.render.PreviewOptions) needs { std.sys.Fs } fails { SceneError } {
+    let v = s.mesh_view(part)?
+    lift(try sculta.render.render_view_png_file_with_options(v.mesh(), path, size, view, s.preview_options(options)))?
+}
+
+pub fn Scene.render_preview_scene_view_with_options(s: Scene, path: str, size: u64, view: str, options: sculta.render.PreviewOptions) needs { std.sys.Fs } fails { SceneError } {
+    let v = s.scene_mesh_view()?
+    lift(try sculta.render.render_view_png_file_with_options(v.mesh(), path, size, view, s.preview_options(options)))?
+}
+
+pub fn Scene.render_preview_scene_view(s: Scene, path: str, size: u64, view: str) needs { std.sys.Fs } fails { SceneError } {
+    let v = s.scene_mesh_view()?
+    lift(try sculta.render.render_view_png(v.mesh(), path, size, view))?
+}
+
+pub fn Scene.export_blueprint_svg_with_options(s: Scene, path: str, part: Option<str>, opts: sculta.render.BlueprintOptions) needs { std.sys.Fs } fails { SceneError } {
+    let v = s.mesh_view(part)?
+    lift(try sculta.render.write_blueprint_svg_with_options(v.mesh(), s.drawing_title(part), path, s.now.unit, opts))?
+}
+
+pub fn Scene.export_blueprint_svg_scene_with_options(s: Scene, path: str, opts: sculta.render.BlueprintOptions) needs { std.sys.Fs } fails { SceneError } {
+    let v = s.scene_mesh_view()?
+    lift(try sculta.render.write_blueprint_svg_with_options(v.mesh(), "sculta_scene", path, s.now.unit, opts))?
+}
+
+pub fn Scene.export_blueprint_svg_scene_string_with_options(s: Scene, opts: sculta.render.BlueprintOptions) -> str fails { SceneError } {
+    let v = s.scene_mesh_view()?
+    lift(try sculta.render.render_blueprint_svg_string_with_options(v.mesh(), "sculta_scene", s.now.unit, opts))?
+}
+
+pub fn Scene.export_blueprint_pdf_with_options(s: Scene, path: str, part: Option<str>, opts: sculta.render.BlueprintOptions) needs { std.sys.Fs } fails { SceneError } {
+    let v = s.mesh_view(part)?
+    lift(try sculta.render.write_blueprint_pdf_with_options(v.mesh(), s.drawing_title(part), path, s.now.unit, opts))?
+}
+
+pub fn Scene.export_blueprint_pdf_scene_with_options(s: Scene, path: str, opts: sculta.render.BlueprintOptions) needs { std.sys.Fs } fails { SceneError } {
+    let v = s.scene_mesh_view()?
+    lift(try sculta.render.write_blueprint_pdf_with_options(v.mesh(), "sculta_scene", path, s.now.unit, opts))?
+}

@@ -1,0 +1,1 @@
+a = rect2d(8,8) | cut2d(rect2d(6,6)) | union2d(rect2d(2,2)) | extrude2d(0,1)

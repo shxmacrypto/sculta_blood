@@ -1,0 +1,37 @@
+# Single continuous revolved profile including the spherical head arc (r=0.38 centered at z=2.02)
+# Intersection of neck r=0.20 with sphere (r^2 + (z-2.02)^2 = 0.38^2) is at z = 2.02 - sqrt(0.38^2 - 0.20^2) = 1.6969
+z_join = 2.02 - math.sqrt(0.38**2 - 0.20**2)
+profile = [
+    (0.65, 0.00),
+    (0.65, 0.20),
+    (0.55, 0.20),
+    (0.28, 0.70),
+    (0.20, 1.40),
+    (0.36, 1.40),
+    (0.36, 1.55),
+    (0.20, 1.55),
+    (0.20, z_join),
+]
+a0 = math.asin((z_join - 2.02) / 0.38)
+for k in range(1, 14):
+    a = a0 + (math.pi / 2 - a0) * (k / 14.0)
+    profile.append((0.38 * math.cos(a), 2.02 + 0.38 * math.sin(a)))
+bm = bmesh.new()
+segs = 32
+v_bot = bm.verts.new((0, 0, 0.0))
+v_top = bm.verts.new((0, 0, 2.40))
+rings = []
+for r, z in profile:
+    rings.append([bm.verts.new((r * math.cos(2*math.pi*j/segs), r * math.sin(2*math.pi*j/segs), z)) for j in range(segs)])
+for j in range(segs):
+    jn = (j + 1) % segs
+    bm.faces.new((v_bot, rings[0][jn], rings[0][j]))
+for i in range(len(rings) - 1):
+    for j in range(segs):
+        jn = (j + 1) % segs
+        bm.faces.new((rings[i][j], rings[i][jn], rings[i+1][jn], rings[i+1][j]))
+for j in range(segs):
+    jn = (j + 1) % segs
+    bm.faces.new((v_top, rings[-1][j], rings[-1][jn]))
+bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+base = make_obj("chess_pawn", bm)

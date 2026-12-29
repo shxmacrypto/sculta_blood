@@ -1,0 +1,156 @@
+namespace sculta.bevel_pro
+
+/// Cut vertices off with one flat face each.
+pub fn bevel_vertices(m: sculta.mesh.PolyMesh, verts: [u64], amount: f64, measure: BevelMeasure, clamp_margin: Option<f64>, op_id: u32) -> (sculta.mesh.PolyMesh, BevelAmounts) fails { sculta.Error } {
+    let r = bevel_vertices_profile(m, verts, amount, measure, clamp_margin, 1, 0.25, op_id)?
+    (r.mesh, r.amounts)
+}
+
+const VERTS: str = "bevel_vertices_profile"
+
+/// A vertex to cut off, with its faces in order seen from outside, each leaving along `spokes[k]`.
+priv struct Cap {
+    v: u64
+    faces: Vec<u64>
+    spokes: Vec<u32>
+    corners: Vec<u32>
+    /// Movement along each spoke per unit of the amount.
+    rates: Vec<f64>
+    /// The face that colours the middle.
+    middle: u64
+    outward: sculta.math.Vec3
+    rails: Vec<Vec<u32>>
+}
+
+/// Round vertices off with `segments` steps of the profile `shape`. The amount is shared and handled
+/// as in `bevel_edge_pairs_profiled`. UVs and colours come from the faces around the vertex without
+/// mixing UV islands.
+pub fn bevel_vertices_profile(m: sculta.mesh.PolyMesh, verts: [u64], amount: f64, measure: BevelMeasure, clamp_margin: Option<f64>, segments: u64, shape: f64, op_id: u32) -> VertexBevelResult fails { sculta.Error } {
+    if !amount.is_finite() || amount <= 0.0 { fail bad("$VERTS: amount must be positive and finite") }
+    if segments == 0 { fail bad("$VERTS: segments must be >= 1") }
+    if !(shape >= 0.0 && shape < 1.0) { fail bad("$VERTS: shape must be in [0, 1) (outward square shape=1 retraces cut edges)") }
+    if !valid_margin(clamp_margin) { fail bad("$VERTS: clamp_margin must be in [0, 1)") }
+    if verts.len() == 0 { fail bad("$VERTS: empty vertex list") }
+    if !sculta.invariants.MeshInvariants.compute(m).is_valid_solid() { fail bad("$VERTS: input mesh must be a closed valid solid") }
+    let nv = m.verts.len()
+    let chosen: Vec<bool> = Vec.filled(nv, false)
+    for v in verts {
+        if v >= nv { fail bad("$VERTS: vertex $v out of range") }
+        if chosen[v] { fail bad("$VERTS: duplicate vertex $v") }
+        chosen[v] = true
+    }
+
+    let charts = VertexCapCharts.new(m)?
+    let normals: Vec<sculta.math.Vec3> = Vec.from_fn(m.faces.len()) { f => m.face_normal(f) }
+    let around = sculta.ops.Spokes.of(m)
+    let caps: Vec<Cap> = []
+    let rate_of: Map<u64, f64> = Map.new()
+    for v in verts {
+        let fan = fan_at(around, v)?
+        // Outside the solid, going around counter-clockwise steps against the fan.
+        fan.reverse()
+        let faces: Vec<u64> = [s.face.to_u64() for s in fan]
+        let middle = if charts.vertex_is_uv_continuous(v, faces) { faces[0] } else { charts.pick_representative_face(faces) }
+        let n = fan.len()
+        let first: u64 = 0
+        while faces[first] != middle { first += 1 }
+        let outward = sculta.math.ZERO
+        for f in faces { outward = outward.add(normals[f]) }
+        outward = if outward.len_sq() > 1e-12 { outward.normalized() } else { sculta.math.Z }
+        let cap = Cap { v, faces: [], spokes: [], corners: [], rates: [], middle, outward, rails: [] }
+        for i in 0..n {
+            let s = fan[(first + i) % n]
+            let to = m.verts[s.next.to_u64()].sub(m.verts[v])
+            let len = to.len()
+            if len <= 1e-12 { fail bad("$VERTS: degenerate spoke at $v") }
+            let rate: f64 = match measure {
+                .Offset => 1.0,
+                .Percent => 0.01 * len,
+                .Width => 0.7071067811865476,
+                .Depth => 1.0 / outward.neg().dot(to.div(len)).max(0.25),
+            }
+            cap.faces.push(s.face.to_u64())
+            cap.spokes.push(s.next)
+            cap.corners.push(s.corner)
+            cap.rates.push(rate)
+            rate_of.insert(sculta.ops.pack(v.to_u32(), s.next), rate)
+        }
+        caps.push(cap)
+    }
+
+    let contact: Option<f64> = .None
+    for cap in caps {
+        for k in 0..cap.spokes.len() {
+            let len = m.verts[cap.spokes[k].to_u64()].sub(m.verts[cap.v]).len()
+            let sum = cap.rates[k] + (rate_of.lookup(sculta.ops.pack(cap.spokes[k], cap.v.to_u32())) ?? 0.0)
+            if sum > 1e-12 { contact = sculta.ops.least(contact, len / sum) }
+        }
+    }
+    let applied = settle(VERTS, amount, contact, clamp_margin)?
+
+    let out = fresh(m)
+    let kept: Vec<u32> = Vec.filled(nv, sculta.ops.NONE)
+    for v in 0..nv {
+        if !chosen[v] { kept[v] = out.add_vert(m.verts[v]) }
+    }
+    let profile = sample_superellipse_2d(segments, shape)
+    // Cap and sector that replace a face corner.
+    let cut_at: Vec<(u32, u32)> = Vec.filled(m.corners.len(), (sculta.ops.NONE, 0))
+    for ci in 0..caps.len() {
+        let p = m.verts[caps[ci].v]
+        let n = caps[ci].spokes.len()
+        let ends: Vec<u32> = []
+        let moves: Vec<sculta.math.Vec3> = []
+        for k in 0..n {
+            let d = m.verts[caps[ci].spokes[k].to_u64()].sub(p).normalized().mul(caps[ci].rates[k] * applied)
+            moves.push(d)
+            ends.push(out.add_vert(p.add(d)))
+        }
+        for k in 0..n {
+            let kn = (k + 1) % n
+            let chain: Vec<u32> = [ends[k]]
+            for s in 1..segments { chain.push(out.add_vert(p.add(moves[k].mul(1.0 - profile[s].1)).add(moves[kn].mul(1.0 - profile[s].0)))) }
+            chain.push(ends[kn])
+            caps[ci].rails.push(chain)
+            cut_at[caps[ci].corners[k].to_u64()] = (ci.to_u32(), k.to_u32())
+        }
+    }
+
+    // The source face of every new face.
+    let donors: Vec<u64> = []
+    let l: Vec<u32> = []
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        l.clear()
+        for k in f.start.to_u64()..f.start.to_u64() + f.n.to_u64() {
+            let (ci, sector) = cut_at[k]
+            if ci == sculta.ops.NONE {
+                sculta.ops.push_new(mut l, kept[m.corners[k].to_u64()])
+                continue
+            }
+            // The face arrives along the spoke where its rail ends.
+            for s in 0..segments + 1 { sculta.ops.push_new(mut l, caps[ci.to_u64()].rails[sector.to_u64()][segments - s]) }
+        }
+        sculta.ops.close_loop(mut l)
+        if l.len() < 3 { fail bad("$VERTS: trimmed face $fi collapsed") }
+        keep_face(mut out, l, f)
+        donors.push(fi)
+    }
+    let patches: Vec<VertexBevelPatch> = []
+    for cap in caps {
+        let first_face = out.faces.len()
+        let from = fill_corner(mut out, m, cap.rails, cap.faces, cap.middle, cap.outward, profile, shape, false, op_id)?
+        for d in from { donors.push(d) }
+        patches.push(VertexBevelPatch { first_face, donors: from })
+    }
+    for fi in 0..out.faces.len() {
+        let f = out.faces[fi]
+        for k in f.start.to_u64()..f.start.to_u64() + f.n.to_u64() {
+            let p = out.verts[out.corners[k].to_u64()]
+            if charts.has_uvs { out.uvs.push(charts.sample_uv(donors[fi], p)) }
+            if charts.has_colors { out.colors.push(charts.sample_color(donors[fi], p)) }
+        }
+    }
+    finish(mut out, m, VERTS)?
+    VertexBevelResult { mesh: out, amounts: BevelAmounts { requested: amount, contact, applied }, patches }
+}

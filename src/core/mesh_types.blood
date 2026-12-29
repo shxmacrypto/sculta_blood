@@ -33,6 +33,7 @@ pub struct Texture {
     pub sampler: [u16; 4]
 }
 
+@derive(Eq)
 pub struct Material {
     pub name: str
     /// Display sRGB, then linear alpha.

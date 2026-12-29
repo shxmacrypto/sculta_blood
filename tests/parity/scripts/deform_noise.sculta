@@ -1,0 +1,1 @@
+a = sphere(1,segs=16) | deform("noise", amount=0.2, scale=2, octaves=3, seed=7)

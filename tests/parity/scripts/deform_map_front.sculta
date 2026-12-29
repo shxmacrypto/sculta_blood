@@ -1,0 +1,2 @@
+s = box(4,4,4)
+d = box(1,1,0.5) | map_surface(onto=s, dir="front", depth=0.1, anchor="base")

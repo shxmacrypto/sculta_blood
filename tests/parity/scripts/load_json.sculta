@@ -1,0 +1,2 @@
+d = load_json("fixtures/data.json", key="profile")
+a = extrude2d(d, 0, 2)

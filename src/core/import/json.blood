@@ -1,0 +1,159 @@
+namespace sculta.import
+
+// The part of JSON the glTF reader needs, with the forgiving rules of serde's `Value::get`.
+// The document is validated once; a value is then just its bytes, so lookups allocate nothing.
+
+@derive(Copy)
+priv struct J { b: [u8] }
+
+priv fn skip_ws(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && (b[i] == ' ' || b[i] == 10 || b[i] == 13 || b[i] == 9) { i += 1 }
+    i
+}
+
+/// The end of the string that opens at `from`.
+priv fn string_end(b: [u8], from: u64) -> u64 {
+    let i = from + 1
+    while i < b.len() {
+        if b[i] == '"' { return i + 1 }
+        i += if b[i] == '\\' { 2 } else { 1 }
+    }
+    b.len()
+}
+
+/// The end of the value that starts at `from`, in valid JSON.
+priv fn value_end(b: [u8], from: u64) -> u64 {
+    if from >= b.len() { return b.len() }
+    let c = b[from]
+    if c == '"' { return string_end(b, from) }
+    let i = from
+    if c == '{' || c == '[' {
+        let depth: u64 = 0
+        while i < b.len() {
+            let d = b[i]
+            if d == '"' {
+                i = string_end(b, i)
+                continue
+            }
+            i += 1
+            if d == '{' || d == '[' {
+                depth += 1
+            } else if d == '}' || d == ']' {
+                depth -= 1
+                if depth == 0 { break }
+            }
+        }
+        return i
+    }
+    while i < b.len() && b[i] != ',' && b[i] != ']' && b[i] != '}' && b[i] != ' ' && b[i] != 10 && b[i] != 13 && b[i] != 9 { i += 1 }
+    i
+}
+
+/// Parse the whole document once so that broken JSON is refused, as a full parse would.
+priv fn json_root(src: [u8], what: str) -> J fails { sculta.Error } {
+    let at = skip_ws(src, 0)
+    let probe = std.json.Cursor.new(src)
+    let ok = try {
+        probe.skip_value()?
+        true
+    } catch { std.json.Bad => false }
+    if !ok || at >= src.len() { fail sculta.Error { msg: "$what: invalid JSON at byte ${probe.offset()}" } }
+    let end = value_end(src, at)
+    if skip_ws(src, end) != src.len() { fail sculta.Error { msg: "$what: trailing characters at byte $end" } }
+    J { b: src[at..end] }
+}
+
+/// The elements of an array; `.None` when the value is not an array.
+priv fn jarr(c: Option<J>) -> Option<Vec<J>> {
+    let v = c ?? return .None
+    let b = v.b
+    if b.len() == 0 || b[0] != '[' { return .None }
+    let out: Vec<J> = []
+    let i = skip_ws(b, 1)
+    while i < b.len() && b[i] != ']' {
+        let e = value_end(b, i)
+        out.push(J { b: b[i..e] })
+        i = skip_ws(b, e)
+        if i < b.len() && b[i] == ',' { i = skip_ws(b, i + 1) }
+    }
+    .Some(out)
+}
+
+priv fn jlist(c: Option<J>) -> Vec<J> { jarr(c) ?? [] }
+
+priv struct Field { key: str, value: J }
+
+/// The keys of an object with their values.
+priv fn jfields(c: Option<J>) -> Vec<Field> {
+    let out: Vec<Field> = []
+    let v = c ?? return out
+    let b = v.b
+    if b.len() == 0 || b[0] != '{' { return out }
+    let i = skip_ws(b, 1)
+    while i < b.len() && b[i] == '"' {
+        let key_end = string_end(b, i)
+        let key = jstr(.Some(J { b: b[i..key_end] })) ?? ""
+        let at = skip_ws(b, key_end)
+        if at < b.len() && b[at] == ':' { at = skip_ws(b, at + 1) }
+        let e = value_end(b, at)
+        out.push(Field { key: key, value: J { b: b[at..e] } })
+        i = skip_ws(b, e)
+        if i < b.len() && b[i] == ',' { i = skip_ws(b, i + 1) }
+    }
+    out
+}
+
+/// The value of `key`; the last one when it repeats. `.None` for anything that is not an object.
+priv fn jget(v: J, key: str) -> Option<J> {
+    let b = v.b
+    if b.len() == 0 || b[0] != '{' { return .None }
+    let found: (u64, u64) = (0, 0)
+    let i = skip_ws(b, 1)
+    while i < b.len() && b[i] == '"' {
+        let key_end = string_end(b, i)
+        let at = skip_ws(b, key_end)
+        if at < b.len() && b[at] == ':' { at = skip_ws(b, at + 1) }
+        let e = value_end(b, at)
+        if key_end >= i + 2 && sculta.formats.eq_lit(b[i + 1..key_end - 1], key) { found = (at, e) }
+        i = skip_ws(b, e)
+        if i < b.len() && b[i] == ',' { i = skip_ws(b, i + 1) }
+    }
+    if found.1 == 0 { return .None }
+    .Some(J { b: b[found.0..found.1] })
+}
+
+priv fn jsub(c: Option<J>, key: str) -> Option<J> {
+    let v = c ?? return .None
+    jget(v, key)
+}
+
+priv fn jf64(c: Option<J>) -> Option<f64> {
+    let v = c ?? return .None
+    try { .Some(std.json.Cursor.new(v.b).as_f64()?) } catch { std.json.Bad => .None }
+}
+
+priv fn ju64(c: Option<J>) -> Option<u64> {
+    let v = c ?? return .None
+    try { .Some(std.json.Cursor.new(v.b).as_u64()?) } catch { std.json.Bad => .None }
+}
+
+priv fn ji64(c: Option<J>) -> Option<i64> {
+    let v = c ?? return .None
+    try { .Some(std.json.Cursor.new(v.b).as_i64()?) } catch { std.json.Bad => .None }
+}
+
+priv fn jbool(c: Option<J>) -> Option<bool> {
+    let v = c ?? return .None
+    try { .Some(std.json.Cursor.new(v.b).as_bool()?) } catch { std.json.Bad => .None }
+}
+
+priv fn jstr(c: Option<J>) -> Option<str> {
+    let v = c ?? return .None
+    try { .Some(std.json.Cursor.new(v.b).as_str()?) } catch { std.json.Bad => .None }
+}
+
+priv fn jis(c: Option<J>, want: str) -> bool {
+    if jstr(c) is .Some(s) { return s == want }
+    false
+}

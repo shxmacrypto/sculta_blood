@@ -1,0 +1,5 @@
+rail = bezier([(0,0,0),(0,0,1.2),(1.4,0.6,2.0),(2.2,1.6,1.6)], segs=24)
+pipe_a = tube(rail, r=0.16) | mat("copper", color=(0.82, 0.48, 0.32), metallic=0.9, roughness=0.25)
+rail2 = nurbs([(-1.5,0,0),(-1.5,0.8,1.0),(-0.5,1.4,1.8),(0.5,1.4,2.2)], degree=3, segs=24)
+prof = [(-0.14,-0.10),(0.14,-0.10),(0.14,0.10),(-0.14,0.10)]
+duct_b = sweep(prof, rail2, scale_end=0.7, twist=35) | mat("steel", color=(0.56, 0.64, 0.72), metallic=0.85, roughness=0.3)

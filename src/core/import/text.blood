@@ -1,0 +1,185 @@
+namespace sculta.import
+
+// OBJ and STL readers. Exact coordinates: only identical positions are welded.
+
+/// Size limits of the OBJ, STL and glTF readers (Rust: `SCULTA_MAX_IMPORT_BYTES`, `SCULTA_MAX_FACES`).
+@derive(Copy)
+pub struct Limits {
+    pub max_bytes: u64 = 33554432
+    pub max_faces: u64 = 200000
+}
+
+@inline priv fn word(s: [u8], spans: [(u64, u64)], i: u64) -> [u8] { s[spans[i].0..spans[i].1] }
+
+pub fn read_obj_bytes(bytes: [u8]) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    read_obj_bytes_limited(bytes, .None, Limits {})?
+}
+
+/// `yup`: `.None` follows the `# up:` header and defaults to Z-up.
+pub fn read_obj_bytes_with_opts(bytes: [u8], yup: Option<bool>) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    read_obj_bytes_limited(bytes, yup, Limits {})?
+}
+
+pub fn read_obj_bytes_limited(bytes: [u8], yup: Option<bool>, limits: Limits) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if bytes.len() > limits.max_bytes { fail sculta.Error { msg: "OBJ exceeds max size (${limits.max_bytes} bytes)" } }
+    let _ = sculta.formats.utf8(bytes, "OBJ")?
+    let convert = yup ?? sculta.formats.obj_yup_header(bytes) ?? false
+    let raw: Vec<sculta.math.Vec3> = []
+    let welded: Vec<u32> = []
+    let m = sculta.mesh.PolyMesh.new()
+    let tags = sculta.formats.imported_tags(mut m)
+    let weld = sculta.formats.Weld.new(std.num.min(bytes.len() / 64, limits.max_faces))
+    let rec = std.bytes.Bytes.new()
+    let spans: Vec<(u64, u64)> = []
+    let face: Vec<u64> = []
+    let ring: Vec<u32> = []
+    let at: u64 = 0
+    let faces: u64 = 0
+    while sculta.formats.obj_record(bytes, mut at, mut rec)? {
+        let l = rec.view_of()
+        sculta.formats.words(l, 0, l.len(), ' ', mut spans)
+        if spans.len() == 0 { continue }
+        let tag = word(l, spans, 0)
+        if sculta.formats.eq_lit(tag, "v") {
+            if spans.len() < 2 { fail sculta.Error { msg: "OBJ v missing x" } }
+            let x = sculta.formats.need_f64(word(l, spans, 1), "OBJ v x")?
+            if spans.len() < 3 { fail sculta.Error { msg: "OBJ v missing y" } }
+            let y = sculta.formats.need_f64(word(l, spans, 2), "OBJ v y")?
+            if spans.len() < 4 { fail sculta.Error { msg: "OBJ v missing z" } }
+            let z = sculta.formats.need_f64(word(l, spans, 3), "OBJ v z")?
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                fail sculta.Error { msg: "OBJ contains non-finite vertex coordinate" }
+            }
+            raw.push(if convert { sculta.math.v3(x, -z, y) } else { sculta.math.v3(x, y, z) })
+            welded.push(std.u32.MAX)
+        } else if sculta.formats.eq_lit(tag, "f") {
+            if faces >= limits.max_faces { fail sculta.Error { msg: "OBJ exceeds max face budget (${limits.max_faces})" } }
+            face.clear()
+            for i in 1..spans.len() {
+                if sculta.formats.obj_index(word(l, spans, i), raw.len(), false)? is .Some(vi) { face.push(vi) }
+            }
+            if face.len() < 3 { continue }
+            faces += 1
+            ring.clear()
+            for vi in face {
+                let id = welded[vi]
+                if id == std.u32.MAX {
+                    id = weld.vertex(mut m, raw[vi])
+                    welded[vi] = id
+                }
+                sculta.formats.ring_push(mut ring, id)
+            }
+            sculta.formats.ring_close(mut ring)
+            if ring.len() >= 3 { let _ = sculta.formats.push_face(mut m, ring, tags) }
+        }
+    }
+    if m.faces.len() == 0 { fail sculta.Error { msg: "OBJ contained no valid faces" } }
+    sculta.formats.ensure_outward(mut m)
+    m
+}
+
+// ---- STL ----
+
+pub fn read_stl_bytes(bytes: [u8]) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    read_stl_bytes_limited(bytes, Limits {})?
+}
+
+pub fn read_stl_bytes_limited(bytes: [u8], limits: Limits) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if bytes.len() > limits.max_bytes { fail sculta.Error { msg: "STL exceeds max size (${limits.max_bytes} bytes)" } }
+    if bytes.len() >= 84 {
+        let n = sculta.formats.u32_at(bytes, 80)
+        if n > 0 && 84 + n * 50 == bytes.len() {
+            if n > limits.max_faces {
+                fail sculta.Error { msg: "STL exceeds max face budget (${limits.max_faces}). Got $n triangles" }
+            }
+            return binary_stl(bytes, n)?
+        }
+    }
+    ascii_stl(bytes, limits)?
+}
+
+@inline priv fn add_triangle(mut m: sculta.mesh.PolyMesh, tri: [u32; 3], tags: u32) {
+    if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
+        let _ = sculta.formats.push_face(mut m, [tri[0], tri[1], tri[2]], tags)
+    }
+}
+
+priv fn binary_stl(bytes: [u8], n: u64) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let m = sculta.mesh.PolyMesh.new()
+    m.verts.reserve(n / 2 + 16)
+    m.faces.reserve(n)
+    m.corners.reserve(n * 3)
+    let tags = sculta.formats.imported_tags(mut m)
+    let weld = sculta.formats.Weld.new(n / 2 + 16)
+    for t in 0..n {
+        let base = 84 + t * 50 + 12
+        let tri: [u32; 3] = [0, 0, 0]
+        for k in 0..3 {
+            let off = base + k * 12
+            let x = sculta.formats.f32_at(bytes, off)
+            let y = sculta.formats.f32_at(bytes, off + 4)
+            let z = sculta.formats.f32_at(bytes, off + 8)
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() { fail sculta.Error { msg: "STL contains non-finite vertex" } }
+            tri[k] = weld.vertex(mut m, sculta.math.v3(x + 0.0, y + 0.0, z + 0.0))
+        }
+        add_triangle(mut m, tri, tags)
+    }
+    if m.faces.len() == 0 { fail sculta.Error { msg: "binary STL contained no valid triangles" } }
+    sculta.formats.ensure_outward(mut m)
+    m
+}
+
+priv fn stl_coord(s: [u8], spans: [(u64, u64)], i: u64, axis: str) -> f64 fails { sculta.Error } {
+    if i >= spans.len() { fail sculta.Error { msg: "ASCII STL vertex $axis" } }
+    sculta.formats.need_f64(word(s, spans, i), "STL $axis")?
+}
+
+priv fn ascii_stl(bytes: [u8], limits: Limits) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let _ = std.text.from_utf8_slice(bytes) catch { std.Malformed => fail sculta.Error { msg: "STL is neither valid binary nor UTF-8 ASCII" } }
+    let m = sculta.mesh.PolyMesh.new()
+    let tags = sculta.formats.imported_tags(mut m)
+    let weld = sculta.formats.Weld.new(64)
+    let spans: Vec<(u64, u64)> = []
+    // Vertices of the facet being read; a facet is only welded once it closes.
+    let corners: [sculta.math.Vec3; 3] = [sculta.math.ZERO, sculta.math.ZERO, sculta.math.ZERO]
+    let count: u64 = 0
+    let open = false
+    let faces: u64 = 0
+    let at: u64 = 0
+    while at < bytes.len() {
+        let (end, next) = sculta.formats.line_at(bytes, at, false)
+        sculta.formats.words(bytes, at, end, ' ', mut spans)
+        at = next
+        if spans.len() == 0 { continue }
+        let key = word(bytes, spans, 0)
+        if sculta.formats.eq_nocase(key, "vertex") {
+            if !open { fail sculta.Error { msg: "ASCII STL vertex outside facet" } }
+            if count >= 3 { fail sculta.Error { msg: "ASCII STL facet must contain three vertices" } }
+            let x = stl_coord(bytes, spans, 1, "x")?
+            let y = stl_coord(bytes, spans, 2, "y")?
+            let z = stl_coord(bytes, spans, 3, "z")?
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() { fail sculta.Error { msg: "ASCII STL contains non-finite vertex" } }
+            corners[count] = sculta.math.v3(x, y, z)
+            count += 1
+        } else if sculta.formats.eq_nocase(key, "facet") {
+            if open { fail sculta.Error { msg: "ASCII STL facet is missing endfacet" } }
+            open = true
+            count = 0
+        } else if sculta.formats.eq_nocase(key, "endfacet") {
+            if !open { fail sculta.Error { msg: "ASCII STL endfacet without facet" } }
+            if count != 3 { fail sculta.Error { msg: "ASCII STL facet must contain three vertices" } }
+            open = false
+            if faces >= limits.max_faces { fail sculta.Error { msg: "STL exceeds max face budget (${limits.max_faces})" } }
+            faces += 1
+            let tri: [u32; 3] = [0, 0, 0]
+            for k in 0..3 { tri[k] = weld.vertex(mut m, corners[k]) }
+            add_triangle(mut m, tri, tags)
+        } else if sculta.formats.eq_nocase(key, "solid") || sculta.formats.eq_nocase(key, "endsolid") {
+            if open { fail sculta.Error { msg: "ASCII STL facet is missing endfacet" } }
+        }
+    }
+    if open { fail sculta.Error { msg: "ASCII STL facet is missing endfacet" } }
+    if m.faces.len() == 0 { fail sculta.Error { msg: "STL contained no valid triangles" } }
+    sculta.formats.ensure_outward(mut m)
+    m
+}

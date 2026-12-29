@@ -1,0 +1,1 @@
+a = box(1,1,1) | material("m1", m=0.5, r=0.3, a=0.8, opacity=0.8)

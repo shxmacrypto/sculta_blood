@@ -1,0 +1,1 @@
+a = box(2,2,2) | smooth_cut(sphere(1.2,segs=16,at=(1,1,1)), r=0.2, voxel_size=0.15)

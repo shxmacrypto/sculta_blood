@@ -1,0 +1,6 @@
+units("mm")
+mount = cyl(28, 12, segs=32, z0=0) | cut(cyl(8, 20, segs=20, z0=-2)) | mat("dark", color=(0.22, 0.24, 0.28), metallic=0.85, roughness=0.3)
+wrist = box(56, 22, 16, z0=12) | bevel(vertical, 4, segs=2) | mat("alu", color=(0.74, 0.78, 0.84), metallic=0.9, roughness=0.22)
+jaw_l = box(10, 16, 44, at=(-16, 0, 50)) | bevel(vertical, 2, segs=1) | mat("orange", color=(0.90, 0.42, 0.14), metallic=0.3, roughness=0.4)
+jaw_r = box(10, 16, 44, at=(16, 0, 50)) | bevel(vertical, 2, segs=1) | mat("orange", color=(0.90, 0.42, 0.14), metallic=0.3, roughness=0.4)
+clearance(jaw_l, jaw_r)

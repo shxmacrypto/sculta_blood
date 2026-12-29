@@ -1,0 +1,12 @@
+_a = rect2d(10, 10) | chamfer2d(1)
+_b = ellipse2d(6, 3, at=(5, 0))
+_u = union2d(_a, _b) | offset2d(1.5, join="round")
+_h = regpoly2d(6, 2.0, at=(0, 0), rot=15)
+part = extrude2d(cut2d(_u, _h), 0, 4)
+
+_c = intersect2d(rect2d(8, 8, at=(-2, 0)), rect2d(8, 8, at=(2, 0)))
+chip = _c | extrude2d(0, 2) | move(0, 0, 4)
+
+assert connected()
+assert size_z(chip) == 2
+assert volume(chip) == 64

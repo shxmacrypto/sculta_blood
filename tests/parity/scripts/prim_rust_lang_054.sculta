@@ -1,0 +1,1 @@
+ring = torus(2, 0.5, segs=3, rings=3)

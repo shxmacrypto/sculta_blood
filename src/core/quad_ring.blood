@@ -1,0 +1,206 @@
+/// Directed quad-ring loop cuts with face ancestry and per-corner attribute interpolation.
+namespace sculta.quad_ring
+
+pub struct QuadRingCut {
+    pub mesh: sculta.mesh.PolyMesh
+    /// Input face that originated each output face.
+    pub source_faces: Vec<u64>
+    /// New cross edges, one per `(fraction, ring quad)` in loop order.
+    pub edges: Vec<[u64; 2]>
+}
+
+const MAX_GENERATED_VERTS: u64 = 1000000
+
+@cold priv fn err(move msg: str) -> sculta.Error { sculta.Error { msg: "cut_quad_ring: $msg" } }
+
+priv fn convex_planar_quad(m: sculta.mesh.PolyMesh, fi: u64, tol: f64) -> bool {
+    let l = m.loop_of(fi)
+    if l.len() != 4 { return false }
+    let p: [sculta.math.Vec3; 4] = [m.verts[l[0].to_u64()], m.verts[l[1].to_u64()], m.verts[l[2].to_u64()], m.verts[l[3].to_u64()]]
+    let n = m.face_normal(fi)
+    let nl = n.len()
+    if !nl.is_finite() || nl <= 1e-12 { return false }
+    let unit = n.div(nl)
+    let c = p[0].add(p[1]).add(p[2]).add(p[3]).mul(0.25)
+    for i in 0..4u64 {
+        if p[i].sub(c).dot(unit).abs() > tol { return false }
+        if p[(i + 1) % 4].sub(p[i]).cross(p[(i + 2) % 4].sub(p[(i + 1) % 4])).dot(unit) <= 1e-12 { return false }
+    }
+    true
+}
+
+priv fn mix(a: f32, b: f32, t: f64) -> f32 { (a.to_f64() * (1.0 - t) + b.to_f64() * t).to_f32() }
+priv fn lerp_uv(a: [f32; 2], b: [f32; 2], t: f64) -> [f32; 2] { [mix(a[0], b[0], t), mix(a[1], b[1], t)] }
+priv fn lerp_color(a: [f32; 4], b: [f32; 4], t: f64) -> [f32; 4] {
+    [mix(a[0], b[0], t), mix(a[1], b[1], t), mix(a[2], b[2], t), mix(a[3], b[3], t)]
+}
+
+/// Insert loop cuts along the closed quad ring crossing directed edge `[a, b]` at strictly
+/// increasing `fractions` in (0, 1), measured from `a` toward `b`.
+pub fn cut_quad_ring(mesh: sculta.mesh.PolyMesh, edge: [u64; 2], fractions: [f64], op_id: u32) -> QuadRingCut fails { sculta.Error } {
+    if fractions.len() == 0 { fail err("fractions must not be empty") }
+    let prev = 0.0
+    for t in fractions {
+        if !t.is_finite() || t <= 0.0 || t >= 1.0 || t <= prev {
+            let s = sculta.mesh.display(t)
+            fail err("fractions must be finite, strictly in (0, 1), and strictly increasing (bad value $s)")
+        }
+        prev = t
+    }
+    let nv = mesh.verts.len()
+    let sa = edge[0]
+    let sb = edge[1]
+    if sa == sb || sa >= nv || sb >= nv { fail err("invalid seed edge [$sa, $sb]") }
+    let inv = sculta.invariants.MeshInvariants.compute(mesh)
+    if !inv.watertight || !inv.consistent_winding || inv.boundary_edges > 0 || inv.non_manifold_edges > 0 || inv.non_manifold_verts > 0 {
+        fail err("input mesh must be a closed oriented solid")
+    }
+
+    // Directed half-edge -> (face, corner number).
+    let half: Map<(u64, u64), (u64, u64)> = Map.new()
+    for fi in 0..mesh.faces.len() {
+        let l = mesh.loop_of(fi)
+        for ci in 0..l.len() {
+            let u = l[ci].to_u64()
+            let v = l[(ci + 1) % l.len()].to_u64()
+            if half.contains((u, v)) { fail err("duplicate directed edge ($u, $v)") }
+            half.insert((u, v), (fi, ci))
+        }
+    }
+    if !half.contains((sa, sb)) || !half.contains((sb, sa)) { fail err("[$sa, $sb] is not a mesh edge") }
+
+    let size = mesh.aabb().size().len().max(1.0)
+    let plane_tol = 1e-5 * size
+    let surf_tol = 1e-4 * size
+
+    // Walk the ring: in quad [a, b, c, d] the edge opposite a -> b runs d -> c.
+    let ring_edges: Vec<(u64, u64)> = []
+    let ring_quads: Vec<(u64, u64)> = []
+    // Ring position of each face, or `std.u64.MAX`.
+    let ring_pos: Vec<u64> = Vec.filled(mesh.faces.len(), std.u64.MAX)
+    let seen: Set<(u64, u64)> = Set.new()
+    let a = sa
+    let b = sb
+    loop {
+        if !seen.insert((std.num.min(a, b), std.num.max(a, b))) { fail err("ring revisited an edge without closing cleanly") }
+        ring_edges.push((a, b))
+        let .Some(at) = half.lookup((a, b)) else { fail err("broken half-edge adjacency") }
+        let fi = at.0
+        if ring_pos[fi] != std.u64.MAX { fail err("quad ring self-intersects") }
+        if !convex_planar_quad(mesh, fi, plane_tol) { fail err("face $fi is not a convex planar quad") }
+        ring_pos[fi] = ring_quads.len()
+        ring_quads.push(at)
+        let l = mesh.loop_of(fi)
+        let next_b = l[(at.1 + 2) % 4].to_u64()
+        let next_a = l[(at.1 + 3) % 4].to_u64()
+        if next_a == sa && next_b == sb { break }
+        if next_a == sb && next_b == sa { fail err("Mobius/reversed orientation around quad ring") }
+        a = next_a
+        b = next_b
+    }
+
+    let used: Set<u64> = Set.new()
+    for e in ring_edges {
+        if !used.insert(e.0) || !used.insert(e.1) { fail err("ring edges share a repeated endpoint") }
+    }
+
+    let k = fractions.len()
+    let nr = ring_edges.len()
+    let count = nr * k
+    if count > MAX_GENERATED_VERTS { fail err("generated vertex count ($count) exceeds limit ($MAX_GENERATED_VERTS)") }
+
+    let out = sculta.mesh.PolyMesh.new()
+    out.verts = mesh.verts.clone()
+    out.tagsets = mesh.tagsets.clone()
+    out.materials = mesh.materials.clone()
+    out.smooth_angle_deg = mesh.smooth_angle_deg
+    out.weighted_normals = mesh.weighted_normals
+    out.surfaces = mesh.surfaces.clone()
+
+    // Sample `j` of ring edge `ei` is vertex `nv + ei * k + j`.
+    for ei in 0..nr {
+        let pa = mesh.verts[ring_edges[ei].0]
+        let pb = mesh.verts[ring_edges[ei].1]
+        let sides: [u64; 2] = [ring_quads[ei].0, ring_quads[(ei + nr - 1) % nr].0]
+        for t in fractions {
+            let p = pa.lerp(pb, t)
+            for fi in sides {
+                let s = mesh.faces[fi].surf
+                if s != sculta.mesh.NO_SURF && s.to_u64() < mesh.surfaces.len()
+                    && sculta.analytic.Surface.signed_distance(mesh.surfaces[s.to_u64()], p).abs() > surf_tol {
+                    fail err("sample on face $fi departs from analytic surface")
+                }
+            }
+            let _ = out.add_vert(p)
+        }
+    }
+
+    let uv = mesh.uvs.len() > 0
+    let col = mesh.colors.len() > 0
+    let source: Vec<u64> = []
+    for fi in 0..mesh.faces.len() {
+        let f = mesh.faces[fi]
+        let s = f.start.to_u64()
+        let pos = ring_pos[fi]
+        if pos == std.u64.MAX {
+            let g = f
+            g.start = out.corners.len().to_u32()
+            for c in s..s + f.n.to_u64() {
+                out.corners.push(mesh.corners[c])
+                if uv { out.uvs.push(mesh.uvs[c]) }
+                if col { out.colors.push(mesh.colors[c]) }
+            }
+            out.faces.push(g)
+            source.push(fi)
+            continue
+        }
+        let base = ring_quads[pos].1
+        let ca = s + base
+        let cb = s + (base + 1) % 4
+        let cc = s + (base + 2) % 4
+        let cd = s + (base + 3) % 4
+        let va = mesh.corners[ca]
+        let vb = mesh.corners[cb]
+        let vc = mesh.corners[cc]
+        let vd = mesh.corners[cd]
+        let left = nv + pos * k
+        let right = nv + ((pos + 1) % nr) * k
+        for band in 0..=k {
+            let t0 = if band == 0 { 0.0 } else { fractions[band - 1] }
+            let t1 = if band == k { 1.0 } else { fractions[band] }
+            let v0 = if band == 0 { va } else { (left + band - 1).to_u32() }
+            let v1 = if band == k { vb } else { (left + band).to_u32() }
+            let v2 = if band == k { vc } else { (right + band).to_u32() }
+            let v3 = if band == 0 { vd } else { (right + band - 1).to_u32() }
+            let g = f
+            g.start = out.corners.len().to_u32()
+            g.n = 4
+            g.op_id = op_id
+            out.corners.push(v0)
+            out.corners.push(v1)
+            out.corners.push(v2)
+            out.corners.push(v3)
+            if uv {
+                out.uvs.push(lerp_uv(mesh.uvs[ca], mesh.uvs[cb], t0))
+                out.uvs.push(lerp_uv(mesh.uvs[ca], mesh.uvs[cb], t1))
+                out.uvs.push(lerp_uv(mesh.uvs[cd], mesh.uvs[cc], t1))
+                out.uvs.push(lerp_uv(mesh.uvs[cd], mesh.uvs[cc], t0))
+            }
+            if col {
+                out.colors.push(lerp_color(mesh.colors[ca], mesh.colors[cb], t0))
+                out.colors.push(lerp_color(mesh.colors[ca], mesh.colors[cb], t1))
+                out.colors.push(lerp_color(mesh.colors[cd], mesh.colors[cc], t1))
+                out.colors.push(lerp_color(mesh.colors[cd], mesh.colors[cc], t0))
+            }
+            out.faces.push(g)
+            source.push(fi)
+        }
+    }
+
+    let edges: Vec<[u64; 2]> = Vec.with_capacity(count)
+    for j in 0..k {
+        for pos in 0..nr { edges.push([nv + pos * k + j, nv + ((pos + 1) % nr) * k + j]) }
+    }
+    out.clear_certs()
+    QuadRingCut { mesh: out, source_faces: source, edges }
+}

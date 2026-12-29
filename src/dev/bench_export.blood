@@ -1,0 +1,57 @@
+namespace dev.bench_export
+
+/// A wavy grid of `n` x `n` quads, so normals are smooth but not all equal.
+fn grid(n: u64) -> sculta.mesh.PolyMesh {
+    let m = sculta.mesh.PolyMesh.new()
+    for j in 0..=n {
+        for i in 0..=n {
+            let x = i.to_f64() * 0.5
+            let y = j.to_f64() * 0.5
+            let _ = m.add_vert(sculta.math.v3(x, y, 0.2 * std.f64.sin(x * 0.3) * std.f64.cos(y * 0.2)))
+        }
+    }
+    for j in 0..n {
+        for i in 0..n {
+            let a = (j * (n + 1) + i).to_u32()
+            let row = (n + 1).to_u32()
+            let ring: Vec<u32> = [a, a + 1, a + row + 1, a + row]
+            let _ = m.add_face(ring.view_of(), 0)
+        }
+    }
+    m
+}
+
+fn size(r: Result<Vec<u8>, sculta.Error>) -> u64 {
+    match r {
+        .Ok(b) => b.len(),
+        .Err(_) => 0,
+    }
+}
+
+pub fn bench_glb_100k(mut b: std.perf.Bencher) -> u64 {
+    let m = grid(224)
+    let acc: u64 = 0
+    while b.step() { acc += size(try sculta.export.write_glb_bytes(m, true)) }
+    acc
+}
+
+pub fn bench_stl_100k(mut b: std.perf.Bencher) -> u64 {
+    let m = grid(224)
+    let acc: u64 = 0
+    while b.step() { acc += size(try sculta.export.write_stl_binary_bytes(m)) }
+    acc
+}
+
+pub fn bench_obj_100k(mut b: std.perf.Bencher) -> u64 {
+    let m = grid(224)
+    let acc: u64 = 0
+    while b.step() { acc += size(try sculta.export.write_obj_bytes(m)) }
+    acc
+}
+
+pub fn bench_3mf_100k(mut b: std.perf.Bencher) -> u64 {
+    let m = grid(224)
+    let acc: u64 = 0
+    while b.step() { acc += size(try sculta.export.write_3mf_bytes(m)) }
+    acc
+}

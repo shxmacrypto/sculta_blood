@@ -1,0 +1,8 @@
+_hub = cyl(10, 16)
+_keyway = box(4, 3, 20, at=(6.0, 0, 0))
+_bore = cyl(5.5, 20)
+wheel = gear(32, m=2.0, h=10.0)
+  | add(_hub)
+  | cut(_bore)
+  | cut(_keyway)
+  | cut(cyl(3.2, 14), at=[(19 * cos(2 * pi * i / 6), 19 * sin(2 * pi * i / 6), 0) for i in range(6)])

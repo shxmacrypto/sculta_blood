@@ -1,0 +1,1 @@
+a = box(4,2,1) | imprint(text=text3d("A1",height=0.5,depth=0.1), faces=top, tag="lbl")

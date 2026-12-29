@@ -1,0 +1,1 @@
+a = ellipsoid(2,1,0.5, segs=12, rings=8, z0=0)

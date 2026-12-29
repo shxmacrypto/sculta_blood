@@ -1,0 +1,6 @@
+units("mm")
+_head = cyl(6.5, 4.0, segs=6, z0=0) | bevel(outer_rim, 0.5, segs=1)
+_shank = thread(3.2, 4.0, 1.25, 8) | align_z0(3.7)
+bolt = _head | add(_shank) | mat("steel", color=(0.72, 0.76, 0.82), metallic=0.92, roughness=0.22)
+washer = pipe(8.0, 4.3, 1.2, z0=0) | move(18, 0, 0) | mat("steel", color=(0.70, 0.74, 0.80), metallic=0.9, roughness=0.25)
+nut = cyl(6.5, 4.0, segs=6, z0=0) | bevel(outer_rim, 0.4, segs=1) | cut(cyl(3.4, 8.0, segs=24, z0=-1)) | move(36, 0, 0) | mat("brass", color=(0.82, 0.66, 0.28), metallic=0.88, roughness=0.28)

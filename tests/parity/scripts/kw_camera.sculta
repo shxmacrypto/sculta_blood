@@ -1,0 +1,2 @@
+camera(eye=(1,1,1), target=(0,0,0), fov_deg=40, znear=0.1, zfar=10)
+a = box(1,1,1)

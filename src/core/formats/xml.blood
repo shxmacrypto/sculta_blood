@@ -1,0 +1,269 @@
+namespace sculta.formats
+
+/// Pull reader over XML. `next` fills `name`, `keys`/`vals` or `text`.
+pub struct Xml {
+    pub at: u64 = 0
+    pub name: str
+    pub keys: Vec<str>
+    pub vals: Vec<str>
+    pub is_end: bool = false
+    pub self_closing: bool = false
+    pub text: str
+}
+
+pub const XML_EOF: u64 = 0
+pub const XML_TAG: u64 = 1
+pub const XML_TEXT: u64 = 2
+
+pub fn Xml.new() -> Xml { Xml { name: "", keys: [], vals: [], text: "" } }
+
+/// The part of the tag name after its last `:`.
+pub fn Xml.local(x: Xml) -> str { local_name(x.name) }
+
+pub fn local_name(n: str) -> str {
+    let i = n.len()
+    while i > 0 {
+        if n.byte(i - 1) == ':' { return n[i..] }
+        i -= 1
+    }
+    n.clone()
+}
+
+/// Value of the attribute called `key` (lower case), ignoring case and any prefix.
+pub fn Xml.attr(x: Xml, key: str) -> Option<str> {
+    for i in 0..x.keys.len() {
+        let k = std.bytes.of_str(x.keys[i])
+        let from = k.len()
+        while from > 0 && k[from - 1] != ':' { from -= 1 }
+        if eq_nocase(k, key) || eq_nocase(k[from..], key) { return .Some(x.vals[i].clone()) }
+    }
+    .None
+}
+
+pub fn Xml.has(x: Xml, key: str) -> bool { x.attr(key).is_some() }
+
+pub fn Xml.attr_or(x: Xml, key: str, other: str) -> str { x.attr(key) ?? other.clone() }
+
+pub fn Xml.attr_f64(x: Xml, key: str) -> Option<f64> {
+    let v = x.attr(key) ?? return .None
+    parse_f64(std.bytes.of_str(v))
+}
+
+pub fn Xml.attr_u64(x: Xml, key: str) -> Option<u64> {
+    let v = x.attr(key) ?? return .None
+    parse_u64(std.bytes.of_str(v))
+}
+
+/// Text of `s[a..b]` with the XML entities decoded.
+pub fn unescape(s: [u8], a: u64, b: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    let i = a
+    while i < b {
+        let c = s[i]
+        if c != '&' {
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        let semi = i + 1
+        while semi < b && semi < i + 16 && s[semi] != ';' { semi += 1 }
+        if semi < b && s[semi] == ';' {
+            let e = s[i + 1..semi]
+            let code: Option<u64> = if eq_lit(e, "amp") {
+                .Some(38)
+            } else if eq_lit(e, "lt") {
+                .Some(60)
+            } else if eq_lit(e, "gt") {
+                .Some(62)
+            } else if eq_lit(e, "quot") {
+                .Some(34)
+            } else if eq_lit(e, "apos") {
+                .Some(39)
+            } else if e.len() > 1 && e[0] == '#' {
+                if e[1] == 'x' || e[1] == 'X' { parse_hex(e[2..]) } else { parse_u64(e[1..]) }
+            } else {
+                .None
+            }
+            if code is .Some(cp) && cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF) {
+                push_char(mut out, cp)
+                i = semi + 1
+                continue
+            }
+        }
+        out.push_byte('&')
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn parse_hex(s: [u8]) -> Option<u64> {
+    if s.len() == 0 || s.len() > 8 { return .None }
+    let v: u64 = 0
+    for c in s {
+        let l = lower(c)
+        let d = if l >= '0' && l <= '9' { l - '0' } else if l >= 'a' && l <= 'f' { l - 'a' + 10 } else { return .None }
+        v = v * 16 + d.to_u64()
+    }
+    .Some(v)
+}
+
+pub fn push_char(mut out: std.bytes.Bytes, cp: u64) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+        return
+    }
+    if cp < 0x800 {
+        out.push_byte((0xC0 | cp >> 6).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xE0 | cp >> 12).to_u8())
+        out.push_byte((0x80 | cp >> 6 & 0x3F).to_u8())
+    } else {
+        out.push_byte((0xF0 | cp >> 18).to_u8())
+        out.push_byte((0x80 | cp >> 12 & 0x3F).to_u8())
+        out.push_byte((0x80 | cp >> 6 & 0x3F).to_u8())
+    }
+    out.push_byte((0x80 | cp & 0x3F).to_u8())
+}
+
+pub fn xml_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '&' {
+            out.push_str("&amp;")
+        } else if c == '<' {
+            out.push_str("&lt;")
+        } else if c == '>' {
+            out.push_str("&gt;")
+        } else if c == '"' {
+            out.push_str("&quot;")
+        } else if c == '\'' {
+            out.push_str("&apos;")
+        } else if c < 32 || c == 127 {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn find_seq(s: [u8], from: u64, seq: str) -> u64 {
+    let n = seq.len()
+    let i = from
+    while i + n <= s.len() {
+        if eq_lit(s[i..i + n], seq) { return i }
+        i += 1
+    }
+    s.len()
+}
+
+priv fn starts(s: [u8], at: u64, seq: str) -> bool {
+    at + seq.len() <= s.len() && eq_lit(s[at..at + seq.len()], seq)
+}
+
+/// Read the next tag or text into `x`. `src` must be valid UTF-8.
+pub fn Xml.next(mut x: Xml, src: [u8]) -> u64 fails { sculta.Error } {
+    let len = src.len()
+    loop {
+        let i = x.at
+        if i >= len { return XML_EOF }
+        if src[i] != '<' {
+            let j = i
+            while j < len && src[j] != '<' { j += 1 }
+            x.at = j
+            let (a, b) = trimmed(src, i, j)
+            if a == b { continue() }
+            x.text = unescape(src, a, b)
+            return XML_TEXT
+        }
+        i += 1
+        if i >= len {
+            x.at = len
+            return XML_EOF
+        }
+        if starts(src, i, "!--") {
+            let end = find_seq(src, i + 3, "-->")
+            if end == len { fail sculta.Error { msg: "unterminated XML comment" } }
+            x.at = end + 3
+            continue()
+        }
+        if starts(src, i, "![CDATA[") {
+            let end = find_seq(src, i + 8, "]]>")
+            if end == len { fail sculta.Error { msg: "unterminated XML CDATA" } }
+            x.at = end + 3
+            let (a, b) = trimmed(src, i + 8, end)
+            if a == b { continue() }
+            x.text = text_of(src[a..b])
+            return XML_TEXT
+        }
+        if src[i] == '?' {
+            let end = find_seq(src, i + 1, "?>")
+            if end == len { fail sculta.Error { msg: "unterminated XML processing instruction" } }
+            x.at = end + 2
+            continue()
+        }
+        if src[i] == '!' {
+            let end = find_seq(src, i + 1, ">")
+            if end == len { fail sculta.Error { msg: "unterminated XML declaration" } }
+            x.at = end + 1
+            continue()
+        }
+        x.is_end = src[i] == '/'
+        if x.is_end { i += 1 }
+        while i < len && is_space(src[i]) { i += 1 }
+        let start = i
+        while i < len && !is_space(src[i]) && src[i] != '>' && src[i] != '/' { i += 1 }
+        if i == start { fail sculta.Error { msg: "malformed XML tag with empty name" } }
+        x.name = text_of(src[start..i])
+        x.keys.clear()
+        x.vals.clear()
+        x.self_closing = false
+        loop {
+            while i < len && is_space(src[i]) { i += 1 }
+            if i >= len { fail sculta.Error { msg: "unterminated XML tag '<${x.name}'" } }
+            if src[i] == '>' {
+                i += 1
+                break
+            }
+            if src[i] == '/' {
+                x.self_closing = true
+                i += 1
+                while i < len && is_space(src[i]) { i += 1 }
+                if i >= len || src[i] != '>' { fail sculta.Error { msg: "malformed self-closing XML tag '<${x.name}'" } }
+                i += 1
+                break
+            }
+            let ks = i
+            while i < len && !is_space(src[i]) && src[i] != '=' && src[i] != '>' && src[i] != '/' { i += 1 }
+            let key = text_of(src[ks..i])
+            while i < len && is_space(src[i]) { i += 1 }
+            if i >= len || src[i] != '=' { fail sculta.Error { msg: "XML attribute '$key' missing '=' in '<${x.name}>'" } }
+            i += 1
+            while i < len && is_space(src[i]) { i += 1 }
+            if i >= len || (src[i] != '"' && src[i] != '\'') { fail sculta.Error { msg: "XML attribute '$key' missing quote in '<${x.name}>'" } }
+            let quote = src[i]
+            i += 1
+            let vs = i
+            while i < len && src[i] != quote { i += 1 }
+            if i >= len { fail sculta.Error { msg: "unterminated XML attribute '$key' in '<${x.name}>'" } }
+            x.vals.push(unescape(src, vs, i))
+            x.keys.push(key)
+            i += 1
+            if x.keys.len() > 4096 { fail sculta.Error { msg: "XML tag '<${x.name}' has too many attributes" } }
+            continue()
+        }
+        x.at = i
+        return XML_TAG
+    }
+}
+
+/// Read a tag, skipping text.
+pub fn Xml.next_tag(mut x: Xml, src: [u8]) -> bool fails { sculta.Error } {
+    loop {
+        let k = x.next(src)?
+        if k == XML_EOF { return false }
+        if k == XML_TAG { return true }
+        continue()
+    }
+}

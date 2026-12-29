@@ -1,0 +1,2 @@
+c = cyl(2,4)
+r = box(1,1,0.2) | map_surface(c, mode="radial", angle=45, anchor="center")

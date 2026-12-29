@@ -1,0 +1,1 @@
+a = pipe(ro=2, ri=1, len=2)

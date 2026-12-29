@@ -1,0 +1,9 @@
+units("mm")
+m = 2.0
+z1 = 16
+z2 = 32
+center_dist = m * (z1 + z2) / 2
+
+g1 = gear(z1, m=m, h=10, bore=5, z0=0)
+g2 = gear(z2, m=m, h=10, bore=8, rot=(0, 0, 180 / z2), at=(center_dist, 0, 0), z0=0)
+gap = clearance(g1, g2)

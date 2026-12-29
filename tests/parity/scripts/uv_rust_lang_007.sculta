@@ -1,0 +1,6 @@
+a_step = extrude2d([(0, 0), (1.8, 0), (1.8, 0.5), (0.9, 0.5), (0.9, 1), (0, 1)], 0, 1.2, plane="xz") | flat()
+        z_pear = ellipsoid(0.7, 0.5, 0.9, segs=26, rings=14, at=(-1.5, 0.6, 1)) | smooth(45)
+        both   = merge(a_step, z_pear)
+        both_flat   = merge(a_step, z_pear) | flat()
+        both_smooth = merge(a_step, z_pear) | smooth(80)
+        zero_smooth = sphere(0.5, segs=16, rings=10) | smooth(0)

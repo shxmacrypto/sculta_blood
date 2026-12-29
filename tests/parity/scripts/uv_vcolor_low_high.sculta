@@ -1,0 +1,1 @@
+a = box(2,2,2) | vcolor(low=(0,0,1), high=(1,1,0), axis=x, steps=3)

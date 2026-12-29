@@ -1,0 +1,48 @@
+namespace sculta.uv_policy
+
+priv fn ring_vert(seg: u32, r: u32, s: u32) -> u32 { 1 + (r - 1) * seg + (s % seg) }
+
+priv fn uv_sphere(seg: u32, rings: u32) -> sculta.mesh.PolyMesh {
+    let m = sculta.mesh.PolyMesh.new()
+    m.verts.push(sculta.math.v3(0.0, 0.0, 1.0))
+    for r in 1..rings {
+        let phi = std.f64.PI * r.to_f64() / rings.to_f64()
+        for s in 0..seg {
+            let th = std.f64.TAU * s.to_f64() / seg.to_f64()
+            m.verts.push(sculta.math.v3(phi.sin() * th.cos(), phi.sin() * th.sin(), phi.cos()))
+        }
+    }
+    m.verts.push(sculta.math.v3(0.0, 0.0, -1.0))
+    let last = (m.verts.len() - 1).to_u32()
+    for s in 0..seg {
+        m.add_face([0, ring_vert(seg, 1, s), ring_vert(seg, 1, s + 1)], 1)
+        for r in 1..rings - 1 { m.add_face([ring_vert(seg, r, s), ring_vert(seg, r + 1, s), ring_vert(seg, r + 1, s + 1), ring_vert(seg, r, s + 1)], 1) }
+        m.add_face([ring_vert(seg, rings - 1, s), last, ring_vert(seg, rings - 1, s + 1)], 1)
+    }
+    m
+}
+
+test "policy arms are deterministic and separate a box from a sphere" {
+    let box = sculta.deform.test_box(2.0, 2.0, 2.0)
+    let sphere = uv_sphere(32, 16)
+    let a = predict_policy_arm(box, 45.0)
+    assert a == predict_policy_arm(box, 45.0)
+    assert a < UV_NUM_ARMS
+    let b = predict_policy_arm(sphere, 45.0)
+    assert b < UV_NUM_ARMS
+    assert a != b
+}
+
+test "features stay finite on empty, degenerate and NaN input" {
+    let empty = sculta.mesh.PolyMesh.new()
+    for f in extract_uv_features(empty, 45.0) { assert f.is_finite() }
+    assert predict_policy_arm(empty, 45.0) < UV_NUM_ARMS
+    let flat = sculta.deform.test_box(0.0, 0.0, 0.0)
+    for f in extract_uv_features(flat, std.f64.NAN) { assert f.is_finite() }
+}
+
+test "a good split cut scores above a bad one" {
+    let good: [f32; 16] = [0.50, 0.0, 0.0, 1.0, 0.50, 1.0, 0.35, 0.35, 0.30, 0.85, 0.85, 0.04, 0.15, 0.05, 0.55, 0.0]
+    let bad: [f32; 16] = [0.12, 0.76, 1.0, 0.6, 0.10, 0.2, 0.90, 0.90, -0.45, 0.35, 0.35, 0.35, 0.95, 0.60, 0.55, 0.4]
+    assert score_split_cut(good) > score_split_cut(bad)
+}

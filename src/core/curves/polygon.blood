@@ -1,0 +1,565 @@
+namespace sculta.curves
+
+/// Signed area of a polygon, positive when counter-clockwise.
+pub fn poly_area_2d(pts: [(f64, f64)]) -> f64 {
+    let n = pts.len()
+    let a = 0.0
+    for i in 0..n {
+        let p = pts[i]
+        let q = pts[(i + 1) % n]
+        a += p.0 * q.1 - q.0 * p.1
+    }
+    0.5 * a
+}
+
+@inline pub fn cross2d(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 {
+    (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+}
+
+priv fn pt_in_tri_2d(p: (f64, f64), a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> bool {
+    cross2d(a, b, p) >= -1e-11 && cross2d(b, c, p) >= -1e-11 && cross2d(c, a, p) >= -1e-11
+}
+
+pub fn segs_properly_intersect(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> bool {
+    let d1 = cross2d(a, b, c)
+    let d2 = cross2d(a, b, d)
+    let d3 = cross2d(c, d, a)
+    let d4 = cross2d(c, d, b)
+    ((d1 > 1e-11 && d2 < -1e-11) || (d1 < -1e-11 && d2 > 1e-11))
+        && ((d3 > 1e-11 && d4 < -1e-11) || (d3 < -1e-11 && d4 > 1e-11))
+}
+
+/// Ray-casting point-in-polygon test (even-odd rule).
+pub fn pt_in_poly_2d(p: (f64, f64), poly: [(f64, f64)]) -> bool {
+    let n = poly.len()
+    let inside = false
+    let j = if n > 0 { n - 1 } else { 0 }
+    for i in 0..n {
+        let a = poly[i]
+        let b = poly[j]
+        if (a.1 > p.1) != (b.1 > p.1) {
+            let x_int = (b.0 - a.0) * (p.1 - a.1) / (b.1 - a.1) + a.0
+            if p.0 < x_int { inside = !inside }
+        }
+        j = i
+    }
+    inside
+}
+
+priv fn same_pt(a: (f64, f64), b: (f64, f64)) -> bool { (a.0 - b.0).abs() < 1e-10 && (a.1 - b.1).abs() < 1e-10 }
+
+priv fn push_tri(mut tris: Vec<[u32; 3]>, a: u32, b: u32, c: u32) {
+    if a != b && b != c && c != a { tris.push([a, b, c]) }
+}
+
+/// Ear clipping of a simple (possibly bridged) polygon; returns triples of `indices`.
+priv fn ear_clip_2d(poly: [(f64, f64)], indices: [u32]) -> Vec<[u32; 3]> {
+    let rem: Vec<u64> = [i for i in 0..poly.len()]
+    let tris: Vec<[u32; 3]> = []
+    let guard = poly.len() * poly.len() + 16
+    while rem.len() > 3 && guard > 0 {
+        guard -= 1
+        let m = rem.len()
+        let clip = m
+        for i in 0..m {
+            let ip = rem[(i + m - 1) % m]
+            let ic = rem[i]
+            let inx = rem[(i + 1) % m]
+            let a = poly[ip]
+            let b = poly[ic]
+            let c = poly[inx]
+            let cross = cross2d(a, b, c)
+            if cross <= 1e-11 { continue }
+            let min_x = a.0.min(b.0).min(c.0)
+            let max_x = a.0.max(b.0).max(c.0)
+            let min_y = a.1.min(b.1).min(c.1)
+            let max_y = a.1.max(b.1).max(c.1)
+            let eps_w = 2.0e-11 / cross + 1e-11
+            let lo_x = min_x - eps_w * (max_x - min_x) - 1e-10
+            let hi_x = max_x + eps_w * (max_x - min_x) + 1e-10
+            let lo_y = min_y - eps_w * (max_y - min_y) - 1e-10
+            let hi_y = max_y + eps_w * (max_y - min_y) + 1e-10
+            let blocked = false
+            for k in rem {
+                if k == ip || k == ic || k == inx { continue }
+                let pk = poly[k]
+                if pk.0 < lo_x || pk.0 > hi_x || pk.1 < lo_y || pk.1 > hi_y { continue }
+                // Bridge duplicates sit on a corner and do not block it.
+                if same_pt(pk, a) || same_pt(pk, b) || same_pt(pk, c) { continue }
+                if pt_in_tri_2d(pk, a, b, c) {
+                    blocked = true
+                    break
+                }
+            }
+            if !blocked {
+                clip = i
+                break
+            }
+        }
+        if clip == m {
+            // Degenerate or collinear: clip the corner of largest area.
+            let best = -1e30
+            clip = 0
+            for i in 0..m {
+                let a = cross2d(poly[rem[(i + m - 1) % m]], poly[rem[i]], poly[rem[(i + 1) % m]])
+                if a > best {
+                    best = a
+                    clip = i
+                }
+            }
+        }
+        push_tri(mut tris, indices[rem[(clip + m - 1) % m]], indices[rem[clip]], indices[rem[(clip + 1) % m]])
+        // Shift down in place, keeping order.
+        for k in clip..m - 1 { rem[k] = rem[k + 1] }
+        rem.truncate(m - 1)
+    }
+    if rem.len() == 3 { push_tri(mut tris, indices[rem[0]], indices[rem[1]], indices[rem[2]]) }
+    tris
+}
+
+/// Whether `p` lies on the open segment `a`-`b`, within a scale-relative tolerance.
+priv fn pt_on_open_seg_2d(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> bool {
+    let dx = b.0 - a.0
+    let dy = b.1 - a.1
+    let len2 = dx * dx + dy * dy
+    if len2 <= 1e-24 { return false }
+    let len: f64 = std.f64.sqrt(len2)
+    let tol = 1e-9 * len.max(1.0)
+    if cross2d(a, b, p).abs() / len > tol { return false }
+    let t = ((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2
+    let end_eps = tol / len
+    t > end_eps && t < 1.0 - end_eps
+}
+
+/// Whether the direction from loop vertex `a` (between `prev` and `next`) toward `b` points into
+/// the region on the loop's left.
+priv fn locally_inside_2d(prev: (f64, f64), a: (f64, f64), next: (f64, f64), b: (f64, f64)) -> bool {
+    if cross2d(prev, a, next) > 0.0 {
+        cross2d(a, next, b) > 0.0 && cross2d(prev, a, b) > 0.0
+    } else {
+        cross2d(a, next, b) > 0.0 || cross2d(prev, a, b) > 0.0
+    }
+}
+
+/// The boxes of segment a-b (grown) and c-d do not meet.
+@inline priv fn seg_apart(lo: (f64, f64), hi: (f64, f64), c: (f64, f64), d: (f64, f64)) -> bool {
+    c.0.max(d.0) < lo.0 || c.0.min(d.0) > hi.0 || c.1.max(d.1) < lo.1 || c.1.min(d.1) > hi.1
+}
+
+/// Does the bridge `hp`-`op` run through a vertex of `lp`, or (when `cross`) cross one of its edges?
+priv fn bridge_hits(lp: [(f64, f64)], cross: bool, lo: (f64, f64), hi: (f64, f64), hp: (f64, f64), op: (f64, f64)) -> bool {
+    let n = lp.len()
+    for i in 0..n {
+        let e0 = lp[i]
+        if e0.0 >= lo.0 && e0.0 <= hi.0 && e0.1 >= lo.1 && e0.1 <= hi.1 && !same_pt(e0, hp) && !same_pt(e0, op)
+            && pt_on_open_seg_2d(e0, hp, op) { return true }
+        if cross {
+            let e1 = lp[if i + 1 < n { i + 1 } else { 0 }]
+            if !seg_apart(lo, hi, e0, e1) && segs_properly_intersect(hp, op, e0, e1) { return true }
+        }
+    }
+    false
+}
+
+/// Index of the vertex of `stitched` to bridge hole vertex `h[start]` to: the closest one (ones to
+/// the left penalised) whose bridge provably stays inside the region; when none does, the closest
+/// one that only crosses no edge.
+priv fn choose_hole_bridge(stitched: [(f64, f64)], holes: [Vec<(f64, f64)>], hole: u64, start: u64, pending: [u64], outer: [(f64, f64)]) -> u64 {
+    let h: [(f64, f64)] = holes[hole]
+    let hp = h[start]
+    let sn = stitched.len()
+    let hn = h.len()
+    let hp_prev = h[(start + hn - 1) % hn]
+    let hp_next = h[(start + 1) % hn]
+    let order: Vec<(f64, u64)> = Vec.with_capacity(sn)
+    for oi in 0..sn {
+        let op = stitched[oi]
+        let dx = op.0 - hp.0
+        let dy = op.1 - hp.1
+        let penalty = if dx < -1e-9 { 10.0 } else { 1.0 }
+        order.push(((dx * dx + dy * dy) * penalty, oi))
+    }
+    order.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) } }
+    for pass in 0..2u64 {
+        let strict = pass == 0
+        for entry in order {
+            let oi = entry.1
+            let op = stitched[oi]
+            if strict {
+                if !locally_inside_2d(stitched[(oi + sn - 1) % sn], op, stitched[(oi + 1) % sn], hp)
+                    || !locally_inside_2d(hp_prev, hp, hp_next, op) { continue }
+            }
+            let lo = (hp.0.min(op.0) - 1e-9, hp.1.min(op.1) - 1e-9)
+            let hi = (hp.0.max(op.0) + 1e-9, hp.1.max(op.1) + 1e-9)
+            let blocked = false
+            for ei in 0..sn {
+                let en = if ei + 1 < sn { ei + 1 } else { 0 }
+                if ei == oi || en == oi { continue }
+                let e0 = stitched[ei]
+                let e1 = stitched[en]
+                if !seg_apart(lo, hi, e0, e1) && segs_properly_intersect(hp, op, e0, e1) {
+                    blocked = true
+                    break
+                }
+            }
+            if !blocked {
+                for ei in 0..hn {
+                    let en = if ei + 1 < hn { ei + 1 } else { 0 }
+                    if ei == start || en == start { continue }
+                    let e0 = h[ei]
+                    let e1 = h[en]
+                    if !seg_apart(lo, hi, e0, e1) && segs_properly_intersect(hp, op, e0, e1) {
+                        blocked = true
+                        break
+                    }
+                }
+            }
+            if !blocked && strict {
+                blocked = bridge_hits(stitched, false, lo, hi, hp, op) || bridge_hits(h, false, lo, hi, hp, op)
+                for p in pending {
+                    if blocked { break }
+                    blocked = bridge_hits(holes[p], true, lo, hi, hp, op)
+                }
+                let mid = ((hp.0 + op.0) * 0.5, (hp.1 + op.1) * 0.5)
+                if !blocked && !pt_in_poly_2d(mid, outer) { blocked = true }
+                for other in holes {
+                    if blocked { break }
+                    blocked = pt_in_poly_2d(mid, other)
+                }
+            }
+            if !blocked { return oi }
+        }
+    }
+    0
+}
+
+/// Splice every hole (at least 3 points) into the outer loop. `ids` holds, for each of `k`
+/// parallel index arrays, the outer ids followed by the ids of each hole.
+priv fn stitch(outer: [(f64, f64)], holes: [Vec<(f64, f64)>], mut pts: Vec<(f64, f64)>, mut ids: Vec<u32>, hole_ids: [Vec<u32>]) {
+    // Holes in descending order of their rightmost X, so earlier bridges never block later ones.
+    let order: Vec<(f64, u64, u64)> = []
+    for hi in 0..holes.len() {
+        let h: [(f64, f64)] = holes[hi]
+        if h.len() < 3 || h.len() != hole_ids[hi].len() { continue }
+        let best = 0u64
+        for j in 1..h.len() { if h[j].0 >= h[best].0 { best = j } }
+        order.push((h[best].0, hi, best))
+    }
+    order.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) } }
+    for k in 0..order.len() {
+        let (_, hi, start) = order[k]
+        let pending: Vec<u64> = [order[j].1 for j in k + 1..order.len()]
+        let at = choose_hole_bridge(pts, holes, hi, start, pending, outer)
+        let h: [(f64, f64)] = holes[hi]
+        let hid: [u32] = hole_ids[hi]
+        let hn = h.len()
+        let np: Vec<(f64, f64)> = Vec.with_capacity(pts.len() + hn + 2)
+        let ni: Vec<u32> = Vec.with_capacity(pts.len() + hn + 2)
+        for i in 0..=at {
+            np.push(pts[i])
+            ni.push(ids[i])
+        }
+        for t in 0..=hn {
+            let x = (start + t) % hn
+            np.push(h[x])
+            ni.push(hid[x])
+        }
+        for i in at..pts.len() {
+            np.push(pts[i])
+            ni.push(ids[i])
+        }
+        pts = np
+        ids = ni
+    }
+}
+
+/// Triangulate a CCW outer polygon with CW holes, returning triples of the caller's vertex ids.
+pub fn triangulate_polygon_with_holes_2d(outer_pts: [(f64, f64)], outer_idx: [u32], holes: [(Vec<(f64, f64)>, Vec<u32>)]) -> Vec<[u32; 3]> {
+    if outer_pts.len() < 3 || outer_pts.len() != outer_idx.len() { return [] }
+    let pts: Vec<(f64, f64)> = [p for p in outer_pts]
+    let ids: Vec<u32> = [v for v in outer_idx]
+    let hpts: Vec<Vec<(f64, f64)>> = []
+    let hids: Vec<Vec<u32>> = []
+    for h in holes {
+        hpts.push(h.0.clone())
+        hids.push(h.1.clone())
+    }
+    stitch(outer_pts, hpts, mut pts, mut ids, hids)
+    ear_clip_2d(pts, ids)
+}
+
+/// Distance from `p` to the segment `a`-`b`.
+pub fn dist_to_segment_2d(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let dx = b.0 - a.0
+    let dy = b.1 - a.1
+    let len2 = dx * dx + dy * dy
+    let t = if len2 > 0.0 { (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2).clamp(0.0, 1.0) } else { 0.0 }
+    std.f64.hypot(p.0 - a.0 - t * dx, p.1 - a.1 - t * dy)
+}
+
+priv fn seg_gap_2d(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> f64 {
+    if (cross2d(a, b, c) > 0.0) != (cross2d(a, b, d) > 0.0) && (cross2d(c, d, a) > 0.0) != (cross2d(c, d, b) > 0.0) { return 0.0 }
+    dist_to_segment_2d(a, c, d).min(dist_to_segment_2d(b, c, d)).min(dist_to_segment_2d(c, a, b)).min(dist_to_segment_2d(d, a, b))
+}
+
+/// Whether two outlines cross, touch, or come within `tol` of each other.
+priv fn outlines_touch_2d(p: [(f64, f64)], q: [(f64, f64)], tol: f64) -> bool {
+    for i in 0..p.len() {
+        let a = p[i]
+        let b = p[(i + 1) % p.len()]
+        for j in 0..q.len() {
+            let c = q[j]
+            let d = q[(j + 1) % q.len()]
+            if a.0.max(b.0) + tol < c.0.min(d.0) || c.0.max(d.0) + tol < a.0.min(b.0) { continue }
+            if a.1.max(b.1) + tol < c.1.min(d.1) || c.1.max(d.1) + tol < a.1.min(b.1) { continue }
+            if seg_gap_2d(a, b, c, d) <= tol { return true }
+        }
+    }
+    false
+}
+
+/// Every hole must lie strictly inside `outer`, and no two may touch, cross or nest.
+priv fn check_holes_disjoint(outer: [(f64, f64)], holes: [Vec<(f64, f64)>]) fails { sculta.Error } {
+    let inf = std.f64.INFINITY
+    let lo_x = inf
+    let lo_y = inf
+    let hi_x = -inf
+    let hi_y = -inf
+    for p in outer {
+        lo_x = lo_x.min(p.0)
+        hi_x = hi_x.max(p.0)
+        lo_y = lo_y.min(p.1)
+        hi_y = hi_y.max(p.1)
+    }
+    let tol = 1e-9 * std.f64.hypot(hi_x - lo_x, hi_y - lo_y)
+    for i in 0..holes.len() {
+        let h: [(f64, f64)] = holes[i]
+        if h.len() == 0 || !pt_in_poly_2d(h[0], outer) || outlines_touch_2d(h, outer, tol) {
+            fail sculta.Error { msg: "extrude2d: hole $i must lie strictly inside the outer outline; move it, make it smaller, or subtract it as a separate cut" }
+        }
+    }
+    for j in 0..holes.len() {
+        for i in 0..j {
+            let a: [(f64, f64)] = holes[i]
+            let b: [(f64, f64)] = holes[j]
+            if (a.len() > 0 && pt_in_poly_2d(a[0], b)) || (b.len() > 0 && pt_in_poly_2d(b[0], a)) || outlines_touch_2d(a, b, tol) {
+                fail sculta.Error { msg: "extrude2d: holes $i and $j overlap or touch; move them apart or merge them into one hole" }
+            }
+        }
+    }
+}
+
+priv fn oriented(pts: [(f64, f64)], ccw: bool) -> Vec<(f64, f64)> {
+    let a = poly_area_2d(pts)
+    let flip = if ccw { a < 0.0 } else { a > 0.0 }
+    let n = pts.len()
+    [pts[if flip { n - 1 - i } else { i }] for i in 0..n]
+}
+
+/// Extrude a polygon with holes along Z in [z0, z1] into a watertight solid.
+pub fn make_extrude_2d_with_holes(outer_in: [(f64, f64)], holes_in: [Vec<(f64, f64)>], z0: f64, z1: f64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if outer_in.len() < 3 { fail sculta.Error { msg: "extrude2d requires at least 3 outer polygon points" } }
+    if holes_in.len() > 32 { fail sculta.Error { msg: "extrude2d exceeds maximum of 32 holes" } }
+    let z_lo = if z0 <= z1 { z0 } else { z1 }
+    let z_hi = if z0 <= z1 { z1 } else { z0 }
+    if (z_hi - z_lo).abs() < 1e-6 { fail sculta.Error { msg: "extrude2d height must be non-zero" } }
+    let outer = oriented(outer_in, true)
+    let holes: Vec<Vec<(f64, f64)>> = []
+    for h in holes_in {
+        if h.len() < 3 { fail sculta.Error { msg: "each hole polygon must have >= 3 points" } }
+        holes.push(oriented(h, false))
+    }
+    check_holes_disjoint(outer, holes)?
+
+    let m = sculta.mesh.PolyMesh.new()
+    let loops: Vec<Vec<(f64, f64)>> = [outer.clone()]
+    for h in holes { loops.push(h.clone()) }
+    // Vertices come in (bottom, top) pairs, loop after loop.
+    let top_ids: Vec<Vec<u32>> = []
+    let bot_ids: Vec<Vec<u32>> = []
+    for l in loops {
+        let tl: Vec<u32> = []
+        let bl: Vec<u32> = []
+        for p in l {
+            bl.push(m.add_vert(sculta.math.v3(p.0, p.1, z_lo)))
+            tl.push(m.add_vert(sculta.math.v3(p.0, p.1, z_hi)))
+        }
+        bot_ids.push(bl)
+        top_ids.push(tl)
+    }
+    for li in 0..loops.len() {
+        let k = bot_ids[li].len()
+        let tag = m.intern_tags([(if li == 0 { "side" } else { "hole" }).clone()])
+        for i in 0..k {
+            let ni = (i + 1) % k
+            let fi = m.add_face([bot_ids[li][i], bot_ids[li][ni], top_ids[li][ni], top_ids[li][i]], op_id)
+            m.faces[fi].tags = tag
+        }
+    }
+
+    // Top and bottom share their 2D stitching, so stitch once over positions in `loops`.
+    let flat_top: Vec<u32> = []
+    let flat_bot: Vec<u32> = []
+    let marks: Vec<Vec<u32>> = []
+    let at = 0u64
+    for li in 0..loops.len() {
+        let k = loops[li].len()
+        marks.push([(at + i).to_u32() for i in 0..k])
+        for i in 0..k {
+            flat_top.push(top_ids[li][i])
+            flat_bot.push(bot_ids[li][i])
+        }
+        at += k
+    }
+    let pts: Vec<(f64, f64)> = outer.clone()
+    let ids: Vec<u32> = marks[0].clone()
+    let hole_marks: Vec<Vec<u32>> = [marks[i].clone() for i in 1..marks.len()]
+    stitch(outer, holes, mut pts, mut ids, hole_marks)
+    let tris = ear_clip_2d(pts, ids)
+    let s_top = m.add_surface(sculta.analytic.Surface.plane(sculta.math.v3(0.0, 0.0, z_hi), sculta.math.Z))
+    let s_bot = m.add_surface(sculta.analytic.Surface.plane(sculta.math.v3(0.0, 0.0, z_lo), sculta.math.Z.neg()))
+    let side_count = m.faces.len()
+    let t_top = m.intern_tags(["top"])
+    let t_bot = m.intern_tags(["bottom"])
+    for t in tris {
+        let fi = m.add_face([flat_top[t[0].to_u64()], flat_top[t[1].to_u64()], flat_top[t[2].to_u64()]], op_id)
+        m.faces[fi].tags = t_top
+        m.faces[fi].surf = s_top
+    }
+    for t in tris {
+        let fi = m.add_face([flat_bot[t[0].to_u64()], flat_bot[t[2].to_u64()], flat_bot[t[1].to_u64()]], op_id)
+        m.faces[fi].tags = t_bot
+        m.faces[fi].surf = s_bot
+    }
+    let _ = m.ensure_outward_winding()
+    let cursor = 0u64
+    for l in loops {
+        tag_extrude_2d_loop_surfaces(mut m, l, cursor, z_lo, z_hi)
+        cursor += l.len()
+    }
+    assert cursor == side_count
+    m
+}
+
+/// Circumcircle (cx, cy, r) of three points, or nothing if nearly collinear.
+pub fn circumcircle_2d(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> Option<(f64, f64, f64)> {
+    let ax = b.0 - a.0
+    let ay = b.1 - a.1
+    let bx = c.0 - a.0
+    let by = c.1 - a.1
+    let d = 2.0 * (ax * by - ay * bx)
+    if d.abs() <= 1e-12 { return .None }
+    let a2 = ax * ax + ay * ay
+    let b2 = bx * bx + by * by
+    let ux = (by * a2 - ay * b2) / d
+    let uy = (ax * b2 - bx * a2) / d
+    let r = std.f64.hypot(ux, uy)
+    if !r.is_finite() || r <= 1e-6 { return .None }
+    .Some((a.0 + ux, a.1 + uy, r))
+}
+
+/// Unit direction and length of edge `i` of a closed loop (zeros when degenerate).
+priv fn edge_dir(pts: [(f64, f64)], i: u64) -> (f64, f64, f64) {
+    let a = pts[i]
+    let b = pts[(i + 1) % pts.len()]
+    let dx = b.0 - a.0
+    let dy = b.1 - a.1
+    let l = std.f64.hypot(dx, dy)
+    if l > 1e-12 { (dx / l, dy / l, l) } else { (0.0, 0.0, 0.0) }
+}
+
+priv fn turn_angle(pts: [(f64, f64)], v: u64) -> f64 {
+    let (x0, y0, l0) = edge_dir(pts, (v + pts.len() - 1) % pts.len())
+    let (x1, y1, l1) = edge_dir(pts, v)
+    if l0 <= 1e-12 || l1 <= 1e-12 { return 0.0 }
+    std.f64.atan2(x0 * y1 - y0 * x1, x0 * x1 + y0 * y1)
+}
+
+/// Recognize full circles and arc runs (3 or more edges) on an extruded loop and give their side
+/// faces exact cylinders; the remaining straight walls get planes.
+pub fn tag_extrude_2d_loop_surfaces(mut m: sculta.mesh.PolyMesh, pts: [(f64, f64)], face_start: u64, z_lo: f64, z_hi: f64) {
+    let k = pts.len()
+    if k < 3 || face_start + k > m.faces.len() { return }
+    let z_mid = 0.5 * (z_lo + z_hi)
+    let tagged: Vec<bool> = Vec.filled(k, false)
+    if k >= 8 && circumcircle_2d(pts[0], pts[k / 3], pts[2 * k / 3]) is .Some(circle) {
+        let (cx, cy, r) = circle
+        let tol = 1e-5 * r.max(1.0)
+        let all_on = true
+        for p in pts {
+            if (std.f64.hypot(p.0 - cx, p.1 - cy) - r).abs() > tol {
+                all_on = false
+                break
+            }
+        }
+        if all_on {
+            let surf = m.add_surface(sculta.analytic.Surface.cylinder(sculta.math.v3(cx, cy, z_mid), sculta.math.Z, r))
+            let same = poly_area_2d(pts) > 0.0
+            for i in face_start..face_start + k {
+                m.faces[i].surf = surf
+                m.faces[i].same_sense = same
+            }
+            return
+        }
+    }
+    let min_ang = sculta.math.to_radians(0.5)
+    let max_ang = sculta.math.to_radians(30.0)
+    for seed in 0..k {
+        if tagged[seed] { continue }
+        let v_mid = (seed + 1) % k
+        let ang = turn_angle(pts, v_mid)
+        if ang.abs() < min_ang || ang.abs() > max_ang { continue }
+        let len_a = edge_dir(pts, seed).2
+        let len_b = edge_dir(pts, v_mid).2
+        if len_a <= 1e-12 || len_b <= 1e-12 { continue }
+        if len_a.max(len_b) / len_a.min(len_b) > 1.25 { continue }
+        let .Some(circle) = circumcircle_2d(pts[seed], pts[v_mid], pts[(v_mid + 1) % k]) else { continue }
+        let (cx, cy, r) = circle
+        let tol = 1e-5 * r.max(1.0)
+        let sign: f64 = if ang > 0.0 { 1.0 } else { -1.0 }
+        let ref_len = 0.5 * (len_a + len_b)
+        let ref_ang = ang.abs()
+        // Extend the run both ways while vertices stay on the circle, chords stay uniform and the
+        // turns stay consistent.
+        let run: Vec<u64> = [seed]
+        let cur = (seed + 1) % k
+        while run.len() < k && !tagged[cur] {
+            let p = pts[(cur + 1) % k]
+            let clen = edge_dir(pts, cur).2
+            let ta = turn_angle(pts, cur)
+            if (std.f64.hypot(p.0 - cx, p.1 - cy) - r).abs() > tol || clen < 0.75 * ref_len || clen > 1.25 * ref_len
+                || ta * sign <= 0.0 || ta.abs() < 0.75 * ref_ang || ta.abs() > 1.25 * ref_ang { break }
+            run.push(cur)
+            cur = (cur + 1) % k
+        }
+        let before: Vec<u64> = []
+        let prev = (seed + k - 1) % k
+        while run.len() + before.len() < k && !tagged[prev] && !run.contains(prev) && !before.contains(prev) {
+            let p = pts[prev]
+            let clen = edge_dir(pts, prev).2
+            let ta = turn_angle(pts, (prev + 1) % k)
+            if (std.f64.hypot(p.0 - cx, p.1 - cy) - r).abs() > tol || clen < 0.75 * ref_len || clen > 1.25 * ref_len
+                || ta * sign <= 0.0 || ta.abs() < 0.75 * ref_ang || ta.abs() > 1.25 * ref_ang { break }
+            before.push(prev)
+            prev = (prev + k - 1) % k
+        }
+        if run.len() + before.len() >= 3 {
+            let surf = m.add_surface(sculta.analytic.Surface.cylinder(sculta.math.v3(cx, cy, z_mid), sculta.math.Z, r))
+            for e in before { run.push(e) }
+            for e in run {
+                tagged[e] = true
+                m.faces[face_start + e].surf = surf
+                m.faces[face_start + e].same_sense = sign > 0.0
+            }
+        }
+    }
+    for e in 0..k {
+        if tagged[e] { continue }
+        let fi = face_start + e
+        let n = m.face_normal(fi)
+        if n.len_sq() > 0.5 {
+            let p0 = m.verts[m.corners[m.faces[fi].start.to_u64()].to_u64()]
+            m.faces[fi].surf = m.add_surface(sculta.analytic.Surface.plane(p0, n))
+        }
+    }
+}

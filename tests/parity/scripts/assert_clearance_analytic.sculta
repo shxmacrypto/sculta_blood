@@ -1,0 +1,3 @@
+a = cyl(1,1)
+b = cyl(1,1,at=(3,0,0))
+assert clearance(a,b,analytic=true) >= 0.99

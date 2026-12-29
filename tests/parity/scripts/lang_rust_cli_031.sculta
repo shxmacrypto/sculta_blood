@@ -1,0 +1,4 @@
+units("mm")
+        base = box(40, 40, 5, z0=0)
+        pillar = cyl(4, 20, segs=16, at=(0, 0, 15))
+        cap = box(12, 12, 4, z0=25)

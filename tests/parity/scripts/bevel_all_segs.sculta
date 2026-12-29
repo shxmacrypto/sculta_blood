@@ -1,0 +1,1 @@
+a = box(2,2,2) | bevel(all, 0.2, segs=3)

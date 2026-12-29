@@ -1,0 +1,1 @@
+a = sphere(1,segs=24) | cut(sphere(1,segs=24,at=(1,0,0)))

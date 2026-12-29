@@ -90,3 +90,20 @@ pub fn Aabb.center(b: Aabb) -> Vec3 { if b.is_valid() { b.min.add(b.max).mul(0.5
         && a.min.y <= b.max.y + eps && a.max.y >= b.min.y - eps
         && a.min.z <= b.max.z + eps && a.max.z >= b.min.z - eps
 }
+
+@inline pub fn Vec3.from_array(a: [f64; 3]) -> Vec3 { v3(a[0], a[1], a[2]) }
+@inline pub fn Vec3.to_array(a: Vec3) -> [f64; 3] { [a.x, a.y, a.z] }
+@inline pub fn Vec3.to_f32_array(a: Vec3) -> [f32; 3] { [a.x.to_f32(), a.y.to_f32(), a.z.to_f32()] }
+
+pub fn Vec3.rotate_x(a: Vec3, rad: f64) -> Vec3 {
+    let (s, c) = std.f64.sin_cos(rad)
+    v3(a.x, a.y * c - a.z * s, a.y * s + a.z * c)
+}
+pub fn Vec3.rotate_y(a: Vec3, rad: f64) -> Vec3 {
+    let (s, c) = std.f64.sin_cos(rad)
+    v3(a.x * c + a.z * s, a.y, -a.x * s + a.z * c)
+}
+pub fn Vec3.rotate_z(a: Vec3, rad: f64) -> Vec3 {
+    let (s, c) = std.f64.sin_cos(rad)
+    v3(a.x * c - a.y * s, a.x * s + a.y * c, a.z)
+}

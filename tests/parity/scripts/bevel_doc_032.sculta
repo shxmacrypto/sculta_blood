@@ -1,0 +1,6 @@
+bracket = box(4, 2, 0.4)
+  | cut(cyl(0.5, 1.0))
+  | cut(cyl(0.2, 1.0), at=[(-1.4, -0.5, 0), (-1.4, 0.5, 0), (1.4, -0.5, 0), (1.4, 0.5, 0)])
+  | bevel(vertical, 0.12)
+  | mat("anodized_slate", color=(0.35, 0.48, 0.62), metallic=0.85, roughness=0.3)
+section(bracket, 0.0)

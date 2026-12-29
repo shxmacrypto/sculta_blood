@@ -1,0 +1,8 @@
+#! --dialect compact
+new a box 1 1 1 @ 0 0 0
+new b cyl 1 2 16 x @ 4 0 0
+new c cone 1 0.5 2 @ 8 0 0
+new d sph 1 @ 12 0 0
+new e ico 1 2 @ 16 0 0
+new f tor 2 0.5 @ 22 0 0
+new g rev 16 0,0 2,0 1,3

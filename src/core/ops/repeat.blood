@@ -1,0 +1,93 @@
+namespace sculta.ops
+
+const MAX_COPIES: u64 = 256
+const MAX_UNIONS: u64 = 64
+
+/// Mirror across the plane through the origin perpendicular to `axis`, optionally united with
+/// the original.
+pub fn mirror_mesh(m: sculta.mesh.PolyMesh, axis: u8, union_with_orig: bool, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let a = axis | 32
+    if a < 'x' || a > 'z' { fail refuse("invalid mirror axis '${letter(axis)}' (use x, y, z)") }
+    let out = m.clone()
+    out.scale(sculta.math.v3(if a == 'x' { -1.0 } else { 1.0 }, if a == 'y' { -1.0 } else { 1.0 }, if a == 'z' { -1.0 } else { 1.0 }))
+    if !union_with_orig { return out }
+    sculta.boolean.boolean_op(m, out, .Union, .Some("mirror"), op_id)?
+}
+
+priv fn letter(c: u8) -> str { std.text.from_utf8([c]) catch { std.Malformed { .. } => "?" } }
+
+/// Copies at every multiple of `step`. Copies that touch are united when `union_all`.
+pub fn array_linear(m: sculta.mesh.PolyMesh, count: u64, step: sculta.math.Vec3, union_all: bool, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    array_linear_bounded(m, count, step, union_all, 0, op_id)?
+}
+
+/// `max_faces` limits the size of the result; 0 means no limit.
+pub fn array_linear_bounded(m: sculta.mesh.PolyMesh, count: u64, step: sculta.math.Vec3, union_all: bool, max_faces: u64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if count == 0 { fail refuse("array count must be >= 1") }
+    if count > MAX_COPIES {
+        fail refuse("array count $count exceeds limit ($MAX_COPIES). Split into batches of $MAX_COPIES or use inst(proto, at=[...])")
+    }
+    repeat(m, count, union_all, max_faces, op_id, "array", "separate instances or reduce count") { c, i => c.translate(step.mul(i.to_f64())) }?
+}
+
+/// Copies turned around the Z axis.
+pub fn array_radial(m: sculta.mesh.PolyMesh, count: u64, union_all: bool, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    array_radial_ex_bounded(m, count, 0.0, 'z', union_all, 0, op_id)?
+}
+
+/// Copies turned around the Z axis after moving the mesh by `radius` along +X.
+pub fn array_radial_with_radius(m: sculta.mesh.PolyMesh, count: u64, radius: f64, union_all: bool, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    array_radial_ex_bounded(m, count, radius, 'z', union_all, 0, op_id)?
+}
+
+pub fn array_radial_ex(m: sculta.mesh.PolyMesh, count: u64, radius: f64, axis: u8, union_all: bool, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    array_radial_ex_bounded(m, count, radius, axis, union_all, 0, op_id)?
+}
+
+/// Copies turned around `axis` after moving the mesh away from it by `radius`.
+pub fn array_radial_ex_bounded(m: sculta.mesh.PolyMesh, count: u64, radius: f64, axis: u8, union_all: bool, max_faces: u64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    if count == 0 { fail refuse("radial array count must be >= 1") }
+    if !radius.is_finite() { fail refuse("radial array radius must be finite") }
+    let a = axis | 32
+    if a < 'x' || a > 'z' { fail refuse("invalid radial array axis '${letter(axis)}' (use x, y, or z)") }
+    if count > MAX_COPIES {
+        fail refuse("radial array count $count exceeds limit ($MAX_COPIES). Split into batches of $MAX_COPIES or use inst(proto, at=[...], rot=[...])")
+    }
+    let base = m.clone()
+    if radius.abs() > 1e-12 { base.translate(if a == 'x' { sculta.math.v3(0.0, radius, 0.0) } else { sculta.math.v3(radius, 0.0, 0.0) }) }
+    repeat(base, count, union_all, max_faces, op_id, "radial array", "increase r or reduce count") { c, i =>
+        let deg = 360.0 * i.to_f64() / count.to_f64()
+        c.rotate_deg(if a == 'x' { deg } else { 0.0 }, if a == 'y' { deg } else { 0.0 }, if a == 'z' { deg } else { 0.0 })
+    }?
+}
+
+/// `m` and copies 1 to `count - 1`, placed by `place`.
+priv fn repeat(m: sculta.mesh.PolyMesh, count: u64, union_all: bool, max_faces: u64, op_id: u32, what: str, cure: str, place: (mut sculta.mesh.PolyMesh, u64) -> ()) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let out = m.clone()
+    let boxes: Vec<sculta.math.Aabb> = [m.aabb()]
+    let unions: u64 = 0
+    for i in 1..count {
+        let copy = m.clone()
+        place(mut copy, i)
+        let bb = copy.aabb()
+        let touches = false
+        if union_all {
+            for b in boxes { touches = touches || b.overlaps(bb, 1e-5) }
+        }
+        boxes.push(bb)
+        if touches {
+            unions += 1
+            if unions > MAX_UNIONS { fail refuse("overlapping $what CSG unions exceed limit ($MAX_UNIONS); $cure") }
+            out = sculta.boolean.boolean_op(out, copy, .Union, .None, op_id)?
+        } else {
+            out.append_mesh(copy)
+        }
+        if max_faces > 0 && out.faces.len() > max_faces {
+            let how = if touches { " union" } else { "" }
+            fail refuse("$what$how exceeded face limit (${out.faces.len()} > $max_faces); reduce count or simplify input")
+        }
+    }
+    // Separate on purpose: lint must not call these copies floating shells.
+    if !union_all { out.placement_count = std.num.max(m.placement_count, 1) * count }
+    out
+}

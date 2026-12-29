@@ -1,0 +1,2 @@
+_rods = [cyl(0.2, 1, at=(k, 0, 0)) for k in range(3)]
+rack = box(4, 1, 0.3) | add(_rods)

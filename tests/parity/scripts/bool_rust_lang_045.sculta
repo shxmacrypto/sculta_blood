@@ -1,0 +1,1 @@
+p = box(1,1,1) | radial(4,r=3,union=false) | add(box(1,1,1,at=(0,0,5)))

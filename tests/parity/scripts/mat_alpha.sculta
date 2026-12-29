@@ -1,0 +1,1 @@
+a = box(1,1,1) | mat("glass", color=(0.8,0.9,1,0.3), transmission=0.9, ior=1.45, double_sided=true)

@@ -1,0 +1,343 @@
+namespace sculta.step_brep
+
+/// All points are within `tol` of the segment's line.
+priv fn collinear(poly: [sculta.math.Vec3], tol: f64) -> bool {
+    let n = poly.len()
+    if n <= 2 { return true }
+    let ab = poly[n - 1].sub(poly[0])
+    let l = ab.len()
+    if l <= 1e-12 { return false }
+    let dir = ab.div(l)
+    for p in poly[1..n - 1] {
+        let d = p.sub(poly[0])
+        if d.add_scaled(dir, -d.dot(dir)).len() > tol { return false }
+    }
+    true
+}
+
+/// `axis` or its opposite, so that `poly` runs counter-clockwise around it.
+priv fn ccw_axis(center: sculta.math.Vec3, axis: sculta.math.Vec3, poly: [sculta.math.Vec3]) -> sculta.math.Vec3 {
+    let a = axis.normalized()
+    let sweep = 0.0
+    for i in 1..poly.len() { sweep += poly[i - 1].sub(center).cross(poly[i].sub(center)).dot(a) }
+    if sweep < 0.0 { a.neg() } else { a }
+}
+
+/// Emit the circle when every point of `poly` is on it.
+priv fn try_circle(mut w: Writer, center: sculta.math.Vec3, axis: sculta.math.Vec3, r: f64, poly: [sculta.math.Vec3], tol: f64) -> Option<u64> {
+    if !r.is_finite() || r <= 1e-9 { return .None }
+    let a = axis.normalized()
+    for p in poly {
+        let d = p.sub(center)
+        let z = d.dot(a)
+        if !(z.abs() <= tol && (d.add_scaled(a, -z).len() - r).abs() <= tol) { return .None }
+    }
+    let up = ccw_axis(center, a, poly)
+    .Some(circle(mut w, center, up, sculta.analytic.ortho_ref_dir(up, .Some(poly[0].sub(center))), r))
+}
+
+/// Emit the ellipse in the plane of `normal` when every point of `poly` is on it. With `check`
+/// the arc must also run one way around and its middle lie on both surfaces.
+priv fn try_ellipse(
+    mut w: Writer, center: sculta.math.Vec3, normal: sculta.math.Vec3, major_dir: sculta.math.Vec3, major: f64, minor: f64,
+    poly: [sculta.math.Vec3], closed: bool, check: Option<(sculta.analytic.Surface, sculta.analytic.Surface)>, tol: f64,
+) -> Option<u64> {
+    if !major.is_finite() || !minor.is_finite() || minor <= 1e-9 || major < minor - 1e-12 { return .None }
+    let z = ccw_axis(center, normal, poly)
+    let x = major_dir.normalized()
+    let y = z.cross(x).normalized()
+    for p in poly {
+        let d = p.sub(center)
+        let q = std.f64.hypot(d.dot(x) / major, d.dot(y) / minor)
+        if !(d.dot(z).abs() <= tol && (q - 1.0).abs() * minor <= tol * 2.0) { return .None }
+    }
+    if check is .Some(pair) {
+        let first = 0.0
+        let turned = 0.0
+        for i in 0..poly.len() {
+            let d = poly[i].sub(center)
+            let a = std.f64.atan2(d.dot(y) / minor, d.dot(x) / major)
+            if i == 0 {
+                first = a
+                continue
+            }
+            let step = a - first - turned
+            while step < -1e-6 { step += std.f64.TAU }
+            while step >= std.f64.TAU - 1e-6 { step -= std.f64.TAU }
+            if step <= 1e-6 || step >= std.f64.PI - 1e-3 { return .None }
+            turned += step
+        }
+        if closed {
+            if (turned - std.f64.TAU).abs() > 0.1 { return .None }
+        } else {
+            if turned <= 1e-4 || turned >= std.f64.TAU - 1e-3 { return .None }
+            let (s, c) = std.f64.sin_cos(first + 0.5 * turned)
+            let mid = center.add_scaled(x, major * c).add_scaled(y, minor * s)
+            if pair.0.signed_distance(mid).abs() > tol * 2.0 || pair.1.signed_distance(mid).abs() > tol * 2.0 { return .None }
+        }
+    }
+    let ax = axis2(mut w, center, z, major_dir)
+    .Some(put(mut w, "ELLIPSE('',@,%,%)", [ax], [major, minor], ""))
+}
+
+/// The exact circle or ellipse common to two surfaces, when `poly` follows one.
+priv fn try_conic(mut w: Writer, sa: sculta.analytic.Surface, sb: sculta.analytic.Surface, poly: [sculta.math.Vec3], closed: bool, tol: f64) -> Option<u64> {
+    let swap = sb.kind == sculta.analytic.Kind.Plane
+    let a = if swap { sb } else { sa }
+    let b = if swap { sa } else { sb }
+    let gap = b.origin.sub(a.origin)
+    if a.kind == sculta.analytic.Kind.Plane {
+        let cos = b.axis.dot(a.axis)
+        // Height of the plane along the other surface's axis.
+        let z = -gap.dot(a.axis) / cos
+        match b.kind {
+            .Sphere => {
+                let d = -gap.dot(a.axis)
+                let r2 = b.r0 * b.r0 - d * d
+                if r2 > 1e-18 { return try_circle(mut w, b.origin.add_scaled(a.axis, d), a.axis, r2.sqrt(), poly, tol) }
+            }
+            .Cylinder => {
+                if cos.abs() < 1e-8 { return .None }
+                let center = b.origin.add_scaled(b.axis, z)
+                if cos.abs() > 1.0 - 1e-8 { return try_circle(mut w, center, b.axis, b.r0, poly, tol) }
+                let minor_dir = a.axis.cross(b.axis).normalized()
+                return try_ellipse(mut w, center, a.axis, a.axis.cross(minor_dir).normalized(), b.r0 / cos.abs(), b.r0, poly, closed, .None, tol)
+            }
+            .Cone => {
+                if cos.abs() > 1.0 - 1e-8 { return try_circle(mut w, b.origin.add_scaled(b.axis, z), b.axis, b.r0 + z * std.f64.tan(b.r1), poly, tol) }
+            }
+            .Torus => {
+                if cos.abs() > 1.0 - 1e-8 {
+                    let h = -gap.dot(b.axis)
+                    let rem = b.r1 * b.r1 - h * h
+                    if rem < -1e-12 { return .None }
+                    let dr = rem.max(0.0).sqrt()
+                    let center = b.origin.add_scaled(b.axis, h)
+                    let d = poly[0].sub(center)
+                    let r = d.add_scaled(b.axis, -d.dot(b.axis)).len()
+                    return try_circle(mut w, center, b.axis, if r >= b.r0 { b.r0 + dr } else { b.r0 - dr }, poly, tol)
+                }
+                if cos.abs() < 1e-8 && gap.dot(a.axis).abs() <= tol {
+                    // The plane holds the axis: the section is the tube's own circle.
+                    let out = a.axis.cross(b.axis).normalized()
+                    let side = if poly[0].sub(b.origin).dot(out) >= 0.0 { b.r0 } else { -b.r0 }
+                    return try_circle(mut w, b.origin.add_scaled(out, side), a.axis, b.r1, poly, tol)
+                }
+            }
+            .Plane => {}
+        }
+        return .None
+    }
+    if a.kind == sculta.analytic.Kind.Cylinder && b.kind == a.kind && (a.r0 - b.r0).abs() <= tol {
+        let cross = a.axis.cross(b.axis)
+        let l2 = cross.len_sq()
+        if l2 > 1e-12 {
+            if gap.dot(cross).abs() / l2.sqrt() > tol { return .None }
+            // Equal crossing cylinders meet in the two planes between their axes.
+            let center = a.origin.add_scaled(a.axis, gap.cross(b.axis).dot(cross) / l2)
+            for side in [1.0f64, -1.0] {
+                let bis = a.axis.add_scaled(b.axis, side)
+                if bis.len_sq() < 1e-12 { continue }
+                let n = bis.normalized()
+                let cos = a.axis.dot(n).abs()
+                if cos <= 1e-6 { continue }
+                let r = 0.5 * (a.r0 + b.r0)
+                let hit = try_ellipse(mut w, center, n, n.cross(cross.normalized()).normalized(), r / cos, r, poly, closed, .Some((a, b)), tol)
+                if hit.is_some() { return hit }
+            }
+            return .None
+        }
+    }
+    if a.kind == sculta.analytic.Kind.Sphere && b.kind == a.kind {
+        let d = gap.len()
+        if d <= 1e-9 || d >= a.r0 + b.r0 || d <= (a.r0 - b.r0).abs() { return .None }
+        let x = (d * d - b.r0 * b.r0 + a.r0 * a.r0) / (2.0 * d)
+        let r2 = a.r0 * a.r0 - x * x
+        if r2 <= 1e-18 { return .None }
+        return try_circle(mut w, a.origin.add_scaled(gap, x / d), gap.div(d), r2.sqrt(), poly, tol)
+    }
+    try_coaxial(mut w, a, b, poly, tol)
+}
+
+/// Circles between two surfaces of revolution around one axis.
+priv fn try_coaxial(mut w: Writer, a: sculta.analytic.Surface, b: sculta.analytic.Surface, poly: [sculta.math.Vec3], tol: f64) -> Option<u64> {
+    let first = if a.kind == sculta.analytic.Kind.Sphere { b } else { a }
+    let axis = first.axis
+    let o = first.origin
+    let gap = b.origin.sub(a.origin)
+    let free = a.kind == sculta.analytic.Kind.Sphere || b.kind == sculta.analytic.Kind.Sphere
+    if (!free && a.axis.dot(b.axis).abs() <= 1.0 - 1e-8) || gap.add_scaled(axis, -gap.dot(axis)).len() > tol { return .None }
+    let n = poly.len().to_f64()
+    let hint = 0.0
+    for p in poly { hint += p.sub(o).dot(axis) / n }
+    if meet_coaxial(a, b, axis, o, hint) is .Some(hit) {
+        return try_circle(mut w, o.add_scaled(axis, hit.0), axis, hit.1, poly, tol)
+    }
+    let c = o.add_scaled(axis, hint)
+    let mean = 0.0
+    for p in poly {
+        let d = p.sub(c)
+        mean += d.add_scaled(axis, -d.dot(axis)).len() / n
+    }
+    try_circle(mut w, c, axis, mean, poly, tol)
+}
+
+/// Height along the axis and radius of the common circle nearest to height `hint`.
+priv fn meet_coaxial(a: sculta.analytic.Surface, b: sculta.analytic.Surface, axis: sculta.math.Vec3, o: sculta.math.Vec3, hint: f64) -> Option<(f64, f64)> {
+    let a_round = a.kind == sculta.analytic.Kind.Sphere || a.kind == sculta.analytic.Kind.Torus
+    let b_round = b.kind == sculta.analytic.Kind.Sphere || b.kind == sculta.analytic.Kind.Torus
+    if a_round && b_round { return .None }
+    let (r0, slope) = profile_line(if a_round { b } else { a }, axis, o)
+    if !a_round && !b_round {
+        let (q0, q) = profile_line(b, axis, o)
+        if (slope - q).abs() < 1e-12 { return .None }
+        let z = (q0 - r0) / (slope - q)
+        // The cylinder's radius needs no arithmetic.
+        let r = if q == 0.0 { q0 } else { r0 + slope * z }
+        return if r > 1e-9 { .Some((z, r)) } else { .None }
+    }
+    // Line r = r0 + slope z against the circle (r - major)^2 + (z - zc)^2 = tube^2, from zc.
+    let round = if a_round { a } else { b }
+    let ring = round.kind == sculta.analytic.Kind.Torus
+    let major = if ring { round.r0 } else { 0.0 }
+    let tube = if ring { round.r1 } else { round.r0 }
+    let zc = round.origin.sub(o).dot(axis)
+    let q = r0 + slope * zc - major
+    let k = 1.0 + slope * slope
+    let disc = q * slope * q * slope - k * (q * q - tube * tube)
+    if disc < -1e-12 { return .None }
+    let s = disc.max(0.0).sqrt()
+    let best: Option<(f64, f64)> = .None
+    let best_d = std.f64.INFINITY
+    for root in [s, -s] {
+        let z = zc + (root - q * slope) / k
+        let r = r0 + slope * z
+        let d = (z - hint).abs()
+        if r > 1e-9 && d < best_d {
+            best = .Some((z, r))
+            best_d = d
+        }
+    }
+    best
+}
+
+/// Radius at height 0 and its growth per unit of height, for a cylinder or cone.
+priv fn profile_line(s: sculta.analytic.Surface, axis: sculta.math.Vec3, o: sculta.math.Vec3) -> (f64, f64) {
+    if s.kind != sculta.analytic.Kind.Cone { return (s.r0, 0.0) }
+    let t = std.f64.tan(s.r1)
+    let slope = if s.axis.dot(axis) >= 0.0 { t } else { -t }
+    (s.r0 - slope * s.origin.sub(o).dot(axis), slope)
+}
+
+/// Emit the curve of one edge. `poly` starts and ends on snapped corners. `.None` when no exact
+/// curve fits; otherwise its number and whether it is a straight line.
+priv fn lift_curve(
+    mut w: Writer, poly: [sculta.math.Vec3], closed: bool, cp: u64,
+    sa: Option<sculta.analytic.Surface>, sb: Option<sculta.analytic.Surface>, faceted_side: bool, char_len: f64,
+) -> Option<(u64, bool)> {
+    let last = poly[poly.len() - 1]
+    let tol = 2e-4 * char_len
+    let straight = !closed && collinear(poly, tol)
+    let as_line = false
+    if sa is .Some(a) && sb is .Some(b) {
+        let flat = a.kind == sculta.analytic.Kind.Plane && b.kind == a.kind
+        if flat {
+            as_line = straight
+        } else {
+            if try_conic(mut w, a, b, poly, closed, tol) is .Some(id) { return .Some((id, false)) }
+            let mid = poly[0].add(last).mul(0.5)
+            as_line = straight && ((a.kind == sculta.analytic.Kind.Plane || b.kind == sculta.analytic.Kind.Plane) && ruled(a, b)
+                || a.signed_distance(mid).abs() <= tol && b.signed_distance(mid).abs() <= tol)
+            if !as_line {
+                if lift_spline(mut w, a, b, poly, closed, char_len) is .Some(id) { return .Some((id, false)) }
+                // A short chord between a facet and a curved face, slightly off the exact surface.
+                as_line = faceted_side && !closed && poly.len() == 2
+            }
+        }
+    } else {
+        as_line = !closed && poly.len() == 2
+    }
+    if as_line { .Some((line(mut w, cp, poly[0], last), true)) } else { .None }
+}
+
+/// A plane cuts this cylinder along its axis, or this cone obliquely: straight cuts are rulings.
+priv fn ruled(a: sculta.analytic.Surface, b: sculta.analytic.Surface) -> bool {
+    let cos = a.axis.dot(b.axis).abs()
+    let cone = a.kind == sculta.analytic.Kind.Cone || b.kind == sculta.analytic.Kind.Cone
+    let cyl = a.kind == sculta.analytic.Kind.Cylinder || b.kind == sculta.analytic.Kind.Cylinder
+    (cyl && cos < 1e-8) || (cone && cos <= 1.0 - 1e-8)
+}
+
+/// A smooth cubic spline through points moved onto both surfaces, with exact tangents.
+priv fn lift_spline(mut w: Writer, sa: sculta.analytic.Surface, sb: sculta.analytic.Surface, poly: [sculta.math.Vec3], closed: bool, char_len: f64) -> Option<u64> {
+    let bisect_tol = 2e-6 * char_len
+    let min_seg = 1e-7 * char_len
+    let pts: Vec<sculta.math.Vec3> = Vec.with_capacity(poly.len() * 2)
+    for k in 0..poly.len() {
+        let q = poly[k]
+        if k > 0 && k + 1 < poly.len() { q = sculta.analytic.project_2_surfaces(sa, sb, q, 0.03 * char_len) }
+        if !q.is_finite() { return .None }
+        if k == 0 || q.sub(pts[pts.len() - 1]).len() > min_seg { pts.push(q) }
+    }
+    let end = if closed { pts[0] } else { poly[poly.len() - 1] }
+    if closed && end.sub(pts[pts.len() - 1]).len() > min_seg { pts.push(end) } else { pts[pts.len() - 1] = end }
+    if pts.len() < 2 { return .None }
+    for _ in 0..4 {
+        if pts.len() >= 256 { break }
+        let fine: Vec<sculta.math.Vec3> = Vec.with_capacity(pts.len() * 2)
+        for k in 1..pts.len() {
+            let a = pts[k - 1]
+            let b = pts[k]
+            fine.push(a)
+            let chord = b.sub(a).len()
+            if chord > bisect_tol * 4.0 && fine.len() < 256 {
+                let mid = a.add(b).mul(0.5)
+                let on = sculta.analytic.project_2_surfaces(sa, sb, mid, chord * 0.5)
+                if on.is_finite() && on.sub(mid).len() > bisect_tol && on.sub(a).len() > min_seg && b.sub(on).len() > min_seg { fine.push(on) }
+            }
+        }
+        fine.push(pts[pts.len() - 1])
+        let done = fine.len() == pts.len()
+        pts = fine
+        if done { break }
+    }
+    let tol = 2e-4 * char_len
+    for p in pts {
+        if !(sa.signed_distance(p).abs() <= tol && sb.signed_distance(p).abs() <= tol) { return .None }
+    }
+    let n = pts.len() - 1
+    let tangents: Vec<sculta.math.Vec3> = Vec.with_capacity(n + 1)
+    for i in 0..n + 1 {
+        let ends = i == 0 || i == n
+        let from = if closed && ends { n - 1 } else if i == 0 { 0 } else { i - 1 }
+        let to = if closed && ends { 1 } else if i == n { n } else { i + 1 }
+        tangents.push(sculta.analytic.intersection_tangent(sa, sb, pts[i], pts[to].sub(pts[from])))
+    }
+    if closed { tangents[n] = tangents[0] }
+    // Each cubic piece is a Bezier curve; the knots are chord lengths.
+    let refs: Vec<u64> = Vec.with_capacity(3 * n + 1)
+    let knots: Vec<f64> = Vec.with_capacity(n + 1)
+    let u = 0.0
+    refs.push(point(mut w, pts[0]))
+    knots.push(u)
+    for k in 0..n {
+        let h = pts[k + 1].sub(pts[k]).len().max(1e-12)
+        refs.push(point(mut w, pts[k].add_scaled(tangents[k], h / 3.0)))
+        refs.push(point(mut w, pts[k + 1].add_scaled(tangents[k + 1], -h / 3.0)))
+        refs.push(point(mut w, pts[k + 1]))
+        u += h
+        knots.push(u)
+    }
+    .Some(spline(mut w, refs, knots, closed))
+}
+
+/// Cubic pieces joined at `knots`: inner knots count three times, the ends four times.
+priv fn spline(mut w: Writer, points: [u64], knots: [f64], closed: bool) -> u64 {
+    let fmt = "B_SPLINE_CURVE_WITH_KNOTS('',3,(&),.UNSPECIFIED.,"
+    fmt.push(if closed { ".T.,.F.,(4" } else { ".F.,.F.,(4" })
+    for _ in 2..knots.len() { fmt.push(",3") }
+    fmt.push(",4),(%")
+    for _ in 1..knots.len() { fmt.push(",%") }
+    fmt.push("),.UNSPECIFIED.)")
+    put(mut w, fmt, points, knots, "")
+}

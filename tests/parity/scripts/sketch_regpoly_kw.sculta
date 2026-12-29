@@ -1,0 +1,1 @@
+a = regpoly2d(sides=3, radius=1, at=(2,0), rotate=15) | extrude2d(0,1)

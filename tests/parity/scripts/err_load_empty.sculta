@@ -1,0 +1,1 @@
+a = load("fixtures/empty.stl")

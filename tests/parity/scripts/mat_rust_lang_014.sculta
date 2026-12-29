@@ -1,0 +1,1 @@
+lamp = box(1, 1, 1) | mat("ok", color=(0, 1, 0.5), metallic=1, roughness=0, alpha=1, emissive=(1, 0, 0), transmission=0, ior=3, emissive_strength=2)

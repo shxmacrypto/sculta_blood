@@ -1,0 +1,2 @@
+p = sphere(0.2,segs=8)
+instance(proto=p, pos=(1,1,1), name="ball")
