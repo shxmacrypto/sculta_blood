@@ -1,0 +1,286 @@
+/// What an agent reads after an evaluation. The text is byte for byte that of the Rust program.
+namespace sculta.scene
+
+/// The numbers of every part, sorted by name: the baseline of the next diff.
+pub fn Scene.observe_snapshot(s: Scene) -> Vec<(str, PartObserveSnap)> {
+    [(p.0.clone(), PartObserveSnap.from_inv(s.entries[p.1.to_u64()].inv)) for p in s.now.parts]
+}
+
+/// Observation against the parts returned by `with_transaction_observe`.
+pub fn Scene.observe_with_pre_snapshot(s: Scene, elapsed_ms: f64, prev: [(str, PartObserveSnap)]) -> Observation {
+    s.observe_impl(elapsed_ms, true, prev)
+}
+
+/// Observation against an `observe_snapshot`.
+pub fn Scene.observe_with_snapshot(s: Scene, elapsed_ms: f64, prev: [(str, PartObserveSnap)]) -> Observation {
+    s.observe_impl(elapsed_ms, true, prev)
+}
+
+/// Observation against an `invariants_map`, or without a diff.
+pub fn Scene.observe(s: Scene, elapsed_ms: f64, prev: Option<[(str, sculta.invariants.MeshInvariants)]>) -> Observation {
+    let .Some(old) = prev else { return s.observe_impl(elapsed_ms, false, []) }
+    let snaps: Vec<(str, PartObserveSnap)> = [(p.0.clone(), PartObserveSnap.from_inv(p.1)) for p in old]
+    s.observe_impl(elapsed_ms, true, snaps)
+}
+
+priv fn fabs(x: f64) -> f64 { if x < 0.0 { -x } else { x } }
+
+/// Rounding noise does not count as a change of volume.
+priv fn volume_delta(old: f64, new: f64) -> f64 {
+    let delta = new - old
+    if fabs(delta) > std.num.max(fabs(old), fabs(new)) * 1e-9 { delta } else { 0.0 }
+}
+
+priv fn moved(a: [f64; 3], b: [f64; 3]) -> bool {
+    fabs(a[0] - b[0]) > 1e-5 || fabs(a[1] - b[1]) > 1e-5 || fabs(a[2] - b[2]) > 1e-5
+}
+
+@inline priv fn sep(mut d: str) { if !d.is_empty() { d.push("; ") } }
+
+@inline priv fn fixed2(mut out: str, x: f64) { std.text.push_f64_ties_even(mut out, x, 2) }
+
+priv fn push_xyz(mut out: str, p: [f64; 3]) {
+    fixed2(mut out, p[0])
+    out.push(",")
+    fixed2(mut out, p[1])
+    out.push(",")
+    fixed2(mut out, p[2])
+}
+
+/// Warnings about one part. The first answer: it breaks the scene's status; the second: it has
+/// something to say and must stay listed.
+priv fn part_issues(name: str, e: Entry, mut warnings: Vec<str>) -> (bool, bool) {
+    let inv: view sculta.invariants.MeshInvariants = e.inv
+    let bad = false
+    let issue = false
+    if e.mesh.faces.is_empty() {
+        bad = true
+        warnings.push("part '$name' is empty: no geometry is left (for cut/intersect the tool contains the part, the operands do not overlap, or what remains is thinner than the boolean tolerance)")
+    } else if !inv.watertight || !inv.consistent_winding || inv.non_manifold_edges > 0 || inv.nan_verts > 0 || inv.has_negligible_volume() {
+        bad = true
+        let w = "part '$name' invalid solid (WT=${inv.watertight} CW=${inv.consistent_winding} NM=${inv.non_manifold_edges} B=${inv.boundary_edges} vol="
+        push_sci(mut w, inv.volume, 3)
+        w.push(")")
+        if has_bad_edges(inv) && sculta.boolean.diagnose_bad_edges(e.mesh) is .Some(d) { w.push(" $d") }
+        warnings.push(w)
+    }
+    match e.overlap_check() {
+        .Overlap => {
+            bad = true
+            warnings.push("part '$name' has overlapping/self-intersecting shells (${inv.components} components). $OVERLAP_HINT")
+        },
+        .Unverified => {
+            issue = true
+            warnings.push("part '$name': shell overlap check unverified (work budget exceeded; ${inv.components} shells too densely interleaved to verify)")
+        },
+        .Clear => {},
+    }
+    if e.overlap_check() != .Overlap {
+        match e.self_ix_check() {
+            .Overlap => {
+                bad = true
+                warnings.push("part '$name' has a self-intersecting surface (faces of one shell pass through each other)")
+            },
+            .Unverified => {
+                issue = true
+                warnings.push("part '$name': self-intersection check unverified (work budget exceeded)")
+            },
+            .Clear => {},
+        }
+    }
+    if inv.degenerate_faces > 0 {
+        issue = true
+        warnings.push("part '$name' has ${inv.degenerate_faces} micro-sliver faces")
+    }
+    (bad, bad || issue)
+}
+
+/// Add what changed in a part that was there before. True when anything did.
+priv fn diff_part(mut diff: str, name: str, old: PartObserveSnap, inv: sculta.invariants.MeshInvariants) -> bool {
+    let dv = volume_delta(old.volume, inv.volume)
+    let box_moved = moved(inv.bbox_min, old.bbox_min) || moved(inv.bbox_max, old.bbox_max)
+    if dv != 0.0 || inv.faces != old.faces {
+        sep(mut diff)
+        diff.push(name)
+        diff.push(": vol ")
+        sculta.invariants.push_display_volume_signed(mut diff, dv)
+        diff.push(" -> ")
+        sculta.invariants.push_display_volume(mut diff, inv.volume)
+        if inv.faces >= old.faces { diff.push(" | F +${inv.faces - old.faces}") } else { diff.push(" | F -${old.faces - inv.faces}") }
+        return true
+    }
+    if box_moved {
+        sep(mut diff)
+        diff.push("$name: bbox=[")
+        push_xyz(mut diff, inv.bbox_min)
+        diff.push("]..[")
+        push_xyz(mut diff, inv.bbox_max)
+        diff.push("]")
+        return true
+    }
+    inv.verts != old.verts || inv.components != old.components
+}
+
+priv fn Scene.observe_impl(s: Scene, elapsed_ms: f64, has_prev: bool, prev: [(str, PartObserveSnap)]) -> Observation {
+    let n = s.now.parts.len()
+    let compact_fresh = has_prev && prev.len() == 0 && n > 6
+    let collapse = has_prev && n > 2
+    let warnings = s.eval_warnings.clone()
+    if s.now.boolean_approximate {
+        let said = false
+        for w in warnings { if w.contains(sculta.boolean.BOOLEAN_APPROXIMATE_CODE) { said = true } }
+        if !said {
+            warnings.push("${sculta.boolean.BOOLEAN_APPROXIMATE_CODE}: scene history includes a Boolean with a shifted tool. Individual affected parts are unknown.")
+        }
+    }
+    let body = ""
+    let diff = ""
+    let ok = true
+    let invs: Vec<(str, sculta.invariants.MeshInvariants)> = Vec.with_capacity(n)
+    let unchanged: Vec<str> = []
+    let removed: Vec<str> = []
+    // Both lists are sorted by name.
+    let at: u64 = 0
+    for p in s.now.parts {
+        let e: view Entry = s.entries[p.1.to_u64()]
+        let (bad, issue) = part_issues(p.0, e, mut warnings)
+        if bad { ok = false }
+        while at < prev.len() && prev[at].0 < p.0 {
+            removed.push(prev[at].0.clone())
+            at += 1
+        }
+        let changed = true
+        if at < prev.len() && prev[at].0 == p.0 {
+            changed = diff_part(mut diff, p.0, prev[at].1, e.inv)
+            at += 1
+        } else if has_prev && !compact_fresh {
+            sep(mut diff)
+            diff.push("+${p.0} (vol=")
+            sculta.invariants.push_display_volume(mut diff, e.inv.volume)
+            diff.push(")")
+        }
+        if collapse && !changed && !issue {
+            unchanged.push(p.0.clone())
+        } else {
+            body.push("\n")
+            e.inv.push_summary_line(mut body, p.0)
+        }
+        invs.push((p.0.clone(), e.inv.clone()))
+    }
+    while at < prev.len() {
+        removed.push(prev[at].0.clone())
+        at += 1
+    }
+    for name in removed {
+        sep(mut diff)
+        diff.push("-$name")
+    }
+    if compact_fresh && diff.is_empty() { diff.push("+$n parts") }
+    if !unchanged.is_empty() {
+        body.push("\nunchanged(${unchanged.len()}): ")
+        for i in 0..std.num.min(unchanged.len(), 12) {
+            if i > 0 { body.push(", ") }
+            body.push(unchanged[i])
+        }
+        if unchanged.len() > 12 { body.push(", +${unchanged.len() - 12} more") }
+        body.push(" (all WT=ok)")
+    }
+    let total_inst = s.total_instance_count()
+    if !s.now.instances.is_empty() {
+        let sets = s.now.instances.len()
+        body.push("\ninstances: $total_inst ($sets ${if sets == 1 { "proto" } else { "protos" }}: ")
+        for i in 0..sets {
+            if i > 0 { body.push(", ") }
+            let set: view (str, Vec<SceneInstance>) = s.now.instances[i]
+            body.push("${set.0} x${set.1.len()}")
+            if set.1.len() > 0 && set.1[0].group is .Some(g) { body.push(" [$g]") }
+        }
+        body.push(")")
+    }
+    let text = if ok { "OK [" } else { "ERR [" }
+    fixed2(mut text, elapsed_ms)
+    text.push("ms] parts=$n")
+    if !s.now.instances.is_empty() { text.push(" insts=$total_inst") }
+    if s.now.unit != .Meter { text.push(" unit=${s.now.unit.symbol()}") }
+    text.push(body)
+    if !diff.is_empty() { text.push("\ndiff: $diff") }
+    let chords = s.chord_reports()
+    let chord_ok = !s.chord_cap_exceeded
+    for c in chords {
+        if c.met { continue }
+        chord_ok = false
+        warnings.push("chord_tol: ${c.part} ${c.kind} (r=${fx(c.radius, 4)}) achieved radial deviation ${fx(c.achieved_dev, 6)} > target ${fx(c.target_tol, 6)}")
+    }
+    for i in 0..warnings.len() {
+        text.push(if i == 0 { "\nWARN: " } else { " | " })
+        text.push(warnings[i])
+    }
+    for note in s.query_notes {
+        text.push("\nquery: ")
+        text.push(note)
+    }
+    if s.sync_status(true) is .Some(sync) { text.push("\n$sync") }
+    Observation {
+        ok: ok && (!s.strict_manifold || chord_ok), boolean_approximate: s.now.boolean_approximate, elapsed_ms,
+        parts: invs, diff, warnings, sections: s.section_reports.clone(), chord_features: chords, text,
+    }
+}
+
+/// Checks and tags of one part or instance node, for a closer look.
+pub fn Scene.observe_part(s: Scene, name: str) -> str fails { SceneError } {
+    let out = s.get_invariants_or_instance(name)?.summary_line(name)
+    if s.now.unit != .Meter { out.push("\nunit=${s.now.unit.symbol()}") }
+    if s.sync_status(false) is .Some(sync) { out.push("\n$sync") }
+    out
+}
+
+/// The chord error budget of circular features, in model units.
+pub fn Scene.chord_tol(s: Scene) -> Option<f64> { s.chord }
+
+pub fn Scene.set_chord_tol(mut s: Scene, tol: Option<f64>) {
+    s.chord = tol
+    s.chord_cap_exceeded = false
+}
+
+/// A circular primitive hit the segment cap before it met `chord_tol`.
+pub fn Scene.record_chord_cap_exceeded(mut s: Scene, msg: str) {
+    s.chord_cap_exceeded = true
+    s.push_warning(msg)
+}
+
+/// How far the facets of every cylinder fall inside its true radius.
+priv fn Scene.chord_reports(s: Scene) -> Vec<ChordFeatureReport> {
+    let out: Vec<ChordFeatureReport> = []
+    let .Some(tol) = s.chord else { return out }
+    for p in s.now.parts {
+        let m: view sculta.mesh.PolyMesh = s.entries[p.1.to_u64()].mesh
+        if m.surfaces.is_empty() || m.faces.is_empty() { continue }
+        let diag = std.num.max(m.aabb().size().len(), 1e-9)
+        for g in sculta.features.group_cylinder_faces(m, { _ => true }, std.num.max(1e-4 * diag, 1e-7)) {
+            let u = g.surf.axis.normalized()
+            let inner = g.surf.r0
+            let found = false
+            for fi in g.faces {
+                let l = m.loop_of(fi)
+                for i in 0..l.len() {
+                    let a = m.verts[l[i].to_u64()]
+                    let b = m.verts[l[(i + 1) % l.len()].to_u64()]
+                    if fabs(b.dot(u) - a.dot(u)) > 1e-4 * diag { continue }
+                    let d = a.add(b).mul(0.5).sub(g.surf.origin)
+                    let r = d.sub(u.mul(d.dot(u))).len()
+                    if r > 1e-9 && r < inner {
+                        inner = r
+                        found = true
+                    }
+                }
+            }
+            if !found { continue }
+            let dev = std.num.max(g.surf.r0 - inner, 0.0)
+            out.push(ChordFeatureReport {
+                part: p.0.clone(), kind: if g.same_sense { "shaft" } else { "bore" }, radius: g.surf.r0,
+                target_tol: tol, achieved_dev: dev, met: dev <= tol + 1e-9,
+            })
+        }
+    }
+    out
+}
