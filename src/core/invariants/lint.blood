@@ -1,0 +1,219 @@
+namespace sculta.invariants
+
+/// Severity of a deterministic craftsmanship lint finding.
+@derive(Copy, Eq, Show)
+pub enum LintSeverity { Warn, Info }
+
+pub fn LintSeverity.as_str(s: LintSeverity) -> str {
+    match s { .Warn => "WARN", .Info => "INFO" }
+}
+
+/// Threshold presets of the lint.
+@derive(Copy, Eq, Show)
+pub enum LintProfile {
+    General
+    /// Tighter tolerances for precision assemblies.
+    Mechanical
+    /// Wall and aspect limits for 3D printing.
+    Print
+    /// Visual assets: small seated hardware overlaps do not warn.
+    Visual
+}
+
+pub fn LintProfile.parse(s: str) -> LintProfile fails { sculta.Error } {
+    let name = std.text.ascii_lower_str(s.trim())
+    if name == "general" || name == "default" { return .General }
+    if name == "mechanical" || name == "mech" { return .Mechanical }
+    if name == "print" || name == "dfm" { return .Print }
+    if name == "visual" || name == "prop" || name == "asset" { return .Visual }
+    fail sculta.Error { msg: "unknown lint profile '$name' (valid: general, mechanical, print, visual)" }
+}
+
+pub fn LintProfile.as_str(p: LintProfile) -> str {
+    match p { .General => "general", .Mechanical => "mechanical", .Print => "print", .Visual => "visual" }
+}
+
+@derive(Copy, Eq, Show)
+pub struct LintOptions {
+    /// Least `(2 * vol / area) / bbox_diag` before walls count as paper-thin.
+    pub wall_proxy_min: f64 = 0.005
+    /// Largest `max_dim / min_dim` of a rod (`mid_dim < 3 * min_dim`).
+    pub aspect_max: f64 = 45.0
+    /// The same for a flat sheet (`mid_dim >= 3 * min_dim`).
+    pub sheet_aspect_max: f64 = 200.0
+    pub degen_ratio_max: f64 = 0.005
+    /// Grazing gap ceiling as a fraction of the pair diagonal.
+    pub grazing_ratio: f64 = 0.0003
+    /// Absolute near-gap window in model units; replaces `grazing_ratio` when set.
+    pub contact_tolerance: Option<f64> = .None
+    /// Also list pairs of parts that are apart.
+    pub report_disjoint: bool = false
+    pub include_raw_box: bool = false
+    pub include_consumed_helpers: bool = false
+    pub allow_seated_hardware_overlaps: bool = false
+}
+
+pub fn LintOptions.default() -> LintOptions { LintOptions {} }
+
+pub fn LintOptions.for_profile(profile: LintProfile) -> LintOptions {
+    match profile {
+        .General => LintOptions {},
+        .Mechanical => LintOptions { aspect_max: 25.0, sheet_aspect_max: 100.0, grazing_ratio: 0.0005 },
+        .Print => LintOptions { wall_proxy_min: 0.01, aspect_max: 20.0, sheet_aspect_max: 80.0, grazing_ratio: 0.0005 },
+        .Visual => LintOptions {
+            wall_proxy_min: 0.003, aspect_max: 80.0, sheet_aspect_max: 300.0, allow_seated_hardware_overlaps: true,
+        },
+    }
+}
+
+@derive(Eq, Show)
+pub struct LintFinding {
+    pub severity: LintSeverity
+    pub code: str
+    pub part: str
+    pub message: str
+}
+
+pub struct LintReport {
+    pub clean: bool
+    pub findings: Vec<LintFinding>
+    pub contacts: Vec<sculta.spatial.PartContact>
+}
+
+pub fn LintReport.has_warnings(r: LintReport) -> bool {
+    for f in r.findings { if f.severity == .Warn { return true } }
+    false
+}
+
+priv fn push_finding(mut s: str, f: LintFinding) {
+    s.push(f.severity.as_str())
+    s.push("|")
+    s.push(f.code)
+    s.push("]")
+}
+
+/// Lines for `--critique` and `eval`; `None` when clean. `EMPTY_SCENE` is left out.
+pub fn LintReport.critique_text(r: LintReport) -> Option<str> {
+    let s = ""
+    for f in r.findings {
+        if f.code == "EMPTY_SCENE" { continue }
+        if !s.is_empty() { s.push("\n") }
+        s.push("lint[")
+        push_finding(mut s, f)
+        s.push(": ${f.part}: ${f.message}")
+    }
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+/// The report of `sculta lint` and MCP `inspect(lint=true)`.
+pub fn LintReport.full_text(r: LintReport) -> str {
+    let s = ""
+    if r.findings.len() == 0 {
+        s.push("OK lint: 0 findings")
+    } else {
+        s.push("LINT: ")
+        s.push_u64(r.findings.len())
+        s.push(" finding(s)")
+        for f in r.findings {
+            s.push("\n- [")
+            push_finding(mut s, f)
+            s.push(" ${f.part}: ${f.message}")
+        }
+    }
+    for i in 0..r.contacts.len() {
+        s.push(if i == 0 { "\ncontacts: " } else { ", " })
+        s.push(r.contacts[i].a)
+        s.push("<->")
+        s.push(r.contacts[i].b)
+        s.push("=")
+        s.push(r.contacts[i].kind.as_str())
+        if r.contacts[i].min_distance > 0.0 {
+            s.push("(")
+            s.push(std.text.fmt_f64_fixed_ties_even(r.contacts[i].min_distance, 4))
+            s.push(")")
+        }
+    }
+    s
+}
+
+priv fn fx(v: f64, d: u64) -> str { std.text.fmt_f64_fixed_ties_even(v, d) }
+
+priv fn finding(mut out: Vec<LintFinding>, severity: LintSeverity, code: str, part: str, move message: str) {
+    out.push(LintFinding { severity, code: code.clone(), part: part.clone(), message })
+}
+
+/// Per-part checks with every shell counted as a body.
+pub fn lint_part_invariants(name: str, inv: MeshInvariants, total_parts: u64, opts: LintOptions, mut out: Vec<LintFinding>) {
+    lint_part(name, inv, 1, [], { => 0 }, total_parts, opts, mut out)
+}
+
+/// [`lint_part_invariants`], where `sealed_cavities` of the components are the inner boundary of
+/// a void inside the part's own material, and `intents` are the mesh's declared intents.
+pub fn lint_part(
+    name: str,
+    inv: MeshInvariants,
+    placement_count: u64,
+    intents: [str],
+    sealed_cavities: () -> u64,
+    total_parts: u64,
+    opts: LintOptions,
+    mut out: Vec<LintFinding>,
+) {
+    if !inv.is_valid_solid() {
+        finding(mut out, .Warn, "INVALID_SOLID", name,
+            "non-manifold/open solid (WT=${inv.watertight} CW=${inv.consistent_winding} NM=${inv.non_manifold_edges} NMV=${inv.non_manifold_verts} B=${inv.boundary_edges})")
+        return
+    }
+    let pure_text = inv.faces > 0 && inv.tag_count("text") == inv.faces
+    // One body per requested placement is expected.
+    let expected = std.num.max(placement_count, 1)
+    let bodies = inv.components
+    if bodies > expected && !pure_text {
+        let sealed = sealed_cavities()
+        bodies = if sealed < bodies { bodies - sealed } else { 0 }
+    }
+    if bodies > expected && !pure_text {
+        finding(mut out, .Warn, "FLOATING_SHELL", name,
+            "$bodies disconnected shells in one part (overlap/union or split into named parts)")
+    }
+    let degen = inv.degenerate_faces.to_f64() / std.num.max(inv.faces, 1).to_f64()
+    if degen > opts.degen_ratio_max {
+        finding(mut out, .Warn, "DEGENERATE_FACES", name,
+            "${inv.degenerate_faces}/${inv.faces} micro-sliver faces (${fx(degen * 100.0, 2)}% > ${fx(opts.degen_ratio_max * 100.0, 2)}%)")
+    }
+    let dims = inv.size
+    std.slice.sort_f64(mut dims)
+    let diag = (dims[0] * dims[0] + dims[1] * dims[1] + dims[2] * dims[2]).sqrt()
+    if diag > 1e-12 && inv.surface_area > 1e-18 {
+        let proxy = (2.0 * inv.volume / inv.surface_area) / diag
+        if proxy < opts.wall_proxy_min {
+            let tag = if declares(intents, "display") { "display" } else if declares(intents, "sheet") { "sheet" } else { "" }
+            let head = "paper-thin geometry (wall_proxy=${fx(proxy, 4)} < ${fx(opts.wall_proxy_min, 4)}"
+            if tag.is_empty() {
+                finding(mut out, .Warn, "THIN_WALL", name, "$head)")
+            } else {
+                finding(mut out, .Info, "THIN_WALL", name, "$head; intended: $tag)")
+            }
+        }
+    }
+    if dims[0] > 1e-12 {
+        let aspect = dims[2] / dims[0]
+        let limit = if dims[1] >= 3.0 * dims[0] { opts.sheet_aspect_max } else { opts.aspect_max }
+        if aspect > limit {
+            let head = "extreme aspect ratio (${fx(aspect, 1)}:1 > ${fx(limit, 1)}:1"
+            if declares(intents, "display") {
+                finding(mut out, .Info, "EXTREME_ASPECT", name, "$head; intended: display)")
+            } else {
+                finding(mut out, .Warn, "EXTREME_ASPECT", name, "$head)")
+            }
+        }
+    }
+    if opts.include_raw_box && total_parts == 1 && inv.faces == 6 && inv.verts == 8 {
+        finding(mut out, .Info, "RAW_BOX", name, "un-beveled raw 6-face CAD box (consider bevel() or feature detail)")
+    }
+}
+
+priv fn declares(intents: [str], name: str) -> bool {
+    for i in intents { if i == name { return true } }
+    false
+}
