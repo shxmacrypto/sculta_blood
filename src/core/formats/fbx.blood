@@ -424,7 +424,7 @@ priv fn global_settings(roots: [Node]) -> (sculta.units.Unit, i64) {
     (unit_from_meters(cm * 0.01), up)
 }
 
-priv struct Geometry {
+priv struct FbxGeometry {
     name: str
     /// Position in `Objects`.
     at: u64
@@ -433,7 +433,7 @@ priv struct Geometry {
 
 priv struct FbxScene {
     geometry: Map<i64, u64> = Map.new()
-    geometries: Vec<Geometry> = []
+    geometries: Vec<FbxGeometry> = []
     order: Vec<i64> = []
     models: Map<i64, FbxModel> = Map.new()
     materials: Map<i64, u64> = Map.new()
@@ -460,7 +460,7 @@ priv fn scan_objects(objects: Node, mut scene: FbxScene) fails { sculta.Error } 
             if objects.kids[i].kids[verts].array != 1 || objects.kids[i].kids[index].array != 2 { continue }
             if objects.kids[i].kids[verts].floats.len() / 3 > MAX_IMPORT_VERTS { fail sculta.Error { msg: "FBX exceeds max vertex budget ($MAX_IMPORT_VERTS)" } }
             scene.geometry.insert(id, scene.geometries.len())
-            scene.geometries.push(Geometry { name: name, at: i })
+            scene.geometries.push(FbxGeometry { name: name, at: i })
             scene.order.push(id)
         } else if kind == "Model" {
             let id = prop_i64(objects.kids[i], 0) ?? continue
