@@ -1,0 +1,54 @@
+namespace sculta.boolean
+
+priv fn box_mesh(lo: sculta.math.Vec3, hi: sculta.math.Vec3) -> sculta.mesh.PolyMesh {
+    let m = sculta.mesh.PolyMesh.new()
+    for z in [lo.z, hi.z] {
+        let _ = m.add_vert(sculta.math.v3(lo.x, lo.y, z))
+        let _ = m.add_vert(sculta.math.v3(hi.x, lo.y, z))
+        let _ = m.add_vert(sculta.math.v3(hi.x, hi.y, z))
+        let _ = m.add_vert(sculta.math.v3(lo.x, hi.y, z))
+    }
+    let _ = m.add_face_with_tag([0, 3, 2, 1], 1, "bottom")
+    let _ = m.add_face_with_tag([4, 5, 6, 7], 1, "top")
+    let _ = m.add_face_with_tag([0, 1, 5, 4], 1, "front")
+    let _ = m.add_face_with_tag([1, 2, 6, 5], 1, "right")
+    let _ = m.add_face_with_tag([2, 3, 7, 6], 1, "back")
+    let _ = m.add_face_with_tag([3, 0, 4, 7], 1, "left")
+    m
+}
+
+priv fn cube(c: sculta.math.Vec3, size: f64) -> sculta.mesh.PolyMesh {
+    let h = sculta.math.Vec3.splat(0.5 * size)
+    box_mesh(c.sub(h), c.add(h))
+}
+
+/// Every edge has one face on each side.
+priv fn is_closed(m: sculta.mesh.PolyMesh) -> bool {
+    let sum: Map<u64, i64> = Map.new()
+    for fi in 0..m.faces.len() {
+        let l = m.loop_of(fi)
+        for i in 0..l.len() {
+            let a = l[i]
+            let b = l[(i + 1) % l.len()]
+            if a == b { return false }
+            let key = (a.to_u64() << 32) | b.to_u64()
+            if sum.contains(key) { return false }
+            sum.insert(key, 1)
+        }
+    }
+    for key in sum.keys_view() { if !sum.contains((key << 32) | (key >> 32)) { return false } }
+    true
+}
+
+test "overlapping cubes give exact volumes" {
+    let a = cube(sculta.math.ZERO, 2.0)
+    let b = cube(sculta.math.v3(1.0, 1.0, 1.0), 2.0)
+    let u = boolean_op(a, b, .Union, .None, 2)?
+    let d = boolean_op(a, b, .Difference, .Some("cutter"), 2)?
+    let i = boolean_op(a, b, .Intersect, .None, 2)?
+    assert is_closed(u) && is_closed(d) && is_closed(i)
+    assert (u.signed_volume() - 15.0).abs() < 1e-12
+    assert (d.signed_volume() - 7.0).abs() < 1e-12
+    assert (i.signed_volume() - 1.0).abs() < 1e-12
+    assert u.nudges.len() == 0 && d.nudges.len() == 0
+}
