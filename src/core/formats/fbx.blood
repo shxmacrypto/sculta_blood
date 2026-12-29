@@ -1,0 +1,622 @@
+namespace sculta.formats
+
+priv const MAGIC: str = "Kaydara FBX Binary  "
+priv const MAX_NODES: u64 = 2000000
+priv const MAX_DECODED: u64 = 268435456
+
+priv enum Prop { Int(i64), Real(f64), Text(str), Other }
+
+priv struct Node {
+    name: str = ""
+    props: Vec<Prop> = []
+    kids: Vec<Node> = []
+    /// 1: the first property is the `floats` array, 2: the `ints` array.
+    array: u64 = 0
+    floats: Vec<f64> = []
+    ints: Vec<i64> = []
+}
+
+priv struct FbxParse {
+    pos: u64 = 0
+    nodes: u64 = 0
+    decoded: u64 = 0
+}
+
+priv fn need(src: [u8], mut p: FbxParse, n: u64) -> u64 fails { sculta.Error } {
+    if n > src.len() - p.pos { fail sculta.Error { msg: "truncated binary FBX" } }
+    let at = p.pos
+    p.pos += n
+    at
+}
+
+priv fn bin_uint(src: [u8], mut p: FbxParse, n: u64) -> u64 fails { sculta.Error } {
+    let at = need(src, mut p, n)?
+    uint_at(src, at, n, true)
+}
+
+priv fn skip_array(src: [u8], mut p: FbxParse) fails { sculta.Error } {
+    let _ = bin_uint(src, mut p, 4)?
+    let _ = bin_uint(src, mut p, 4)?
+    let len = bin_uint(src, mut p, 4)?
+    let _ = need(src, mut p, len)?
+}
+
+/// An array property of type `ty` (`d`, `f` or `i`) appended to the node.
+priv fn bin_array(src: [u8], mut p: FbxParse, ty: u8, mut node: Node) fails { sculta.Error } {
+    let elem: u64 = if ty == 'd' { 8 } else { 4 }
+    let count = bin_uint(src, mut p, 4)?
+    let encoding = bin_uint(src, mut p, 4)?
+    let packed = bin_uint(src, mut p, 4)?
+    let limit = MAX_IMPORT_BYTES * 2
+    if count > limit / elem { fail sculta.Error { msg: "binary FBX array exceeds size budget" } }
+    let at = need(src, mut p, packed)?
+    let raw = src[at..at + packed]
+    let data: Vec<u8> = []
+    if encoding == 1 {
+        data = sculta.codecs.inflate_zlib(raw, limit)?
+    } else if encoding != 0 {
+        fail sculta.Error { msg: "unsupported binary FBX array encoding $encoding" }
+    }
+    let bytes: [u8] = if encoding == 1 { data.view_of() } else { raw }
+    if bytes.len() < count * elem { fail sculta.Error { msg: "truncated binary FBX array data" } }
+    p.decoded += count * elem
+    if p.decoded > MAX_DECODED { fail sculta.Error { msg: "binary FBX array exceeds size budget" } }
+    if ty == 'i' {
+        node.ints.clear()
+        for i in 0..count { node.ints.push(signed(uint_at(bytes, i * 4, 4, true), 32)) }
+    } else {
+        node.floats.clear()
+        for i in 0..count {
+            let v = if ty == 'd' { f64_at(bytes, i * 8) } else { f32_at(bytes, i * 4) }
+            if !v.is_finite() { fail sculta.Error { msg: "FBX contains non-finite vertex coordinate" } }
+            node.floats.push(v)
+        }
+    }
+}
+
+priv fn bin_prop(src: [u8], mut p: FbxParse, mut node: Node, keep: bool) fails { sculta.Error } {
+    let at = need(src, mut p, 1)?
+    let ty = src[at]
+    let first = node.props.len() == 0
+    let value: Prop = .Other
+    if ty == 'Y' {
+        value = .Int(signed(bin_uint(src, mut p, 2)?, 16))
+    } else if ty == 'C' {
+        value = .Int(bin_uint(src, mut p, 1)?.to_i64())
+    } else if ty == 'I' {
+        value = .Int(signed(bin_uint(src, mut p, 4)?, 32))
+    } else if ty == 'F' {
+        value = .Real(std.f32.from_bits(bin_uint(src, mut p, 4)?.to_u32()).to_f64())
+    } else if ty == 'D' {
+        value = .Real(std.f64.from_bits(bin_uint(src, mut p, 8)?))
+    } else if ty == 'L' {
+        value = .Int(signed(bin_uint(src, mut p, 8)?, 64))
+    } else if ty == 'S' || ty == 'R' {
+        let len = bin_uint(src, mut p, 4)?
+        if len > MAX_IMPORT_BYTES {
+            fail sculta.Error { msg: if ty == 'S' { "binary FBX string exceeds size budget" } else { "binary FBX raw data exceeds size budget" } }
+        }
+        let from = need(src, mut p, len)?
+        if ty == 'S' { value = .Text(text_of(src[from..from + len])) }
+    } else if ty == 'd' || ty == 'f' || ty == 'i' {
+        if keep {
+            bin_array(src, mut p, ty, mut node)?
+            if first { node.array = if ty == 'i' { 2 } else { 1 } }
+        } else {
+            skip_array(src, mut p)?
+        }
+    } else if ty == 'l' || ty == 'b' {
+        skip_array(src, mut p)?
+    } else {
+        let hex = "0123456789ABCDEF"
+        let h = ty.to_u64()
+        fail sculta.Error { msg: "unsupported binary FBX property type 0x${hex[h >> 4..(h >> 4) + 1]}${hex[h & 15..(h & 15) + 1]}" }
+    }
+    node.props.push(value)
+}
+
+priv fn count_node(mut p: FbxParse) fails { sculta.Error } {
+    p.nodes += 1
+    if p.nodes > MAX_NODES { fail sculta.Error { msg: "FBX exceeds max node budget" } }
+}
+
+priv fn bin_node(src: [u8], mut p: FbxParse, wide: bool, depth: u64) -> Option<Node> fails { sculta.Error } {
+    if depth > 64 { fail sculta.Error { msg: "binary FBX node hierarchy exceeds max nesting depth" } }
+    let sentinel: u64 = if wide { 25 } else { 13 }
+    if p.pos + sentinel > src.len() { return .None }
+    let size: u64 = if wide { 8 } else { 4 }
+    let end = bin_uint(src, mut p, size)?
+    let num_props = bin_uint(src, mut p, size)?
+    let _ = bin_uint(src, mut p, size)?
+    let name_len = bin_uint(src, mut p, 1)?
+    if end == 0 && num_props == 0 && name_len == 0 { return .None }
+    if end > src.len() || end < p.pos + name_len { fail sculta.Error { msg: "binary FBX node end offset out of bounds" } }
+    count_node(mut p)?
+    let from = need(src, mut p, name_len)?
+    let node = Node { name: text_of(src[from..from + name_len]) }
+    let keep = node.name == "Vertices" || node.name == "PolygonVertexIndex"
+    if num_props > 1024 { fail sculta.Error { msg: "binary FBX node has too many properties" } }
+    for _ in 0..num_props { bin_prop(src, mut p, mut node, keep)? }
+    while p.pos + sentinel <= end {
+        let kid = bin_node(src, mut p, wide, depth + 1)? ?? break
+        node.kids.push(kid)
+    }
+    p.pos = end
+    .Some(node)
+}
+
+priv fn parse_binary(src: [u8]) -> Vec<Node> fails { sculta.Error } {
+    if src.len() < 27 { fail sculta.Error { msg: "binary FBX header too short" } }
+    let wide = uint_at(src, 23, 4, true) >= 7500
+    let p = FbxParse { pos: 27 }
+    let roots: Vec<Node> = []
+    loop {
+        let node = bin_node(src, mut p, wide, 0)? ?? break
+        roots.push(node)
+        continue()
+    }
+    roots
+}
+
+// ASCII tokens: `{ } : ,`, strings (kind 's') and words (kind 'w').
+@derive(Copy)
+priv struct Tok {
+    kind: u8
+    a: u64
+    b: u64
+}
+
+priv fn ascii_tokens(s: [u8]) -> Vec<Tok> {
+    let out: Vec<Tok> = []
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let c = s[i]
+        if c == ' ' || c == 9 || c == 10 || c == 12 || c == 13 {
+            i += 1
+        } else if c == ';' {
+            while i < n && s[i] != 10 { i += 1 }
+        } else if c == '{' || c == '}' || c == ':' || c == ',' {
+            out.push(Tok { kind: c, a: i, b: i + 1 })
+            i += 1
+        } else if c == '"' {
+            i += 1
+            let a = i
+            while i < n && s[i] != '"' { i += 1 }
+            out.push(Tok { kind: 's', a: a, b: i })
+            if i < n { i += 1 }
+        } else {
+            let a = i
+            while i < n {
+                let d = s[i]
+                if d == ' ' || d == 9 || d == 10 || d == 12 || d == 13 || d == '{' || d == '}' || d == ':' || d == ',' || d == ';' || d == '"' { break }
+                i += 1
+            }
+            out.push(Tok { kind: 'w', a: a, b: i })
+        }
+    }
+    out
+}
+
+priv fn ascii_nodes(src: [u8], toks: [Tok], mut p: FbxParse, depth: u64) -> Vec<Node> fails { sculta.Error } {
+    if depth > 64 { fail sculta.Error { msg: "ASCII FBX hierarchy exceeds max nesting depth" } }
+    let nodes: Vec<Node> = []
+    let n = toks.len()
+    while p.pos < n {
+        let t = toks[p.pos]
+        p.pos += 1
+        if t.kind == '}' { break }
+        if t.kind != 'w' { continue }
+        if p.pos >= n || toks[p.pos].kind != ':' { continue }
+        p.pos += 1
+        count_node(mut p)?
+        let node = Node { name: text_of(src[t.a..t.b]) }
+        let is_array = node.name == "Vertices" || node.name == "PolygonVertexIndex"
+        while p.pos < n {
+            let v = toks[p.pos]
+            if v.kind == '{' {
+                p.pos += 1
+                let inner = ascii_nodes(src, toks, mut p, depth + 1)?
+                if is_array {
+                    ascii_array(mut node, inner)
+                } else {
+                    node.kids = inner
+                }
+                break
+            }
+            if v.kind == '}' { break }
+            if v.kind == 's' {
+                node.props.push(.Text(text_of(src[v.a..v.b])))
+            } else if v.kind == 'w' {
+                // A word followed by `:` starts the next node.
+                if p.pos + 1 < n && toks[p.pos + 1].kind == ':' { break }
+                let s = src[v.a..v.b]
+                if parse_i64(s) is .Some(i) {
+                    node.props.push(.Int(i))
+                } else if parse_f64(s) is .Some(f) {
+                    if !f.is_finite() { fail sculta.Error { msg: "ASCII FBX contains non-finite number" } }
+                    node.props.push(.Real(f))
+                } else {
+                    node.props.push(.Text(text_of(s)))
+                }
+            }
+            p.pos += 1
+        }
+        nodes.push(node)
+    }
+    nodes
+}
+
+/// `Vertices: *N { a: ... }`: take the numbers of the `a` node.
+priv fn ascii_array(mut node: Node, move inner: Vec<Node>) {
+    for i in 0..inner.len() {
+        if inner[i].name != "a" { continue }
+        let floats = node.name == "Vertices"
+        node.floats.clear()
+        node.ints.clear()
+        for j in 0..inner[i].props.len() {
+            if prop_f64(inner[i], j) is .Some(v) {
+                if floats {
+                    node.floats.push(v)
+                } else {
+                    node.ints.push(v.to_i64())
+                }
+            }
+        }
+        node.props.clear()
+        node.props.push(.Other)
+        node.array = if floats { 1 } else { 2 }
+        return
+    }
+    node.kids = inner
+}
+
+priv fn prop_i64(n: Node, i: u64) -> Option<i64> {
+    if i >= n.props.len() { return .None }
+    match n.props[i] {
+        .Int(v) => .Some(v),
+        .Real(v) => if v.is_finite() { .Some(v.to_i64()) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn prop_f64(n: Node, i: u64) -> Option<f64> {
+    if i >= n.props.len() { return .None }
+    match n.props[i] {
+        .Int(v) => .Some(v.to_f64()),
+        .Real(v) => if v.is_finite() { .Some(v) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn prop_str(n: Node, i: u64) -> Option<str> {
+    if i >= n.props.len() { return .None }
+    match n.props[i] {
+        .Text(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+/// The index of the first child called `name`.
+priv fn child(n: Node, name: str) -> Option<u64> {
+    for i in 0..n.kids.len() {
+        if n.kids[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Binary FBX writes `Name\0\x01Class`, ASCII writes `Class::Name`.
+priv fn clean_name(raw: str) -> str {
+    let b = std.bytes.of_str(raw)
+    let end: u64 = 0
+    while end < b.len() && b[end] != 0 { end += 1 }
+    let from: u64 = 0
+    let i: u64 = 0
+    while i + 1 < end {
+        if b[i] == ':' && b[i + 1] == ':' {
+            from = i + 2
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    let (x, y) = trimmed(b, from, end)
+    if x == y { "mesh" } else { text_of(b[x..y]) }
+}
+
+priv struct FbxModel {
+    name: str
+    xf: [[f64; 4]; 4]
+    parent: Option<i64> = .None
+    material: Option<u64> = .None
+}
+
+/// Call for every `P` or `Property` record of the node's `Properties70`/`Properties60`.
+priv fn property_block(n: Node) -> Option<u64> {
+    if child(n, "Properties70") is .Some(i) { return .Some(i) }
+    child(n, "Properties60")
+}
+
+priv fn euler_xyz(deg: sculta.math.Vec3) -> [[f64; 4]; 4] {
+    let rx = mat4_axis_angle(sculta.math.X, sculta.math.to_radians(deg.x))
+    let ry = mat4_axis_angle(sculta.math.Y, sculta.math.to_radians(deg.y))
+    let rz = mat4_axis_angle(sculta.math.Z, sculta.math.to_radians(deg.z))
+    mat4_mul(rz, mat4_mul(ry, rx))
+}
+
+priv fn model_xform(n: Node) -> [[f64; 4]; 4] {
+    let trans = sculta.math.ZERO
+    let pre = sculta.math.ZERO
+    let rot = sculta.math.ZERO
+    let scale = sculta.math.v3(1.0, 1.0, 1.0)
+    if property_block(n) is .Some(b) {
+        for i in 0..n.kids[b].kids.len() {
+            let kind: str = n.kids[b].kids[i].name.clone()
+            if kind != "P" && kind != "Property" { continue }
+            let name = prop_str(n.kids[b].kids[i], 0) ?? continue
+            let x = prop_f64(n.kids[b].kids[i], 4) ?? continue
+            let y = prop_f64(n.kids[b].kids[i], 5) ?? continue
+            let z = prop_f64(n.kids[b].kids[i], 6) ?? continue
+            let v = sculta.math.v3(x, y, z)
+            if name == "Lcl Translation" {
+                trans = v
+            } else if name == "PreRotation" {
+                pre = v
+            } else if name == "Lcl Rotation" {
+                rot = v
+            } else if name == "Lcl Scaling" {
+                scale = v
+            }
+        }
+    }
+    mat4_mul(mat4_translate(trans), mat4_mul(euler_xyz(pre), mat4_mul(euler_xyz(rot), mat4_scale(scale))))
+}
+
+priv fn material_color(n: Node) -> Option<[f32; 4]> {
+    let b = property_block(n) ?? return .None
+    let rgb: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+    let found = false
+    let alpha: f32 = 1.0
+    for i in 0..n.kids[b].kids.len() {
+        let kind: str = n.kids[b].kids[i].name.clone()
+        if kind != "P" && kind != "Property" { continue }
+        let name = prop_str(n.kids[b].kids[i], 0) ?? continue
+        if name == "DiffuseColor" || name == "Diffuse" {
+            let r = prop_f64(n.kids[b].kids[i], 4) ?? continue
+            let g = prop_f64(n.kids[b].kids[i], 5) ?? continue
+            let bl = prop_f64(n.kids[b].kids[i], 6) ?? continue
+            rgb[0] = r.to_f32().max(0.0).min(1.0)
+            rgb[1] = g.to_f32().max(0.0).min(1.0)
+            rgb[2] = bl.to_f32().max(0.0).min(1.0)
+            found = true
+        } else if name == "Opacity" {
+            if prop_f64(n.kids[b].kids[i], 4) is .Some(v) { alpha = v.to_f32().max(0.0).min(1.0) }
+        } else if name == "TransparencyFactor" {
+            if prop_f64(n.kids[b].kids[i], 4) is .Some(v) { alpha = (1.0 - v.to_f32()).max(0.0).min(1.0) }
+        }
+    }
+    if !found { return .None }
+    rgb[3] = alpha
+    .Some(rgb)
+}
+
+/// The file's unit and up axis (1 is Y, 0 is X).
+priv fn global_settings(roots: [Node]) -> (sculta.units.Unit, i64) {
+    // The default is centimetres and Y up.
+    let cm = 1.0
+    let up: i64 = 1
+    for r in 0..roots.len() {
+        if roots[r].name != "GlobalSettings" { continue }
+        if property_block(roots[r]) is .Some(b) {
+            for i in 0..roots[r].kids[b].kids.len() {
+                let kind: str = roots[r].kids[b].kids[i].name.clone()
+                if kind != "P" && kind != "Property" { continue }
+                let name = prop_str(roots[r].kids[b].kids[i], 0) ?? continue
+                if name == "UnitScaleFactor" {
+                    if prop_f64(roots[r].kids[b].kids[i], 4) is .Some(v) && v > 0.0 { cm = v }
+                } else if name == "UpAxis" {
+                    if prop_i64(roots[r].kids[b].kids[i], 4) is .Some(v) { up = v }
+                }
+            }
+        }
+        break
+    }
+    (unit_from_meters(cm * 0.01), up)
+}
+
+priv struct Geometry {
+    name: str
+    /// Position in `Objects`.
+    at: u64
+    models: Vec<i64> = []
+}
+
+priv struct FbxScene {
+    geometry: Map<i64, u64> = Map.new()
+    geometries: Vec<Geometry> = []
+    order: Vec<i64> = []
+    models: Map<i64, FbxModel> = Map.new()
+    materials: Map<i64, u64> = Map.new()
+    material_list: Vec<(str, [f32; 4])> = []
+}
+
+priv fn scan_objects(objects: Node, mut scene: FbxScene) fails { sculta.Error } {
+    let synthetic: i64 = -1
+    for i in 0..objects.kids.len() {
+        let kind: str = objects.kids[i].name.clone()
+        if kind == "Geometry" {
+            let id: i64 = 0
+            let name_at: u64 = 1
+            if prop_i64(objects.kids[i], 0) is .Some(v) {
+                id = v
+            } else {
+                id = synthetic
+                synthetic -= 1
+                name_at = 0
+            }
+            let name: str = if prop_str(objects.kids[i], name_at) is .Some(s) { clean_name(s) } else { "mesh" }
+            let verts = child(objects.kids[i], "Vertices") ?? continue
+            let index = child(objects.kids[i], "PolygonVertexIndex") ?? continue
+            if objects.kids[i].kids[verts].array != 1 || objects.kids[i].kids[index].array != 2 { continue }
+            if objects.kids[i].kids[verts].floats.len() / 3 > MAX_IMPORT_VERTS { fail sculta.Error { msg: "FBX exceeds max vertex budget ($MAX_IMPORT_VERTS)" } }
+            scene.geometry.insert(id, scene.geometries.len())
+            scene.geometries.push(Geometry { name: name, at: i })
+            scene.order.push(id)
+        } else if kind == "Model" {
+            let id = prop_i64(objects.kids[i], 0) ?? continue
+            let name: str = if prop_str(objects.kids[i], 1) is .Some(s) { clean_name(s) } else { "model_$id" }
+            let xf = model_xform(objects.kids[i])
+            scene.models.insert(id, FbxModel { name: name, xf: xf })
+        } else if kind == "Material" {
+            let id = prop_i64(objects.kids[i], 0) ?? continue
+            let color = material_color(objects.kids[i]) ?? continue
+            let name: str = if prop_str(objects.kids[i], 1) is .Some(s) { clean_name(s) } else { "fbx_mat_$id" }
+            scene.materials.insert(id, scene.material_list.len())
+            scene.material_list.push((name, color))
+        }
+    }
+}
+
+priv fn scan_connections(conns: Node, mut scene: FbxScene) {
+    for i in 0..conns.kids.len() {
+        let kind: str = conns.kids[i].name.clone()
+        if kind != "C" && kind != "Connect" { continue }
+        let link = prop_str(conns.kids[i], 0) ?? continue
+        if link != "OO" { continue }
+        let src = prop_i64(conns.kids[i], 1) ?? continue
+        let dst = prop_i64(conns.kids[i], 2) ?? continue
+        if !scene.models.contains(dst) { continue }
+        if scene.geometry.lookup(src) is .Some(g) {
+            if scene.geometries[g].models.len() < 4096 { scene.geometries[g].models.push(dst) }
+        } else if scene.materials.lookup(src) is .Some(m) {
+            let model = scene.models.lookup(dst) ?? continue
+            if model.material.is_none() {
+                model.material = .Some(m)
+                scene.models.insert(dst, model)
+            }
+        } else if scene.models.lookup(src) is .Some(model) {
+            let next = model
+            next.parent = .Some(dst)
+            scene.models.insert(src, next)
+        }
+    }
+}
+
+priv fn world_xform(scene: FbxScene, model_id: i64) -> [[f64; 4]; 4] {
+    let chain: Vec<[[f64; 4]; 4]> = []
+    let cur = model_id
+    let seen: Vec<i64> = []
+    while chain.len() < 64 && !seen.contains(cur) {
+        seen.push(cur)
+        let m = scene.models.lookup(cur) ?? break
+        chain.push(m.xf)
+        cur = m.parent ?? break
+    }
+    let xf = IDENTITY
+    for i in 0..chain.len() { xf = mat4_mul(xf, chain[chain.len() - 1 - i]) }
+    xf
+}
+
+priv struct FbxOut {
+    parts: Vec<(str, sculta.mesh.PolyMesh)> = []
+    used: Set<str> = Set.new()
+    faces: u64 = 0
+    work: u64 = 0
+}
+
+priv fn place(mut out: FbxOut, verts: [f64], index: [i64], name: str, xf: [[f64; 4]; 4], material: Option<(str, [f32; 4])>, up: i64) fails { sculta.Error } {
+    let np = verts.len() / 3
+    out.work += index.len() + np
+    if out.work > 8000000 { fail sculta.Error { msg: "FBX exceeds max face budget ($MAX_IMPORT_FACES)" } }
+    let flip = mat4_det3(xf) < 0.0
+    let m = sculta.mesh.PolyMesh.new()
+    if material is .Some(mat) { add_material(mut m, mat.0, mat.1) }
+    let tags = imported_tags(mut m)
+    let weld = Weld.new(std.num.min(np, index.len()))
+    let ring: Vec<u32> = []
+    for raw in index {
+        let is_end = raw < 0
+        let vi = if is_end { (-(raw + 1)).to_u64() } else { raw.to_u64() }
+        if vi >= np { fail sculta.Error { msg: "FBX PolygonVertexIndex out of bounds" } }
+        let wp = mat4_apply(xf, sculta.math.v3(verts[vi * 3], verts[vi * 3 + 1], verts[vi * 3 + 2]))
+        let zp = if up == 1 { yup_to_zup(wp) } else if up == 0 { sculta.math.v3(-wp.z, wp.y, wp.x) } else { wp }
+        ring_push(mut ring, weld.vertex(mut m, zp))
+        if is_end {
+            if out.faces >= MAX_IMPORT_FACES { fail sculta.Error { msg: "FBX exceeds max face budget ($MAX_IMPORT_FACES)" } }
+            ring_close(mut ring)
+            if flip { reverse(mut ring) }
+            if ring.len() >= 3 {
+                let _ = push_face(mut m, ring, tags)
+                out.faces += 1
+            }
+            ring.clear()
+        }
+    }
+    if m.faces.len() > 0 {
+        ensure_outward(mut m)
+        let unique = push_unique_name(name, mut out.used)
+        out.parts.push((unique, m))
+    }
+}
+
+/// An FBX file, binary or ASCII: its unit, whether it is Y-up, and its meshes, turned Z-up.
+pub fn read_fbx_parts(bytes: [u8]) -> (sculta.units.Unit, bool, Vec<(str, sculta.mesh.PolyMesh)>) fails { sculta.Error } {
+    if bytes.len() > MAX_IMPORT_BYTES { fail sculta.Error { msg: "FBX exceeds max size ($MAX_IMPORT_BYTES bytes)" } }
+    let roots: Vec<Node> = []
+    if bytes.len() >= 21 && eq_lit(bytes[0..20], MAGIC) && bytes[20] == 0 {
+        roots = parse_binary(bytes)?
+    } else {
+        let _ = utf8(bytes, "ASCII FBX")?
+        let toks = ascii_tokens(bytes)
+        let p = FbxParse {}
+        roots = ascii_nodes(bytes, toks, mut p, 0)?
+    }
+    let (unit, up) = global_settings(roots)
+    let scene = FbxScene {}
+    let objects: u64 = roots.len()
+    for i in 0..roots.len() {
+        if roots[i].name == "Objects" {
+            objects = i
+            break
+        }
+    }
+    if objects < roots.len() { scan_objects(roots[objects], mut scene)? }
+    for i in 0..roots.len() {
+        if roots[i].name == "Connections" {
+            scan_connections(roots[i], mut scene)
+            break
+        }
+    }
+
+    let out = FbxOut {}
+    for id in scene.order {
+        let g = scene.geometry.lookup(id) ?? continue
+        let at = scene.geometries[g].at
+        let vi = child(roots[objects].kids[at], "Vertices") ?? continue
+        let ii = child(roots[objects].kids[at], "PolygonVertexIndex") ?? continue
+        let verts: [f64] = roots[objects].kids[at].kids[vi].floats
+        let index: [i64] = roots[objects].kids[at].kids[ii].ints
+        let count = scene.geometries[g].models.len()
+        for k in 0..std.num.max(count, 1) {
+            let name: str = scene.geometries[g].name.clone()
+            let xf = IDENTITY
+            let material: Option<(str, [f32; 4])> = .None
+            if count > 0 {
+                let mid = scene.geometries[g].models[k]
+                xf = world_xform(scene, mid)
+                if scene.models.lookup(mid) is .Some(model) {
+                    name = model.name.clone()
+                    if model.material is .Some(mi) { material = .Some(scene.material_list[mi].clone()) }
+                }
+            }
+            place(mut out, verts, index, name, xf, material, up)?
+        }
+    }
+    if out.parts.len() == 0 { fail sculta.Error { msg: "FBX contained no valid polygon meshes" } }
+    (unit, up == 1, std.mem.replace(mut out.parts, []))
+}
+
+pub fn read_fbx_bytes(bytes: [u8]) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let (_, _, parts) = read_fbx_parts(bytes)?
+    merge_parts(move parts, "FBX contained no valid polygon meshes")?
+}
