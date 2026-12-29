@@ -597,3 +597,13 @@ pub fn MeshInvariants.summary_line(inv: MeshInvariants, name: str) -> str {
     inv.push_summary_line(mut s, name)
     s
 }
+
+/// IEEE 754 total order, so that sorting by a float is the same on every run.
+pub fn total_cmp(a: f64, b: f64) -> Ordering {
+    let x = a.to_bits().to_i64()
+    let y = b.to_bits().to_i64()
+    // Negative numbers sort by descending magnitude.
+    let kx = x ^ ((x >> 63).to_u64() >> 1).to_i64()
+    let ky = y ^ ((y >> 63).to_u64() >> 1).to_i64()
+    kx.cmp(ky)
+}

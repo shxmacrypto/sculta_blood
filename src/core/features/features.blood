@@ -1,0 +1,1028 @@
+namespace sculta.features
+
+/// A merged coplanar face region.
+pub struct PlanarRegion {
+    pub orientation: str
+    pub normal: [f64; 3]
+    pub offset: f64
+    pub area: f64
+    pub centroid: [f64; 3]
+    pub bbox_min: [f64; 3]
+    pub bbox_max: [f64; 3]
+    pub span: [f64; 3]
+    pub face_count: u64
+}
+
+/// A cylindrical surface: an internal `bore` or an external `boss`.
+pub struct CylindricalFeature {
+    pub kind: str
+    pub axis_label: str
+    pub axis: [f64; 3]
+    pub center: [f64; 3]
+    pub radius: f64
+    pub diameter: f64
+    pub height: f64
+    pub arc_deg: f64
+    pub face_count: u64
+}
+
+/// Opposite-wall raycast thickness: least, first percentile and median.
+pub struct WallThicknessReport {
+    pub min: f64
+    pub p01: f64
+    pub median: f64
+    pub samples: u64
+}
+
+/// Compiled geometric facts of a mesh.
+pub struct MeshFeatures {
+    pub bbox_min: [f64; 3]
+    pub bbox_max: [f64; 3]
+    pub size: [f64; 3]
+    pub center: [f64; 3]
+    pub surface_area: f64 = 0.0
+    pub symmetry: [bool; 3]
+    pub wall_thickness: Option<WallThicknessReport> = .None
+    pub planes: Vec<PlanarRegion>
+    pub cylinders: Vec<CylindricalFeature>
+}
+
+/// `v` with `d` decimals, without the sign of a tiny negative.
+priv fn fz(v: f64, d: u64) -> str { std.text.fmt_f64_fixed_ties_even(if v.abs() < 5e-4 { 0.0 } else { v }, d) }
+
+priv fn triple(v: [f64; 3], d: u64) -> str { "[${fz(v[0], d)},${fz(v[1], d)},${fz(v[2], d)}]" }
+
+/// A compact fact sheet for agents.
+pub fn MeshFeatures.summary(f: MeshFeatures, name: str, unit: sculta.units.Unit) -> str {
+    let sym = ""
+    if f.symmetry[0] { sym.push("X") }
+    if f.symmetry[1] { sym.push("Y") }
+    if f.symmetry[2] { sym.push("Z") }
+    if sym.is_empty() { sym.push("none") }
+    let s = "features($name): size=${triple(f.size, 3)} center=${triple(f.center, 3)} sym=$sym"
+    if f.wall_thickness is .Some(w) {
+        s.push(" wall_min=${fz(w.min, 3)} wall_p01=${fz(w.p01, 3)} wall_med=${fz(w.median, 3)}")
+    }
+    if unit != sculta.units.Unit.Meter { s.push(" unit=${unit.symbol()}") }
+
+    if f.planes.len() > 0 {
+        let shown = std.num.min(f.planes.len(), 6)
+        s.push("\n  planes(${f.planes.len()})")
+        if f.planes.len() > shown { s.push(" (top $shown of ${f.planes.len()})") }
+        s.push(":")
+        for i in 0..shown {
+            let o = f.planes[i].orientation.clone()
+            let off = f.planes[i].offset
+            s.push("\n    $o @ ")
+            if o == "oblique" {
+                s.push("n=${triple(f.planes[i].normal, 2)} d=${fz(off, 3)}")
+            } else {
+                let axis: view str = o[1..]
+                s.push("$axis=${fz(if o.starts_with("-") { -off } else { off }, 3)}")
+            }
+            s.push(" area=${fz(f.planes[i].area, 3)} center=${triple(f.planes[i].centroid, 3)} span=${triple(f.planes[i].span, 3)}")
+        }
+    }
+
+    if f.cylinders.len() > 0 {
+        let shown = std.num.min(f.cylinders.len(), 12)
+        s.push("\n  cylinders(${f.cylinders.len()})")
+        if f.cylinders.len() > shown { s.push(" (top $shown of ${f.cylinders.len()})") }
+        s.push(":")
+        for i in 0..shown {
+            let axis = if f.cylinders[i].axis_label == "oblique" { triple(f.cylinders[i].axis, 2) } else { f.cylinders[i].axis_label.clone() }
+            s.push("\n    ${f.cylinders[i].kind} axis=$axis r=${fz(f.cylinders[i].radius, 3)} d=${fz(f.cylinders[i].diameter, 3)} h=${fz(f.cylinders[i].height, 3)} center=${triple(f.cylinders[i].center, 3)} arc=${std.text.fmt_f64_fixed_ties_even(f.cylinders[i].arc_deg, 0)}deg")
+        }
+    }
+    s
+}
+
+priv const AXIS_COS: f64 = 0.996
+
+priv fn orient_label(n: sculta.math.Vec3) -> str {
+    if n.z >= AXIS_COS { "+z" }
+    else if n.z <= -AXIS_COS { "-z" }
+    else if n.x >= AXIS_COS { "+x" }
+    else if n.x <= -AXIS_COS { "-x" }
+    else if n.y >= AXIS_COS { "+y" }
+    else if n.y <= -AXIS_COS { "-y" }
+    else { "oblique" }
+}
+
+priv fn axis_label(a: sculta.math.Vec3) -> str {
+    if a.z.abs() >= AXIS_COS { "+z" }
+    else if a.x.abs() >= AXIS_COS { "+x" }
+    else if a.y.abs() >= AXIS_COS { "+y" }
+    else { "oblique" }
+}
+
+/// Unit axis whose largest component is positive (ties: Z, then Y, then X).
+pub fn canonical_axis(a: sculta.math.Vec3) -> sculta.math.Vec3 {
+    let u = a.normalized()
+    if u.len_sq() < 0.5 { return sculta.math.Z }
+    let ax = u.x.abs()
+    let ay = u.y.abs()
+    let az = u.z.abs()
+    let flip = if az >= ay && az >= ax { u.z < 0.0 } else if ay >= ax { u.y < 0.0 } else { u.x < 0.0 }
+    if flip { u.neg() } else { u }
+}
+
+/// Solve `m x = b` by elimination with partial pivoting.
+priv fn solve(mut m: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
+    for col: u64 in 0..3 {
+        let pivot = col
+        let best = m[col][col].abs()
+        for r in col + 1..3 {
+            if m[r][col].abs() > best {
+                best = m[r][col].abs()
+                pivot = r
+            }
+        }
+        if best < 1e-14 { return .None }
+        if pivot != col {
+            let row = m[col]
+            m[col] = m[pivot]
+            m[pivot] = row
+            let v = b[col]
+            b[col] = b[pivot]
+            b[pivot] = v
+        }
+        for r in col + 1..3 {
+            let factor = m[r][col] / m[col][col]
+            for c in col..3 { m[r][c] -= factor * m[col][c] }
+            b[r] -= factor * b[col]
+        }
+    }
+    let x: [f64; 3] = [0.0, 0.0, 0.0]
+    for k: u64 in 0..3 {
+        let i = 2 - k
+        let sum = b[i]
+        for j in i + 1..3 { sum -= m[i][j] * x[j] }
+        x[i] = sum / m[i][i]
+    }
+    if x[0].is_finite() && x[1].is_finite() && x[2].is_finite() { .Some(x) } else { .None }
+}
+
+/// Algebraic (Kåsa) circle fit: `(cx, cy, radius)`.
+priv fn fit_circle(pts: [(f64, f64)]) -> Option<(f64, f64, f64)> {
+    if pts.len() < 3 { return .None }
+    let n = pts.len().to_f64()
+    let mx = 0.0
+    let my = 0.0
+    for p in pts {
+        mx += p.0
+        my += p.1
+    }
+    mx *= 1.0 / n
+    my *= 1.0 / n
+    let sxx = 0.0
+    let sxy = 0.0
+    let syy = 0.0
+    let sx = 0.0
+    let sy = 0.0
+    let bx = 0.0
+    let by = 0.0
+    let b1 = 0.0
+    for p in pts {
+        let x = p.0 - mx
+        let y = p.1 - my
+        let z = x * x + y * y
+        sxx += x * x
+        sxy += x * y
+        syy += y * y
+        sx += x
+        sy += y
+        bx += x * z
+        by += y * z
+        b1 += z
+    }
+    let m: [[f64; 3]; 3] = [[2.0 * sxx, 2.0 * sxy, sx], [2.0 * sxy, 2.0 * syy, sy], [2.0 * sx, 2.0 * sy, n]]
+    let rhs: [f64; 3] = [bx, by, b1]
+    let .Some(sol) = solve(mut m, mut rhs) else { return .None }
+    let r2 = sol[0] * sol[0] + sol[1] * sol[1] + sol[2]
+    if !r2.is_finite() || r2 <= 0.0 { return .None }
+    .Some((sol[0] + mx, sol[1] + my, r2.sqrt()))
+}
+
+/// Neighbour lists in two flat arrays.
+priv struct Graph { start: Vec<u32>, to: Vec<u32> }
+
+/// From directed pairs packed `a << 32 | b`, ascending neighbours without repeats.
+priv fn graph(n: u64, mut pairs: Vec<u64>) -> Graph {
+    std.slice.sort_u64(mut pairs)
+    let g = Graph { start: Vec.filled(n + 1, 0), to: Vec.with_capacity(pairs.len()) }
+    let last: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    for p in pairs {
+        if p == last { continue }
+        last = p
+        g.start[(p >> 32) + 1] += 1
+        g.to.push((p & 0xFFFF_FFFF).to_u32())
+    }
+    for i in 0..n { g.start[i + 1] += g.start[i] }
+    g
+}
+
+@inline priv fn Graph.of(g: Graph, i: u64) -> [u32] { g.to.view_of()[g.start[i].to_u64()..g.start[i + 1].to_u64()] }
+
+priv fn push_pair(mut pairs: Vec<u64>, a: u32, b: u32) {
+    pairs.push((a.to_u64() << 32) | b.to_u64())
+    pairs.push((b.to_u64() << 32) | a.to_u64())
+}
+
+/// Faces sharing an edge.
+priv fn face_graph(m: sculta.mesh.PolyMesh, valid: [bool]) -> Graph {
+    let nv = m.verts.len()
+    let start: Vec<u32> = Vec.filled(nv + 1, 0)
+    for fi in 0..m.faces.len() {
+        if !valid[fi] { continue }
+        let l = m.loop_of(fi)
+        for i in 0..l.len() {
+            let u = l[i]
+            let v = l[(i + 1) % l.len()]
+            if u != v { start[std.num.min(u, v).to_u64() + 1] += 1 }
+        }
+    }
+    for k in 0..nv { start[k + 1] += start[k] }
+    let keys: Vec<u64> = Vec.filled(start[nv].to_u64(), 0)
+    let fill = start.clone()
+    for fi in 0..m.faces.len() {
+        if !valid[fi] { continue }
+        let l = m.loop_of(fi)
+        for i in 0..l.len() {
+            let u = l[i]
+            let v = l[(i + 1) % l.len()]
+            if u == v { continue }
+            let lo = std.num.min(u, v).to_u64()
+            keys[fill[lo].to_u64()] = (std.num.max(u, v).to_u64() << 32) | fi
+            fill[lo] += 1
+        }
+    }
+    let pairs: Vec<u64> = []
+    for k in 0..nv {
+        let s = start[k].to_u64()
+        let e = start[k + 1].to_u64()
+        if e - s < 2 { continue }
+        std.slice.sort_u64(mut keys.items.slice_mut(s, e))
+        let i = s
+        while i < e {
+            let j = i + 1
+            while j < e && (keys[j] >> 32) == (keys[i] >> 32) { j += 1 }
+            for p in i..j {
+                for q in p + 1..j {
+                    let a = (keys[p] & 0xFFFF_FFFF).to_u32()
+                    let b = (keys[q] & 0xFFFF_FFFF).to_u32()
+                    if a != b { push_pair(mut pairs, a, b) }
+                }
+            }
+            i = j
+        }
+    }
+    graph(m.faces.len(), mut pairs)
+}
+
+/// Per-face facts, zero for invalid faces.
+priv struct Faces {
+    valid: Vec<bool>
+    n: Vec<sculta.math.Vec3>
+    a: Vec<f64>
+    c: Vec<sculta.math.Vec3>
+}
+
+priv struct Patch {
+    faces: Vec<u64>
+    normal: sculta.math.Vec3
+    centroid: sculta.math.Vec3
+    area: f64
+    bbox: sculta.math.Aabb
+}
+
+priv const NO_PATCH: u32 = 0xFFFF_FFFF
+
+priv fn coplanar_patches(m: sculta.mesh.PolyMesh, f: Faces, adj: Graph, diag: f64, mut patch_of: Vec<u32>) -> Vec<Patch> {
+    let patches: Vec<Patch> = []
+    let coplanar_cos = std.f64.cos(sculta.math.to_radians(1.5))
+    let plane_tol = (1e-4 * diag).max(1e-6)
+    let queue: Vec<u64> = []
+    for seed in 0..m.faces.len() {
+        if patch_of[seed] != NO_PATCH || f.a[seed] <= 1e-12 || f.n[seed].len_sq() < 0.5 { continue }
+        let pid = patches.len().to_u32()
+        let n0 = f.n[seed]
+        let c0 = f.c[seed]
+        queue = []
+        queue.push(seed)
+        patch_of[seed] = pid
+        let area = 0.0
+        let n_acc = sculta.math.ZERO
+        let c_acc = sculta.math.ZERO
+        let bb = sculta.math.Aabb.empty()
+        let head: u64 = 0
+        while head < queue.len() {
+            let fi = queue[head]
+            head += 1
+            let a = f.a[fi]
+            area += a
+            n_acc = n_acc.add_scaled(f.n[fi], a)
+            c_acc = c_acc.add_scaled(f.c[fi], a)
+            for vi in m.loop_of(fi) { bb.include(m.verts[vi.to_u64()]) }
+            for nb32 in adj.of(fi) {
+                let nb = nb32.to_u64()
+                if patch_of[nb] != NO_PATCH || f.a[nb] <= 1e-12 || f.n[nb].len_sq() < 0.5 { continue }
+                if n0.dot(f.n[nb]) < coplanar_cos || f.c[nb].sub(c0).dot(n0).abs() > plane_tol { continue }
+                let on_plane = true
+                for vi in m.loop_of(nb) {
+                    if !(m.verts[vi.to_u64()].sub(c0).dot(n0).abs() <= 2.5 * plane_tol) { on_plane = false }
+                }
+                if !on_plane { continue }
+                patch_of[nb] = pid
+                queue.push(nb)
+            }
+        }
+        patches.push(Patch {
+            faces: queue.clone(),
+            normal: if n_acc.len_sq() > 1e-18 { n_acc.normalized() } else { n0 },
+            centroid: if area > 1e-18 { c_acc.div(area) } else { c0 },
+            area,
+            bbox: bb,
+        })
+    }
+    patches
+}
+
+/// Faces lying on one oriented cylinder.
+pub struct CylinderGroup {
+    /// Surface of the first face found.
+    pub surf: sculta.analytic.Surface
+    pub same_sense: bool
+    /// Ascending.
+    pub faces: Vec<u64>
+}
+
+/// Group the faces accepted by `include` that carry a valid analytic cylinder, joining each to
+/// the first group on the same oriented cylinder within `merge_tol`.
+pub fn group_cylinder_faces(m: sculta.mesh.PolyMesh, include: u64 -> bool, merge_tol: f64) -> Vec<CylinderGroup> {
+    let groups: Vec<CylinderGroup> = []
+    // Group + 1 of each (surface, orientation) already placed.
+    let group_of: Vec<u32> = Vec.filled(m.surfaces.len() * 2, 0)
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        if f.surf == sculta.mesh.NO_SURF || f.surf.to_u64() >= m.surfaces.len() || !include(fi) { continue }
+        let slot = f.surf.to_u64() * 2 + (if f.same_sense { 1 } else { 0 })
+        if group_of[slot] == 0 {
+            let surf = m.surfaces[f.surf.to_u64()]
+            if !(surf.kind is .Cylinder) || !surf.is_valid() { continue }
+            let found = groups.len()
+            for g in 0..groups.len() {
+                if groups[g].surf.same_oriented_quadric(groups[g].same_sense, surf, f.same_sense, merge_tol) {
+                    found = g
+                    break
+                }
+            }
+            if found == groups.len() { groups.push(CylinderGroup { surf, same_sense: f.same_sense, faces: [] }) }
+            group_of[slot] = found.to_u32() + 1
+        }
+        let g = group_of[slot].to_u64() - 1
+        groups[g].faces.push(fi)
+    }
+    groups
+}
+
+/// The vertices of `faces`, ascending and without repeats.
+priv fn face_verts(m: sculta.mesh.PolyMesh, faces: [u64]) -> Vec<u32> {
+    let all: Vec<u32> = []
+    for fi in faces { for vi in m.loop_of(fi) { all.push(vi) } }
+    std.slice.sort_u32(mut all)
+    let out: Vec<u32> = Vec.with_capacity(all.len())
+    for v in all { if out.len() == 0 || out[out.len() - 1] != v { out.push(v) } }
+    out
+}
+
+/// Extent of `faces` along the unit `axis` of a cylinder, measured from the world origin.
+/// `None` with fewer than 6 vertices, or when one is off the cylinder (a deformed mesh).
+pub fn cylinder_axial_span(
+    m: sculta.mesh.PolyMesh,
+    faces: [u64],
+    origin: sculta.math.Vec3,
+    axis: sculta.math.Vec3,
+    radius: f64,
+    diag: f64,
+) -> Option<(f64, f64)> {
+    let ids = face_verts(m, faces)
+    if ids.len() < 6 { return .None }
+    let max_tol = (0.04 * radius).max(1e-4 * diag)
+    let t_min = std.f64.INFINITY
+    let t_max = std.f64.NEG_INFINITY
+    for vi in ids {
+        let p = m.verts[vi.to_u64()]
+        let d = p.sub(origin)
+        let t = p.dot(axis)
+        if (d.add_scaled(axis, -d.dot(axis)).len() - radius).abs() > max_tol { return .None }
+        t_min = t_min.min(t)
+        t_max = t_max.max(t)
+    }
+    .Some((t_min, t_max))
+}
+
+/// Sweep of the directions `angles` around an axis: full ring, or the arc in degrees.
+priv fn arc_of(mut angles: Vec<f64>) -> (bool, f64) {
+    std.slice.sort_f64(mut angles)
+    let gaps: Vec<f64> = Vec.with_capacity(angles.len())
+    for i in 0..angles.len() {
+        let gap = if i + 1 < angles.len() { angles[i + 1] - angles[i] } else { std.f64.TAU + angles[0] - angles[i] }
+        gaps.push(gap.max(0.0))
+    }
+    std.slice.sort_f64(mut gaps)
+    let max_gap = if gaps.len() > 0 { gaps[gaps.len() - 1] } else { std.f64.TAU }
+    let med_gap = if gaps.len() > 0 { gaps[gaps.len() / 2] } else { 0.0 }
+    let full = max_gap <= sculta.math.to_radians(52.0) && max_gap <= (1.6 * med_gap).max(1e-6)
+    let arc = if full {
+        360.0
+    } else {
+        std.f64.clamp(360.0 - sculta.math.to_degrees(max_gap) + sculta.math.to_degrees(med_gap), 0.0, 360.0)
+    }
+    (full, arc)
+}
+
+/// Two unit vectors perpendicular to `axis`.
+priv fn basis(axis: sculta.math.Vec3) -> (sculta.math.Vec3, sculta.math.Vec3) {
+    let ref_v = if axis.z.abs() < 0.9 { sculta.math.Z } else { sculta.math.X }
+    let u = ref_v.cross(axis).normalized()
+    (u, axis.cross(u))
+}
+
+priv fn arr(v: sculta.math.Vec3) -> [f64; 3] { [v.x, v.y, v.z] }
+
+priv fn cylinder_feature(bore: bool, axis: sculta.math.Vec3, center: sculta.math.Vec3, radius: f64, height: f64, arc_deg: f64, face_count: u64) -> CylindricalFeature {
+    CylindricalFeature {
+        kind: if bore { "bore" } else { "boss" }, axis_label: axis_label(axis), axis: arr(axis), center: arr(center),
+        radius, diameter: 2.0 * radius, height, arc_deg, face_count,
+    }
+}
+
+/// Cylinders whose faces carry their exact surface.
+priv fn analytic_cylinders(m: sculta.mesh.PolyMesh, f: Faces, patch_of: [u32], diag: f64, mut claimed: Vec<bool>, mut out: Vec<CylindricalFeature>) {
+    if m.surfaces.len() == 0 { return }
+    let groups = group_cylinder_faces(m, { fi => f.valid[fi] }, (1e-4 * diag).max(1e-7))
+    for g in groups {
+        let origin = g.surf.origin
+        let radius = g.surf.r0
+        if !radius.is_finite() || radius <= 1e-5 * diag || radius > 100.0 * diag { continue }
+        let axis = canonical_axis(g.surf.axis)
+        let (u, v) = basis(axis)
+        let .Some(span) = cylinder_axial_span(m, g.faces, origin, axis, radius, diag) else { continue }
+        let height = span.1 - span.0
+        if !height.is_finite() || height <= 1e-5 * diag { continue }
+        let angles: Vec<f64> = Vec.with_capacity(g.faces.len())
+        for fi in g.faces {
+            let d = f.c[fi].sub(origin)
+            angles.push(std.f64.atan2(d.dot(v), d.dot(u)))
+        }
+        let (_, arc_deg) = arc_of(mut angles)
+        if arc_deg < 175.0 { continue }
+        let center = origin.add_scaled(axis, 0.5 * (span.0 + span.1) - origin.dot(axis))
+        for fi in g.faces { if patch_of[fi] != NO_PATCH { claimed[patch_of[fi].to_u64()] = true } }
+        out.push(cylinder_feature(!g.same_sense, axis, center, radius, height, arc_deg, g.faces.len()))
+    }
+}
+
+/// Fit a cylinder to the smooth patch cluster grown from `p0`, or `None`.
+priv fn fit_cluster(
+    m: sculta.mesh.PolyMesh,
+    patches: [Patch],
+    adj: Graph,
+    p0: u64,
+    init_axis: sculta.math.Vec3,
+    diag: f64,
+    mut claimed: Vec<bool>,
+    mut in_cluster: Vec<u32>,
+) -> Option<CylindricalFeature> {
+    let min_cos = std.f64.cos(sculta.math.to_radians(50.0))
+    let epoch = p0.to_u32() + 1
+    let cluster: Vec<u64> = []
+    in_cluster[p0] = epoch
+    cluster.push(p0)
+    // Grow over patches whose normals stay perpendicular to the axis and turn smoothly.
+    let head: u64 = 0
+    while head < cluster.len() {
+        let cur = cluster[head]
+        head += 1
+        for nb32 in adj.of(cur) {
+            let nb = nb32.to_u64()
+            if claimed[nb] || in_cluster[nb] == epoch { continue }
+            if patches[nb].normal.dot(init_axis).abs() > 0.05 { continue }
+            if patches[cur].normal.dot(patches[nb].normal) >= min_cos {
+                in_cluster[nb] = epoch
+                cluster.push(nb)
+            }
+        }
+    }
+    if cluster.len() < 5 { return .None }
+
+    let axis_acc = sculta.math.ZERO
+    for a in cluster {
+        for b32 in adj.of(a) {
+            let b = b32.to_u64()
+            if b > a && in_cluster[b] == epoch {
+                let cross = patches[a].normal.cross(patches[b].normal)
+                if cross.len_sq() > 1e-10 {
+                    axis_acc = axis_acc.add(if cross.dot(init_axis) < 0.0 { cross.neg() } else { cross })
+                }
+            }
+        }
+    }
+    let axis = if axis_acc.len_sq() > 1e-12 { canonical_axis(axis_acc) } else { init_axis }
+    for p in cluster { if patches[p].normal.dot(axis).abs() > 0.06 { return .None } }
+
+    // Tori bend both ways along the axis; sphere equators are short bands with tilted neighbours.
+    let tilt_cos = std.f64.cos(sculta.math.to_radians(25.0))
+    let tilted: u64 = 0
+    let pos_bend: u64 = 0
+    let neg_bend: u64 = 0
+    for pid in cluster {
+        let has = false
+        for nb32 in adj.of(pid) {
+            let nb = nb32.to_u64()
+            if in_cluster[nb] == epoch { continue }
+            let n_ax = patches[nb].normal.dot(axis)
+            if n_ax.abs() > 0.06 && patches[pid].normal.dot(patches[nb].normal) >= tilt_cos {
+                has = true
+                let dt = patches[nb].centroid.sub(patches[pid].centroid).dot(axis)
+                let bend = n_ax * (if dt >= 0.0 { 1.0 } else { -1.0 })
+                if bend > 0.06 { pos_bend += 1 } else if bend < -0.06 { neg_bend += 1 }
+            }
+        }
+        if has { tilted += 1 }
+    }
+    if pos_bend >= 2 && neg_bend >= 2 { return .None }
+
+    let (u, v) = basis(axis)
+    let faces: Vec<u64> = []
+    for pid in cluster { for fi in patches[pid].faces { faces.push(fi) } }
+    let ids = face_verts(m, faces)
+    if ids.len() < 6 { return .None }
+    let pts: Vec<(f64, f64)> = Vec.with_capacity(ids.len())
+    let t_min = std.f64.INFINITY
+    let t_max = std.f64.NEG_INFINITY
+    for vi in ids {
+        let p = m.verts[vi.to_u64()]
+        pts.push((p.dot(u), p.dot(v)))
+        let t = p.dot(axis)
+        t_min = t_min.min(t)
+        t_max = t_max.max(t)
+    }
+    let height = t_max - t_min
+    if !height.is_finite() || height <= 1e-5 * diag { return .None }
+    let .Some(circle) = fit_circle(pts) else { return .None }
+    let cx = circle.0
+    let cy = circle.1
+    let radius = circle.2
+    if !radius.is_finite() || radius <= 1e-5 * diag || radius > 100.0 * diag { return .None }
+    if tilted * 2 >= cluster.len() && height < 0.35 * radius { return .None }
+
+    let max_tol = (0.04 * radius).max(1e-4 * diag)
+    let sum_sq = 0.0
+    let max_err: f64 = 0.0
+    for p in pts {
+        let err = (std.f64.hypot(p.0 - cx, p.1 - cy) - radius).abs()
+        max_err = max_err.max(err)
+        sum_sq += err * err
+    }
+    if max_err > max_tol || (sum_sq / pts.len().to_f64()).sqrt() > (0.02 * radius).max(5e-5 * diag) { return .None }
+
+    let angles: Vec<f64> = Vec.with_capacity(cluster.len())
+    for pid in cluster {
+        let c = patches[pid].centroid
+        angles.push(std.f64.atan2(c.dot(v) - cy, c.dot(u) - cx))
+    }
+    let (full, arc_deg) = arc_of(mut angles)
+    let centroid_tol = if full {
+        max_tol.max(radius * (1.0 - std.f64.cos(std.f64.PI / cluster.len().to_f64())) + 1e-4 * diag)
+    } else {
+        max_tol
+    }
+    for pid in cluster {
+        let c = patches[pid].centroid
+        if (std.f64.hypot(c.dot(u) - cx, c.dot(v) - cy) - radius).abs() > centroid_tol { return .None }
+    }
+    if arc_deg < 175.0 { return .None }
+
+    // A bore's normals point at the axis.
+    let radial_sign = 0.0
+    for pid in cluster {
+        let p = patches[pid].centroid
+        radial_sign += patches[pid].area
+            * ((p.dot(u) - cx) * patches[pid].normal.dot(u) + (p.dot(v) - cy) * patches[pid].normal.dot(v))
+    }
+    let center = u.mul(cx).add_scaled(v, cy).add_scaled(axis, 0.5 * (t_min + t_max))
+    for pid in cluster { claimed[pid] = true }
+    .Some(cylinder_feature(radial_sign < 0.0, axis, center, radius, height, arc_deg, faces.len()))
+}
+
+priv fn detect_cylinders(
+    m: sculta.mesh.PolyMesh,
+    f: Faces,
+    patches: [Patch],
+    patch_of: [u32],
+    adj: Graph,
+    diag: f64,
+    mut claimed: Vec<bool>,
+) -> Vec<CylindricalFeature> {
+    let np = patches.len()
+    let pairs: Vec<u64> = []
+    for fi in 0..m.faces.len() {
+        let pa = patch_of[fi]
+        if pa == NO_PATCH { continue }
+        for nb in adj.of(fi) {
+            let pb = patch_of[nb.to_u64()]
+            if pb != NO_PATCH && pa != pb { pairs.push((pa.to_u64() << 32) | pb.to_u64()) }
+        }
+    }
+    let near = graph(np, mut pairs)
+    let min_cos = std.f64.cos(sculta.math.to_radians(50.0))
+    let max_cos = std.f64.cos(sculta.math.to_radians(1.5))
+    let out: Vec<CylindricalFeature> = []
+    analytic_cylinders(m, f, patch_of, diag, mut claimed, mut out)
+    let in_cluster: Vec<u32> = Vec.filled(np, 0)
+    for p0 in 0..np {
+        if claimed[p0] { continue }
+        // A smoothly curved neighbour gives a candidate axis.
+        for q32 in near.of(p0) {
+            let q = q32.to_u64()
+            if claimed[q] { continue }
+            let dot = patches[p0].normal.dot(patches[q].normal)
+            if dot >= min_cos && dot <= max_cos {
+                let cross = patches[p0].normal.cross(patches[q].normal)
+                if cross.len_sq() > 1e-10 {
+                    if fit_cluster(m, patches, near, p0, canonical_axis(cross), diag, mut claimed, mut in_cluster) is .Some(c) {
+                        out.push(c)
+                    }
+                    break
+                }
+            }
+        }
+    }
+    // Boolean slivers lying on a found cylinder must not show up as planes.
+    if out.len() > 0 {
+        for pid in 0..np {
+            if claimed[pid] { continue }
+            for k in 0..out.len() {
+                let axis = sculta.math.v3(out[k].axis[0], out[k].axis[1], out[k].axis[2])
+                if patches[pid].normal.dot(axis).abs() > 0.06 { continue }
+                let center = sculta.math.v3(out[k].center[0], out[k].center[1], out[k].center[2])
+                let half_h = 0.5 * out[k].height + (1e-3 * diag).max(1e-5)
+                let r_tol = (0.04 * out[k].radius).max(1e-4 * diag)
+                let on = true
+                for fi in patches[pid].faces {
+                    for vi in m.loop_of(fi) {
+                        let d = m.verts[vi.to_u64()].sub(center)
+                        let t = d.dot(axis)
+                        if !(t.abs() <= half_h && (d.add_scaled(axis, -t).len() - out[k].radius).abs() <= r_tol) { on = false }
+                    }
+                }
+                if !on { continue }
+                let d = patches[pid].centroid.sub(center)
+                let sign = d.add_scaled(axis, -d.dot(axis)).dot(patches[pid].normal)
+                if (out[k].kind == "bore" && sign < 0.0) || (out[k].kind == "boss" && sign > 0.0) {
+                    claimed[pid] = true
+                    out[k].face_count += patches[pid].faces.len()
+                    break
+                }
+            }
+        }
+    }
+    // Bores first, then the larger radius, then by position.
+    out.sort_by { a, b => cylinder_order(a, b) }
+    out.truncate(32)
+    out
+}
+
+priv fn cylinder_order(a: CylindricalFeature, b: CylindricalFeature) -> Ordering {
+    let ka: u8 = if a.kind == "bore" { 0 } else { 1 }
+    let kb: u8 = if b.kind == "bore" { 0 } else { 1 }
+    if ka != kb { return ka.cmp(kb) }
+    let keys: [(f64, f64); 4] = [(b.radius, a.radius), (a.center[0], b.center[0]), (a.center[1], b.center[1]), (a.center[2], b.center[2])]
+    for k in keys {
+        let o = sculta.invariants.total_cmp(k.0, k.1)
+        if o != .Equal { return o }
+    }
+    .Equal
+}
+
+/// The point standing for a face in ray queries: its centroid when that lies on the face, else
+/// the centroid of the largest triangle (a concave face can enclose empty space).
+priv fn surface_point(m: sculta.mesh.PolyMesh, fi: u64, centroid: sculta.math.Vec3, tolerance: f64) -> sculta.math.Vec3 {
+    let best = -1.0
+    let point = centroid
+    let tris = m.triangulate_face(fi)
+    for t in tris {
+        let a = m.verts[t[0].to_u64()]
+        let b = m.verts[t[1].to_u64()]
+        let c = m.verts[t[2].to_u64()]
+        let doubled = b.sub(a).cross(c.sub(a))
+        if doubled.normalized().len_sq() < 0.5 { continue }
+        if sculta.spatial.closest_pt_on_tri(centroid, a, b, c).sub(centroid).len() <= tolerance { return centroid }
+        if doubled.len() > best {
+            best = doubled.len()
+            point = a.add(b).add(c).div(3.0)
+        }
+    }
+    point
+}
+
+/// Triangles of the valid faces with their unit normals (zero when degenerate) and a tree.
+priv struct Accel {
+    v: Vec<[sculta.math.Vec3; 3]>
+    n: Vec<sculta.math.Vec3>
+    bb: Vec<sculta.math.Aabb>
+    bvh: sculta.bvh4.Bvh4
+}
+
+priv fn build_accel(m: sculta.mesh.PolyMesh, valid: [bool]) -> Accel {
+    let v: Vec<[sculta.math.Vec3; 3]> = []
+    let n: Vec<sculta.math.Vec3> = []
+    let bb: Vec<sculta.math.Aabb> = []
+    for fi in 0..m.faces.len() {
+        if !valid[fi] { continue }
+        let tris = m.triangulate_face(fi)
+        for t in tris {
+            let a = m.verts[t[0].to_u64()]
+            let b = m.verts[t[1].to_u64()]
+            let c = m.verts[t[2].to_u64()]
+            v.push([a, b, c])
+            n.push(b.sub(a).cross(c.sub(a)).normalized())
+            bb.push(sculta.math.Aabb { min: a.min(b).min(c), max: a.max(b).max(c) })
+        }
+    }
+    let boxes: [sculta.math.Aabb] = bb
+    let bvh = sculta.bvh4.Bvh4.build(boxes.len(), { i => boxes[i] }, { i => boxes[i].min.add(boxes[i].max) })
+    Accel { v, n, bb, bvh }
+}
+
+priv fn on_surface(acc: Accel, p: sculta.math.Vec3, tol: f64) -> bool {
+    let limit = tol * tol
+    let q = sculta.math.Aabb { min: p, max: p }
+    acc.bvh.traverse_closest(q, mut limit, true, { leaf, mut _cur =>
+        for ti in leaf {
+            let i = ti.to_u64()
+            if !acc.bb[i].overlaps(q, tol) { continue }
+            let c = sculta.spatial.closest_pt_on_tri(p, acc.v[i][0], acc.v[i][1], acc.v[i][2])
+            if p.sub(c).len_sq() <= tol * tol { return true }
+        }
+        false
+    })
+}
+
+/// Is the mesh its own mirror image across the middle of its bounds, per axis?
+priv fn detect_symmetry(m: sculta.mesh.PolyMesh, f: Faces, points: [sculta.math.Vec3], bb: sculta.math.Aabb, diag: f64, acc: Accel) -> [bool; 3] {
+    let center = bb.center()
+    let tol = (1e-3 * diag).max(1e-5)
+    let by_x: Vec<(f64, u32)> = []
+    for i in 0..m.verts.len() {
+        if m.verts[i].is_finite() { by_x.push((m.verts[i].x, i.to_u32())) }
+    }
+    by_x.sort_by { a, b => sculta.invariants.total_cmp(a.0, b.0) }
+    let v_stride = std.num.max(m.verts.len() / 2048, 1)
+    let f_stride = std.num.max(m.faces.len() / 1024, 1)
+    let out: [bool; 3] = [false, false, false]
+    for axis: u64 in 0..3 {
+        let checked: u64 = 0
+        let misses: u64 = 0
+        let max_misses = std.num.max((m.verts.len() / v_stride) / 100, 2)
+        let ok = true
+        let vi: u64 = 0
+        while vi < m.verts.len() && ok {
+            let v = m.verts[vi]
+            vi += v_stride
+            if !v.is_finite() { continue }
+            let p = mirror(v, center, axis)
+            checked += 1
+            if !has_vertex(m, by_x, p, tol) && !on_surface(acc, p, tol) {
+                misses += 1
+                if misses > max_misses { ok = false }
+            }
+        }
+        if !ok || checked == 0 || (checked - misses).to_f64() / checked.to_f64() < 0.99 { continue }
+        // Face points too: a lopsided through-hole has all its vertices on the symmetric caps.
+        let seen: u64 = 0
+        let missed: u64 = 0
+        let max_missed = std.num.max((m.faces.len() / f_stride) / 100, 1)
+        let fi: u64 = 0
+        while fi < m.faces.len() && ok {
+            let i = fi
+            fi += f_stride
+            if !f.valid[i] || f.a[i] <= 1e-10 || !points[i].is_finite() { continue }
+            seen += 1
+            if !on_surface(acc, mirror(points[i], center, axis), tol) {
+                missed += 1
+                if missed > max_missed { ok = false }
+            }
+        }
+        out[axis] = ok && (seen == 0 || (seen - missed).to_f64() / seen.to_f64() >= 0.99)
+    }
+    out
+}
+
+priv fn mirror(v: sculta.math.Vec3, c: sculta.math.Vec3, axis: u64) -> sculta.math.Vec3 {
+    sculta.math.v3(
+        if axis == 0 { 2.0 * c.x - v.x } else { v.x },
+        if axis == 1 { 2.0 * c.y - v.y } else { v.y },
+        if axis == 2 { 2.0 * c.z - v.z } else { v.z },
+    )
+}
+
+/// Is some vertex within `tol` of `p`?
+priv fn has_vertex(m: sculta.mesh.PolyMesh, by_x: [(f64, u32)], p: sculta.math.Vec3, tol: f64) -> bool {
+    let lo: u64 = 0
+    let hi = by_x.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if by_x[mid].0 < p.x - tol { lo = mid + 1 } else { hi = mid }
+    }
+    for k in lo..by_x.len() {
+        if by_x[k].0 > p.x + tol { break }
+        if m.verts[by_x[k].1.to_u64()].sub(p).len_sq() <= tol * tol { return true }
+    }
+    false
+}
+
+priv fn ray_tri(orig: sculta.math.Vec3, dir: sculta.math.Vec3, t: [sculta.math.Vec3; 3], t_min: f64, t_max: f64) -> Option<f64> {
+    let e1 = t[1].sub(t[0])
+    let e2 = t[2].sub(t[0])
+    let pvec = dir.cross(e2)
+    let det = e1.dot(pvec)
+    if det.abs() < 1e-12 { return .None }
+    let inv = 1.0 / det
+    let tvec = orig.sub(t[0])
+    let u = tvec.dot(pvec) * inv
+    if !(u >= 0.0 && u <= 1.0) { return .None }
+    let qvec = tvec.cross(e1)
+    let v = dir.dot(qvec) * inv
+    if v < 0.0 || u + v > 1.0 { return .None }
+    let dist = e2.dot(qvec) * inv
+    if dist > t_min && dist < t_max { .Some(dist) } else { .None }
+}
+
+priv fn wall_thickness(f: Faces, points: [sculta.math.Vec3], total_area: f64, diag: f64, acc: Accel) -> Option<WallThicknessReport> {
+    let solid_tris: u64 = 0
+    for n in acc.n { if n.len_sq() >= 0.5 { solid_tris += 1 } }
+    if solid_tris == 0 { return .None }
+    // The largest faces and an even spread of the rest, skipping slivers when others exist.
+    let area_floor = (total_area * 1e-7).max(1e-12)
+    let valid: Vec<u64> = []
+    for fi in 0..f.a.len() { if f.a[fi] >= area_floor && f.n[fi].len_sq() > 0.5 { valid.push(fi) } }
+    if valid.len() == 0 {
+        for fi in 0..f.a.len() { if f.a[fi] > 0.0 && f.n[fi].len_sq() > 0.5 { valid.push(fi) } }
+    }
+    if valid.len() == 0 { return .None }
+    let areas: [f64] = f.a
+    valid.sort_by { x, y => match sculta.invariants.total_cmp(areas[y], areas[x]) { .Equal => x.cmp(y), o => o } }
+    let max_rays: u64 = if solid_tris > 20_000 { 64 } else { 128 }
+    let sample: Vec<u64> = []
+    if valid.len() <= max_rays {
+        sample = valid.clone()
+    } else {
+        let top = max_rays / 3
+        for i in 0..top { sample.push(valid[i]) }
+        let need = max_rays - top
+        let stride = std.num.max((valid.len() - top) / need, 1)
+        let i = top
+        while i < valid.len() && sample.len() < max_rays {
+            sample.push(valid[i])
+            i += stride
+        }
+    }
+    let eps = (1e-5 * diag).max(1e-7)
+    let dist: Vec<f64> = Vec.with_capacity(sample.len())
+    for fi in sample {
+        let fn0 = f.n[fi]
+        let dir = fn0.neg()
+        let orig = points[fi].add_scaled(dir, eps)
+        let best = std.f64.INFINITY
+        let best_dot = 0.0
+        acc.bvh.traverse_ray_ordered(orig, dir, 0.0, mut best, { leaf, mut cur =>
+            for ti in leaf {
+                let i = ti.to_u64()
+                if acc.n[i].len_sq() < 0.5 { continue }
+                if ray_tri(orig, dir, acc.v[i], eps, cur) is .Some(t) {
+                    cur = t
+                    best_dot = acc.n[i].dot(fn0)
+                }
+            }
+        })
+        if best.is_finite() && best_dot < -0.5 { dist.push(best + eps) }
+    }
+    if dist.len() == 0 { return .None }
+    std.slice.sort_f64(mut dist)
+    .Some(WallThicknessReport { min: dist[0], p01: quantile(dist, 0.01), median: quantile(dist, 0.50), samples: dist.len() })
+}
+
+/// Linear interpolation between the closest ranks of sorted `xs`.
+priv fn quantile(xs: [f64], q: f64) -> f64 {
+    let n = xs.len()
+    if n == 1 { return xs[0] }
+    let pos = q * (n - 1).to_f64()
+    let lo = std.num.min(std.f64.floor(pos).to_u64(), n - 1)
+    let hi = std.num.min(std.f64.ceil(pos).to_u64(), n - 1)
+    xs[lo] + (xs[hi] - xs[lo]) * (pos - lo.to_f64())
+}
+
+/// The plane shared exactly by every face of the patch, when they carry one.
+priv fn exact_plane(m: sculta.mesh.PolyMesh, patch: Patch, diag: f64) -> Option<(sculta.math.Vec3, f64)> {
+    if m.surfaces.len() == 0 || patch.faces.len() == 0 { return .None }
+    let first = m.faces[patch.faces[0]]
+    if first.surf == sculta.mesh.NO_SURF || first.surf.to_u64() >= m.surfaces.len() { return .None }
+    let surf = m.surfaces[first.surf.to_u64()]
+    if !(surf.kind is .Plane) { return .None }
+    let tol = (1e-4 * diag).max(1e-7)
+    let n = surf.oriented_normal(surf.origin, first.same_sense)
+    if n.dot(patch.normal) < 0.999 { return .None }
+    for fi in patch.faces {
+        let face = m.faces[fi]
+        if face.surf == sculta.mesh.NO_SURF || face.surf.to_u64() >= m.surfaces.len() { return .None }
+        if !surf.same_oriented_plane(first.same_sense, m.surfaces[face.surf.to_u64()], face.same_sense, tol) { return .None }
+        for vi in m.loop_of(fi) {
+            if m.verts[vi.to_u64()].sub(surf.origin).dot(n).abs() > tol { return .None }
+        }
+    }
+    .Some((n, n.dot(surf.origin)))
+}
+
+priv fn no_features() -> MeshFeatures {
+    MeshFeatures {
+        bbox_min: [0.0, 0.0, 0.0], bbox_max: [0.0, 0.0, 0.0], size: [0.0, 0.0, 0.0], center: [0.0, 0.0, 0.0],
+        symmetry: [false, false, false], planes: [], cylinders: [],
+    }
+}
+
+/// Compile compact, deterministic geometric facts from `mesh`.
+pub fn extract_features(mesh: sculta.mesh.PolyMesh) -> MeshFeatures {
+    let nv = mesh.verts.len()
+    let nf = mesh.faces.len()
+    if nv == 0 || nf == 0 { return no_features() }
+    let f = Faces { valid: Vec.filled(nf, false), n: Vec.filled(nf, sculta.math.ZERO), a: Vec.filled(nf, 0.0), c: Vec.filled(nf, sculta.math.ZERO) }
+    let bb = sculta.math.Aabb.empty()
+    let total_area = 0.0
+    for fi in 0..nf {
+        let l = mesh.loop_of(fi)
+        let ok = l.len() >= 3
+        for vi in l { if vi.to_u64() >= nv || !mesh.verts[vi.to_u64()].is_finite() { ok = false } }
+        if !ok { continue }
+        f.valid[fi] = true
+        for vi in l { bb.include(mesh.verts[vi.to_u64()]) }
+        f.n[fi] = mesh.face_normal(fi)
+        f.a[fi] = mesh.face_area(fi)
+        f.c[fi] = mesh.face_centroid(fi)
+        if f.a[fi].is_finite() { total_area += f.a[fi] }
+    }
+    if !bb.is_valid() || !bb.min.is_finite() || !bb.max.is_finite() { return no_features() }
+    let size = bb.size()
+    let diag = size.len()
+    if !diag.is_finite() || diag <= 1e-12 { return no_features() }
+
+    let adj = face_graph(mesh, f.valid)
+    let patch_of: Vec<u32> = Vec.filled(nf, NO_PATCH)
+    let patches = coplanar_patches(mesh, f, adj, diag, mut patch_of)
+    let claimed: Vec<bool> = Vec.filled(patches.len(), false)
+    let cylinders = detect_cylinders(mesh, f, patches, patch_of, adj, diag, mut claimed)
+
+    let area_floor = (total_area * 1e-5).max(1e-10)
+    let planes: Vec<PlanarRegion> = []
+    for pid in 0..patches.len() {
+        if claimed[pid] || !(patches[pid].area >= area_floor) { continue }
+        let plane = match exact_plane(mesh, patches[pid], diag) {
+            .Some(exact) => exact,
+            .None => (patches[pid].normal, patches[pid].normal.dot(patches[pid].centroid)),
+        }
+        let normal = plane.0
+        planes.push(PlanarRegion {
+            orientation: orient_label(normal), normal: arr(normal), offset: plane.1, area: patches[pid].area,
+            centroid: arr(patches[pid].centroid), bbox_min: arr(patches[pid].bbox.min),
+            bbox_max: arr(patches[pid].bbox.max), span: arr(patches[pid].bbox.size()),
+            face_count: patches[pid].faces.len(),
+        })
+    }
+    planes.sort_by { a, b => plane_order(a, b) }
+    planes.truncate(16)
+
+    // Only faces with more than 3 corners can have their centroid off the surface.
+    let surface_tol = (1e-9 * diag).max(1e-12)
+    let points: Vec<sculta.math.Vec3> = Vec.with_capacity(nf)
+    for fi in 0..nf {
+        points.push(if f.valid[fi] && mesh.faces[fi].n > 3 { surface_point(mesh, fi, f.c[fi], surface_tol) } else { f.c[fi] })
+    }
+    let acc = build_accel(mesh, f.valid)
+    MeshFeatures {
+        bbox_min: arr(bb.min), bbox_max: arr(bb.max), size: arr(size), center: arr(bb.center()),
+        surface_area: total_area,
+        symmetry: detect_symmetry(mesh, f, points, bb, diag, acc),
+        wall_thickness: wall_thickness(f, points, total_area, diag, acc),
+        planes, cylinders,
+    }
+}
+
+priv fn plane_order(a: PlanarRegion, b: PlanarRegion) -> Ordering {
+    let by_area = sculta.invariants.total_cmp(b.area, a.area)
+    if by_area != .Equal { return by_area }
+    let by_side = a.orientation.cmp(b.orientation)
+    if by_side != .Equal { return by_side }
+    sculta.invariants.total_cmp(a.offset, b.offset)
+}
