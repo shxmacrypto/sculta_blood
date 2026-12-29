@@ -43,7 +43,7 @@ pub fn push_usize_str(mut out: str, n: u64) { std.text.push_u64(mut out, n) }
 
 /// The coordinate format of ASCII STL, PLY and OFF: more digits for very small and large values.
 pub fn fmt_coord(v: f64) -> str {
-    if v == 0.0 { return "0.000000".clone() }
+    if v == 0.0 { return "0.000000" }
     let a = if v < 0.0 { -v } else { v }
     std.text.fmt_f64_fixed_ties_even(v, if a < 1e-2 || a >= 1e7 { 9 } else { 6 })
 }
@@ -61,5 +61,5 @@ pub fn path_extension(path: str) -> str {
             dot = i
         }
     }
-    if dot > name_start { path[dot + 1..path.len()].clone() } else { "".clone() }
+    if dot > name_start { path[dot + 1..path.len()].clone() } else { "" }
 }

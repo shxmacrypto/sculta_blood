@@ -76,7 +76,7 @@ priv fn push_coords(mut out: std.bytes.Bytes, p: sculta.math.Vec3) {
 
 /// ASCII STL with `solid <name>`; characters outside `[A-Za-z0-9_]` become `_`.
 pub fn write_stl_ascii_bytes(m: sculta.mesh.PolyMesh, name: str) -> Vec<u8> fails { sculta.Error } {
-    if m.verts.len() == 0 || m.faces.len() == 0 { fail sculta.Error { msg: "cannot export empty mesh to ASCII STL".clone() } }
+    if m.verts.len() == 0 || m.faces.len() == 0 { fail sculta.Error { msg: "cannot export empty mesh to ASCII STL" } }
     let clean = std.bytes.Bytes.with_capacity(name.len())
     for c in name.chars() {
         let keep = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'

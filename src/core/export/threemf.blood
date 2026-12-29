@@ -86,7 +86,7 @@ pub fn write_3mf_bytes(m: sculta.mesh.PolyMesh) -> Vec<u8> fails { sculta.Error 
 
 /// 3MF declaring `unit`; coordinates are not scaled.
 pub fn write_3mf_bytes_with_unit(m: sculta.mesh.PolyMesh, unit: sculta.units.Unit) -> Vec<u8> fails { sculta.Error } {
-    if m.faces.len() == 0 || m.verts.len() == 0 { fail sculta.Error { msg: "cannot export empty mesh to 3MF".clone() } }
+    if m.faces.len() == 0 || m.verts.len() == 0 { fail sculta.Error { msg: "cannot export empty mesh to 3MF" } }
     let z = start_3mf(unit, m.verts.len() * 54 + m.corners.len() * 42)
     z.out.push_str(r#"<object id="1" type="model">"#)
     push_3mf_mesh(mut z.out, m)
@@ -103,7 +103,7 @@ pub fn write_scene_3mf_bytes_with_unit(parts: [(str, view sculta.mesh.PolyMesh)]
         used.push(i)
         size += parts[i].1.verts.len() * 54 + parts[i].1.corners.len() * 42 + 128
     }
-    if used.len() == 0 { fail sculta.Error { msg: "cannot export empty scene to 3MF".clone() } }
+    if used.len() == 0 { fail sculta.Error { msg: "cannot export empty scene to 3MF" } }
     let z = start_3mf(unit, size)
     for k in 0..used.len() {
         z.out.push_str(r#"<object id=""#)

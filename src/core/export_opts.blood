@@ -151,7 +151,7 @@ pub fn write_glb_bytes_opts_named(m: sculta.mesh.PolyMesh, opts: GlbOptions, nam
             nodes.push(GlbNode { name: name.clone(), mesh: m, translation: [0.0, 0.0, 0.0], extras: move extras })
             write_nodes(nodes, opts, false, decal_list(m, opts.yup, mpu, name, true)) catch {
                 sculta.Error { msg } => {
-                    if msg.starts_with("scene had no") || msg == "cannot export empty scene to GLB" { fail sculta.Error { msg: "cannot export empty mesh to GLB".clone() } }
+                    if msg.starts_with("scene had no") || msg == "cannot export empty scene to GLB" { fail sculta.Error { msg: "cannot export empty mesh to GLB" } }
                     fail sculta.Error { msg: msg.clone() }
                 },
             }

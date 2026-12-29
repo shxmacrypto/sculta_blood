@@ -31,7 +31,7 @@ fn count_of(haystack: str, needle: str) -> u64 { haystack.split(needle).len() - 
 /// The message of a failure, "" on success.
 fn failure(r: Result<Vec<u8>, sculta.Error>) -> str {
     match r {
-        .Ok(_) => "".clone(),
+        .Ok(_) => "",
         .Err(e) => e.msg.clone(),
     }
 }
@@ -58,9 +58,9 @@ test "scene OBJ offsets indices and skips empty meshes" {
     let a = box_mesh(1.0, 1.0, 1.0)
     let empty = sculta.mesh.PolyMesh.new()
     let parts: Vec<(str, view sculta.mesh.PolyMesh)> = []
-    parts.push(("left wing".clone(), a))
-    parts.push(("nothing".clone(), empty))
-    parts.push(("".clone(), a))
+    parts.push(("left wing", a))
+    parts.push(("nothing", empty))
+    parts.push(("", a))
     let obj = text_of(write_scene_obj_bytes(parts.view_of())?)
     assert(obj.contains("\no left_wing\n"))
     assert(obj.contains("\no part\n"))
@@ -95,8 +95,8 @@ test "3MF changes only its unit label" {
 test "scene 3MF names and escapes each object" {
     let a = box_mesh(1.0, 1.0, 1.0)
     let parts: Vec<(str, view sculta.mesh.PolyMesh)> = []
-    parts.push(("a<\"b\">&".clone(), a))
-    parts.push(("c".clone(), a))
+    parts.push(("a<\"b\">&", a))
+    parts.push(("c", a))
     let t = text_of(write_scene_3mf_bytes_with_unit(parts.view_of(), .Millimeter)?)
     assert(t.contains(r#"<object id="1" name="a&lt;&quot;b&quot;&gt;&amp;" type="model">"#))
     assert(t.contains(r#"<item objectid="2"/>"#))
@@ -216,14 +216,14 @@ test "a single part keeps the given name" {
     let m = box_mesh(1.0, 1.0, 1.0)
     let j = json_of(write_named_glb_bytes(m, true, .Meter, "first \"part\"")?.view_of())
     let name = j.get("nodes")?.at(0)?.get("name")?
-    assert((name.as_str()) == (.Some("first \"part\"".clone())))
-    assert((j.get("meshes")?.at(0)?.get("name")?.as_str()) == (.Some("first \"part\"".clone())))
+    assert((name.as_str()) == (.Some("first \"part\"")))
+    assert((j.get("meshes")?.at(0)?.get("name")?.as_str()) == (.Some("first \"part\"")))
 }
 
 test "scene GLB scales node translations" {
     let m = box_mesh(100.0, 50.0, 20.0)
     let parts: Vec<NamedPart> = []
-    parts.push(NamedPart { name: "slab".clone(), mesh: m, translation: [1000.0, 0.0, 0.0] })
+    parts.push(NamedPart { name: "slab", mesh: m, translation: [1000.0, 0.0, 0.0] })
     let text = text_of(write_scene_glb_bytes_with_unit(parts.view_of(), true, .Millimeter)?)
     assert(text.contains("\"translation\":[1.0,0.0,"))
 }
@@ -240,7 +240,7 @@ test "export settings move the pivot and stamp provenance" {
     let based = sculta.export_opts.GlbOptions { yup: true, unit: .Meter, settings }
     let glb = sculta.export_opts.write_glb_bytes_opts_named(m, based, "bolt")?
     let j = json_of(glb.view_of())
-    assert((j.get("nodes")?.at(0)?.get("name")?.as_str()) == (.Some("bolt".clone())))
+    assert((j.get("nodes")?.at(0)?.get("name")?.as_str()) == (.Some("bolt")))
     assert(text_of(glb.clone()).contains("\"translation\":[3.0,4.0,-4.0]"))
 }
 
@@ -248,11 +248,11 @@ test "provenance can be added to a finished file" {
     let m = box_mesh(1.0, 1.0, 1.0)
     let glb = write_named_glb_bytes(m, true, .Meter, "lid")?
     let extras: Vec<(str, str)> = []
-    extras.push(("lid".clone(), "{\"k\":1}".clone()))
+    extras.push(("lid", "{\"k\":1}"))
     let out = add_glb_provenance(glb.view_of(), .Millimeter, extras.view_of())?
     assert((out.len() % 4) == (0))
     let j = json_of(out.view_of())
-    assert((j.get("asset")?.get("extras")?.get("sculta_unit")?.as_str()) == (.Some("mm".clone())))
+    assert((j.get("asset")?.get("extras")?.get("sculta_unit")?.as_str()) == (.Some("mm")))
     assert((j.get("nodes")?.at(0)?.get("extras")?.get("k")?.as_u64()) == (.Some(1)))
     assert((failure(try add_glb_provenance(glb.view_of()[0..10], .Meter, extras.view_of()))) == ("not a binary glTF file"))
 }

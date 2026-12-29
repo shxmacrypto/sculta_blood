@@ -93,7 +93,7 @@ priv fn push_ply_header(mut out: std.bytes.Bytes, format: str, verts: u64, faces
 
 /// Binary little-endian PLY.
 pub fn write_ply_bytes(m: sculta.mesh.PolyMesh) -> Vec<u8> fails { sculta.Error } {
-    if m.verts.len() == 0 || m.faces.len() == 0 { fail sculta.Error { msg: "cannot export empty mesh to PLY".clone() } }
+    if m.verts.len() == 0 || m.faces.len() == 0 { fail sculta.Error { msg: "cannot export empty mesh to PLY" } }
     let colors = vertex_colors(m)
     let faces = ply_faces(m)
     let out = std.bytes.Bytes.with_capacity(256 + m.verts.len() * 16 + faces.len() * 17)
@@ -139,7 +139,7 @@ priv fn push_face_line(mut out: std.bytes.Bytes, ring: [u32]) {
 }
 
 pub fn write_ply_ascii_bytes(m: sculta.mesh.PolyMesh) -> Vec<u8> fails { sculta.Error } {
-    if m.verts.len() == 0 || m.faces.len() == 0 { fail sculta.Error { msg: "cannot export empty mesh to PLY".clone() } }
+    if m.verts.len() == 0 || m.faces.len() == 0 { fail sculta.Error { msg: "cannot export empty mesh to PLY" } }
     let colors = vertex_colors(m)
     let faces = ply_faces(m)
     let out = std.bytes.Bytes.with_capacity(256 + m.verts.len() * 40 + faces.len() * 24)
@@ -151,7 +151,7 @@ pub fn write_ply_ascii_bytes(m: sculta.mesh.PolyMesh) -> Vec<u8> fails { sculta.
 
 /// Geomview OFF, `COFF` when vertices carry colours.
 pub fn write_off_bytes(m: sculta.mesh.PolyMesh) -> Vec<u8> fails { sculta.Error } {
-    if m.verts.len() == 0 || m.faces.len() == 0 { fail sculta.Error { msg: "cannot export empty mesh to OFF".clone() } }
+    if m.verts.len() == 0 || m.faces.len() == 0 { fail sculta.Error { msg: "cannot export empty mesh to OFF" } }
     let colors = vertex_colors(m)
     let out = std.bytes.Bytes.with_capacity(64 + m.verts.len() * 36 + m.faces.len() * 24)
     out.push_str(if colors.is_some() { "COFF\n" } else { "OFF\n" })

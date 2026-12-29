@@ -56,7 +56,7 @@ pub fn write_indexed_triangles_bytes(m: sculta.mesh.PolyMesh, map_pos: (sculta.m
     let nv = m.verts.len()
     if nv > 0xffffffff { fail sculta.Error { msg: "mesh has $nv vertices, exceeding u32 index limit" } }
     let indices = triangle_indices(m)
-    if indices.len() > 0xffffffff { fail sculta.Error { msg: "mesh triangle index count exceeds u32".clone() } }
+    if indices.len() > 0xffffffff { fail sculta.Error { msg: "mesh triangle index count exceeds u32" } }
     let out = std.bytes.Bytes.with_capacity(8 + nv * 12 + indices.len() * 4)
     out.push_u32_le(nv.to_u32())
     out.push_u32_le(indices.len().to_u32())

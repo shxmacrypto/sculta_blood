@@ -1,12 +1,12 @@
 namespace sculta.export
 
 priv fn blender_bin() -> str needs { std.sys.Env } {
-    let set = std.sys.Env.var("BLENDER_BIN") ?? "".clone()
-    if set.trim().is_empty() { "blender".clone() } else { set.clone() }
+    let set = std.sys.Env.var("BLENDER_BIN") ?? ""
+    if set.trim().is_empty() { "blender" } else { set.clone() }
 }
 
 priv fn timeout_secs() -> u64 needs { std.sys.Env } {
-    let text = std.sys.Env.var("BLENDER_TIMEOUT_SECS") ?? "".clone()
+    let text = std.sys.Env.var("BLENDER_TIMEOUT_SECS") ?? ""
     let v = std.num.parse_u64(text) ?? 60
     std.num.clamp(v, 5, 600)
 }

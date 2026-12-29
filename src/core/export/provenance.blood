@@ -22,7 +22,7 @@ priv fn merge_object(v: Option<view std.json.Value>, set: [(str, str)]) -> str {
         if i > 0 { out.push_byte(',') }
         push_json_str(mut out, names[i])
         out.push_byte(':')
-        out.push_str(members.lookup(names[i]) ?? "null".clone())
+        out.push_str(members.lookup(names[i]) ?? "null")
     }
     out.push_byte('}')
     std.text.from_utf8_lossy(out)
@@ -41,30 +41,30 @@ priv fn read_u32(b: [u8], at: u64) -> u64 {
 /// Stamp the unit and engine version on `asset.extras`, world-space decals on
 /// `asset.extras.sculta_decals`, and `extras` on each named part node of a finished `.glb`.
 pub fn add_glb_provenance_with_decals(glb: [u8], unit: sculta.units.Unit, node_extras: [(str, str)], asset_decals: [str]) -> Vec<u8> fails { sculta.Error } {
-    if glb.len() < 20 || read_u32(glb, 0) != 0x46546c67 || read_u32(glb, 16) != 0x4e4f534a { fail sculta.Error { msg: "not a binary glTF file".clone() } }
+    if glb.len() < 20 || read_u32(glb, 0) != 0x46546c67 || read_u32(glb, 16) != 0x4e4f534a { fail sculta.Error { msg: "not a binary glTF file" } }
     let json_len = read_u32(glb, 12)
-    if json_len > glb.len() - 20 { fail sculta.Error { msg: "truncated glTF JSON chunk".clone() } }
+    if json_len > glb.len() - 20 { fail sculta.Error { msg: "truncated glTF JSON chunk" } }
     let json_end = 20 + json_len
     let root = std.json.Value.parse_bytes(glb[20..json_end]) catch {
-        std.json.Bad { .. } => fail sculta.Error { msg: "glTF JSON: invalid JSON".clone() },
+        std.json.Bad { .. } => fail sculta.Error { msg: "glTF JSON: invalid JSON" },
     }
 
     let asset = root.get_view("asset")
     let extras_set: Vec<(str, str)> = []
-    extras_set.push(("sculta_unit".clone(), quoted(unit.symbol())))
-    extras_set.push(("sculta_version".clone(), quoted(sculta.VERSION)))
+    extras_set.push(("sculta_unit", quoted(unit.symbol())))
+    extras_set.push(("sculta_version", quoted(sculta.VERSION)))
     if asset_decals.len() > 0 {
         let list: Vec<str> = []
         for d in asset_decals { list.push(d.clone()) }
-        extras_set.push(("sculta_decals".clone(), "[${std.text.join(list, ",")}]"))
+        extras_set.push(("sculta_decals", "[${std.text.join(list, ",")}]"))
     }
     let old_extras: Option<view std.json.Value> = .None
     if asset is .Some(a) { old_extras = a.get_view("extras") }
     let asset_set: Vec<(str, str)> = []
-    asset_set.push(("generator".clone(), quoted("sculta-core ${sculta.VERSION}")))
-    asset_set.push(("extras".clone(), merge_object(old_extras, extras_set.view_of())))
+    asset_set.push(("generator", quoted("sculta-core ${sculta.VERSION}")))
+    asset_set.push(("extras", merge_object(old_extras, extras_set.view_of())))
     let root_set: Vec<(str, str)> = []
-    root_set.push(("asset".clone(), merge_object(asset, asset_set.view_of())))
+    root_set.push(("asset", merge_object(asset, asset_set.view_of())))
 
     if node_extras.len() > 0 {
         if root.get_view("nodes") is .Some(nodes) {
@@ -94,11 +94,11 @@ pub fn add_glb_provenance_with_decals(glb: [u8], unit: sculta.units.Unit, node_e
                     texts.push(n.encode())
                 } else {
                     let set: Vec<(str, str)> = []
-                    set.push(("extras".clone(), node_extras[chosen[i].to_u64()].1.clone()))
+                    set.push(("extras", node_extras[chosen[i].to_u64()].1.clone()))
                     texts.push(merge_object(.Some(n), set.view_of()))
                 }
             }
-            root_set.push(("nodes".clone(), "[${std.text.join(texts, ",")}]"))
+            root_set.push(("nodes", "[${std.text.join(texts, ",")}]"))
         }
     }
 

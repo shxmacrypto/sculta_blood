@@ -119,14 +119,14 @@ pub fn write_scene_obj_bytes(parts: [(str, view sculta.mesh.PolyMesh)]) -> Vec<u
 
 /// Several named objects in one OBJ, each under its own `o` line.
 pub fn write_scene_obj_bytes_with_yup(parts: [(str, view sculta.mesh.PolyMesh)], yup: bool) -> Vec<u8> fails { sculta.Error } {
-    if parts.len() == 0 { fail sculta.Error { msg: "cannot export empty scene to OBJ".clone() } }
+    if parts.len() == 0 { fail sculta.Error { msg: "cannot export empty scene to OBJ" } }
     let total_v: u64 = 0
     let total_f: u64 = 0
     for i in 0..parts.len() {
         total_v += parts[i].1.verts.len()
         total_f += parts[i].1.faces.len()
     }
-    if total_v == 0 || total_f == 0 { fail sculta.Error { msg: "scene had no non-empty meshes to export".clone() } }
+    if total_v == 0 || total_f == 0 { fail sculta.Error { msg: "scene had no non-empty meshes to export" } }
     let out = std.bytes.Bytes.with_capacity(total_v * 64 + total_f * 32 + parts.len() * 24 + 64)
     out.push_str(if yup { "# Exported by sculta-core 0.4 (multi-object scene)\n# up: Y\n" } else { "# Exported by sculta-core 0.4 (multi-object scene)\n# up: Z\n" })
     let off = ObjOffsets {}
