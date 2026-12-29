@@ -88,3 +88,24 @@ test "loft ring with a wall matches reference" {
     let c = make_loft_ext([(0.0, r.clone()), (1.0, w), (2.0, r.clone())], 32, 0.1, true, 0)?
     assert matches(c, 24, 24, 0.8403358897943695, 24.559489268876984)
 }
+
+test "spur gears match reference" {
+    let o = make_gear(12, 1.0, 2.0, 20.0, 1.5, 0)?
+    assert matches(o, 352, 528, 199.3039322825655, 374.8279741795932)
+    let p = make_gear(20, 0.5, 1.0, 20.0, 0.0, 0)?
+    assert matches(p, 480, 242, 76.02017173234906, 217.7145613552398)
+    let e = try make_gear(3, 1.0, 1.0, 20.0, 0.0, 0)
+    assert e.is_err()
+    assert (try make_gear(12, 1.0, 1.0, 20.0, 50.0, 0)).is_err()
+}
+
+test "other gears are closed solids" {
+    let h = make_gear_helical(14, 1.0, 4.0, 20.0, 2.0, 25.0, .None, 0)?
+    assert closed(h) && volume(h) > 0.0
+    let i = make_gear_internal(24, 1.0, 2.0, 20.0, 2.0, 0)?
+    assert closed(i) && volume(i) > 0.0
+    let b = make_bevel_gear(16, 1.0, 45.0, 3.0, 20.0, 1.0, 0)?
+    assert closed(b) && volume(b) > 0.0
+    let w = make_worm(1.0, 2, 12.0, 0.0, 0)?
+    assert closed(w) && volume(w) > 0.0
+}
