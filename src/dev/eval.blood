@@ -20,6 +20,11 @@ fn run(args: [str]) -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Ma
     let out: Vec<str> = []
     let gbnf = false
     let whole = false
+    let critique = false
+    let lint = sculta.invariants.LintOptions {}
+    let raw_box = false
+    let apart = false
+    let near: Option<f64> = .None
     let i: u64 = 1
     while i < args.len() {
         let value: str = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
@@ -29,6 +34,9 @@ fn run(args: [str]) -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Ma
             "--no-fs" => { sc.allow_fs_import = false }
             "--gbnf" => { gbnf = true }
             "--scene" => { whole = true }
+            "--critique" => { critique = true }
+            "--raw-box" => { raw_box = true }
+            "--report-disjoint" => { apart = true }
             "--topic" | "--unit" | "-u" | "--dialect" | "--out" | "--fs-root" | "--allow-import-dir" | "--chord-tol" | "--profile" | "--contact-tolerance" | "--smooth" | "--pivot" => {
                 i += 1
                 match args[i - 1] {
@@ -41,6 +49,8 @@ fn run(args: [str]) -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Ma
                     "--chord-tol" => sc.set_chord_tol((try std.num.parse_f64(value)).ok())
                     "--unit" | "-u" => { sc.set_unit(sculta.units.Unit.parse(value) catch { e => { return complain(e.msg) } }) }
                     "--dialect" => { dialect = sculta.lang.Dialect.parse_name(value) catch { e => { return complain(e.msg) } } }
+                    "--profile" => { lint = sculta.invariants.LintOptions.for_profile(sculta.invariants.LintProfile.parse(value) catch { e => { return complain(e.msg) } }) }
+                    "--contact-tolerance" => { near = (try std.num.parse_f64(value)).ok() }
                     _ => {}
                 }
             }
@@ -69,7 +79,14 @@ fn run(args: [str]) -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Ma
                 let wrote = if whole { (try sc.export_scene_path(o)).is_ok() } else { (try sc.export(o, .None)).is_ok() }
                 if !wrote { return complain("export failed: $o") }
             }
-            std.sys.Stdio.write_out("${seen.to_json()}\n")?
+            let answer = seen.to_json()
+            if critique {
+                lint.include_raw_box = raw_box
+                lint.report_disjoint = apart
+                lint.contact_tolerance = near
+                answer = "${answer[..answer.len() - 1]},\"lint\":${sculta.cli.lint_json(sc.lint(lint))}}"
+            }
+            std.sys.Stdio.write_out("$answer\n")?
             if sc.strict_manifold && !seen.ok { 3 } else { 0 }
         }
         .Err(e) => {
