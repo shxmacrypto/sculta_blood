@@ -1,0 +1,92 @@
+namespace sculta.curves
+
+priv fn p(x: f64, y: f64) -> sculta.math.Vec3 { sculta.math.v3(x, y, 0.5) }
+
+priv fn tube(path: [sculta.math.Vec3], closed: bool) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    make_tube_tapered(path, 0.2, 8, closed, 1.0, .None, SweepCap.Flat, 1)?
+}
+
+priv fn same(a: [sculta.math.Vec3], b: [sculta.math.Vec3]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].sub(b[i]).len() != 0.0 { return false } }
+    true
+}
+
+priv fn refusal(path: [sculta.math.Vec3], closed: bool) -> str {
+    let got = try tube(path, closed)
+    match got {
+        .Ok(_) => "",
+        .Err(e) => match e { sculta.Error { msg: why } => why.clone() },
+    }
+}
+
+test "tapered tube path drops repeats and detects loops" {
+    let a = p(0.0, 0.0)
+    let b = p(3.0, 0.0)
+    let c = p(3.0, 4.0)
+    // Repeats are judged against radius * 1e-6 = 2e-7.
+    let near = p(1.5e-7, 0.0)
+    let apart = p(-3e-7, 0.0)
+    let plain: Vec<sculta.math.Vec3> = [a, b, c]
+    let repeated: Vec<sculta.math.Vec3> = [a, near, a, b, b, c, c]
+    let looped: Vec<sculta.math.Vec3> = [a, b, c, near]
+    let bend = tube(plain, false)?
+    assert same(tube(repeated, false)?.verts, bend.verts)
+    let ring = tube(plain, true)?
+    assert same(tube(looped, false)?.verts, ring.verts)
+
+    // Each step is under the tolerance, but the third point is not close to the last one kept.
+    let creep: Vec<sculta.math.Vec3> = [a, near, p(3e-7, 0.0)]
+    let kept: Vec<sculta.math.Vec3> = [a, p(3e-7, 0.0)]
+    let got = distinct_tube_path(creep, 0.2, false)?
+    assert same(got.0, kept) && !got.1
+    let open: Vec<sculta.math.Vec3> = [a, b, c, apart]
+    let got2 = distinct_tube_path(open, 0.2, false)?
+    assert same(got2.0, open) && !got2.1
+
+    let dot: Vec<sculta.math.Vec3> = [b, b, b, b]
+    let two: Vec<sculta.math.Vec3> = [a, b, b]
+    let tiny: Vec<sculta.math.Vec3> = [a, b, near]
+    assert refusal(dot, false).contains("only 1 distinct point(s)")
+    assert refusal(two, true).contains("only 2 distinct point(s)")
+    assert refusal(tiny, false).contains("only 2 distinct point(s)") || refusal(tiny, false) == ""
+    let bad: Vec<sculta.math.Vec3> = [a, a, p(std.f64.INFINITY, 0.0), p(std.f64.NAN, 0.0)]
+    assert refusal(bad, false).contains("path point 2 is not finite")
+}
+
+test "sorted hole bridging and NURBS keep exact geometry" {
+    let outer: Vec<(f64, f64)> = []
+    for i in 0..32 {
+        let (s, c) = std.f64.sin_cos(std.f64.TAU * i.to_f64() / 32.0)
+        outer.push((6.0 * c, 6.0 * s))
+    }
+    let holes: Vec<Vec<(f64, f64)>> = []
+    let expected = poly_area_2d(outer).abs()
+    for h in 0..6 {
+        let (hs, hc) = std.f64.sin_cos(std.f64.TAU * h.to_f64() / 6.0)
+        let hole: Vec<(f64, f64)> = []
+        for j in 0..16 {
+            let (s, c) = std.f64.sin_cos(std.f64.TAU * j.to_f64() / 16.0)
+            hole.push((3.5 * hc + 0.6 * c, 3.5 * hs + 0.6 * s))
+        }
+        expected -= poly_area_2d(hole).abs()
+        holes.push(move hole)
+    }
+    let mesh = make_extrude_2d_with_holes(outer, holes, 0.0, 2.0, 1)?
+    assert (mesh.signed_volume() - 2.0 * expected).abs() < 1e-6
+
+    let ctrl: Vec<sculta.math.Vec3> = []
+    for i in 0..12 {
+        let (s, _) = std.f64.sin_cos(i.to_f64() * 0.4)
+        let (_, c) = std.f64.sin_cos(i.to_f64() * 0.2)
+        ctrl.push(sculta.math.v3(i.to_f64(), s, c))
+    }
+    let weights: Vec<f64> = [1.0, 1.5, 0.8, 1.2, 1.0, 2.0, 1.0, 0.7, 1.3, 1.0, 1.1, 1.0]
+    for deg in 1..=5 {
+        let pts = eval_nurbs_3d(ctrl, .Some(weights), deg, 32)?
+        assert pts.len() == 33
+        assert pts[0].sub(ctrl[0]).len() < 1e-9
+        assert pts[32].sub(ctrl[11]).len() == 0.0
+        for q in pts { assert q.is_finite() }
+    }
+}

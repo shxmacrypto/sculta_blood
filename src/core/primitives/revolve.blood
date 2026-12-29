@@ -1,0 +1,366 @@
+namespace sculta.primitives
+
+/// Guidance for an open outline that looks like a ring cross-section but fills its centre.
+priv fn revolve_fill_warning(pts: [(f64, f64)]) -> Option<str> {
+    if pts.len() < 3 { return .None }
+    let (r0, z0) = pts[0]
+    let (r1, z1) = pts[pts.len() - 1]
+    if r0 <= 1e-7 || r1 <= 1e-7 || z0 == z1 { return .None }
+    let side: u8 = 0
+    for i in 1..pts.len() - 1 {
+        let (r, z) = pts[i]
+        let t = (z - z0) / (z1 - z0)
+        if r <= 1e-7 || !(t >= 0.0 && t <= 1.0) { return .None }
+        let dr = r - r0
+        let closing = (r1 - r0) * t
+        let delta = dr - closing
+        if delta.abs() <= 1e-12 * dr.abs().max(closing.abs()) { return .None }
+        let now = if delta > 0.0 { 1 } else { 2 }
+        if side != 0 && side != now { return .None }
+        side = now
+    }
+    .Some("The open revolve profile never reaches r=0, so both ends were joined to the axis. For a hollow ring, end the profile on its first point ($r0, $z0).")
+}
+
+/// Revolve a (radius, z) profile around Z. Open profiles close to the axis; repeat the first
+/// point to revolve a closed loop with a hollow centre.
+pub fn make_revolve(profile: [(f64, f64)], segs: u64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let r = make_revolve_with_max_segs(profile, segs, 128, op_id)?
+    let (m, _) = move r
+    m
+}
+
+/// `make_revolve` with guidance when an open outline fills the centre.
+pub fn make_revolve_with_warning(profile: [(f64, f64)], segs: u64, op_id: u32) -> (sculta.mesh.PolyMesh, Option<str>) fails { sculta.Error } {
+    make_revolve_with_max_segs(profile, segs, 128, op_id)?
+}
+
+/// Faces of one profile edge: the edge from point `from` to point `to`.
+@derive(Copy)
+struct Band { from: u64, to: u64, first: u64, count: u64 }
+
+pub fn make_revolve_with_max_segs(profile: [(f64, f64)], segs_in: u64, max_segs: u64, op_id: u32) -> (sculta.mesh.PolyMesh, Option<str>) fails { sculta.Error } {
+    if profile.len() < 2 { fail sculta.Error { msg: "revolve profile requires at least 2 (r, z) points" } }
+    for i in 0..profile.len() {
+        let (r, z) = profile[i]
+        if !r.is_finite() || !z.is_finite() { fail sculta.Error { msg: "revolve: profile point $i is not finite (r=$r, z=$z)" } }
+    }
+    for i in 0..profile.len() {
+        let r = profile[i].0
+        if r < 0.0 { fail sculta.Error { msg: "revolve: profile point $i has a negative radius ($r); keep the outline at r >= 0" } }
+    }
+    let segs = clamp_count(segs_in, 3, clamp_count(max_segs, 3, MAX_CHORD_SEGS))
+    // Drop consecutive duplicates, then join open ends to the axis.
+    let clean: Vec<(f64, f64)> = []
+    for p in profile {
+        let r = p.0.max(0.0)
+        if clean.len() > 0 {
+            let q = clean[clean.len() - 1]
+            if std.f64.hypot(q.0 - r, q.1 - p.1) < 1e-9 { continue }
+        }
+        clean.push((r, p.1))
+    }
+    if clean.len() < 2 { fail sculta.Error { msg: "revolve profile collapsed to fewer than 2 distinct points" } }
+    let head = clean[0]
+    let last = clean[clean.len() - 1]
+    let closed = std.f64.hypot(head.0 - last.0, head.1 - last.1) < 1e-7
+    let warning: Option<str> = if closed { .None } else { revolve_fill_warning(clean) }
+    let pts: Vec<(f64, f64)> = []
+    if !closed && head.0 > 1e-7 { pts.push((0.0, head.1)) }
+    for p in clean { pts.push(p) }
+    if closed {
+        pts.truncate(pts.len() - 1)
+    } else if last.0 > 1e-7 {
+        pts.push((0.0, last.1))
+    }
+
+    let m = sculta.mesh.PolyMesh.new()
+    let n = pts.len()
+    // First vertex of each ring and whether it is a single pole.
+    let start: Vec<u32> = Vec.with_capacity(n)
+    let pole: Vec<bool> = Vec.with_capacity(n)
+    for p in pts {
+        if p.0 <= 1e-7 {
+            start.push(m.add_vert(sculta.math.v3(0.0, 0.0, p.1)))
+            pole.push(true)
+        } else {
+            start.push(ring_of(mut m, segs, p.0, p.1))
+            pole.push(false)
+        }
+    }
+    let t_cap = tag(mut m, "cap")
+    let t_prof = tag(mut m, "profile")
+    let none = sculta.mesh.NO_SURF
+    let bands: Vec<Band> = []
+    let edges = if closed { n } else { n - 1 }
+    for i in 0..edges {
+        let ni = (i + 1) % n
+        if pole[i] && pole[ni] { continue }
+        let first = m.faces.len()
+        let a = start[i]
+        let b = start[ni]
+        for j in 0..segs {
+            let k = j.to_u32()
+            let nk = ((j + 1) % segs).to_u32()
+            if pole[i] {
+                let _ = face(mut m, [a, b + nk, b + k], op_id, t_cap, none)
+            } else if pole[ni] {
+                let _ = face(mut m, [a + k, a + nk, b], op_id, t_cap, none)
+            } else {
+                let _ = face(mut m, [a + k, a + nk, b + nk, b + k], op_id, t_prof, none)
+            }
+        }
+        bands.push(Band { from: i, to: ni, first, count: segs })
+    }
+    let _ = m.ensure_outward_winding()
+    if segs >= sculta.analytic.MIN_ANALYTIC_CURVED_SEGS { tag_revolve_surfaces(mut m, pts, bands) }
+    (m, warning)
+}
+
+priv fn mean_radius(poly: [(f64, f64)], count: u64, rc: f64, zc: f64) -> f64 {
+    let sum = 0.0
+    for i in 0..count { sum += std.f64.hypot(poly[i].0 - rc, poly[i].1 - zc) }
+    sum / count.to_f64()
+}
+
+/// A sphere or torus through the profile points of bands [from, to).
+priv fn fit_arc(pts: [(f64, f64)], bands: [Band], from: u64, to: u64) -> Option<sculta.analytic.Surface> {
+    if to < from + 3 { return .None }
+    let n = to - from
+    let poly: Vec<(f64, f64)> = Vec.with_capacity(n + 1)
+    poly.push(pts[bands[from].from])
+    for b in from..to { poly.push(pts[bands[b].to]) }
+    let r_min = std.f64.INFINITY
+    let r_max = std.f64.NEG_INFINITY
+    let z_min = std.f64.INFINITY
+    let z_max = std.f64.NEG_INFINITY
+    for p in poly {
+        r_min = r_min.min(p.0)
+        r_max = r_max.max(p.0)
+        z_min = z_min.min(p.1)
+        z_max = z_max.max(p.1)
+    }
+    let span = std.f64.hypot(r_max - r_min, z_max - z_min)
+    if !span.is_finite() || span <= 1e-7 { return .None }
+    let ring = std.f64.hypot(poly[n].0 - poly[0].0, poly[n].1 - poly[0].1) <= 1e-5 * span
+    let i1 = if ring { n / 3 } else { n / 2 }
+    let i2 = if ring { 2 * n / 3 } else { n }
+    if i1 == 0 || i1 == i2 || i2 == 0 { return .None }
+    let (r0, z0) = poly[0]
+    let ar = poly[i1].0 - r0
+    let az = poly[i1].1 - z0
+    let br = poly[i2].0 - r0
+    let bz = poly[i2].1 - z0
+    let det = 2.0 * (ar * bz - az * br)
+    if !det.is_finite() || det.abs() <= 1e-12 * span * span { return .None }
+    let a2 = ar * ar + az * az
+    let b2 = br * br + bz * bz
+    let rc = r0 + (bz * a2 - az * b2) / det
+    let zc = z0 + (ar * b2 - br * a2) / det
+    let count = if ring { n } else { n + 1 }
+    // Two Gauss-Newton radial polish steps.
+    for _ in 0..2 {
+        let est = mean_radius(poly, count, rc, zc)
+        if !est.is_finite() || est <= 1e-7 { return .None }
+        let j00 = 0.0
+        let j01 = 0.0
+        let j11 = 0.0
+        let g0 = 0.0
+        let g1 = 0.0
+        for i in 0..count {
+            let dr = rc - poly[i].0
+            let dz = zc - poly[i].1
+            let d = std.f64.hypot(dr, dz)
+            if d <= 1e-12 { return .None }
+            let jr = dr / d
+            let jz = dz / d
+            let err = d - est
+            j00 += jr * jr
+            j01 += jr * jz
+            j11 += jz * jz
+            g0 += jr * err
+            g1 += jz * err
+        }
+        let det_j = j00 * j11 - j01 * j01
+        if det_j > 1e-9 {
+            rc -= (j11 * g0 - j01 * g1) / det_j
+            zc -= (j00 * g1 - j01 * g0) / det_j
+        }
+    }
+    let rad = mean_radius(poly, count, rc, zc)
+    if !rad.is_finite() || rad <= 1e-7 || rad > 1e4 * span { return .None }
+    // Centres near the axis are spheres.
+    let sphere = rc.abs() <= 1.5e-3 * rad
+    if sphere {
+        rc = 0.0
+        for _ in 0..2 {
+            let mean = mean_radius(poly, count, 0.0, zc)
+            let jzz = 0.0
+            let gz = 0.0
+            for i in 0..count {
+                let dz = zc - poly[i].1
+                let d = std.f64.hypot(poly[i].0, dz)
+                if d <= 1e-12 { return .None }
+                let jz = dz / d
+                jzz += jz * jz
+                gz += jz * (d - mean)
+            }
+            if jzz > 1e-9 { zc -= gz / jzz }
+        }
+        rad = mean_radius(poly, count, 0.0, zc)
+    }
+    for p in poly { if (std.f64.hypot(p.0 - rc, p.1 - zc) - rad).abs() > 1.5e-3 * rad { return .None } }
+    let sign: f64 = 0.0
+    let total = 0.0
+    let prev_step = 0.0
+    for i in 0..n {
+        let a0 = std.f64.atan2(poly[i].1 - zc, poly[i].0 - rc)
+        let a1 = std.f64.atan2(poly[i + 1].1 - zc, poly[i + 1].0 - rc)
+        let da = std.f64.rem_euclid(a1 - a0 + std.f64.PI, std.f64.TAU) - std.f64.PI
+        if da.abs() < 1e-3 || da.abs() > 1.40 { return .None }
+        if sign == 0.0 {
+            sign = if da > 0.0 { 1.0 } else { -1.0 }
+        } else if da * sign <= 0.0 {
+            return .None
+        }
+        if i > 0 {
+            let ratio = da.abs() / prev_step
+            if !(ratio >= 0.15 && ratio <= 6.5) { return .None }
+        }
+        prev_step = da.abs()
+        total += da.abs()
+    }
+    if !(total >= 0.20 && total <= std.f64.TAU + 1e-3) { return .None }
+    let c = sculta.math.v3(0.0, 0.0, zc)
+    let s = if sphere {
+        sculta.analytic.Surface.sphere(c, rad)
+    } else if rc > rad * (1.0 + 1e-4) {
+        sculta.analytic.Surface.torus(c, sculta.math.Z, rc, rad)
+    } else {
+        return .None
+    }
+    if s.is_valid() { .Some(s) } else { .None }
+}
+
+/// Plane, cylinder or cone of one profile edge.
+priv fn linear_surface(m: sculta.mesh.PolyMesh, pts: [(f64, f64)], band: Band) -> Option<sculta.analytic.Surface> {
+    let (r0, z0) = pts[band.from]
+    let (r1, z1) = pts[band.to]
+    let dz = z1 - z0
+    let dr = r1 - r0
+    let s = if dz.abs() <= 1e-9 {
+        let nz = if m.face_normal(band.first).z >= 0.0 { sculta.math.Z } else { sculta.math.Z.neg() }
+        sculta.analytic.Surface.plane(sculta.math.v3(0.0, 0.0, z0), nz)
+    } else if dr.abs() <= 1e-9 && r0 > 1e-7 {
+        sculta.analytic.Surface.cylinder(sculta.math.ZERO, sculta.math.Z, r0)
+    } else if dz.abs() > 1e-9 && dr.abs() > 1e-9 {
+        let semi = std.f64.atan(dr.abs() / dz.abs())
+        let up = (r1 > r0) == (dz > 0.0)
+        let axis = if up { sculta.math.Z } else { sculta.math.Z.neg() }
+        if r1 > r0 {
+            sculta.analytic.Surface.cone(sculta.math.v3(0.0, 0.0, z0), axis, r0, semi)
+        } else {
+            sculta.analytic.Surface.cone(sculta.math.v3(0.0, 0.0, z1), axis, r1, semi)
+        }
+    } else {
+        return .None
+    }
+    if s.is_valid() { .Some(s) } else { .None }
+}
+
+priv fn same_linear(a: sculta.analytic.Surface, b: sculta.analytic.Surface) -> bool {
+    if a.kind != b.kind { return false }
+    match a.kind {
+        .Plane => a.axis.dot(b.axis) >= 1.0 - 1e-8 && b.origin.sub(a.origin).dot(a.axis).abs() <= 1e-6,
+        .Cylinder => (a.r0 - b.r0).abs() <= 1e-6,
+        .Cone => {
+            if a.axis.dot(b.axis) < 1.0 - 1e-8 || (a.r1 - b.r1).abs() > 1e-5 { return false }
+            let ta = std.f64.tan(a.r1)
+            let tb = std.f64.tan(b.r1)
+            if ta.abs() <= 1e-9 || tb.abs() <= 1e-9 { return false }
+            let apex_a = a.origin.sub(a.axis.mul(a.r0 / ta))
+            let apex_b = b.origin.sub(b.axis.mul(b.r0 / tb))
+            apex_a.sub(apex_b).len() <= 1e-5
+        },
+        .Sphere | .Torus => false,
+    }
+}
+
+priv fn sense(m: sculta.mesh.PolyMesh, fi: u64, s: sculta.analytic.Surface) -> bool {
+    m.face_normal(fi).dot(s.unit_normal(m.face_centroid(fi))) >= 0.0
+}
+
+priv fn assign_run(mut m: sculta.mesh.PolyMesh, bands: [Band], s: sculta.analytic.Surface, from: u64, to: u64) {
+    let same = sense(m, bands[from].first, s)
+    let id = m.add_surface(s)
+    for b in from..to {
+        let band = bands[b]
+        for fi in band.first..band.first + band.count {
+            m.faces[fi].surf = id
+            m.faces[fi].same_sense = same
+        }
+    }
+}
+
+priv fn longest_arc(pts: [(f64, f64)], bands: [Band], from: u64, end: u64) -> Option<(u64, sculta.analytic.Surface)> {
+    if end < from + 3 { return .None }
+    let to = end
+    while to >= from + 3 {
+        if fit_arc(pts, bands, from, to) is .Some(s) { return .Some((to, s)) }
+        to -= 1
+    }
+    .None
+}
+
+priv fn tag_revolve_surfaces(mut m: sculta.mesh.PolyMesh, pts: [(f64, f64)], bands: [Band]) {
+    let nb = bands.len()
+    let chain = 0u64
+    while chain < nb {
+        let end = chain + 1
+        while end < nb && bands[end - 1].to == bands[end].from { end += 1 }
+        let b = chain
+        // A run of equal flat or conical bands waiting to be assigned.
+        let run: Option<sculta.analytic.Surface> = .None
+        let run_sense = false
+        let lo = 0u64
+        let hi = 0u64
+        while b < end {
+            let chosen = longest_arc(pts, bands, b, end)
+            if chosen is .Some(c) && b + 1 < end && longest_arc(pts, bands, b + 1, end) is .Some(next) && next.0 - (b + 1) > c.0 - b {
+                chosen = .None
+            }
+            if chosen is .Some(c) {
+                let (arc_end, s) = c
+                if run is .Some(prev) { assign_run(mut m, bands, prev, lo, hi) }
+                run = .None
+                assign_run(mut m, bands, s, b, arc_end)
+                b = arc_end
+                continue
+            }
+            if linear_surface(m, pts, bands[b]) is .Some(s) {
+                let now = sense(m, bands[b].first, s)
+                let joined = false
+                if run is .Some(prev) {
+                    if run_sense == now && same_linear(prev, s) {
+                        joined = true
+                        hi = b + 1
+                    } else {
+                        assign_run(mut m, bands, prev, lo, hi)
+                    }
+                }
+                if !joined {
+                    run = .Some(s)
+                    run_sense = now
+                    lo = b
+                    hi = b + 1
+                }
+            } else {
+                if run is .Some(prev) { assign_run(mut m, bands, prev, lo, hi) }
+                run = .None
+            }
+            b += 1
+        }
+        if run is .Some(prev) { assign_run(mut m, bands, prev, lo, hi) }
+        chain = end
+    }
+}

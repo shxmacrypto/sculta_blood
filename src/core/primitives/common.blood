@@ -1,0 +1,73 @@
+namespace sculta.primitives
+
+/// Hard upper segment cap when refining circular primitives for a geometric chord error budget.
+pub const MAX_CHORD_SEGS: u64 = 1024
+
+/// `v.clamp(lo, hi)` for counts.
+@inline pub fn clamp_count(v: u64, lo: u64, hi: u64) -> u64 { if v < lo { lo } else if v > hi { hi } else { v } }
+
+/// Append a face with an interned tag set and a surface index (`NO_SURF` for none).
+@inline priv fn face(mut m: sculta.mesh.PolyMesh, vs: [u32], op_id: u32, tags: u32, surf: u32) -> u64 {
+    let start = m.corners.len().to_u32()
+    for v in vs { m.corners.push(v) }
+    let lineage = m.next_lineage
+    m.next_lineage += 1
+    m.faces.push(sculta.mesh.Face { start, n: vs.len().to_u32(), tags, surf, op_id, lineage })
+    m.faces.len() - 1
+}
+
+priv fn tag(mut m: sculta.mesh.PolyMesh, name: str) -> u32 { m.intern_tags([name.clone()]) }
+
+priv fn ring_of(mut m: sculta.mesh.PolyMesh, segs: u64, r: f64, z: f64) -> u32 {
+    let first = m.verts.len().to_u32()
+    for i in 0..segs {
+        let (s, c) = std.f64.sin_cos(angle(i, segs))
+        let _ = m.add_vert(sculta.math.v3(r * c, r * s, z))
+    }
+    first
+}
+
+/// `2 pi i / segs`.
+@inline priv fn angle(i: u64, segs: u64) -> f64 { 2.0 * std.f64.PI * i.to_f64() / segs.to_f64() }
+
+/// `0..n` starting at `first`, forward or backward, spaced `step`.
+priv fn run(first: u32, n: u64, step: u64, reverse: bool) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for k in 0..n {
+        let i = if reverse { n - 1 - k } else { k }
+        out.push(first + (i * step).to_u32())
+    }
+    out
+}
+
+/// Give face `fi` the plane through its first corner, when it has an area.
+priv fn tag_plane(mut m: sculta.mesh.PolyMesh, fi: u64) {
+    let n = m.face_normal(fi)
+    if n.len_sq() > 0.5 {
+        let p0 = m.verts[m.corners[m.faces[fi].start.to_u64()].to_u64()]
+        m.faces[fi].surf = m.add_surface(sculta.analytic.Surface.plane(p0, n))
+    }
+}
+
+priv fn plane_z(mut m: sculta.mesh.PolyMesh, z: f64, up: bool) -> u32 {
+    let n = if up { sculta.math.Z } else { sculta.math.Z.neg() }
+    m.add_surface(sculta.analytic.Surface.plane(sculta.math.v3(0.0, 0.0, z), n))
+}
+
+/// Append another solid, keeping tags, surfaces and op ids; lineage is renumbered.
+pub fn append_solid(mut m: sculta.mesh.PolyMesh, o: sculta.mesh.PolyMesh) {
+    let base = m.verts.len().to_u32()
+    let surf = m.surfaces.len().to_u32()
+    for v in o.verts { m.verts.push(v) }
+    for s in o.surfaces { m.surfaces.push(s) }
+    for fi in 0..o.faces.len() {
+        let f = o.faces[fi]
+        let t = m.intern_tags(o.tagsets[f.tags.to_u64()].names)
+        let at = m.add_face([base + v for v in o.loop_of(fi)], f.op_id)
+        m.faces[at].tags = t
+        if f.surf != sculta.mesh.NO_SURF {
+            m.faces[at].surf = surf + f.surf
+            m.faces[at].same_sense = f.same_sense
+        }
+    }
+}
