@@ -13,12 +13,18 @@ pub struct Region {
     wall: Vec<bool>
     inside: Vec<u32>
     stack: Vec<u32>
+    via: Vec<u32>
+    /// Found while filling: segments, as edge keys, that go through another point, and pairs of points
+    /// at the same place.
+    split: KeyMap
+    split_at: Vec<u32>
+    twins: Vec<(u32, u32)>
 }
 
 pub fn Region.new(points: u64) -> Region {
     Region {
         cdt: sculta.cdt.Cdt.with_capacity(64, 128), outline: [], inner: [], ids: [], local: Vec.filled<u32>(points, NONE),
-        order: [], wall: [], inside: [], stack: [],
+        order: [], wall: [], inside: [], stack: [], via: [], split: KeyMap.new(8), split_at: [], twins: [],
     }
 }
 
@@ -70,11 +76,29 @@ fn Region.fill_points(mut r: Region, k: Arr, f: Facet, lo: [f64; 2], hi: [f64; 2
     }
     for i in 0..r.ids.len() {
         let v = (i + 3).to_u32()
-        if r.cdt.insert(k.flat_of(f, r.ids[i])) != .Some(v) { return false }
+        let .Some(at) = r.cdt.insert(k.flat_of(f, r.ids[i])) else { return false }
+        if at != v {
+            if at >= 3 && k.point(r.ids[at.to_u64() - 3]).sub(k.point(r.ids[i])).len_sq() <= k.eps * k.eps { r.twins.push((r.ids[at.to_u64() - 3], r.ids[i])) }
+            return false
+        }
         r.local[r.ids[i].to_u64()] = v
     }
-    for s in r.outline { if r.cdt.constrain(r.local[s.0.to_u64()], r.local[s.1.to_u64()]).is_none() { return false } }
-    for s in r.inner { if r.cdt.constrain(r.local[s.0.to_u64()], r.local[s.1.to_u64()]).is_none() { return false } }
+    let whole = true
+    for list in 0..2 {
+        for i in 0..if list == 0 { r.outline.len() } else { r.inner.len() } {
+            let (a, b) = if list == 0 { r.outline[i] } else { r.inner[i] }
+            r.via.clear()
+            if r.cdt.constrain_via(r.local[a.to_u64()], r.local[b.to_u64()], mut r.via).is_none() { return false }
+            for w in r.via {
+                whole = false
+                let m = r.ids[w.to_u64() - 3]
+                if seg_dist_sq(k.point(m), k.point(a), k.point(b)) > 4.0 * k.eps * k.eps { return false }
+                if r.split.add(edge_key(a, b)).to_u64() == r.split_at.len() { r.split_at.push(m) }
+                a = m
+            }
+        }
+    }
+    if !whole { return false }
     let nt = r.cdt.tri_count()
     r.wall.clear()
     for _ in 0..3 * nt { r.wall.push(false) }
@@ -120,7 +144,149 @@ pub fn Arr.outline(k: Arr, f: Facet, mut out: Vec<(u32, u32)>) {
     }
 }
 
-/// Cut every touched facet into pieces.
+/// Look for points closer than the tolerance to each other or to a segment, and for segments that
+/// cross, after the region could not be filled.
+@cold priv fn Region.find_near_misses(mut r: Region, mut k: Arr) {
+    let lim = k.eps * k.eps
+    let segs = r.outline.clone()
+    segs.append_copy(r.inner)
+    for i in 0..r.ids.len() {
+        for j in 0..i { if k.point(r.ids[i]).sub(k.point(r.ids[j])).len_sq() <= lim { r.twins.push((r.ids[i], r.ids[j])) } }
+    }
+    if r.twins.len() > 0 { return }
+    let known = r.split_at.len()
+    for (a, b) in segs {
+        for v in r.ids {
+            if v != a && v != b && seg_dist_sq(k.point(v), k.point(a), k.point(b)) <= lim && r.split.add(edge_key(a, b)).to_u64() == r.split_at.len() { r.split_at.push(v) }
+        }
+    }
+    if r.split_at.len() > known { return }
+    for i in 0..segs.len() {
+        let (a, b) = segs[i]
+        for j in 0..i {
+            let (c, d) = segs[j]
+            if a == c || a == d || b == c || b == d || r.split.find(edge_key(a, b)) != NONE || r.split.find(edge_key(c, d)) != NONE { continue }
+            let e = Edge { a, b, h: NONE, contact: NONE, p0: 0, p1: 0 }
+            let g = Edge { a: c, b: d, h: NONE, contact: NONE, p0: 0, p1: 0 }
+            if k.edge_crossing(e, g) is .Some(p) {
+                let m = k.new_point(p)
+                r.local.push(NONE)
+                let _ = r.split.add(edge_key(a, b))
+                r.split_at.push(m)
+                let _ = r.split.add(edge_key(c, d))
+                r.split_at.push(m)
+            }
+        }
+    }
+}
+
+/// Take out the segments that an outline runs along in both directions.
+priv fn cancel_folds(mut outline: Vec<(u32, u32)>) {
+    let i: u64 = 0
+    while i < outline.len() {
+        let (a, b) = outline[i]
+        let twin = outline.len()
+        for j in i + 1..outline.len() { if outline[j] == (b, a) { twin = j } }
+        if twin < outline.len() {
+            let _ = outline.try_remove(twin)
+            let _ = outline.try_remove(i)
+        } else { i += 1 }
+    }
+}
+
+/// Points between `a` and `b` on a segment that goes through other points.
+priv fn Region.points_between(r: Region, a: u32, b: u32, depth: u64, mut out: Vec<u32>) {
+    let i = r.split.find(edge_key(a, b))
+    if i == NONE || depth == 0 { return }
+    let m = r.split_at[i.to_u64()]
+    r.points_between(a, m, depth - 1, mut out)
+    out.push(m)
+    r.points_between(m, b, depth - 1, mut out)
+}
+
+/// Split the edges and seams that `r.split` names, in all facets that use them.
+@cold priv fn Arr.split_segments(mut k: Arr, r: Region) {
+    let pts: Vec<u32> = []
+    for i in 0..k.edges.len() {
+        let e = k.edges[i]
+        pts.clear()
+        let last = k.weld[e.a.to_u64()]
+        for j in e.p0..e.p1 + 1 {
+            let p = if j == e.p1 { k.weld[e.b.to_u64()] } else { k.chain[j.to_u64()] }
+            r.points_between(last, p, 32, mut pts)
+            if j < e.p1 { pts.push(p) }
+            last = p
+        }
+        if pts.len().to_u32() != e.p1 - e.p0 {
+            k.edges[i].p0 = k.chain.len().to_u32()
+            k.chain.append_copy(pts)
+            k.edges[i].p1 = k.chain.len().to_u32()
+        }
+    }
+    for i in 0..k.facets.len() {
+        let l = k.facets[i].seams
+        while l != NONE {
+            let s = k.links[l.to_u64()]
+            pts.clear()
+            r.points_between(s.v, s.w, 32, mut pts)
+            if pts.len() > 0 {
+                let last = s.v
+                for p in pts {
+                    let _ = k.seams.add(edge_key(last, p))
+                    if last == s.v { k.links[l.to_u64()].w = p } else {
+                        k.links.push(Link { v: last, w: p, next: k.facets[i].seams })
+                        k.facets[i].seams = (k.links.len() - 1).to_u32()
+                    }
+                    last = p
+                }
+                let _ = k.seams.add(edge_key(last, s.w))
+                k.links.push(Link { v: last, w: s.w, next: k.facets[i].seams })
+                k.facets[i].seams = (k.links.len() - 1).to_u32()
+            }
+            l = s.next
+        }
+    }
+}
+
+/// Join the points into edges and seams, and cut the facets. Where a surface touches itself, points of
+/// one part can lie on lines of the other: then these are split and all is cut again.
+/// Returns `false` when it cannot be done.
+pub fn Arr.cut_all(mut k: Arr, mut r: Region) -> bool {
+    let links = k.links.len()
+    for _ in 0..8 {
+        k.build_chains()
+        if !k.build_seams() { return false }
+        if r.split_at.len() > 0 { k.split_segments(r) }
+        let known = r.split_at.len()
+        if !k.cut_facets(mut r) { return false }
+        if r.split_at.len() == known && r.twins.len() == 0 { return true }
+        for (x, y) in r.twins {
+            let keep = if x < y { x } else { y }
+            let drop = if x < y { y } else { x }
+            if drop < k.weld.len().to_u32() { return false }
+            for i in 0..k.contacts.len() { if k.contacts[i].p == drop { k.contacts[i].p = keep } }
+            for i in 0..links { if k.links[i].v == drop { k.links[i].v = keep } }
+        }
+        if r.twins.len() > 0 {
+            r.twins.clear()
+            r.split = KeyMap.new(8)
+            r.split_at.clear()
+        }
+        k.links.truncate(links)
+        k.chain.clear()
+        k.pieces.clear()
+        k.seams = KeyMap.new(64)
+        for i in 0..k.facets.len() {
+            k.facets[i].seams = NONE
+            k.facets[i].coplanar = NONE
+            k.facets[i].folded = false
+        }
+    }
+    false
+}
+
+/// Cut every touched facet into pieces. Returns `false` when one cannot be cut, unless `r` tells how
+/// to go on.
 pub fn Arr.cut_facets(mut k: Arr, mut r: Region) -> bool {
     for fi in 0..k.facets.len() {
         let f = k.facets[fi]
@@ -138,7 +304,21 @@ pub fn Arr.cut_facets(mut k: Arr, mut r: Region) -> bool {
                 r.inner.push((k.links[l.to_u64()].v, k.links[l.to_u64()].w))
                 l = k.links[l.to_u64()].next
             }
-            if !r.fill(k, f) { return false }
+            if !f.solid {
+                cancel_folds(mut r.outline)
+                if r.outline.len() == 0 {
+                    k.facets[fi].folded = true
+                    k.facets[fi].s0 = first.to_u32()
+                    k.facets[fi].s1 = first.to_u32()
+                    continue
+                }
+            }
+            let known = r.split_at.len() + r.twins.len()
+            if !r.fill(k, f) {
+                if r.split_at.len() + r.twins.len() == known { r.find_near_misses(mut k) }
+                if r.split_at.len() + r.twins.len() == known { return false }
+                continue
+            }
             let nt = r.cdt.tri_count()
             let count: u32 = 0
             for t in 0..nt {
@@ -285,6 +465,7 @@ pub fn Arr.place_parts(mut k: Arr, a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyM
         let pad = 2.0 * k.eps
         for fi in f0..f1 {
             let f = k.facets[fi]
+            if f.folded { continue }
             if f.s0 == f.s1 {
                 for h in f.h0..f.h1 {
                     let he = k.half[h.to_u64()]

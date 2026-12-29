@@ -70,6 +70,7 @@ pub fn Arr.collect(k: Arr, a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op:
     let rim = KeyMap.new(if simplify { 4 * k.pieces.len() } else { 0 })
     for fi in 0..nf {
         let f = k.facets[fi]
+        if f.folded { continue }
         if f.s0 == f.s1 {
             if keeps(op, f.side, place[fi]) {
                 state[fi] = WHOLE
