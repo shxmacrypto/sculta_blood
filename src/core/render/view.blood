@@ -132,10 +132,7 @@ fn Shader.draw_tri(s: Shader, mut fb: Fb, m: sculta.mesh.PolyMesh, d: Draws, scr
     let p0 = screen[t.v[0].to_u64()]
     let p1 = screen[t.v[1].to_u64()]
     let p2 = screen[t.v[2].to_u64()]
-    let g = Setup {
-        left: [LEFT_OPEN, LEFT_OPEN], right: [RIGHT_OPEN, RIGHT_OPEN], x0: 0.0, x1: 0.0, y0: 0, y1: 0, z: NO_PLANE,
-        zmin: 0.0, zmax: 0.0, p0, e1: p0, e2: p0, inv: 0.0,
-    }
+    let g = Setup.new()
     if !setup(p0, p1, p2, s.vp, mut g) { return }
     let view = to_f3(dir.neg()).unit()
     let skin = d.skins[t.mat.to_u64()]

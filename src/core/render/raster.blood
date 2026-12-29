@@ -71,6 +71,14 @@ struct Setup {
     inv: f64
 }
 
+/// To be filled by `setup`.
+@inline fn Setup.new() -> Setup {
+    Setup {
+        left: [LEFT_OPEN, LEFT_OPEN], right: [RIGHT_OPEN, RIGHT_OPEN], x0: 0.0, x1: 0.0, y0: 0, y1: 0, z: NO_PLANE,
+        zmin: 0.0, zmax: 0.0, p0: sculta.math.ZERO, e1: sculta.math.ZERO, e2: sculta.math.ZERO, inv: 0.0,
+    }
+}
+
 /// Plane through attribute values at the three corners, given as the first and two differences.
 @inline fn Setup.plane(s: Setup, v0: f64, d1: f64, d2: f64) -> Plane {
     let dx = (d1 * s.e2.y - d2 * s.e1.y) * s.inv

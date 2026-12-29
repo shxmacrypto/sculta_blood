@@ -188,6 +188,18 @@ fn Frame.clip(f: Frame, m: sculta.mesh.PolyMesh) -> Option<sculta.mesh.PolyMesh>
         out.smooth_spans.push(sculta.mesh.SmoothSpan { face_end: out.faces.len(), ..m.smooth_spans[span] })
         span += 1
     }
+    // Drop the points no face uses any more, those behind the eye among them.
+    let at: Vec<u32> = Vec.filled(out.verts.len(), std.u32.MAX)
+    let kept: Vec<sculta.math.Vec3> = []
+    for i in 0..out.corners.len() {
+        let v = out.corners[i].to_u64()
+        if at[v] == std.u32.MAX {
+            at[v] = kept.len().to_u32()
+            kept.push(out.verts[v])
+        }
+        out.corners[i] = at[v]
+    }
+    out.verts = kept
     .Some(out)
 }
 

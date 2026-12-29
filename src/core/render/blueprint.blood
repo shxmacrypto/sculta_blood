@@ -338,7 +338,7 @@ pub fn render_blueprint_svg_string_with_options(mesh: sculta.mesh.PolyMesh, titl
         }
     }
 
-    let vol = if info.volume > 0.0 && info.volume < 0.01 { std.text.fmt_f64_sci(info.volume, 3) } else { std.text.fmt_f64_fixed_ties_even(info.volume, 4) }
+    let vol = if info.volume > 0.0 && info.volume < 0.01 { std.text.fmt_f64_sci(info.volume, 3).replace("e-0", "e-") } else { std.text.fmt_f64_fixed_ties_even(info.volume, 4) }
     let name = title.replace("&", "&amp;").replace("<", "&lt;")
     let state = if info.watertight { "WATERTIGHT (NM=0)" } else { "NON-MANIFOLD" }
     s.push("""
