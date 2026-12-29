@@ -1,0 +1,130 @@
+namespace sculta.scene
+
+fn painted(name: str, r: f32, g: f32, b: f32, x: f64) -> sculta.mesh.PolyMesh {
+    let m = sculta.primitives.make_box(2.0, 2.0, 2.0, 1)
+    m.translate(sculta.math.v3(x, 0.0, 0.0))
+    let mat = sculta.mesh.Material.default()
+    mat.name = name.clone()
+    mat.color = [r, g, b, 1.0]
+    mat.metallic = 0.1
+    mat.roughness = 0.5
+    m.assign_material(mat, .None)
+    m
+}
+
+fn two_colors() -> Scene fails { SceneError } {
+    let s = Scene.new()
+    let _ = s.set_part("part_red", painted("red", 0.95, 0.12, 0.12, -3.0))?
+    let _ = s.set_part("part_green", painted("green", 0.12, 0.90, 0.18, 3.0))?
+    s
+}
+
+/// Width, height, and how many pixels are clearly red and clearly green.
+fn tally(png: [u8]) -> (u64, u64, u64, u64) {
+    let img = sculta.render.decode_png(png)
+    let red: u64 = 0
+    let green: u64 = 0
+    let step = img.bpp
+    for i in 0..img.w * img.h {
+        let r = img.data[i * step].to_i64()
+        let g = img.data[i * step + 1].to_i64()
+        let b = img.data[i * step + 2].to_i64()
+        if r - g > 60 && r - b > 60 { red += 1 }
+        if g - r > 60 && g - b > 60 { green += 1 }
+    }
+    (img.w, img.h, red, green)
+}
+
+test "scene preview: a scene picture shows every part, a part picture only one" {
+    let s = two_colors()?
+    let (w, h, red, green) = tally(s.render_preview_scene_bytes(256)?)
+    assert w == 256 && h == 256 && red > 50 && green > 50
+    let (_, _, red1, green1) = tally(s.render_preview_view_bytes(.Some("part_red"), 256, "iso")?)
+    assert red1 > 50 && green1 == 0
+    let (_, _, red2, green2) = tally(s.render_preview_view_bytes(.None, 256, "iso")?)
+    assert red2 == 0 && green2 > 50
+}
+
+test "scene preview: instances are in the picture" {
+    let s = Scene.new()
+    let _ = s.set_part("a", painted("red", 0.95, 0.12, 0.12, 0.0))?
+    let _ = s.add_instances("p", painted("green", 0.12, 0.90, 0.18, 0.0), [sculta.instancing.Trs.from_translation(sculta.math.v3(5.0, 0.0, 0.0))], .None)?
+    let (_, _, red, green) = tally(s.render_preview_scene_view_bytes(256, "iso")?)
+    assert red > 50 && green > 50
+}
+
+test "scene preview: every view, unknown names and an empty scene" {
+    let s = two_colors()?
+    for view in ["quad", "front", "back", "right", "left", "top", "iso"] {
+        assert tally(s.render_preview_view_bytes(.Some("part_red"), 128, view)?).0 == 128
+        assert tally(s.render_preview_scene_view_bytes(128, view)?).1 == 128
+    }
+    assert (try s.render_preview_view_bytes(.Some("part_red"), 128, "invalid_view")) is .Err(e) && e.text().starts_with("operation failed: ")
+    assert (try s.render_preview_view_bytes(.Some("nope"), 128, "iso")) is .Err(e) && e.text().starts_with("unknown part 'nope'")
+    let empty = Scene.new()
+    assert (try empty.render_preview_scene_bytes(128)) is .Err(e) && e == .EmptyScene
+    assert (try empty.render_preview_view_bytes(.None, 128, "iso")) is .Err(e) && e == .EmptyScene
+    assert (try empty.export_blueprint_svg_scene_string()) is .Err(e) && e == .EmptyScene
+}
+
+test "scene preview: a scale picture labels lengths in the unit of the scene" {
+    let s = two_colors()?
+    s.set_unit(.Millimeter)
+    let metres = two_colors()?
+    let mm = s.render_preview_scene_view_bytes_with_mode(256, "iso", .Scale)?
+    assert mm != metres.render_preview_scene_view_bytes_with_mode(256, "iso", .Scale)?
+    // Without rulers the unit does not show.
+    assert s.render_preview_scene_view_bytes_with_mode(256, "iso", .Shaded)? == metres.render_preview_scene_view_bytes(256, "iso")?
+    assert s.render_preview_view_bytes_with_mode(.None, 256, "iso", .Wire)? != s.render_preview_view_bytes_with_mode(.None, 256, "iso", .Section)?
+    assert s.preview_options(sculta.render.PreviewOptions { unit_label: .Some("cm") }).unit_label == .Some("cm")
+    assert s.preview_options(sculta.render.PreviewOptions {}).unit_label == .Some("mm")
+}
+
+test "scene preview: a blueprint spans all parts" {
+    let s = two_colors()?
+    let svg = s.export_blueprint_svg_scene_string()?
+    assert svg.starts_with("<svg ") && svg.trim().ends_with("</svg>") && svg.contains("sculta_scene")
+    assert svg.contains("SIZE: 8.000 x 2.000 x 2.000 m") && svg.contains("VOL:  16.0000 m^3")
+    s.set_unit(.Millimeter)
+    assert s.export_blueprint_svg_scene_string()?.contains("SIZE: 8.000 x 2.000 x 2.000 mm")
+    assert s.drawing_title(.None) == "part_green" && s.drawing_title(.Some("x")) == "x" && Scene.new().drawing_title(.None) == "sculta_part"
+}
+
+test "scene preview: files hold what the byte functions give" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sculta-preview")?.keep()
+        let s = two_colors()?
+        let png = "$dir/a.png"
+        let svg = "$dir/a.svg"
+        let plain = sculta.render.PreviewOptions.default()
+        let drawing = sculta.render.BlueprintOptions.default()
+        s.render_preview_scene(png, 256)?
+        assert std.sys.Fs.read(png)? == s.render_preview_scene_bytes(256)?
+        s.render_preview(png, .Some("part_red"), 256)?
+        assert std.sys.Fs.read(png)? == s.render_preview_view_bytes(.Some("part_red"), 256, "quad")?
+        s.render_preview_view(png, .None, 128, "top")?
+        assert std.sys.Fs.read(png)? == s.render_preview_view_bytes(.None, 128, "top")?
+        s.render_preview_scene_view(png, 128, "left")?
+        let left = s.render_preview_scene_view_bytes(128, "left")?
+        assert std.sys.Fs.read(png)? == left
+        s.render_preview_scene_view_with_options(png, 128, "left", plain)?
+        assert std.sys.Fs.read(png)? == left
+        s.render_preview_view_with_options(png, .None, 128, "top", plain)?
+        assert std.sys.Fs.read(png)? == s.render_preview_view_bytes(.None, 128, "top")?
+        s.render_preview_view_with_mode(png, .None, 128, "iso", .Scale)?
+        assert std.sys.Fs.read(png)? == s.render_preview_view_bytes_with_mode(.None, 128, "iso", .Scale)?
+        s.render_preview_scene_view_with_mode(png, 128, "iso", .Scale)?
+        assert std.sys.Fs.read(png)? == s.render_preview_scene_view_bytes_with_mode(128, "iso", .Scale)?
+        s.export_blueprint_svg_scene(svg)?
+        assert std.sys.Fs.read_text(svg)? == s.export_blueprint_svg_scene_string()?
+        s.export_blueprint_svg(svg, .Some("part_red"))?
+        let one = std.sys.Fs.read_text(svg)?
+        assert one.contains("part_red") && one.contains("SIZE: 2.000 x 2.000 x 2.000 m")
+        let pdf = "$dir/a.pdf"
+        s.export_blueprint_pdf_scene_with_options(pdf, drawing)?
+        let whole = std.sys.Fs.read(pdf)?
+        s.export_blueprint_pdf_with_options(pdf, .None, drawing)?
+        assert whole[0..5] == std.bytes.of_str("%PDF-") && std.sys.Fs.read(pdf)? != whole
+        assert (try s.render_preview("$dir/no/such/a.png", .None, 128)).is_err()
+    }
+}

@@ -1,0 +1,302 @@
+namespace sculta.scene
+
+fn strict_scene() -> Scene {
+    let s = Scene.new()
+    s.strict_manifold = true
+    s
+}
+
+fn solid(inv: sculta.invariants.MeshInvariants) -> bool { inv.is_valid_solid() && inv.non_manifold_edges == 0 && inv.boundary_edges == 0 }
+
+fn v(x: f64, y: f64, z: f64) -> sculta.math.Vec3 { sculta.math.v3(x, y, z) }
+
+/// Cut a hole along `axis` into `part`.
+fn drill(mut s: Scene, part: str, r: f64, h: f64, segs: u64, at: sculta.math.Vec3, axis: u8) -> sculta.invariants.MeshInvariants fails { SceneError } {
+    let _ = s.add_cyl("drill", r, h, segs, at, axis)?
+    s.boolean_parts(part, "drill", .Difference, false)?
+}
+
+test "scene modeling: a union of overlapping boxes with shared planes" {
+    let s = strict_scene()
+    let _ = s.add_box("a", 2.0, 2.0, 2.0, sculta.math.ZERO)?
+    let _ = s.add_box("b", 2.0, 2.0, 2.0, v(1.0, 0.0, 0.0))?
+    let inv = s.boolean_parts("a", "b", .Union, false)?
+    assert solid(inv) && (inv.volume - 12.0).abs() < 1e-4
+    assert s.part_names() == ["a"]
+}
+
+test "scene modeling: rollback after a cut gives the uncut part" {
+    let s = Scene.new()
+    let _ = s.add_box("base", 2.0, 2.0, 2.0, sculta.math.ZERO)?
+    s.checkpoint("v1")
+    assert drill(mut s, "base", 0.5, 3.0, 24, sculta.math.ZERO, 'z')?.volume < 7.0
+    s.rollback("v1")?
+    assert (sculta.invariants.MeshInvariants.compute(s.get_part("base")?).volume - 8.0).abs() < 1e-5
+}
+
+test "scene modeling: extrude, inset and subdivide by selector" {
+    let s = strict_scene()
+    let _ = s.add_box("p", 2.0, 2.0, 1.0, v(0.0, 0.0, 0.5))?
+    let a = s.extrude("p", .Top, 1.0, .None)?
+    assert solid(a) && (a.volume - 8.0).abs() < 1e-4
+    assert solid(s.inset("p", .Top, 0.2, -0.2)?)
+    assert solid(s.subsurf("p", 2)?)
+    assert s.eval_warnings.is_empty()
+    let _ = s.add_box("q", 1.0, 1.0, 1.0, sculta.math.ZERO)?
+    let _ = s.subsurf("q", 9)?
+    assert s.eval_warnings == ["subsurf: levels=9 clamped to 4 (supported range 0..=4)"]
+}
+
+test "scene modeling: a negative extrude pushes any side in, zero and too much are refused" {
+    for case in [(sculta.selector.FaceSelector.Top, 2u64, true), (.Bottom, 2, false), (.Left, 0, false), (.Back, 1, true)] {
+        let sides = [3.0f64, 2.0, 1.5]
+        for share in [0.125f64, 0.5, 0.9] {
+            let s = strict_scene()
+            let _ = s.add_box("block", 3.0, 2.0, 1.5, sculta.math.ZERO)?
+            let depth = share * sides[case.1]
+            let inv = s.extrude("block", case.0, -depth, .None)?
+            for k in 0..3 {
+                let lo = -0.5 * sides[k] + (if k == case.1 && !case.2 { depth } else { 0.0 })
+                let hi = 0.5 * sides[k] - (if k == case.1 && case.2 { depth } else { 0.0 })
+                assert (inv.bbox_min[k] - lo).abs() < 1e-9 && (inv.bbox_max[k] - hi).abs() < 1e-9
+            }
+            assert (inv.volume - 9.0 * (1.0 - share)).abs() < 1e-9
+        }
+        let s = strict_scene()
+        let _ = s.add_box("block", 3.0, 2.0, 1.5, sculta.math.ZERO)?
+        let rev = s.revision()
+        for depth in [sides[case.1], 2.0 * sides[case.1]] {
+            assert (try s.extrude("block", case.0, -depth, .None)) is .Err(e) && e.text().contains("extrude") && e.text().contains("-${show_num(depth)}")
+        }
+        assert (try s.extrude("block", case.0, 0.0, .None)) is .Err(e) && e.text().contains("non-zero")
+        assert s.revision() == rev && s.get_part("block")?.faces.len() == 6
+    }
+    let s = strict_scene()
+    let _ = s.add_box("block", 3.0, 2.0, 1.5, sculta.math.ZERO)?
+    let recess = s.inset("block", .Top, 0.25, 0.0)?.volume
+    let pocket = s.extrude("block", .Tag("inner"), -0.75, .None)?
+    assert (recess - pocket.volume - 2.5 * 1.5 * 0.75).abs() < 1e-9 && pocket.bbox_max[2] == 0.75
+}
+
+test "scene modeling: machine parts are closed solids" {
+    let s = strict_scene()
+    let _ = s.add_box("flange", 4.0, 2.0, 0.4, sculta.math.ZERO)?
+    let _ = drill(mut s, "flange", 0.5, 1.0, 32, sculta.math.ZERO, 'z')?
+    for x in [-1.4f64, 1.4] { for y in [-0.5f64, 0.5] { assert solid(drill(mut s, "flange", 0.25, 1.0, 24, v(x, y, 0.0), 'z')?) } }
+    assert s.get_invariants("flange")?.genus == 5
+
+    let _ = s.add_box("h", 2.0, 1.0, 0.4, v(0.0, 0.0, -0.8))?
+    let _ = s.add_box("v", 0.4, 1.0, 2.0, v(-0.8, 0.0, 0.0))?
+    assert solid(s.boolean_parts("h", "v", .Union, false)?)
+    let _ = drill(mut s, "h", 0.25, 1.0, 24, v(0.4, 0.0, -0.8), 'z')?
+    assert solid(drill(mut s, "h", 0.25, 1.0, 24, v(-0.8, 0.0, 0.4), 'x')?)
+
+    let _ = s.add_cyl("tee", 0.6, 4.0, 28, sculta.math.ZERO, 'x')?
+    let _ = s.add_cyl("up", 0.5, 2.0, 28, v(0.0, 0.0, 1.0), 'z')?
+    let _ = s.boolean_parts("tee", "up", .Union, false)?
+    let _ = drill(mut s, "tee", 0.4, 4.4, 28, sculta.math.ZERO, 'x')?
+    assert solid(drill(mut s, "tee", 0.32, 2.4, 28, v(0.0, 0.0, 1.2), 'z')?)
+
+    let _ = s.add_box("b", 3.0, 2.0, 1.2, sculta.math.ZERO)?
+    let _ = s.add_box("slot", 3.4, 1.0, 0.7, v(0.0, 0.0, 0.45))?
+    let _ = s.boolean_parts("b", "slot", .Difference, false)?
+    assert solid(drill(mut s, "b", 0.25, 2.6, 24, v(0.0, 0.0, -0.2), 'y')?)
+}
+
+test "scene modeling: turned, framed and hollow parts are closed solids" {
+    let s = strict_scene()
+    assert solid(s.add_revolve("shaft", [(0.9, 0.0), (0.9, 0.4), (0.5, 0.4), (0.5, 1.6), (0.75, 1.6), (0.75, 2.2), (0.4, 2.2), (0.4, 3.2), (0.25, 3.2), (0.25, 3.6)], 32, sculta.math.ZERO)?)
+    assert solid(s.add_revolve("bowl", [(0.0, 0.0), (0.55, 0.0), (0.55, 0.15), (0.22, 0.15), (0.22, 0.60), (0.35, 0.60), (1.0, 1.30), (0.90, 1.30), (0.30, 0.70), (0.0, 0.70)], 48, sculta.math.ZERO)?)
+    let _ = s.add_box("top", 2.4, 1.4, 0.12, v(0.0, 0.0, 0.94))?
+    for x in [-1.04f64, 1.04] { for y in [-0.54f64, 0.54] {
+        let _ = s.add_box("leg", 0.12, 0.12, 0.88, v(x, y, 0.44))?
+        assert solid(s.boolean_parts("top", "leg", .Union, false)?)
+    } }
+    let _ = s.add_box("enc", 2.4, 1.6, 1.0, v(0.0, 0.0, 0.5))?
+    let _ = s.bevel("enc", .Vertical, 0.15, 3)?
+    assert solid(s.shell("enc", 0.15, true)?)
+    let _ = s.add_box("blk", 4.0, 1.2, 1.6, v(0.0, 0.0, 0.8))?
+    let _ = s.bevel("blk", .TopRim, 0.1, 2)?
+    assert solid(drill(mut s, "blk", 1.1, 2.0, 48, sculta.math.ZERO, 'y')?)
+}
+
+test "scene modeling: a mug with a handle" {
+    let s = strict_scene()
+    let _ = s.add_cyl("cup", 0.6, 1.4, 32, v(0.0, 0.0, 0.7), 'z')?
+    assert solid(s.add_arc_tube("handle", v(0.55, 0.0, 0.70), 0.42, 0.35, -90.0, 90.0, 0.08, 16, 12)?)
+    let _ = s.boolean_parts("cup", "handle", .Union, false)?
+    assert solid(drill(mut s, "cup", 0.48, 1.4, 32, v(0.0, 0.0, 0.84), 'z')?)
+}
+
+test "scene modeling: bevels of both rims equal a bevel of the outer rim" {
+    let volumes: Vec<f64> = []
+    for mode in 0..3 {
+        let s = strict_scene()
+        let _ = s.add_cyl("nut", 1.0, 0.8, 6, sculta.math.ZERO, 'z')?
+        if mode == 0 { let _ = s.bevel("nut", .OuterRim, 0.1, 1)? } else {
+            let _ = s.bevel("nut", if mode == 1 { .TopRim } else { .BottomRim }, 0.1, 1)?
+            let _ = s.bevel("nut", if mode == 1 { .BottomRim } else { .TopRim }, 0.1, 1)?
+        }
+        let inv = drill(mut s, "nut", 0.5, 1.2, 32, sculta.math.ZERO, 'z')?
+        assert solid(inv) && (inv.bbox_max[0] - 1.0).abs() < 1e-4 && (inv.bbox_min[0] + 1.0).abs() < 1e-4
+        volumes.push(inv.volume)
+    }
+    assert (volumes[1] - volumes[0]).abs() < 1e-4 && (volumes[2] - volumes[0]).abs() < 1e-4
+}
+
+test "scene modeling: bevel after a cut equals cut after a bevel" {
+    let a = strict_scene()
+    let _ = a.add_box("a", 4.0, 2.0, 0.4, sculta.math.ZERO)?
+    let _ = drill(mut a, "a", 0.5, 1.0, 32, sculta.math.ZERO, 'z')?
+    let after = a.bevel("a", .Vertical, 0.2, 3)?
+    let b = strict_scene()
+    let _ = b.add_box("a", 4.0, 2.0, 0.4, sculta.math.ZERO)?
+    let _ = b.bevel("a", .Vertical, 0.2, 3)?
+    let before = drill(mut b, "a", 0.5, 1.0, 32, sculta.math.ZERO, 'z')?
+    assert solid(after) && after.genus == 1 && (after.volume - before.volume).abs() < 1e-3
+    assert a.section_z("a", 0.0)?.loops == 2
+    let c = Scene.new()
+    let _ = c.add_cyl("c", 1.0, 0.4, 32, sculta.math.ZERO, 'z')?
+    assert (try c.bevel("c", .Vertical, 0.1, 1)).is_err()
+}
+
+test "scene modeling: arrays that overlap need a union in a strict scene" {
+    let s = strict_scene()
+    let _ = s.add_box("b", 1.0, 1.0, 1.0, sculta.math.ZERO)?
+    assert (try s.array_linear("b", 3, v(0.5, 0.0, 0.0), false)).is_err()
+    let one = s.array_linear("b", 3, v(0.5, 0.0, 0.0), true)?
+    assert solid(one) && one.components == 1 && (one.volume - 2.0).abs() < 1e-4
+    for gap in [2.0f64, 1e3, 1e6, 1e9, 1e12] {
+        let _ = s.add_box("c", 1.0, 1.0, 1.0, sculta.math.ZERO)?
+        assert s.array_linear("c", 3, v(gap, 0.0, 0.0), true)?.components == 3
+    }
+    let _ = s.add_box("d", 0.5, 0.5, 0.5, v(2.0, 0.0, 0.0))?
+    assert s.array_radial("d", 6, true)?.components == 6
+    let _ = s.add_box("e", 1.0, 1.0, 1.0, v(1.0, 0.0, 0.0))?
+    let two = s.mirror("e", 'x', true)?
+    assert solid(two) && (two.volume - 2.0).abs() < 1e-9 && two.bbox_min[0] == -1.5
+}
+
+test "scene modeling: sizes that make no solid are refused" {
+    let s = strict_scene()
+    let o = sculta.math.ZERO
+    assert (try s.add_box("z", 0.0, 1.0, 1.0, o)) is .Err(e) && e.text() == "operation failed: box requires finite dimensions > 1e-9 (got sx=0, sy=1, sz=1)"
+    assert (try s.add_box("z", std.f64.NAN, 1.0, 1.0, o)).is_err() && (try s.add_box("z", std.f64.INFINITY, 1.0, 1.0, o)).is_err()
+    assert (try s.add_cyl("z", 1.0, 0.0, 16, o, 'z')).is_err() && (try s.add_cone("z", 0.0, 0.0, 1.0, 16, o, 'z')).is_err()
+    assert (try s.add_sphere("z", 0.0, 16, 8, o)).is_err() && (try s.add_torus("z", 1.0, 0.0, 16, 8, o)).is_err()
+    assert (try s.add_torus("z", 1.0, 1.0, 16, 8, o)).is_err() && (try s.add_torus("z", 1.0, 2.0, 16, 8, o)).is_err()
+    assert (try s.add_extrude_2d("z", [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)], 0.0, 0.0)).is_err()
+    let _ = s.add_box("ok", 1.0, 1.0, 1.0, o)?
+    assert (try s.transform("ok", o, o, v(0.0, 1.0, 1.0))) is .Err(e) && e.text().contains("scale requires non-zero finite axes (sx=0, sy=1, sz=1)")
+    assert (try s.bevel("nope", .All, 0.1, 1)) is .Err(e) && e.text() == "unknown part 'nope' (existing parts: ok)"
+    assert s.part_names() == ["ok"]
+}
+
+test "scene modeling: shells keep their walls, too thick ones are refused" {
+    let s = strict_scene()
+    let _ = s.add_box("hollow", 2.0, 2.0, 2.0, sculta.math.ZERO)?
+    let h = s.shell("hollow", 0.2, false)?
+    assert h.is_valid_solid() && h.components == 2 && (h.volume - (8.0 - 4.096)).abs() < 1e-3
+    // Outline of area 9.6 and perimeter 16: the cavity has 9.6 - 16 * 0.15 + 4 * 0.15^2.
+    let _ = s.add_extrude_2d("step", [(0.0, 0.0), (5.0, 0.0), (5.0, 1.2), (2.0, 1.2), (2.0, 3.0), (0.0, 3.0)], 0.0, 0.8)?
+    let cavity = 9.6 - 16.0 * 0.15 + 4.0 * 0.0225
+    let inv = s.shell("step", 0.15, true)?
+    assert solid(inv) && (inv.volume - (9.6 * 0.8 - cavity * 0.65)).abs() < 1e-3
+    let sec = s.section_z("step", 0.4)?
+    assert sec.loops == 2 && (sec.area - (9.6 - cavity)).abs() < 1e-3
+    let t = Scene.new()
+    let _ = t.add_box("flat", 2.0, 2.0, 0.4, sculta.math.ZERO)?
+    assert (try t.shell("flat", 0.25, false)).is_err() && (try t.shell("flat", 0.45, true)).is_err()
+    let _ = s.add_box("blk", 4.0, 4.0, 1.0, sculta.math.ZERO)?
+    let _ = drill(mut s, "blk", 0.4, 2.0, 24, v(-0.5, 0.0, 0.0), 'z')?
+    let _ = drill(mut s, "blk", 0.4, 2.0, 24, v(0.5, 0.0, 0.0), 'z')?
+    assert (try s.shell("blk", 0.15, true)) is .Err(e) && e.text().contains("between adjacent holes")
+}
+
+test "scene modeling: cuts work at every scale" {
+    for k in [1e-3f64, 1.0, 1e3] {
+        let s = strict_scene()
+        let _ = s.add_box("plate", 4.0 * k, 2.0 * k, 0.4 * k, sculta.math.ZERO)?
+        let inv = drill(mut s, "plate", 0.5 * k, k, 24, sculta.math.ZERO, 'z')?
+        // Area of a regular 24-gon of radius 0.5.
+        let hole = 12.0 * 0.25 * std.f64.sin(std.f64.PI / 12.0)
+        assert solid(inv) && inv.genus == 1 && (inv.volume / ((8.0 - hole) * 0.4 * k * k * k) - 1.0).abs() < 1e-6
+    }
+    for size in [1e3f64, 1e4, 1e5, 1e6] {
+        let s = strict_scene()
+        let _ = s.add_box("block", size, size, size, sculta.math.ZERO)?
+        let inv = drill(mut s, "block", 1.0, 1.5 * size, 12, v(0.25 * size, -0.125 * size, 0.0), 'z')?
+        assert inv.genus == 1 && inv.degenerate_faces == 0
+        assert (size * size * size - 3.0 * size - inv.volume).abs() <= 3e-3 * size + 1e-12 * size * size * size
+    }
+    for size in [1e9f64, 1e12, 1e15] {
+        let s = Scene.new()
+        let _ = s.add_box("p", size, size, size, sculta.math.ZERO)?
+        s.strict_manifold = true
+        match try drill(mut s, "p", 1.0, 2.0 * size, 32, sculta.math.ZERO, 'z') {
+            .Ok(inv) => { assert inv.genus == 1 },
+            .Err(e) => { assert !e.text().contains("components overlap") },
+        }
+    }
+}
+
+test "scene modeling: an empty result is refused by a strict scene and kept with a warning otherwise" {
+    for op in [sculta.boolean.BoolOp.Difference, .Intersect] {
+        let s = strict_scene()
+        let _ = s.add_box("a", 1.0, 1.0, 1.0, sculta.math.ZERO)?
+        let _ = s.add_box("b", 3.0, 3.0, 3.0, if op == .Intersect { v(0.0, 9.0, 0.0) } else { sculta.math.ZERO })?
+        assert (try s.boolean_parts("a", "b", op, true)) is .Err(e) && e.text().contains("empty result")
+        assert s.part_names() == ["a", "b"]
+        s.strict_manifold = false
+        assert s.boolean_parts("a", "b", op, true)?.faces == 0
+        assert !s.observe(0.0, .None).ok
+    }
+}
+
+/// The Rust kernel had to shift the tool here and strict scenes refused the result. This one solves it
+/// exactly. How a shift is refused is tested with the parts.
+test "scene modeling: a barely turned tool that barely overlaps needs no shift" {
+    let plug = sculta.primitives.make_box(1.0, 1.0, 1.0, 2)
+    plug.rotate_deg(0.0, 0.0, 1e-7)
+    plug.translate(v(1.499999, 1.0, 1.5))
+    let s = strict_scene()
+    let _ = s.add_box("host", 2.0, 2.0, 2.0, sculta.math.ZERO)?
+    let _ = s.set_part("plug", plug)?
+    // They share no volume: the plug stands on the plane of the host's top.
+    let inv = s.boolean_parts("host", "plug", .Union, false)?
+    let o = s.observe(0.1, .None)
+    assert solid(inv) && (inv.volume - 9.0).abs() < 1e-12 && s.part_names() == ["host"]
+    assert o.ok && !o.boolean_approximate && o.warnings.is_empty()
+}
+
+test "scene modeling: placing, moving, clearance and features" {
+    let s = strict_scene()
+    let _ = s.add_box("base", 4.0, 4.0, 1.0, v(0.0, 0.0, 0.5))?
+    let _ = s.add_box("lid", 1.0, 1.0, 2.0, v(0.0, 0.0, 7.0))?
+    let on = s.place_on("lid", "base")?
+    assert on.bbox_min[2] == 1.0 && on.bbox_max[2] == 3.0
+    assert s.align_bottom_z("lid", 1.5)?.bbox_min[2] == 1.5
+    assert (s.clearance("base", "lid")?.min_distance - 0.5).abs() < 1e-12
+    let turned = s.transform("lid", v(0.0, 0.0, 1.0), v(90.0, 0.0, 0.0), v(1.0, 1.0, 2.0))?
+    assert solid(turned) && (turned.volume - 4.0).abs() < 1e-9 && (turned.size[1] - 4.0).abs() < 1e-9
+    let _ = drill(mut s, "base", 0.4, 4.0, 28, v(1.0, 1.0, 0.5), 'z')?
+    let (name, f) = s.features(.Some("base"))?
+    assert name == "base" && f.cylinders.len() == 1 && f.cylinders[0].kind == "bore" && (f.cylinders[0].radius - 0.4).abs() < 0.01
+    assert f.planes.len() == 6 && s.features(.None)?.0 == "base"
+    let _ = s.add_cyl("shaft", 0.39, 2.0, 28, v(1.0, 1.0, 0.5), 'z')?
+    let _ = s.clearance_analytic("base", "shaft")?
+    assert (try s.features(.Some("nope"))).is_err() && (try Scene.new().features(.None)) is .Err(e) && e == .EmptyScene
+}
+
+test "scene modeling: the same steps give the same file" {
+    let files: Vec<Vec<u8>> = []
+    for _ in 0..2 {
+        let s = Scene.new()
+        let _ = s.add_box("enc", 2.4, 1.6, 1.0, v(0.0, 0.0, 0.5))?
+        let _ = s.bevel("enc", .Vertical, 0.15, 3)?
+        let _ = s.shell("enc", 0.15, true)?
+        let _ = drill(mut s, "enc", 0.25, 2.0, 24, v(0.4, 0.0, 0.0), 'z')?
+        files.push(s.export_scene_bytes("glb")?)
+    }
+    assert files[0] == files[1]
+}

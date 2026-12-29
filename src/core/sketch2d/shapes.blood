@@ -79,7 +79,7 @@ priv fn finite(p: (f64, f64)) -> bool { p.0.is_finite() && p.1.is_finite() }
 pub fn rect_2d(w: f64, h: f64, center: (f64, f64), radius: f64, segs: u64) -> Vec<(f64, f64)> fails { sculta.Error } {
     if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 { fail sculta.Error { msg: "rect2d: w and h must be > 0 (got w=$w, h=$h)" } }
     if !finite(center) { fail sculta.Error { msg: "rect2d: center must be finite" } }
-    if !radius.is_finite() || radius < 0.0 { fail sculta.Error { msg: "rect2d: radius must be >= 0 (got $radius)" } }
+    if !radius.is_finite() || radius < 0.0 { fail sculta.Error { msg: "rect2d: radius must be >= 0 (got ${sculta.mesh.display(radius)})" } }
     let hw = 0.5 * w
     let hh = 0.5 * h
     let base: Vec<(f64, f64)> = [(center.0 - hw, center.1 - hh), (center.0 + hw, center.1 - hh), (center.0 + hw, center.1 + hh), (center.0 - hw, center.1 + hh)]
@@ -92,7 +92,7 @@ priv fn ring(c: (f64, f64), rx: f64, ry: f64, n: u64) -> Vec<(f64, f64)> {
 }
 
 pub fn circle_2d(r: f64, center: (f64, f64), segs: u64) -> Vec<(f64, f64)> fails { sculta.Error } {
-    if !r.is_finite() || r <= 0.0 { fail sculta.Error { msg: "circle2d: r must be > 0 (got $r)" } }
+    if !r.is_finite() || r <= 0.0 { fail sculta.Error { msg: "circle2d: r must be > 0 (got ${sculta.mesh.display(r)})" } }
     if !finite(center) { fail sculta.Error { msg: "circle2d: center must be finite" } }
     ring(center, r, r, sculta.primitives.clamp_count(segs, 3, sculta.primitives.MAX_CHORD_SEGS))
 }
@@ -124,7 +124,7 @@ pub fn slot_2d(length: f64, width: f64, center: (f64, f64), segs: u64) -> Vec<(f
 /// Regular polygon inscribed in a circle of radius `r`.
 pub fn regpoly_2d(sides: u64, r: f64, center: (f64, f64), rot_deg: f64) -> Vec<(f64, f64)> fails { sculta.Error } {
     if sides < 3 || sides > 256 { fail sculta.Error { msg: "regpoly2d: sides must be in 3..=256 (got $sides)" } }
-    if !r.is_finite() || r <= 0.0 { fail sculta.Error { msg: "regpoly2d: r must be > 0 (got $r)" } }
+    if !r.is_finite() || r <= 0.0 { fail sculta.Error { msg: "regpoly2d: r must be > 0 (got ${sculta.mesh.display(r)})" } }
     if !finite(center) || !rot_deg.is_finite() { fail sculta.Error { msg: "regpoly2d: center and rot must be finite" } }
     let rot = sculta.math.to_radians(rot_deg)
     [point(center, r, r, rot + 2.0 * std.f64.PI * i.to_f64() / sides.to_f64()) for i in 0..sides]

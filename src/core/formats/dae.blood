@@ -357,7 +357,7 @@ priv fn without_hash(s: str) -> str {
     s[i..].clone()
 }
 
-priv fn input_tag(mut d: Dae, x: Xml) fails { sculta.Error } {
+priv fn input_tag(mut d: Dae, x: Xml) {
     let semantic = std.bytes.of_str(x.attr_or("semantic", ""))
     let source = without_hash(x.attr_or("source", ""))
     if d.vertices_id is .Some(vid) {
@@ -418,7 +418,7 @@ priv fn start_tag(mut d: Dae, x: Xml, local: str) fails { sculta.Error } {
             }
         },
         "vertices" => { d.vertices_id = x.attr("id") },
-        "input" => { input_tag(mut d, x)? },
+        "input" => { input_tag(mut d, x) },
         "triangles" | "polylist" | "polygons" => {
             if open {
                 d.prim = if local == "triangles" { 1 } else if local == "polylist" { 2 } else { 3 }
