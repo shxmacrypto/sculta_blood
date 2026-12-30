@@ -43,6 +43,9 @@ priv fn Scene.resolve_import_path(s: Scene, path: str) -> str needs { std.sys.Fs
         fail err("filesystem import disabled in sandboxed mode; upload '$path' in request assets")
     }
     if s.fs_import_root.is_none() && s.import_roots.is_empty() { return path.clone() }
+    let all: Vec<str> = [r.clone() for r in s.import_roots]
+    if s.fs_import_root is .Some(root) { all.push(root.clone()) }
+    if sculta.fs_roots.names_far_path(all, path) { fail err("filesystem import path '$path' is outside the allowed --root folder(s): ${std.text.join(all, ", ")}") }
     let _ = std.path.resolve(path) catch { std.sys.IoError { kind, .. } => fail err("cannot resolve import path '$path': ${sculta.fs_roots.io_text(path, kind)}") }
     let real = sculta.fs_roots.canonical_path(path) catch { sculta.Error { msg } => fail err("cannot resolve import path '$path': $msg") }
     if !((try std.sys.Fs.exists(real)).ok() ?? false) { fail err("cannot resolve import path '$path': ${sculta.fs_roots.io_text(real, .NotFound)}") }
@@ -138,6 +141,17 @@ pub fn Scene.load_asset_mesh_with_opts(s: Scene, path_or_key: str, yup: Option<b
     s.load_asset_mesh_with_warnings(path_or_key, yup, mut w)?
 }
 
+/// The files a `.gltf` in `dir` refers to must lie inside the roots too: a link next to it may not.
+priv fn Scene.check_gltf_files(s: Scene, bytes: [u8], dir: str) needs { std.sys.Fs } fails { sculta.Error } {
+    if s.fs_import_root.is_none() && s.import_roots.is_empty() { return }
+    for (uri, _) in sculta.import.gltf_external_uris(bytes) {
+        let full = "$dir/$uri"
+        // The reader reports a missing file, and leaves out an unsafe name.
+        if !sculta.import.safe_relative(uri) || !((try std.sys.Fs.exists(full)).ok() ?? false) { continue }
+        let _ = s.resolve_import_path(full)?
+    }
+}
+
 /// Load a mesh from an attached asset or a file. `yup` overrides the axis convention of the file.
 /// Formats that declare a unit are scaled to the scene's.
 pub fn Scene.load_asset_mesh_with_warnings(s: Scene, path_or_key: str, yup: Option<bool>, mut warnings: sculta.import.GlbImportWarnings) -> sculta.mesh.PolyMesh needs { std.sys.Fs } fails { sculta.Error } {
@@ -150,6 +164,7 @@ pub fn Scene.load_asset_mesh_with_warnings(s: Scene, path_or_key: str, yup: Opti
         read_bounded(real, s.mesh_read_limit(), "read $real")?
     }
     if ext.is_empty() && asset.is_some() { ext = "glb" }
+    if ext == "gltf" && from is .Some(dir) { s.check_gltf_files(bytes, dir)? }
     let unit: Option<sculta.units.Unit> = .Some(.Meter)
     let m = match ext {
         "glb" => sculta.import.read_glb_limited(bytes, yup, s.import_limits, mut warnings)?,
