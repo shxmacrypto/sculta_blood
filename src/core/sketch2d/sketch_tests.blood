@@ -67,3 +67,16 @@ test "region extrusion and grid clipping" {
     assert (try clip_grid_on_region_2d(square(0.0, 0.0, 4.0), .None, .None, 0.5)).is_err()
     assert (try clip_grid_on_region_2d(square(0.0, 0.0, 4.0), .Some(0.001), .None, 0.0005)).is_err()
 }
+
+test "boolean difference keeps a piece that ends in a sliver thinner than the probe" {
+    let a: Vec<(f64, f64)> = [(4.198658637590783, 0.4254494932445689), (1.6115583870537746, 1.7491687678914833), (-0.3415901400453099, 2.5987951627384738), (-2.7650998457248313, 3.6253244693243922), (-2.0885931475355606, 0.4612466418607958), (-1.3577595929781257, -1.2361024038364157), (-1.4141914725127516, -4.367652640176072), (0.9875405356453918, -1.8436429693074152), (2.2997022496063724, -1.1570142083266974)]
+    let b: Vec<(f64, f64)> = [(2.5621993089149964, 1.2627391983957283), (0.7006212470332804, 2.49828085351227), (-1.3881428536150646, -0.33585650116389215), (2.338156997933693, -1.7373082754831903)]
+    let total: f64 = 0.0
+    let ops: [sculta.sketch2d.BoolOp2d; 2] = [.Difference, .Intersection]
+    for op in ops {
+        for l in sculta.sketch2d.boolean_2d([a.clone()], [b.clone()], op)? {
+            total += sculta.sketch2d.signed_area_2d(l)
+        }
+    }
+    assert (total - sculta.sketch2d.signed_area_2d(a)).abs() < 1e-9
+}
