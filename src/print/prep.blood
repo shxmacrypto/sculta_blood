@@ -250,7 +250,7 @@ pub fn TriBvh.new(m: sculta.mesh.PolyMesh, topo: Topo) -> TriBvh {
     }
     // One centre for all: the builder then halves the order given here, which suits rays far better
     // than its own order made for quick building.
-    TriBvh { tris, faces, normals, bvh: sculta.bvh4.Bvh4.build(boxes.len(), { i => boxes[i] }, { i => sculta.math.ZERO }) }
+    TriBvh { tris, faces, normals, bvh: sculta.bvh4.Bvh4.build(boxes.len(), { i => boxes[i] }, { _ => sculta.math.ZERO }) }
 }
 
 /// Distance along `o + t d` to the triangle in `(lo, hi)`, or infinity.

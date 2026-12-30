@@ -141,3 +141,18 @@ test "mcp: the journal gets one line per call" {
         assert jstr(lines[1], "rec") == "r2" && jat(lines[1], "telemetry.is_retry") == "true" && jstr(lines[1], "args.tech") == "sls"
     }
 }
+
+// `order_of` traps on `SCULTA_FAULT_INJECT`; both processes together are tested with the program.
+test "mcp: the engine process answers every line with exactly one line" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text("N7\nQ{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"print_profiles\",\"arguments\":{\"tech\":\"sls\"}}}\nQ{\"jsonrpc\":\"2.0\",\"method\":\"notifications/x\"}\nQ\n{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"print_profiles\",\"arguments\":{\"tech\":\"sls\"}}}\n")
+            assert cli([sculta.cli.WORKER_FLAG, "print"]).0 == 0
+            let out = std.sys.Stdio.Capture.stdout_text()?.lines()
+            assert out.len() == 5
+            assert out[0].is_empty() && out[2].is_empty() && out[3].is_empty()
+            assert out[1].contains("\"id\":4") && out[1].contains("\"isError\":false")
+            assert out[4].contains("\"id\":5") && out[4].contains("\"isError\":false")
+        }
+    }
+}

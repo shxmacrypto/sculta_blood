@@ -175,7 +175,7 @@ pub fn mcp_reply(line: str) -> Option<str> needs { std.sys.Fs } {
     }
 }
 
-pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let cmd = if args.len() > 0 { args[0].clone() } else { "help" }
     if cmd == "bend" { return cmd_bend(args) }
     if cmd == "materials" {
@@ -184,9 +184,10 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
     if cmd == "unfold" { return cmd_unfold(args) }
     if cmd == "fold" { return cmd_fold(args) }
-    if cmd == "mcp" {
+    let is_engine = cmd == sculta.cli.WORKER_FLAG
+    if cmd == "mcp" || is_engine {
         return try {
-            sculta.sheet.json.serve() { line => mcp_reply(line) }?
+            sculta.sheet.json.serve_guarded("sheet", [], is_engine, { line, _ => mcp_reply(line) })?
             0
         } catch {
             std.sys.IoError { kind } => { complain("mcp error: ${io_reason(kind, false)}"); 1 }
@@ -196,7 +197,7 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     0
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let args = std.os.args()
     run_cli(args)
 }
