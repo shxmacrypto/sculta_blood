@@ -155,7 +155,7 @@ pub fn write_obj(m: sculta.mesh.PolyMesh, path: str) needs { std.sys.Fs } fails 
 
 /// Write `bytes` to `path`.
 pub fn save_file(path: str, move bytes: Vec<u8>) needs { std.sys.Fs } fails { sculta.Error } {
-    std.sys.Fs.write(path, bytes) catch {
+    sculta.fs_roots.write_plain(path, bytes) catch {
         std.sys.IoError { kind, .. } => fail sculta.Error { msg: "create $path: ${sculta.fs_roots.io_text(path, kind)}" },
     }
 }

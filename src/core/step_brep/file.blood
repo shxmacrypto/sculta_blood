@@ -516,5 +516,5 @@ pub fn write_step(m: sculta.mesh.PolyMesh, path: str) needs { std.sys.Fs } fails
 
 pub fn write_step_with_unit(m: sculta.mesh.PolyMesh, path: str, unit: sculta.units.Unit) needs { std.sys.Fs } fails { sculta.Error } {
     let bytes = write_step_bytes_with_unit(m, unit)?
-    std.sys.Fs.write(path, bytes) catch { std.sys.IoError { kind, .. } => fail sculta.Error { msg: "create $path: ${sculta.fs_roots.io_text(path, kind)}" } }
+    sculta.fs_roots.write_plain(path, bytes) catch { std.sys.IoError { kind, .. } => fail sculta.Error { msg: "create $path: ${sculta.fs_roots.io_text(path, kind)}" } }
 }

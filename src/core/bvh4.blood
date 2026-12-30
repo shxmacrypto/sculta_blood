@@ -157,21 +157,22 @@ pub fn Bvh4.visit_box(b: Bvh4, lo: sculta.math.Vec3, hi: sculta.math.Vec3, visit
     let top: u64 = 1
     while top > 0 {
         top -= 1
-        let n = nodes[stack[top].to_u64()]
+        let n: view BvhNode4 = nodes[stack[top].to_u64()]
         let hx_ok = (std.simd.f32x4.from_array(n.max_x) >= lx) & (std.simd.f32x4.from_array(n.min_x) <= hx)
         let hy_ok = (std.simd.f32x4.from_array(n.max_y) >= ly) & (std.simd.f32x4.from_array(n.min_y) <= hy)
         let hz_ok = (std.simd.f32x4.from_array(n.max_z) >= lz) & (std.simd.f32x4.from_array(n.min_z) <= hz)
         let hit = (hx_ok & hy_ok & hz_ok).bitmask()
-        for lane in 0..4 {
-            if (hit >> lane.to_u32()) & 1 == 1 && n.child[lane] != EMPTY_CHILD {
-                let c = n.child[lane]
-                let count = n.count[lane].to_u64()
-                if count > 0 {
-                    if !visit(indices[c.to_u64()..c.to_u64() + count]) { return false }
-                } else {
-                    stack[top] = c
-                    top += 1
-                }
+        while hit != 0 {
+            let lane = hit.trailing_zeros().to_u64()
+            hit &= hit - 1
+            let c = n.child[lane]
+            if c == EMPTY_CHILD { continue }
+            let count = n.count[lane].to_u64()
+            if count > 0 {
+                if !visit(indices[c.to_u64()..c.to_u64() + count]) { return false }
+            } else {
+                stack[top] = c
+                top += 1
             }
         }
     }

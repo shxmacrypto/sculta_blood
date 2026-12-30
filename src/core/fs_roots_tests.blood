@@ -97,3 +97,17 @@ test "fs_roots: system texts tell a missing file from a missing folder" {
         assert io_text("x", .Other { code: 32 }) == "os error 32"
     }
 }
+
+test "fs_roots: write_plain creates, replaces and shortens a file, and names the reason it cannot" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sculta_plain_")?
+        let base = dir.path().clone()
+        let path = std.path.join(base, "a.txt")
+        let first = (try sculta.fs_roots.write_plain(path, std.bytes.of_str("a longer first text"))).is_ok()
+        let second = (try sculta.fs_roots.write_plain(path, std.bytes.of_str("short"))).is_ok()
+        let text = (try std.sys.Fs.read_text(path)).ok() ?? ""
+        let folder = (try sculta.fs_roots.write_plain(base, std.bytes.of_str("x"))).is_err()
+        std.r#test.TempDir.close_quiet(move dir)
+        assert first && second && folder && text == "short"
+    }
+}

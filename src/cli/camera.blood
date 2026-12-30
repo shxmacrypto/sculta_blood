@@ -47,7 +47,7 @@ pub fn render_turntable(scene: sculta.scene.Scene, all: bool, frames: u64, size:
         let digits = "$i"
         while digits.len() < 4 { digits = "0$digits" }
         let frame = "$dir${sep}frame_$digits.png"
-        try { std.sys.Fs.write(frame, png)? } catch {
+        try { sculta.fs_roots.write_plain(frame, png)? } catch {
             std.sys.IoError { kind, .. } => fail sculta.Error { msg: "write $frame: ${os_reason(kind)}" },
         }
     }
