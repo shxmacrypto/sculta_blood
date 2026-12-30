@@ -11,10 +11,14 @@ pub const FAULT_VAR: str = "SCULTA_FAULT_INJECT"
 pub fn own_program() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     if std.os.target() is .Linux && (try std.sys.Fs.resolve("/proc/self/exe")).is_ok() { return .Some("/proc/self/exe") }
     let .Some(raw) = std.sys.Env.arg0_bytes() else { return .None }
-    let name = std.text.from_utf8_lossy(raw.view_of())
+    program_named(std.text.from_utf8_lossy(raw.view_of()))
+}
+
+/// The program started as `name`. A bare name is only looked up in PATH: a file of that name in
+/// the working folder, perhaps an untrusted project, may be another program.
+priv fn program_named(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     let windows = std.os.target() is .Windows
-    let bare = !name.contains("/") && !name.contains("\\")
-    if bare && std.sys.which(name, .BinaryOnly) is .Some(found) { return .Some(found) }
+    if !name.contains("/") && !(windows && name.contains("\\")) { return std.sys.which(name, .BinaryOnly) }
     if (try std.sys.Fs.resolve(name)) is .Ok(path) { return .Some(path) }
     if windows && (try std.sys.Fs.resolve("$name.exe")) is .Ok(path) { return .Some(path) }
     .None

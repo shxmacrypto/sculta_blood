@@ -1,0 +1,10 @@
+namespace sculta.cli
+
+test "worker: a bare program name is never taken from the working folder" {
+    provide { std.sys.Host } {
+        // The tests run in the package folder, so these files are "in the working folder".
+        assert (try std.sys.Fs.resolve("package.blood")).is_ok()
+        assert program_named("package.blood").is_none()
+        assert program_named("./package.blood").is_some()
+    }
+}
