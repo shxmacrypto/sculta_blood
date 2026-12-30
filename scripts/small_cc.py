@@ -13,6 +13,8 @@ CLANG = os.environ["SMALL_CC_CLANG"]
 SITE = re.compile(r"^(@\.lsite_\w+ = .*?constant )\{ i32, i32, i32 \} \{ (i32 .*?), i32 -2, i32 [^@]*ptr (@\.loc_\w+) .*\}(, align \d+.*)$")
 LOC = re.compile(r'^(@\.loc_\w+) = .*? c"[^"]*:(\d+)\\00"')
 
+NAME = re.compile(r'^(@\.fn_\w+ = .*?constant )\[(\d+) x i8\] c"(\w+:)')
+
 
 def trim(text):
     rows = text.split("\n")
@@ -21,6 +23,9 @@ def trim(text):
         m = SITE.match(row) if row.startswith("@.lsite_") else None
         if m and m[3] in line:
             rows[i] = f"{m[1]}{{ i32, i32 }} {{ {m[2]}, i32 {line[m[3]]} }}{m[4]}"
+        elif row.startswith("@.fn_"):
+            # "sculta:sculta.mesh.f" is "sculta.mesh.f": the package name says nothing new.
+            rows[i] = NAME.sub(lambda m: f'{m[1]}[{int(m[2]) - len(m[3])} x i8] c"', row)
         elif "(expr %d)" in row:
             # Same length, so the array type stays right.
             rows[i] = row.replace("(expr %d)", "(line %d)")
