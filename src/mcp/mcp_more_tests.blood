@@ -311,6 +311,15 @@ test "a closed output pipe ends the session quietly" {
     }
 }
 
+priv fn call_line(name: str, args: str) -> str { "{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}" }
+
+test "mcp: a successful reset is known, so the calls before it need not be redone" {
+    assert kind_of(call_line("tx", "{\"action\":\"reset\"}")).resets
+    assert !kind_of(call_line("tx", "{\"action\":\"undo\"}")).resets && kind_of(call_line("tx", "{\"action\":\"undo\"}")).changes
+    assert !kind_of(call_line("eval", "{\"code\":\"a = 1\",\"action\":\"reset\"}")).resets
+    assert !kind_of(call_line("inspect", "{}")).changes
+}
+
 test "mcp: the engine takes every line the parent accepts" {
     provide { std.sys.Host } {
         provide { std.sys.Stdio.Capture } {

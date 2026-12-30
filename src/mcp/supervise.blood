@@ -92,6 +92,8 @@ priv struct Kind {
     id: Option<str> = .None
     is_call: bool = false
     changes: bool = false
+    /// `tx` with `reset`: nothing before it is left in the session.
+    resets: bool = false
 }
 
 priv fn kind_of(line: str) -> Kind {
@@ -104,6 +106,9 @@ priv fn kind_of(line: str) -> Kind {
     if req.member("params") is .Some(params) {
         let name = sculta.cli.str_at(params.to_owned(), "name") ?? ""
         k.changes = name == "eval" || name == "tx"
+        if name == "tx" && params.member("arguments") is .Some(a) {
+            k.resets = (sculta.cli.str_at(a.to_owned(), "action") ?? "") == "reset"
+        }
     }
     k
 }
@@ -196,7 +201,8 @@ pub fn Supervisor.ask(mut sup: Supervisor, line: str) -> Option<str> needs { std
     let reply = send(mut sup, REQUEST, line)
     if kind.is_call { sup.calls += 1 }
     if reply is .Some(text) {
-        if kind.changes { sup.history.push(line.clone()) }
+        // Otherwise a long session would keep, and redo after a trap, all it ever ran.
+        if kind.resets && text.contains("\"isError\":false") { sup.history.clear() } else if kind.changes { sup.history.push(line.clone()) }
         return if text.is_empty() { .None } else { .Some(text) }
     }
     drop_engine(mut sup)
