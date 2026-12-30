@@ -111,3 +111,18 @@ test "fs_roots: write_plain creates, replaces and shortens a file, and names the
         assert first && second && folder && text == "short"
     }
 }
+
+test "fs_roots: a network or device path is refused by its text alone" {
+    if std.path.host_flavor() != .Windows { return }
+    let drive: Vec<str> = ["C:\\work"]
+    for p in ["\\\\server\\share\\a.glb", "//server/share/a.glb", "\\/server\\share", "\\\\?\\UNC\\server\\share\\a.glb", "\\??\\UNC\\server\\share", "\\\\.\\pipe\\x", "//./NUL"] {
+        assert names_far_path(drive, p)
+        assert !names_far_path([], p) && !names_far_path(["\\\\server\\share"], p)
+        // No file system is there to be asked.
+        provide { std.sys.MemFs } {
+            let r = try check_inside_roots(drive, p, "input path")
+            assert r is .Err(e) && e.msg == "input path '$p' is outside the allowed --root folder(s): C:\\work"
+        }
+    }
+    for p in ["C:\\work\\a.glb", "\\\\?\\C:\\work\\a.glb", "\\work\\a.glb", "a//b.glb", ""] { assert !names_far_path(drive, p) }
+}

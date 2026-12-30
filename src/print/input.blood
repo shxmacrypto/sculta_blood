@@ -177,7 +177,7 @@ pub fn load_input_or_inline(input: str, roots: [str]) -> LoadedInput needs { std
     if input == "-" { fail invalid_mesh("stdin '-' is not supported in MCP mode") }
     if input.trim().is_empty() { fail invalid_mesh("empty input") }
     let code = input.contains("\n") || input.contains("=") || input.contains("|") || input.contains("(")
-    let there = if input.contains("\n") { false } else { std.sys.Fs.exists(input) catch { std.sys.IoError => false } }
+    let there = if input.contains("\n") || sculta.fs_roots.names_far_path(roots, input) { false } else { std.sys.Fs.exists(input) catch { std.sys.IoError => false } }
     let file = is_path(input) || (there && !sculta.fs_roots.is_dir(input))
     if code && !file { load_script(input, "inline", roots)? } else { load_input_path(input, roots)? }
 }
