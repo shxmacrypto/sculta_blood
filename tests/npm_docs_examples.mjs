@@ -39,10 +39,10 @@ try {
   execFileSync("tar", ["-xzf", tarball, "-C", tmp]);
   const pkgDir = join(tmp, "package");
 
-  // 2. The packed version, the CLI's reported version, and Cargo.toml must agree.
+  // 2. The packed version, the CLI's reported version, and package.blood must agree.
   const pkgVersion = JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf8")).version;
-  const cargoVersion = readFileSync(join(ROOT, "Cargo.toml"), "utf8").match(/^version\s*=\s*"([^"]+)"/m)[1];
-  assert.equal(pkgVersion, cargoVersion, "package.json and Cargo.toml versions differ");
+  const sourceVersion = readFileSync(join(ROOT, "package.blood"), "utf8").match(/^\s*version:\s*"([^"]+)"/m)[1];
+  assert.equal(pkgVersion, sourceVersion, "package.json and package.blood versions differ");
   const v = sculta(pkgDir, ["--version"]);
   assert.equal(v.code, 0, v.out);
   assert.equal(v.out.trim(), `sculta ${pkgVersion}`);
