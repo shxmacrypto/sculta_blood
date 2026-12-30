@@ -36,7 +36,8 @@ try {
       shell: process.platform === "win32",
     }).trim()
   );
-  execFileSync("tar", ["-xzf", tarball, "-C", tmp]);
+  // Read from stdin: GNU tar takes the `C:` of a Windows path for a host name.
+  execFileSync("tar", ["-xzf", "-"], { cwd: tmp, input: readFileSync(tarball) });
   const pkgDir = join(tmp, "package");
 
   // 2. The packed version, the CLI's reported version, and package.blood must agree.
