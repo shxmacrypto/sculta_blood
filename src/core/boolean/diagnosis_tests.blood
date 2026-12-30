@@ -1,0 +1,77 @@
+namespace sculta.boolean
+
+// Ported from the inline tests of crates/sculta-core/src/boolean.rs, plus one case of the corpus.
+
+test "vertical bevels on a union of two boxes remove the same from each corner" {
+    // stress_17_single_precision_bracket: a wrong split of the merged faces made it lopsided.
+    let post = sculta.primitives.make_box(10.0, 40.0, 60.0, 2)
+    post.translate(sculta.math.v3(-35.0, 0.0, 30.0))
+    let base = sculta.primitives.make_box(80.0, 40.0, 10.0, 1)
+    base.translate(sculta.math.v3(0.0, 0.0, 5.0))
+    let joined = boolean_op(base, post, .Union, .None, 3)?
+    assert joined.verts.len() == 16 && joined.faces.len() == 14
+    assert (joined.signed_volume() - 52000.0).abs() < 1e-9
+    let m = sculta.ops.bevel_edges(joined, .Vertical, 4.0, 2, 4)?
+    let k = sculta.invariants.MeshInvariants.compute(m)
+    assert k.watertight && k.non_manifold_edges == 0 && k.genus == 0
+    // The volume, points and faces the Rust gives.
+    assert (k.volume - 50323.005).abs() < 1e-3
+    assert m.verts.len() == 50 && m.faces.len() == 38
+    // The part is symmetric about y = 0.
+    for p in m.verts {
+        let twin = false
+        for q in m.verts { if (p.x - q.x).abs() + (p.y + q.y).abs() + (p.z - q.z).abs() < 1e-9 { twin = true } }
+        assert twin
+    }
+}
+
+test "a batch of 24 holes in one tool is watertight" {
+    let plate = sculta.primitives.make_box(120.0, 120.0, 4.0, 1)
+    plate.translate(sculta.math.v3(0.0, 0.0, 2.0))
+    let cutters = sculta.mesh.PolyMesh.new()
+    for i: u64 in 0..24 {
+        let a = std.f64.TAU * i.to_f64() / 24.0
+        let c = sculta.primitives.make_cylinder(3.0, 8.0, 16, 10 + i.to_u32())
+        c.translate(sculta.math.v3(42.0 * a.cos(), 42.0 * a.sin(), 2.0))
+        cutters.append_mesh(c)
+    }
+    let k = sculta.invariants.MeshInvariants.compute(boolean_op(plate, cutters, .Difference, .None, 100)?)
+    assert k.watertight && k.non_manifold_edges == 0 && k.boundary_edges == 0
+    assert k.genus == 24
+    let hole = 0.5 * 16.0 * 9.0 * (std.f64.TAU / 16.0).sin() * 4.0
+    assert (k.volume - (57600.0 - 24.0 * hole)).abs() < 1e-6
+}
+
+test "bad edges and flush caps are named with their plane" {
+    let whole = sculta.primitives.make_box(2.0, 2.0, 1.0, 1)
+    let open = sculta.mesh.PolyMesh.new()
+    open.verts = whole.verts.clone()
+    for fi in 0..whole.faces.len() {
+        if !whole.has_tag(fi, "top") { let _ = open.add_face_with_tag(whole.loop_of(fi), 1, "side") }
+    }
+    let said = diagnose_bad_edges(open) ?? ""
+    assert said.contains("at (0.000, 0.000, 0.500)")
+    assert said.contains("coplanar at z=0.500")
+    assert said.contains("extend cutter/overlap past z=0.500")
+
+    let plate = sculta.primitives.make_box(4.0, 2.0, 0.4, 1)
+    let cutter = sculta.primitives.make_cylinder(0.5, 0.4, 24, 2)
+    let pair = diagnose_boolean_pair(plate, cutter, .Difference) ?? ""
+    assert pair.contains("z=-0.200 (min)") && pair.contains("z=0.200 (max)")
+    assert pair.contains("extend cutter past coplanar face")
+}
+
+test "an open imported surface gets a solidify hint, not a cutter hint" {
+    let tri = sculta.import.read_obj_bytes("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")?
+    let said = diagnose_bad_edges(tri) ?? ""
+    assert said.contains("at (0.333, 0.333, 0.000) [3 bad edges, coplanar at z=0.000")
+    assert said.contains("| solidify(t)") && !said.contains("cutter")
+
+    let fin = sculta.import.read_obj_bytes("v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 -1 0\nv 0 0 1\nf 1 2 3\nf 2 1 4\nf 1 2 5\n")?
+    let of_fin = diagnose_bad_edges(fin) ?? ""
+    assert of_fin.contains("more than two faces") && !of_fin.contains("solidify")
+
+    let flipped = sculta.import.read_obj_bytes("v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 4 3\n")?
+    let of_flipped = diagnose_bad_edges(flipped) ?? ""
+    assert of_flipped.contains("face winding") && !of_flipped.contains("cutter") && !of_flipped.contains("solidify")
+}

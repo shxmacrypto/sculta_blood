@@ -1,0 +1,152 @@
+namespace sculta.boolean
+
+/// Which faces of the operands that stay whole come out as triangles. A part of 64 faces or more
+/// keeps its faces away from the tool as they are; everything else is divided. Later steps such as
+/// wide bevels depend on this, so it follows the Rust kernel.
+/// `quads`: except flat quads of the part without colours.
+pub struct Divide { all_a: bool, a: Vec<bool>, b: bool, quads: bool = false }
+
+/// Triangles for face `fi` of `m` on side `side` as corner numbers. Empty: keep it whole.
+pub fn Divide.cuts(d: Divide, side: u32, m: sculta.mesh.PolyMesh, fi: u64, mut tris: Vec<[u32; 3]>) {
+    tris.clear()
+    if m.faces[fi].n <= 3 || !(if side == 1 { d.b } else { d.all_a || (d.a.len() > 0 && d.a[fi]) }) { return }
+    if d.quads && side == 0 && m.faces[fi].n == 4 && m.colors.len() == 0 && is_flat_quad(m, fi) { return }
+    m.triangulate_face_corners_into(fi, mut tris)
+}
+
+/// Points on straight edges of face `fi` disappear when nothing needs them.
+@inline pub fn Divide.cleans(d: Divide, side: u32, fi: u32) -> bool {
+    !d.quads && (if side == 1 { d.b } else { d.all_a || (d.a.len() > 0 && d.a[fi.to_u64()]) })
+}
+
+/// Add the faces to clean to the `near` ones.
+pub fn Divide.widen(d: Divide, side: u32, mut near: Vec<bool>, mut list: Vec<u32>) {
+    let count = list.len()
+    for fi in 0..near.len() {
+        if !near[fi] && d.cleans(side, fi.to_u32()) {
+            near[fi] = true
+            count += 1
+        }
+    }
+    if count == list.len() { return }
+    list.clear()
+    for fi in 0..near.len() { if near[fi] { list.push(fi.to_u32()) } }
+}
+
+priv fn is_flat_quad(m: sculta.mesh.PolyMesh, fi: u64) -> bool {
+    let l = m.loop_of(fi)
+    let p: [sculta.math.Vec3; 4] = [m.verts[l[0].to_u64()], m.verts[l[1].to_u64()], m.verts[l[2].to_u64()], m.verts[l[3].to_u64()]]
+    let k: u64 = if sculta.mesh.quad_uses_02(p[0], p[1], p[2], p[3]) { 0 } else { 1 }
+    let d = p[k + 2].sub(p[k])
+    p[k + 1].sub(p[k]).cross(d).normalized().dot(d.cross(p[(k + 3) % 4].sub(p[k])).normalized()) >= 1.0 - 1e-6
+}
+
+const MIN_LOCAL_FACES: u64 = 64
+const LOCAL_PAD: f64 = 2e-3
+const MAX_WINDOWS: u64 = 64
+
+/// Size the clearance around the tool is relative to.
+priv fn working_scale(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, box_a: sculta.math.Aabb, box_b: sculta.math.Aabb) -> f64 {
+    let lo = box_a.min.min(box_b.min)
+    let hi = box_a.max.max(box_b.max)
+    let ext = hi.sub(lo)
+    let scale = ext.x.max(ext.y).max(ext.z).max(1e-9)
+    let least = 1e-12 * scale
+    let thin = scale
+    for s in [box_a.size(), box_b.size()] { for k: u64 in 0..3 { if s.at(k) > least && s.at(k) < thin { thin = s.at(k) } } }
+    if a.faces.len() <= 4096 {
+        let t = effective_thickness(a)
+        if t > least && t < thin { thin = t }
+    }
+    if b.faces.len() <= 4096 {
+        let t = effective_thickness(b)
+        if t > least && t < thin { thin = t }
+    }
+    if scale > 32.0 * thin { return (32.0 * thin).max(scale / 1e6) }
+    if scale >= 0.25 && scale <= 8.0 && lo.add(hi).mul(0.5).len() <= 1e3 { 1.0 } else { scale }
+}
+
+/// Boxes around the parts of `m`, or one around all when there are many.
+priv fn part_boxes(m: sculta.mesh.PolyMesh, box: sculta.math.Aabb) -> Vec<sculta.math.Aabb> {
+    let (part, count) = face_parts(m)
+    if count == 1 || count > MAX_WINDOWS { return [box] }
+    let out = Vec.filled<sculta.math.Aabb>(count, sculta.math.Aabb.empty())
+    for fi in 0..m.faces.len() { for v in m.loop_of(fi) { out[part[fi].to_u64()].include(m.verts[v.to_u64()]) } }
+    out
+}
+
+/// The triangle meets the box or touches it.
+priv fn tri_meets_box(p: [sculta.math.Vec3; 3], box: sculta.math.Aabb) -> bool {
+    let c = box.min.add(box.max).mul(0.5)
+    let h = box.max.sub(box.min).mul(0.5)
+    let t: [sculta.math.Vec3; 3] = [p[0].sub(c), p[1].sub(c), p[2].sub(c)]
+    let slack = 1e-12 * (h.x + h.y + h.z + 1.0)
+    for k: u64 in 0..3 {
+        if t[0].at(k).min(t[1].at(k)).min(t[2].at(k)) > h.at(k) + slack || t[0].at(k).max(t[1].at(k)).max(t[2].at(k)) < -h.at(k) - slack { return false }
+    }
+    let e: [sculta.math.Vec3; 3] = [t[1].sub(t[0]), t[2].sub(t[1]), t[0].sub(t[2])]
+    if parted(t, h, slack, e[0].cross(e[1])) { return false }
+    for i in 0..3 {
+        if parted(t, h, slack, sculta.math.v3(0.0, -e[i].z, e[i].y)) || parted(t, h, slack, sculta.math.v3(e[i].z, 0.0, -e[i].x)) || parted(t, h, slack, sculta.math.v3(-e[i].y, e[i].x, 0.0)) { return false }
+    }
+    true
+}
+@inline priv fn parted(t: [sculta.math.Vec3; 3], h: sculta.math.Vec3, slack: f64, n: sculta.math.Vec3) -> bool {
+    let x = t[0].dot(n)
+    let y = t[1].dot(n)
+    let z = t[2].dot(n)
+    let r = h.x * n.x.abs() + h.y * n.y.abs() + h.z * n.z.abs() + slack
+    x.min(y).min(z) > r || x.max(y).max(z) < -r
+}
+
+priv fn faces_to_divide(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, box_a: sculta.math.Aabb, box_b: sculta.math.Aabb, op: BoolOp) -> Divide {
+    let nf = a.faces.len()
+    let whole = Divide { all_a: true, a: [], b: true }
+    if nf < MIN_LOCAL_FACES || op == .Intersect { return whole }
+    let pad = LOCAL_PAD * working_scale(a, b, box_a, box_b)
+    let around = sculta.math.Vec3.splat(pad)
+    let windows = part_boxes(b, box_b)
+    for i in 0..windows.len() { windows[i] = sculta.math.Aabb { min: windows[i].min.sub(around), max: windows[i].max.add(around) } }
+    let far = beyond_sides(a.verts, sculta.math.Aabb { min: box_b.min.sub(around), max: box_b.max.add(around) })
+    let cut = Vec.filled<bool>(nf, false)
+    let count: u64 = 0
+    let tris: Vec<[u32; 3]> = []
+    for fi in 0..nf {
+        let l = a.loop_of(fi)
+        if misses(far, l) { continue }
+        tris.clear()
+        a.triangulate_face_corners_into(fi, mut tris)
+        for t in tris {
+            let p: [sculta.math.Vec3; 3] = [a.verts[l[t[0].to_u64()].to_u64()], a.verts[l[t[1].to_u64()].to_u64()], a.verts[l[t[2].to_u64()].to_u64()]]
+            for w in windows { if !cut[fi] && tri_meets_box(p, w) { cut[fi] = true } }
+        }
+        if cut[fi] { count += 1 }
+    }
+    if count == 0 { return Divide { all_a: false, a: [], b: false } }
+    // The faces across the edges of the touched ones follow.
+    let touched = Vec.filled<bool>(a.verts.len(), false)
+    let edges = KeyMap.new(4 * count)
+    for fi in 0..nf {
+        if !cut[fi] { continue }
+        let l = a.loop_of(fi)
+        for i in 0..l.len() {
+            touched[l[i].to_u64()] = true
+            let _ = edges.add(edge_key(l[i], l[if i + 1 == l.len() { 0 } else { i + 1 }]))
+        }
+    }
+    let more: Vec<u64> = []
+    for fi in 0..nf {
+        if cut[fi] { continue }
+        let l = a.loop_of(fi)
+        for i in 0..l.len() {
+            let j = if i + 1 == l.len() { 0 } else { i + 1 }
+            if touched[l[i].to_u64()] && touched[l[j].to_u64()] && edges.find(edge_key(l[i], l[j])) != NONE {
+                more.push(fi)
+                break
+            }
+        }
+    }
+    if 2 * (count + more.len()) > nf { return whole }
+    for fi in more { cut[fi] = true }
+    Divide { all_a: false, a: cut, b: true }
+}

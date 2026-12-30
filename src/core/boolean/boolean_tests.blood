@@ -52,3 +52,67 @@ test "overlapping cubes give exact volumes" {
     assert (i.signed_volume() - 1.0).abs() < 1e-12
     assert u.nudges.len() == 0 && d.nudges.len() == 0
 }
+
+test "points on an axis plane take its exact coordinate" {
+    let plate = sculta.primitives.make_box(4.0, 3.0, 2.0, 1)
+    for i in 0..plate.verts.len() { plate.verts[i] = plate.verts[i].add(sculta.math.v3(0.0, 0.0, 1.0)) }
+    let r = boolean_op(plate, sculta.primitives.make_cylinder(1.0, 9.0, 32, 2), .Difference, .None, 3)?
+    for p in r.verts {
+        assert p.z == 0.0 || p.z == 2.0
+        // A negative zero would print as -0.00.
+        assert p.z.to_bits() != 0x8000_0000_0000_0000
+    }
+}
+
+/// Found by the fuzzer (scene seed 2527): the splits then doubled until the memory was full.
+test "segments split in a circle are refused" {
+    let r = Region.new(4)
+    let splits: Vec<(u32, u32, u32)> = [(0, 1, 2), (0, 2, 1), (1, 2, 0)]
+    for (a, b, m) in splits {
+        let _ = r.split.add(edge_key(a, b))
+        r.split_at.push(m)
+    }
+    let out: Vec<u32> = []
+    assert !r.points_between(0, 1, MAX_SPLITS, mut out)
+    r.split = KeyMap.new(8)
+    let _ = r.split.add(edge_key(0, 1))
+    out.clear()
+    assert r.points_between(0, 1, MAX_SPLITS, mut out)
+    assert out.len() == 1 && out[0] == 2
+}
+
+/// A sphere that touches the wall of a cylinder all around its middle. A cup and a ring are left, which
+/// share nothing but that closed line, so they are two solids: genus 0 and genus 1.
+test "a ball as wide as the rod leaves a cup and a ring" {
+    let rod = sculta.primitives.make_cylinder(0.75, 2.5, 32, 1)
+    let ball = sculta.primitives.make_sphere(0.75, 32, 16, 2)
+    ball.rotate_deg(90.0, 0.0, 0.0)
+    ball.translate(sculta.math.v3(0.0, 0.0, 0.75))
+    let k = sculta.invariants.MeshInvariants.compute(boolean_op(rod, ball, .Difference, .None, 3)?)
+    assert k.watertight && k.consistent_winding && k.components == 2 && k.genus == 1
+}
+
+/// Found by the fuzzer (scene seed 2648): two corners at one place, in faces far from the tool.
+test "a doubled corner in an untouched face" {
+    let m = box_mesh(sculta.math.v3(-1.0, -1.0, -1.0), sculta.math.v3(1.0, 1.0, 1.0))
+    let part = sculta.mesh.PolyMesh.new()
+    for p in m.verts { let _ = part.add_vert(p) }
+    let _ = part.add_vert(m.verts[5])
+    let _ = part.add_face_with_tag([0, 3, 2, 1], 1, "bottom")
+    let _ = part.add_face_with_tag([4, 5, 8, 6, 7], 1, "top")
+    let _ = part.add_face_with_tag([0, 1, 8, 5, 4], 1, "front")
+    let _ = part.add_face_with_tag([1, 2, 6, 8], 1, "right")
+    let _ = part.add_face_with_tag([2, 3, 7, 6], 1, "back")
+    let _ = part.add_face_with_tag([3, 0, 4, 7], 1, "left")
+    let ops: [BoolOp; 2] = [.Union, .Difference]
+    for op in ops {
+        let r = boolean_op(part, sculta.primitives.make_cylinder(0.25, 1.0, 12, 2), op, .None, 3)?
+        assert is_closed(r)
+        let tool = sculta.primitives.make_cylinder(0.25, 1.0, 12, 2)
+        tool.translate(sculta.math.v3(-1.0, 0.5, 0.0))
+        let half = 0.5 * tool.signed_volume()
+        let q = boolean_op(part, tool, op, .None, 3)?
+        assert is_closed(q)
+        assert (q.signed_volume() - (if op == .Union { 8.0 + half } else { 8.0 - half })).abs() < 1e-12
+    }
+}

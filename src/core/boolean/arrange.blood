@@ -109,6 +109,15 @@ priv fn dominant_axis(n: sculta.math.Vec3) -> u64 {
     p.sub(a.add_scaled(d, t)).len_sq()
 }
 
+/// `v` at length 1 however small it is. `Vec3.normalized` gives zero below 1e-15, which the area of a
+/// face on a very small part can be.
+@inline priv fn direction(v: sculta.math.Vec3) -> sculta.math.Vec3 {
+    let l = v.len()
+    if l > 1e-15 { return v.div(l) }
+    let big = v.x.abs().max(v.y.abs()).max(v.z.abs())
+    if big > 0.0 { v.div(big).normalized() } else { v }
+}
+
 /// Newell normal of a loop, relative to its first point, and the length of its longest side.
 priv fn loop_normal(pos: [sculta.math.Vec3], l: [u32]) -> (sculta.math.Vec3, f64) {
     let o = pos[l[0].to_u64()]
@@ -201,7 +210,7 @@ pub fn Arr.add_mesh(mut k: Arr, m: sculta.mesh.PolyMesh, side: u32, base: u32, a
         let bent = false
         if n > 3 {
             let (raw, _) = loop_normal(k.pos, loop_ids)
-            let nrm = raw.normalized()
+            let nrm = direction(raw)
             let o = k.point(loop_ids[0])
             let lo: f64 = 0.0
             let hi: f64 = 0.0
@@ -213,7 +222,10 @@ pub fn Arr.add_mesh(mut k: Arr, m: sculta.mesh.PolyMesh, side: u32, base: u32, a
             bent = hi - lo > k.eps
         }
         if bent {
-            split_loop(k.pos, loop_ids, mut tris)
+            // Along the diagonals every other part of the engine uses, or a sound solid could cross itself here.
+            tris.clear()
+            if n == m.faces[fi.to_u64()].n.to_u64() { m.triangulate_face_corners_into(fi.to_u64(), mut tris) }
+            if tris.len() != n - 2 { split_loop(k.pos, loop_ids, mut tris) }
             for t in tris {
                 let c0 = k.corners.len().to_u32()
                 for i in 0..3 { k.corners.push(loop_ids[t[i].to_u64()]) }
@@ -287,7 +299,7 @@ pub fn Arr.add_mesh(mut k: Arr, m: sculta.mesh.PolyMesh, side: u32, base: u32, a
             facet_of[at] = k.facets.len().to_u32()
             let b = if apart { p } else { rep[r].to_u64() }
             let (raw, longest) = normals[b]
-            let n = raw.normalized()
+            let n = direction(raw)
             let bp = k.prims[b + prim0]
             let c = sculta.math.ZERO
             for i in 0..bp.n { c = c.add(k.point(k.corners[(bp.c0 + i).to_u64()])) }

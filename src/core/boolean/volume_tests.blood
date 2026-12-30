@@ -1,0 +1,76 @@
+namespace sculta.boolean
+
+// Volume conservation on solids whose quads and polygons are not flat.
+
+/// A closed solid with bent faces: a rounded primitive, or one whose points are shaken a little.
+priv fn bent_solid(mut s: u64) -> sculta.mesh.PolyMesh {
+    let kind = draw_int(mut s, 6)
+    let n = 3 + draw_int(mut s, 10)
+    let m = if kind == 0 {
+        sculta.primitives.make_cone(0.3 + 0.6 * draw(mut s), 0.3 + 0.6 * draw(mut s), 0.8 + draw(mut s), n, 1)
+    } else if kind == 1 {
+        sculta.primitives.make_box(0.6 + draw(mut s), 0.6 + draw(mut s), 0.6 + draw(mut s), 1)
+    } else if kind == 2 {
+        sculta.primitives.make_cylinder(0.4 + 0.4 * draw(mut s), 0.8 + draw(mut s), n, 1)
+    } else {
+        sculta.primitives.make_sphere(0.5 + 0.4 * draw(mut s), 5 + n, 4 + n / 2, 1)
+    }
+    if kind < 3 && draw_int(mut s, 4) > 0 { m = sculta.ops.subsurf_catmull_clark(m, 1, 1) }
+    if kind != 5 {
+        // Every point moves by itself, so polygons of any size bend.
+        let far = 0.02 + 0.04 * draw(mut s)
+        for i in 0..m.verts.len() { m.verts[i] = m.verts[i].add(sculta.math.v3(draw(mut s) - 0.5, draw(mut s) - 0.5, draw(mut s) - 0.5).mul(far)) }
+    }
+    m.clear_surfaces()
+    m.rotate_deg(360.0 * draw(mut s), 360.0 * draw(mut s), 360.0 * draw(mut s))
+    m.translate(sculta.math.v3(0.8 * draw(mut s) - 0.4, 0.8 * draw(mut s) - 0.4, 0.8 * draw(mut s) - 0.4))
+    m
+}
+
+priv fn volume_fault(seed: u64) -> str {
+    let s = seed.wrapping_mul(104729)
+    let a = bent_solid(mut s)
+    let b = bent_solid(mut s)
+    if check_self_intersections(a, std.u64.MAX) != .Clear || check_self_intersections(b, std.u64.MAX) != .Clear { return "skip" }
+    let vol: [f64; 3] = [0.0; 3]
+    let ops: [BoolOp; 3] = [.Union, .Difference, .Intersect]
+    for i in 0..3 {
+        let .Some(m) = (try boolean_op(a, b, ops[i], .None, 2)).ok() else { return "\n$seed ${ops[i]} refused" }
+        if m.nudges.len() > 0 { return "\n$seed ${ops[i]} shifted" }
+        if m.faces.len() > 0 && !is_closed(m) { return "\n$seed ${ops[i]} open" }
+        vol[i] = m.signed_volume()
+    }
+    let va = a.signed_volume()
+    let vb = b.signed_volume()
+    if (vol[1] + vol[2] - va).abs() > 1e-9 * va { return "\n$seed cut ${sculta.mesh.display(vol[1])} + common ${sculta.mesh.display(vol[2])} is not ${sculta.mesh.display(va)}" }
+    if (vol[0] - (va + vb - vol[2])).abs() > 1e-9 * (va + vb) { return "\n$seed union ${sculta.mesh.display(vol[0])}" }
+    ""
+}
+
+priv fn volume_faults(from: u64, to: u64) -> str {
+    let out: str = ""
+    let ran: u64 = 0
+    for seed in from..to {
+        let f = volume_fault(seed)
+        if f == "skip" { continue }
+        ran += 1
+        out.push(f)
+    }
+    if 2 * ran < to - from { out.push("only $ran solids were sound") }
+    out
+}
+
+test "bent solids keep their volume 1" { assert volume_faults(1, 150) == "" }
+test "bent solids keep their volume 2" { assert volume_faults(150, 300) == "" }
+test "bent solids keep their volume 3" { assert volume_faults(300, 450) == "" }
+test "bent solids keep their volume 4" { assert volume_faults(450, 600) == "" }
+
+/// The case the parity run found: 3.9% of the volume was lost.
+test "a rounded cone split by a square bar" {
+    let cone = sculta.ops.subsurf_catmull_clark(sculta.primitives.make_cone(0.4, 0.6, 2.0, 9, 1), 1, 1)
+    let bar = sculta.primitives.make_box(0.3, 0.3, 5.0, 2)
+    let cut = boolean_op(cone, bar, .Difference, .None, 3)?.signed_volume()
+    let common = boolean_op(cone, bar, .Intersect, .None, 3)?.signed_volume()
+    assert (cone.signed_volume() - 0.8764118608786838).abs() < 1e-12
+    assert (cut - 0.7119719294237492).abs() < 1e-12 && (common - 0.16443993145493438).abs() < 1e-12
+}
