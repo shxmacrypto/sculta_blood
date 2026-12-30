@@ -1,2 +1,6 @@
+# Blood comes from its GitHub release. Not yet tested with mise.
+# Clang 16+ must be installed separately.
 [tools]
-rust = "stable"
+"github:anomalyco/blood" = "0.0.26"
+node = "22"
+python = "3.12"
