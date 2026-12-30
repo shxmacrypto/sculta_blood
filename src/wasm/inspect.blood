@@ -1,0 +1,271 @@
+/// The exports that read a session: observations, lint, invariants and features, as JSON in the
+/// shape serde_json gave them (keys of built objects in alphabetical order).
+namespace sculta.wasm
+
+fn part_of(bytes: [u8]) -> Option<str> fails { sculta.Error } {
+    let part = text_of(bytes)?
+    if part.is_empty() { .None } else { .Some(move part) }
+}
+
+fn scene_failed(e: sculta.scene.SceneError) -> sculta.Error { sculta.Error { msg: e.text() } }
+
+fn number(mut out: str, x: f64) { sculta.scene.push_json_f64(mut out, x) }
+
+fn quoted(mut out: str, s: str) { sculta.scene.push_json_str(mut out, s) }
+
+fn numbers(mut out: str, xs: [f64]) {
+    out.push("[")
+    for i in 0..xs.len() {
+        if i > 0 { out.push(",") }
+        number(mut out, xs[i])
+    }
+    out.push("]")
+}
+
+fn strings(mut out: str, xs: [str]) {
+    out.push("[")
+    for i in 0..xs.len() {
+        if i > 0 { out.push(",") }
+        quoted(mut out, xs[i])
+    }
+    out.push("]")
+}
+
+@export("sculta_session_inspect")
+pub fn session_inspect(id: u32) -> u32 needs { Glue } {
+    with_session(id) { mut scene =>
+        let seen = scene.observe(0.0, .None)
+        if !seen.text.contains("\nsync: ") {
+            if scene.sync_status(false) is .Some(sync) {
+                seen.text.push("\n")
+                seen.text.push(sync)
+            }
+        }
+        .Ok(std.bytes.of_str(seen.to_json()))
+    }
+}
+
+fn observed_part(scene: sculta.scene.Scene, name: str) -> Vec<u8> fails { sculta.Error } {
+    std.bytes.of_str(scene.observe_part(name) catch { e => { fail scene_failed(e) } })
+}
+
+/// Invariants, tags and sync status of one part.
+@export("sculta_session_inspect_part")
+pub fn session_inspect_part(id: u32, part: [u8]) -> u32 needs { Glue } {
+    match try text_of(part) {
+        .Ok(name) => with_session(id) { mut scene => try observed_part(scene, name) }
+        .Err(e) => refuse(e.msg)
+    }
+}
+
+fn sync_json(scene: sculta.scene.Scene) -> str {
+    let omitted: Vec<str> = []
+    let count: u64 = 0
+    if scene.implicit_single_export_omitted() is .Some(left) {
+        for name in left.1 { omitted.push(name.clone()) }
+        count = left.2
+    }
+    let out = "{\"consumed_helpers\":"
+    strings(mut out, scene.consumed_helper_names())
+    out.push(",\"instances\":${scene.total_instance_count()},\"last_part\":")
+    if scene.last_part_name() is .Some(name) { quoted(mut out, name) } else { out.push("null") }
+    out.push(",\"omitted_count\":$count,\"omitted_parts\":")
+    strings(mut out, omitted)
+    out.push(",\"parts\":${scene.part_names().len()},\"rev\":${scene.revision()},\"stale_export\":${scene.is_stale_since_export()},\"stale_render\":${scene.is_stale_since_render()},\"text\":")
+    quoted(mut out, scene.sync_status(false) ?? "")
+    out.push("}")
+    out
+}
+
+@export("sculta_session_sync_status")
+pub fn session_sync_status(id: u32) -> u32 needs { Glue } {
+    with_session(id) { mut scene => .Ok(std.bytes.of_str(sync_json(scene))) }
+}
+
+fn lint_json(report: sculta.invariants.LintReport) -> str {
+    let out = "{\"clean\":${report.clean},\"contacts\":["
+    for i in 0..report.contacts.len() {
+        if i > 0 { out.push(",") }
+        let c: view sculta.spatial.PartContact = report.contacts[i]
+        out.push("{\"a\":")
+        quoted(mut out, c.a)
+        out.push(",\"b\":")
+        quoted(mut out, c.b)
+        let kind = match c.kind {
+            .Intersecting => "Intersecting"
+            .FlushContact => "FlushContact"
+            .NearGap => "NearGap"
+            .Disjoint => "Disjoint"
+        }
+        out.push(",\"kind\":\"$kind\",\"min_distance\":")
+        number(mut out, c.min_distance)
+        out.push("}")
+    }
+    out.push("],\"critique\":")
+    if report.critique_text() is .Some(text) { quoted(mut out, text) } else { out.push("null") }
+    out.push(",\"findings\":[")
+    for i in 0..report.findings.len() {
+        if i > 0 { out.push(",") }
+        let f: view sculta.invariants.LintFinding = report.findings[i]
+        out.push("{\"code\":")
+        quoted(mut out, f.code)
+        out.push(",\"message\":")
+        quoted(mut out, f.message)
+        out.push(",\"part\":")
+        quoted(mut out, f.part)
+        out.push(if f.severity == .Warn { ",\"severity\":\"warn\"}" } else { ",\"severity\":\"info\"}" })
+    }
+    out.push("],\"text\":")
+    quoted(mut out, report.full_text())
+    out.push("}")
+    out
+}
+
+fn linted(scene: sculta.scene.Scene, include_raw_box: u32, profile: u32) -> Vec<u8> fails { sculta.Error } {
+        let which: sculta.invariants.LintProfile = match profile {
+            0 => .General
+            1 => .Mechanical
+            2 => .Print
+            3 => .Visual
+            _ => bad<sculta.invariants.LintProfile>("unknown lint profile code $profile (expected 0=general, 1=mechanical, 2=print, 3=visual)")?
+        }
+        let options = sculta.invariants.LintOptions.for_profile(which)
+        options.include_raw_box = include_raw_box != 0
+        std.bytes.of_str(lint_json(scene.lint(options)))
+}
+
+fn lint(id: u32, include_raw_box: u32, profile: u32) -> u32 needs { Glue } {
+    with_session(id) { mut scene => try linted(scene, include_raw_box, profile) }
+}
+
+@export("sculta_session_lint")
+pub fn session_lint(id: u32, include_raw_box: u32) -> u32 needs { Glue } { lint(id, include_raw_box, 0) }
+
+/// Profile codes: 0 general, 1 mechanical, 2 print, 3 visual.
+@export("sculta_session_lint_profile")
+pub fn session_lint_profile(id: u32, include_raw_box: u32, profile: u32) -> u32 needs { Glue } { lint(id, include_raw_box, profile) }
+
+fn measured(scene: sculta.scene.Scene, name: Option<str>) -> Vec<u8> fails { sculta.Error } {
+    let found = scene.mesh_view_with_invariants(name) catch { e => { fail scene_failed(e) } }
+    let out = ""
+    sculta.scene.push_json_invariants(mut out, found.1)
+    std.bytes.of_str(out)
+}
+
+@export("sculta_session_invariants")
+pub fn session_invariants(id: u32, part: [u8]) -> u32 needs { Glue } {
+    match try part_of(part) {
+        .Ok(name) => with_session(id) { mut scene => try measured(scene, name) }
+        .Err(e) => refuse(e.msg)
+    }
+}
+
+fn features_json(f: sculta.features.MeshFeatures, part: str, unit: sculta.units.Unit) -> str {
+    let out = "{\"features\":{\"bbox_max\":"
+    numbers(mut out, f.bbox_max)
+    out.push(",\"bbox_min\":")
+    numbers(mut out, f.bbox_min)
+    out.push(",\"center\":")
+    numbers(mut out, f.center)
+    out.push(",\"cylinders\":[")
+    for i in 0..f.cylinders.len() {
+        if i > 0 { out.push(",") }
+        let c: view sculta.features.CylindricalFeature = f.cylinders[i]
+        out.push("{\"arc_deg\":")
+        number(mut out, c.arc_deg)
+        out.push(",\"axis\":")
+        numbers(mut out, c.axis)
+        out.push(",\"axis_label\":")
+        quoted(mut out, c.axis_label)
+        out.push(",\"center\":")
+        numbers(mut out, c.center)
+        out.push(",\"diameter\":")
+        number(mut out, c.diameter)
+        out.push(",\"face_count\":${c.face_count},\"height\":")
+        number(mut out, c.height)
+        out.push(",\"kind\":")
+        quoted(mut out, c.kind)
+        out.push(",\"radius\":")
+        number(mut out, c.radius)
+        out.push("}")
+    }
+    out.push("],\"planes\":[")
+    for i in 0..f.planes.len() {
+        if i > 0 { out.push(",") }
+        let p: view sculta.features.PlanarRegion = f.planes[i]
+        out.push("{\"area\":")
+        number(mut out, p.area)
+        out.push(",\"bbox_max\":")
+        numbers(mut out, p.bbox_max)
+        out.push(",\"bbox_min\":")
+        numbers(mut out, p.bbox_min)
+        out.push(",\"centroid\":")
+        numbers(mut out, p.centroid)
+        out.push(",\"face_count\":${p.face_count},\"normal\":")
+        numbers(mut out, p.normal)
+        out.push(",\"offset\":")
+        number(mut out, p.offset)
+        out.push(",\"orientation\":")
+        quoted(mut out, p.orientation)
+        out.push(",\"span\":")
+        numbers(mut out, p.span)
+        out.push("}")
+    }
+    out.push("],\"size\":")
+    numbers(mut out, f.size)
+    out.push(",\"surface_area\":")
+    number(mut out, f.surface_area)
+    out.push(",\"symmetry\":[${f.symmetry[0]},${f.symmetry[1]},${f.symmetry[2]}],\"wall_thickness\":")
+    if f.wall_thickness is .Some(w) {
+        out.push("{\"median\":")
+        number(mut out, w.median)
+        out.push(",\"min\":")
+        number(mut out, w.min)
+        out.push(",\"p01\":")
+        number(mut out, w.p01)
+        out.push(",\"samples\":${w.samples}}")
+    } else {
+        out.push("null")
+    }
+    out.push("},\"part\":")
+    quoted(mut out, part)
+    out.push(",\"text\":")
+    quoted(mut out, f.summary(part, unit))
+    out.push(",\"unit\":")
+    quoted(mut out, unit.symbol())
+    out.push("}")
+    out
+}
+
+fn featured(scene: sculta.scene.Scene, name: Option<str>) -> Vec<u8> fails { sculta.Error } {
+    let (found, features) = scene.features_owned(name) catch { e => { fail scene_failed(e) } }
+    std.bytes.of_str(features_json(features, found, scene.unit()))
+}
+
+/// Planes, bores and bosses, symmetry and wall thickness of a part.
+@export("sculta_session_features")
+pub fn session_features(id: u32, part: [u8]) -> u32 needs { Glue } {
+    match try part_of(part) {
+        .Ok(name) => with_session(id) { mut scene => try featured(scene, name) }
+        .Err(e) => refuse(e.msg)
+    }
+}
+
+fn intersecting(scene: sculta.scene.Scene, name: Option<str>, pairs: [(u64, u64)]) -> Vec<u8> fails { sculta.Error } {
+    let mesh = scene.merged_mesh(name) catch { e => { fail scene_failed(e) } }
+    std.bytes.of_str(if sculta.boolean.face_pairs_self_intersect(mesh, pairs) { "true" } else { "false" })
+}
+
+/// Whether any listed pair of faces really intersects. Each pair is two `u32` face indices, read
+/// here as one `u64` so that the caller's count of pairs is the length of the slice.
+@export("sculta_session_face_pairs_self_intersect")
+pub fn session_face_pairs_self_intersect(id: u32, part: [u8], pairs: [u64]) -> u32 needs { Glue } {
+    match try part_of(part) {
+        .Ok(name) => {
+            let listed = Vec.with_capacity<(u64, u64)>(pairs.len())
+            for pair in pairs { listed.push((pair % 4294967296, pair / 4294967296)) }
+            with_session(id) { mut scene => try intersecting(scene, name, listed) }
+        }
+        .Err(e) => refuse(e.msg)
+    }
+}
