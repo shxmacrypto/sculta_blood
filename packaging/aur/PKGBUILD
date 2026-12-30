@@ -10,7 +10,7 @@ arch=('x86_64' 'aarch64')
 url="https://github.com/wrong-nebula/sculta"
 license=('MIT')
 depends=('glibc')
-makedepends=('clang' 'lld')
+makedepends=('clang' 'lld' 'python')
 provides=('sculta' 'sculta-mcp')
 conflicts=('sculta' 'sculta-bin')
 options=('!lto')
@@ -24,7 +24,7 @@ build() {
   local name entry
   for name in "${_programs[@]}"; do
     if [ "$name" = sculta ]; then entry=sculta.cli.main; else entry="sculta.${name#sculta-}.main"; fi
-    blood build -o "$srcdir/$name" --release "$entry"
+    python scripts/build_small.py "$entry" "$srcdir/$name"
   done
 }
 

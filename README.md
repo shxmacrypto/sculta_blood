@@ -37,7 +37,7 @@ sh scripts/install.sh
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 ```
 
-The scripts check the Blood version, build the programs and copy them to `~/.local/bin` (Windows: `%LOCALAPPDATA%\Programs\Sculta\bin`). They do not change your `PATH`.
+The scripts check the Blood version, build the programs and copy them to `~/.local/bin` (Windows: `%LOCALAPPDATA%\Programs\Sculta\bin`). They do not change your `PATH`. With Python 3.8 or later they make the small build ([docs/size.md](docs/size.md)); without it, or with `SCULTA_BUILD=fast`, a larger one.
 
 To build by hand:
 

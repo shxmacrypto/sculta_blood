@@ -20,6 +20,8 @@ python tests/docs_commands.py --bin out
 python python/tests/test_sculta_api.py
 ```
 
+`python scripts/build_small.py [ENTRY] [OUT]` makes the smaller programs that the installers and the release workflow ship. See [docs/size.md](docs/size.md) before adding code: it lists what weighs and which helpers (`sculta.sort.by`, `sculta.out.*`) keep it down.
+
 `blood lint` reports `unwired_export` for functions that only tests or other programs call; ignore that one.
 
 `tests/docs_commands.py` runs the commands and scripts in the documentation with the programs in the folder given to `--bin`. A block that cannot run there needs a comment `<!-- doc-test: skip (reason) -->` on the line before it.
