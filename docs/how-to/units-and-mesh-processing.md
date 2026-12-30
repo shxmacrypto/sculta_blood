@@ -4,20 +4,20 @@ Use this guide to author dimensionally accurate parts in millimeters or imperial
 
 ## Declare model units inside your script (portable across all surfaces)
 
-Sculta geometry is unitless internally (`1.0` equals one model unit, defaulting to meters). Add `units("mm")` (or `m`, `cm`, `um`, `in`, `ft`) at the top of your `Sculta-Pipe` script so the exact same script behaves identically across the native CLI, `sculta` WASM CLI, MCP server, JS/TS/Edge API, and `sculta-server`:
+Sculta geometry is unitless internally (`1.0` equals one model unit, defaulting to meters). Add `units("mm")` (or `m`, `cm`, `um`, `in`, `ft`) at the top of your `Sculta-Pipe` script so the same script behaves the same on the command line, the MCP server, the HTTP server and the JavaScript package:
 
-```text
+```sculta
 units("mm")
 enclosure = box(100, 60, 25, z0=0)
   | bevel(vertical, 4)
   | shell(2.4, open_top=true)
 ```
 
-You can also set the starting unit from outside the script via `--unit` on both CLIs (`sculta` and `sculta`), `{ unit: "mm" }` in the JS/TS API, or `"unit": "mm"` in `sculta-server` (`POST /v1/eval`):
+You can also set the starting unit from outside the script via `--unit`, `{ unit: "mm" }` in the JavaScript API, or `"unit": "mm"` in `POST /v1/eval`:
 
 ```bash
+echo 'enclosure = box(100, 60, 25, z0=0) | bevel(vertical, 4)' > enclosure.sculta
 sculta eval --unit mm --out enclosure.3mf enclosure.sculta
-npx sculta-3d eval --unit mm --out enclosure.3mf enclosure.sculta
 ```
 
 ## Verify how each exporter handles your declared unit
@@ -43,6 +43,7 @@ part = load("scan.obj")
 Evaluate and export with the CLI:
 
 ```bash
+echo 'part = sphere(1, segs=64) | decimate(ratio=0.5) | align_z0(0)' > cleanup.sculta
 sculta eval --strict --out clean.glb --render preview.png cleanup.sculta
 ```
 
@@ -60,6 +61,7 @@ The CLI defaults to `--strict`, which rejects open meshes (boundary edges `B > 0
 
 Create a tiny open-top cube (`open_box.obj`, 5 quad faces with 4 open boundary edges at `z = 1`):
 
+<!-- doc-test: save open_box.obj -->
 ```text
 v 0 0 0
 v 1 0 0
@@ -78,9 +80,10 @@ f 4 1 5 8
 
 Evaluating under default `--strict` fails with exit code `3`:
 
+<!-- doc-test: exit 3 -->
 ```bash
 printf 'cup = load("open_box.obj")\n' | sculta eval --strict -
-# ERR: line 1: invariant violation on 'cup': non-manifold result (WT=false, CW=true, NM=0, NMV=0, B=4, NaN=0); at (0.500, 0.500, 1.000) [4 bad edges, coplanar at z=1.000]. The imported surface is open. Use | solidify(t) to give it thickness (auto-rolled back)
+# ERR: line 1: invariant violation on 'cup': non-manifold result (WT=false, CW=true, NM=0, NMV=0, B=4, NaN=0); at (0.500, 0.500, 1.000) [4 bad edges, coplanar at z=1.000]. The imported surface is open. Use | repair() to cap holes or | solidify(t) to give it thickness (auto-rolled back)
 # exit code: 3
 ```
 
@@ -88,11 +91,11 @@ Evaluating with `--no-strict` exits `0`, prints the open-mesh warning, and still
 
 ```bash
 printf 'cup = load("open_box.obj")\n' | sculta eval --no-strict --out open_box.glb --render open_box.png -
-# ERR [0.77ms] parts=1
+# ERR [..ms] parts=1
 # - cup: V=8 F=5 WT=BAD NM=0 B=4 g=0 vol=0.833 bbox=[0.00,0.00,0.00]..[1.00,1.00,1.00] size=[1.00,1.00,1.00]
 #   tags: imported(5)
 # diff: +cup (vol=0.833)
-# WARN: part 'cup' invalid solid (WT=false CW=true NM=0 B=4 vol=8.333e-1) at (0.500, 0.500, 1.000) [4 bad edges, coplanar at z=1.000]. The imported surface is open. Use | solidify(t) to give it thickness
+# WARN: part 'cup' invalid solid (WT=false CW=true NM=0 B=4 vol=8.333e-1) at (0.500, 0.500, 1.000) [4 bad edges, coplanar at z=1.000]. The imported surface is open. Use | repair() to cap holes or | solidify(t) to give it thickness
 # exit code: 0
 ```
 
@@ -105,7 +108,7 @@ If you want to continue in `--strict` mode, close the open shell inside the same
 
 ```bash
 printf 'cup = load("open_box.obj") | solidify(0.1)\n' | sculta eval --strict -
-# OK [1.80ms] parts=1
+# OK [..ms] parts=1
 # - cup: V=16 F=14 WT=ok NM=0 B=0 g=0 vol=0.424 ...
 ```
 
@@ -121,9 +124,9 @@ printf 'cup = load("open_box.obj") | solidify(0.1)\n' | sculta eval --strict -
 
 ## Normalize assets over HTTP without writing a script
 
-If you run `sculta-server`, use `POST /v1/process` to perform Y-up to Z-up conversion (`"yup": true`), uniform or per-axis scaling (`"scale": 0.001` or `"scale": [sx, sy, sz]`), resting on `z = 0` (`"center_z0": true`), and QEM decimation (`"decimate"` and/or `"target_faces"`) in a single request. See [How to deploy Sculta](deploy-http-server.md).
+With `sculta serve`, use `POST /v1/process` to perform Y-up to Z-up conversion (`"yup": true`), uniform or per-axis scaling (`"scale": 0.001` or `"scale": [sx, sy, sz]`), resting on `z = 0` (`"center_z0": true`), and QEM decimation (`"decimate"` and/or `"target_faces"`) in a single request. See [How to deploy Sculta](deploy-http-server.md).
 
 ## Related references
 
 - [Reference: Language, units, and formats](../reference/language-and-formats.md)
-- [Reference: CLI (sculta and sculta)](../reference/cli.md)
+- [Reference: command line](../reference/cli.md)

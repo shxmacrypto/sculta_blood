@@ -1,3 +1,6 @@
+<!-- doc-test: skip-file (report on the original Rust version) -->
+> **Historical report.** This was measured on the original Rust version of Sculta ([wrong-nebula/sculta](https://github.com/wrong-nebula/sculta)), not on this Blood port. Its commands refer to that version.
+
 > [!NOTE]
 > **Archived optimization log (`v0.2`–`v0.4`).** Some historical sizes, token counts, and early WASM symbol names (such as `eval_pipe_text`) have since evolved (current WASM C-ABI uses `sculta_session_*`). For current `v0.4.7` APIs and specs, see [docs/reference/apis.md](reference/apis.md).
 

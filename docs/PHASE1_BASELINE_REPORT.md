@@ -1,3 +1,6 @@
+<!-- doc-test: skip-file (report on the original Rust version) -->
+> **Historical report.** This was measured on the original Rust version of Sculta ([wrong-nebula/sculta](https://github.com/wrong-nebula/sculta)), not on this Blood port. Its commands refer to that version.
+
 > [!NOTE]
 > **Archived benchmark snapshot (v0.1 baseline study).** For current documentation and APIs, see [docs/README.md](README.md).
 

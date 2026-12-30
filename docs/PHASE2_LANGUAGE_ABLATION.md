@@ -1,3 +1,6 @@
+<!-- doc-test: skip-file (report on the original Rust version) -->
+> **Historical report.** This was measured on the original Rust version of Sculta ([wrong-nebula/sculta](https://github.com/wrong-nebula/sculta)), not on this Blood port. Its commands refer to that version.
+
 > [!NOTE]
 > **Archived benchmark snapshot (v0.1 dialect ablation study).** Token counts and specs reflect the v0.1 ablation experiment; for current `Sculta-Pipe` and MCP specs, see [docs/reference/language-and-formats.md](reference/language-and-formats.md) and [docs/reference/apis.md](reference/apis.md).
 

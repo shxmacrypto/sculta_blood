@@ -1,127 +1,72 @@
-# How to deploy Sculta (HTTP, Docker, Cloud, and Sandboxes)
+# How to run Sculta as an HTTP server
 
-Use this guide to run Sculta as a headless HTTP microservice (`sculta-server`), deploy the `FROM scratch` container to cloud providers (AWS, Cloudflare Containers, Google Cloud Run, Fly.io), or package static Linux `musl` binaries for AWS Lambda and air-gapped sandboxes.
+`sculta serve` is a small HTTP/1.1 server. It refuses file access from scripts, limits a script to 1,024 statements and a request to 16 MiB, and runs work on a bounded pool. It has no authentication and no TLS.
 
-`sculta-server` is excluded from Cargo's `default-members` so core CLI/MCP builds stay minimal. It disables host filesystem access (`allow_fs_import = false`), caps script size (`max_statements = 1024`), enforces a `16 MiB` body limit, and processes jobs across a bounded worker pool.
+## Start it
 
-## Option A: Build and run `sculta-server` natively with Cargo
-
-Build with `--profile static-release` (full LTO, single codegen unit, stripped symbols) or `--release`:
-
+<!-- doc-test: skip (runs until stopped; the test starts it for the blocks below) -->
 ```bash
-cargo build --profile static-release -p sculta-server
-./target/static-release/sculta-server --bind 127.0.0.1:8080 --workers 4
+sculta serve --bind 127.0.0.1:8080 --workers 4
 ```
 
-You can also configure bind address and worker count through environment variables:
+`SCULTA_BIND` and `SCULTA_WORKERS` do the same.
 
+<!-- doc-test: server -->
 ```bash
-SCULTA_BIND=0.0.0.0:8080 SCULTA_WORKERS=4 ./target/static-release/sculta-server
+curl -fsS http://127.0.0.1:8080/health
 ```
 
-Verify the server is live:
+The reply is `{"status":"ok","version":"0.7.0","workers":4}`.
 
+## Evaluate a script and receive a file
+
+`POST /v1/eval` with `format` `glb`, `obj`, `stl`, `3mf`, `step`, `png` or `svg` returns the file, with `X-Sculta-*` headers (`Exec-Ms`, `Watertight`, `NonManifold`, `Verts`, `Faces`).
+
+<!-- doc-test: server -->
 ```bash
-curl -s http://127.0.0.1:8080/health
-```
-
-Expected response:
-
-```json
-{"status":"ok","version":"0.6.0","workers":4}
-```
-
-## Option B: Deploy the `FROM scratch` Docker image (AWS, Cloudflare, Cloud Run, Fly.io)
-
-The repository [`Dockerfile`](../../Dockerfile) builds static `musl` binaries (`sculta-server` and `sculta` using `--profile static-release`) and copies them into `FROM scratch` (~15 MB final image) with `SCULTA_BIND=0.0.0.0:8080` and port `8080` exposed:
-
-```bash
-docker build -t sculta-server:0.6.0 .
-docker run --rm -p 8080:8080 -e SCULTA_WORKERS=4 sculta-server:0.6.0
-```
-
-Because the container requires zero GPU and ~15 MB RAM, it deploys directly to **AWS ECS/Fargate/App Runner**, **Cloudflare Containers**, **Google Cloud Run**, **Azure Container Apps**, **Fly.io**, **Railway**, and **Render**.
-
-## Option C: Static Linux binaries & offline sandboxes (AWS Lambda, ChatGPT VM)
-
-GitHub Releases (`.github/workflows/server-release.yml`) publish static `+crt-static` Linux `musl` binaries for both **`x86_64`** and **`aarch64`** (AWS Lambda Graviton):
-
-- `sculta-linux-{x86_64,aarch64}-musl.tar.gz` — standalone `sculta` CLI and `sculta-mcp` stdio MCP server
-- `sculta-server-linux-{x86_64,aarch64}-musl.tar.gz` — standalone `sculta-server` HTTP worker
-- `sculta-sandbox-linux-{x86_64,aarch64}.zip` — single-file offline kit (`sculta` + [`sandbox/sculta.py`](../../sandbox/sculta.py) + `SKILL.md`)
-
-For **AWS Lambda**:
-- *Node.js runtime:* `npm install sculta-3d` (architecture-independent WASM, fits a 128 MB Lambda).
-- *Python runtime:* bundle `sculta-sandbox-linux-{x86_64,aarch64}.zip` (or place `sculta` in a Lambda Layer at `/opt/bin/sculta`) and `import sculta`.
-- *Container / Custom runtime:* deploy `Dockerfile` with AWS Lambda Web Adapter (`AWS_LWA_PORT=8080`).
-
-For **agent VMs (`boat.dev`, Modal, E2B, Daytona, Colab)**: run `npx -y sculta-3d`, `cargo build --release`, or the static `musl` tarball directly.
-
-## Evaluate a script and receive a binary mesh or render
-
-Send `POST /v1/eval` with `format` set to `"glb"`, `"obj"`, `"stl"`, `"3mf"`, `"step"`, `"png"`, or `"svg"` to receive binary output plus `X-Sculta-*` invariant headers:
-
-```bash
-curl -sS -D - http://127.0.0.1:8080/v1/eval \
+curl -fsS -D - http://127.0.0.1:8080/v1/eval \
   -H 'Content-Type: application/json' \
-  -d '{
-    "code": "p = box(40, 20, 6) | cut(cyl(5, 10)) | bevel(vertical, 1.5)",
-    "unit": "mm",
-    "strict": true,
-    "format": "glb"
-  }' \
+  -d '{"code": "p = box(40, 20, 6) | cut(cyl(5, 10)) | bevel(vertical, 1.5)", "unit": "mm", "strict": true, "format": "glb"}' \
   -o bracket.glb
 ```
 
-Inspect the response headers for geometry telemetry:
+With `"format": "json"` (the default) the reply holds `ok`, `elapsed_ms`, `text`, `parts`, `diff` and `warnings`; `"text"` returns the observation as plain text.
 
-- `X-Sculta-Exec-Ms`: server-side execution time in milliseconds.
-- `X-Sculta-Watertight`: `true` or `false`.
-- `X-Sculta-NonManifold`: count of non-manifold edges.
-- `X-Sculta-Verts` / `X-Sculta-Faces`: output vertex and face counts.
+## Send meshes without disk access
 
-Set `"format": "json"` (the default) when you want `ok`, `elapsed_ms`, `text`, `parts`, `diff`, and `warnings`, or `"format": "text"` for plain-text observations.
+`load("...")` reads only the names given in the request's `assets` map (base64). `POST /v1/process` cleans one mesh without a script:
 
-## Pass external meshes safely without host disk access
-
-Because `sculta-server` sets `allow_fs_import = false`, `load("...")` only reads keys supplied in the request's `assets` base64 map:
-
+<!-- doc-test: server -->
 ```bash
+curl -fsS http://127.0.0.1:8080/v1/eval -H 'Content-Type: application/json' \
+  -d '{"code": "p = sphere(1)", "format": "glb"}' -o input.glb
 MESH_B64=$(base64 < input.glb | tr -d '\n')
-curl -sS http://127.0.0.1:8080/v1/eval \
-  -H 'Content-Type: application/json' \
-  -d "{
-    \"code\": \"p = load(\\\"input.glb\\\") | decimate(ratio=0.5)\",
-    \"format\": \"glb\",
-    \"assets\": { \"input.glb\": \"$MESH_B64\" }
-  }" \
+curl -fsS http://127.0.0.1:8080/v1/eval -H 'Content-Type: application/json' \
+  -d "{\"code\": \"p = load(\\\"input.glb\\\") | decimate(ratio=0.5)\", \"format\": \"glb\", \"assets\": {\"input.glb\": \"$MESH_B64\"}}" \
   -o lod.glb
-```
-
-For single-asset cleanup without writing a script, call `POST /v1/process`:
-
-```bash
-curl -sS http://127.0.0.1:8080/v1/process \
-  -H 'Content-Type: application/json' \
-  -d "{
-    \"asset_base64\": \"$MESH_B64\",
-    \"input_format\": \"glb\",
-    \"output_format\": \"glb\",
-    \"yup\": true,
-    \"center_z0\": true,
-    \"decimate\": 0.5
-  }" \
+curl -fsS http://127.0.0.1:8080/v1/process -H 'Content-Type: application/json' \
+  -d "{\"asset_base64\": \"$MESH_B64\", \"input_format\": \"glb\", \"output_format\": \"glb\", \"center_z0\": true, \"decimate\": 0.5}" \
   -o cleaned.glb
 ```
 
-## Handle concurrency and backpressure in production
+## In production
 
-- Worker count defaults to `available_parallelism().clamp(1, 8)` and can be tuned up to `64` via `--workers` or `SCULTA_WORKERS`.
-- The request queue is bounded to `workers * 8` pending jobs. When saturated, `sculta-server` immediately returns `503 Service Unavailable` with JSON error `"worker queue saturated"` so an upstream load balancer can shed load or retry.
-- Do not send `Transfer-Encoding: chunked` requests; `sculta-server` requires `Content-Length` and returns `501 Not Implemented` for chunked bodies.
-- Place `sculta-server` behind a TLS-terminating reverse proxy (such as Caddy, nginx, or Envoy) when exposing it beyond loopback.
+- When more than `workers * 8` requests wait, the server answers `503`.
+- Send `Content-Length`; chunked bodies get `501`.
+- Put it behind a reverse proxy with TLS and authentication if it is reachable from outside.
+- A crash in the engine answers `500`; the server keeps running.
 
-## Related references
+## Docker
 
-- [Reference: MCP, JS/TS, and HTTP APIs](../reference/apis.md)
-- [Explanation: Architecture](../explanation/architecture.md)
+The [`Dockerfile`](../../Dockerfile) builds the program with Blood and runs `sculta serve` on port 8080. It has not been built on a test machine yet.
+
+<!-- doc-test: skip (needs Docker) -->
+```bash
+docker build -t sculta .
+docker run --rm -p 8080:8080 -e SCULTA_WORKERS=4 sculta
+```
+
+## Related
+
+- [MCP and HTTP reference](../reference/apis.md)
+- [Architecture](../explanation/architecture.md)
