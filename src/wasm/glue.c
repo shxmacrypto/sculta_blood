@@ -1,7 +1,8 @@
 /*
  * The part of the WebAssembly interface that Blood cannot write itself: Blood has no mutable
  * globals, and the exports keep the C signatures of the old module, which take no state handle.
- * Empty on every other target.
+ * A native build keeps the `@export` functions of the package too, so elsewhere it only defines
+ * stubs that let them link.
  */
 #ifdef __wasm__
 typedef __SIZE_TYPE__ size_t;
@@ -46,4 +47,12 @@ __attribute__((export_name("sculta_dealloc"))) void sculta_dealloc(void *ptr, si
 __attribute__((export_name("sculta_result_ptr"))) const unsigned char *sculta_result_ptr(void) { return result; }
 __attribute__((export_name("sculta_result_len"))) u32 sculta_result_len(void) { return result_len; }
 __attribute__((export_name("sculta_result_is_err"))) u32 sculta_result_is_err(void) { return result_is_err; }
+#else
+/* Nothing calls these: the exports are only reachable from a WebAssembly host. */
+unsigned long long sc_root(void) { return 0; }
+void sc_set_root(unsigned long long handle) { (void)handle; }
+unsigned sc_reply(const unsigned char *bytes, __SIZE_TYPE__ len, unsigned is_err) {
+    (void)bytes, (void)is_err;
+    return (unsigned)len;
+}
 #endif
