@@ -7,7 +7,7 @@ is excluded), plus the invariants of the last part (WT/NM/B/genus/volume).
 
 Compare two builds (e.g. `main` vs a branch):
 
-    python3 bench/csg_bench.py --bin target/release/sculta --baseline /path/to/main/sculta
+    python3 bench/csg_bench.py --bin out/sculta --baseline /path/to/main/sculta
 
 Every run must report `WT=ok NM=0 B=0`; with `--baseline`, volumes and genus must also match
 the baseline build (volume to 1e-6 relative), so a speed-up can never hide a wrong result.
@@ -21,6 +21,7 @@ import statistics
 import subprocess
 import sys
 from pathlib import Path
+from programs import program
 
 ROOT = Path(__file__).resolve().parent
 WORKLOADS = ROOT / "csg"
@@ -69,7 +70,7 @@ def bench(binary: str, script: Path, reps: int) -> dict:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--bin", default=str(ROOT.parent / "target/release/sculta"))
+    ap.add_argument("--bin", default=str(program("sculta")))
     ap.add_argument("--baseline", help="second sculta binary to compare against")
     ap.add_argument("--reps", type=int, default=5)
     ap.add_argument("--only", help="substring filter on workload names")

@@ -35,6 +35,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from programs import program
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -516,7 +517,7 @@ def one(args, i: int) -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--baseline", required=True)
-    ap.add_argument("--candidate", default=str(ROOT / "target" / "release" / "sculta"))
+    ap.add_argument("--candidate", default=str(program("sculta")))
     ap.add_argument("--n", type=int, default=1000)
     ap.add_argument("--start", type=int, default=0)
     ap.add_argument("--seed", type=int, default=1)

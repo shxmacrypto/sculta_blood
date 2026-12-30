@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import dataclasses
+import importlib.util
 import json
 import math
 import os
 import pathlib
+import queue
 import re
-import select
 import shutil
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -24,12 +26,11 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 E2E_DIR = REPO_ROOT / "tests" / "e2e"
 FIXTURES_DIR = E2E_DIR / "fixtures"
 RESEARCH_DIR = REPO_ROOT / "research"
-CRATES_DIR = REPO_ROOT / "crates"
 
-BASELINE_SIZES = {
-    "sculta": 1818160,
-    "sculta-mcp": 1775040,
-    "wasm": 786102,
+# Size ceilings, not exact sizes: the same limit as bench/check_budgets.py.
+SIZE_LIMITS = {
+    "sculta": 7_800_000,
+    "wasm": 4_000_000,
 }
 
 EXPECTED_PRINTER_VOLUMES_MM: dict[str, tuple[float, float, float]] = {
@@ -37,6 +38,8 @@ EXPECTED_PRINTER_VOLUMES_MM: dict[str, tuple[float, float, float]] = {
     "bambu_a1": (256.0, 256.0, 256.0),
     "bambu_p1s": (256.0, 256.0, 256.0),
     "bambu_x1c": (256.0, 256.0, 256.0),
+    "bambu_x2d": (256.0, 256.0, 261.0),
+    "bambu_x2d_dual": (235.5, 256.0, 256.0),
     "bambu_h2d_single": (325.0, 320.0, 325.0),
     "bambu_h2d_dual": (300.0, 320.0, 320.0),
     "prusa_mk4s": (250.0, 210.0, 220.0),
@@ -58,6 +61,8 @@ EXPECTED_PRINTER_TECH: dict[str, str] = {
     "bambu_a1": "fdm",
     "bambu_p1s": "fdm",
     "bambu_x1c": "fdm",
+    "bambu_x2d": "fdm",
+    "bambu_x2d_dual": "fdm",
     "bambu_h2d_single": "fdm",
     "bambu_h2d_dual": "fdm",
     "prusa_mk4s": "fdm",
@@ -95,7 +100,6 @@ EXPECTED_HEAT_INSERTS: tuple[str, ...] = (
     "M5",
 )
 
-_SCULTA_PRINT_BUILT: pathlib.Path | None = None
 
 
 class SkipNotBuilt(Exception):
@@ -147,17 +151,6 @@ def collect_tests_from_module(mod: Any) -> list[TestCase]:
     return cases
 
 
-def cargo_env(extra: dict[str, str] | None = None) -> dict[str, str]:
-    env = os.environ.copy()
-    if os.uname().sysname == "Darwin" and "DEVELOPER_DIR" not in env:
-        clt = "/Library/Developer/CommandLineTools"
-        if pathlib.Path(clt).exists():
-            env["DEVELOPER_DIR"] = clt
-    if extra:
-        env.update(extra)
-    return env
-
-
 def run_cmd(
     args: list[str],
     *,
@@ -173,77 +166,43 @@ def run_cmd(
         text=True,
         capture_output=True,
         timeout=timeout,
-        env=cargo_env(env),
+        encoding="utf-8",
+        errors="replace",
+        env=env,
     )
 
 
+def find_program(name: str, env_var: str) -> pathlib.Path | None:
+    """The built program: the path in `env_var`, else out/<name>[.exe]."""
+    override = os.environ.get(env_var)
+    if override:
+        p = pathlib.Path(override)
+        return p if p.is_file() else None
+    for candidate in (REPO_ROOT / "out" / name, REPO_ROOT / "out" / f"{name}.exe"):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def find_sculta_bin() -> pathlib.Path:
-    for candidate in (
-        os.environ.get("SCULTA_BIN"),
-        str(REPO_ROOT / "target" / "release" / "sculta"),
-        str(REPO_ROOT / "target" / "debug" / "sculta"),
-    ):
-        if candidate and pathlib.Path(candidate).is_file():
-            return pathlib.Path(candidate)
-    raise FileNotFoundError("Core binary target/release/sculta not found")
+    found = find_program("sculta", "SCULTA_BIN")
+    if found is None:
+        raise FileNotFoundError("out/sculta not found: blood build -o out/sculta --release")
+    return found
 
 
-def find_sculta_mcp_bin() -> pathlib.Path:
-    for candidate in (
-        os.environ.get("SCULTA_MCP_BIN"),
-        str(REPO_ROOT / "target" / "release" / "sculta-mcp"),
-        str(REPO_ROOT / "target" / "debug" / "sculta-mcp"),
-    ):
-        if candidate and pathlib.Path(candidate).is_file():
-            return pathlib.Path(candidate)
-    raise FileNotFoundError("Core binary target/release/sculta-mcp not found")
+def sculta_mcp_cmd() -> list[str]:
+    """The MCP server is a verb of sculta."""
+    return [str(find_sculta_bin()), "mcp"]
 
 
 def find_sculta_print_bin() -> pathlib.Path:
-    global _SCULTA_PRINT_BUILT
-    override = os.environ.get("SCULTA_PRINT_BIN")
-    if override:
-        p = pathlib.Path(override)
-        if p.is_file():
-            return p
-        raise SkipNotBuilt(f"SCULTA_PRINT_BIN points to missing file: {p}")
-
-    if _SCULTA_PRINT_BUILT is not None and _SCULTA_PRINT_BUILT.is_file():
-        return _SCULTA_PRINT_BUILT
-
-    release_bin = REPO_ROOT / "target" / "release" / "sculta-print"
-    if release_bin.is_file():
-        _SCULTA_PRINT_BUILT = release_bin
-        return release_bin
-
-    crate_toml = CRATES_DIR / "sculta-print" / "Cargo.toml"
-    if crate_toml.is_file():
-        proc = run_cmd(
-            [
-                "cargo",
-                "build",
-                "--manifest-path",
-                str(REPO_ROOT / "Cargo.toml"),
-                "--release",
-                "-p",
-                "sculta-print",
-            ],
-            timeout=300.0,
+    found = find_program("sculta-print", "SCULTA_PRINT_BIN")
+    if found is None:
+        raise SkipNotBuilt(
+            "out/sculta-print not built: blood build -o out/sculta-print --release sculta.print.main"
         )
-        if proc.returncode != 0:
-            raise AssertionError(
-                f"Failed to build crates/sculta-print:\n{proc.stdout}\n{proc.stderr}"
-            )
-        if release_bin.is_file():
-            _SCULTA_PRINT_BUILT = release_bin
-            return release_bin
-
-    debug_bin = REPO_ROOT / "target" / "debug" / "sculta-print"
-    if debug_bin.is_file():
-        _SCULTA_PRINT_BUILT = debug_bin
-        return debug_bin
-
-    raise SkipNotBuilt("sculta-print crate/binary not yet created or built")
+    return found
 
 
 def require_sculta_print() -> pathlib.Path:
@@ -254,6 +213,8 @@ def require_research_file(rel_path: str) -> pathlib.Path:
     p = RESEARCH_DIR / rel_path
     if not p.exists():
         raise SkipNotBuilt(f"research artifact not yet created: research/{rel_path}")
+    if p.name == "bench_efficiency.py" and importlib.util.find_spec("tiktoken") is None:
+        raise SkipNotBuilt("tiktoken is not installed: bench_efficiency.py needs it")
     return p
 
 
@@ -364,9 +325,7 @@ def count_o200k_tokens(obj_or_text: Any) -> int:
     try:
         import tiktoken  # type: ignore[import-not-found]
     except ImportError as exc:
-        raise RuntimeError(
-            "tiktoken is required for exact o200k_base token assertions"
-        ) from exc
+        raise SkipNotBuilt("tiktoken is not installed: token count not checked") from exc
     enc = tiktoken.get_encoding("o200k_base")
     text = (
         obj_or_text
@@ -395,8 +354,10 @@ class McpClient:
             stderr=subprocess.PIPE,
             text=True,
             bufsize=1,
-            env=cargo_env(),
+            encoding="utf-8",
         )
+        self._lines = queue.Queue()
+        threading.Thread(target=self._pump, args=(self.proc.stdout,), daemon=True).start()
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
@@ -412,17 +373,18 @@ class McpClient:
                 self.proc.kill()
                 self.proc.wait(timeout=3.0)
 
+    def _pump(self, stream: Any) -> None:
+        # select() takes no pipe on Windows, so a thread feeds a queue.
+        for line in stream:
+            self._lines.put(line.rstrip("\r\n"))
+        self._lines.put(None)
+
     def _read_line(self, timeout: float | None = None) -> str | None:
-        assert self.proc and self.proc.stdout
         wait = self.timeout if timeout is None else timeout
-        fd = self.proc.stdout.fileno()
-        ready, _, _ = select.select([fd], [], [], wait)
-        if not ready:
+        try:
+            return self._lines.get(timeout=wait)
+        except queue.Empty:
             return None
-        line = self.proc.stdout.readline()
-        if line == "":
-            return None
-        return line.rstrip("\r\n")
 
     def send_raw(self, raw_line: str, *, expect_response: bool = True, wait: float | None = None) -> Any:
         assert self.proc and self.proc.stdin
