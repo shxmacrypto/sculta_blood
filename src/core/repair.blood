@@ -105,6 +105,11 @@ priv fn weld(verts: [sculta.math.Vec3], tol: f64, mut out: Vec<sculta.math.Vec3>
     remap
 }
 
+priv fn on_face(corners: [u32], start: u64, n: u64, v: u32) -> bool {
+    for i in start..start + n { if corners[i] == v { return true } }
+    false
+}
+
 /// Insert into open edges the open-boundary vertices lying on them.
 priv fn split_t_junctions(mut m: sculta.mesh.PolyMesh, tol: f64, mut rep: RepairReport) {
     let adj = m.build_adjacency()
@@ -138,7 +143,8 @@ priv fn split_t_junctions(mut m: sculta.mesh.PolyMesh, tol: f64, mut rep: Repair
             if len2 < tol * tol { continue }
             let splits: Vec<(f64, u32)> = []
             for v in boundary {
-                if v == a || v == b { continue }
+                // A corner of this face stays where it is: inserting it again would pinch the face.
+                if on_face(corners, s, n, v) { continue }
                 let p = m.verts[v.to_u64()]
                 let t = p.sub(pa).dot(ab) / len2
                 if t <= 1e-5 || t >= 1.0 - 1e-5 { continue }
@@ -159,6 +165,25 @@ priv fn split_t_junctions(mut m: sculta.mesh.PolyMesh, tol: f64, mut rep: Repair
         } else {
             push_loop(mut m, updated, f)
         }
+    }
+}
+
+/// Splitting can leave two faces on the same corners: keep the first.
+priv fn drop_doubles(mut m: sculta.mesh.PolyMesh, mut rep: RepairReport) {
+    if rep.split_t_junctions == 0 { return }
+    let seen: Set<str> = Set.new()
+    let faces = std.mem.take(mut m.faces)
+    let corners = std.mem.take(mut m.corners)
+    for f in faces {
+        let ring: Vec<u32> = [corners[f.start.to_u64() + i] for i in 0..f.n.to_u64()]
+        let sorted = ring.clone()
+        sorted.sort()
+        let key = ""
+        for v in sorted {
+            std.text.push_u64(mut key, v.to_u64())
+            key.push(",")
+        }
+        if seen.insert(key) { push_loop(mut m, ring, f) } else { rep.removed_duplicate_faces += 1 }
     }
 }
 
@@ -454,6 +479,7 @@ pub fn repair_mesh(mesh: sculta.mesh.PolyMesh, opts: RepairOptions) -> (sculta.m
     }
 
     split_t_junctions(mut out, (tol * 4.0).max(diag * 1e-5), mut rep)
+    drop_doubles(mut out, mut rep)
     prune_non_manifold(mut out, mut rep)
     if opts.fix_winding && out.faces.len() > 0 { fix_winding(mut out, mut rep) }
     if opts.fill_holes && out.faces.len() > 0 {
