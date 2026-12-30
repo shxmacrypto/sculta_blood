@@ -5,7 +5,7 @@ Compares the Rust reference with the Blood port. Run from the repository root.
 ```bash
 source env.sh
 blood build sculta.parity.main -o out/parity.exe
-REF=C:/Users/you/AppData/Local/sculta-ref/sculta.exe
+REF="$LOCALAPPDATA/sculta-ref/sculta.exe"
 out/parity.exe $REF out/sculta.exe tests/parity/scripts            # answers of eval --json
 out/parity.exe --files $REF out/sculta.exe tests/parity/scripts    # glb stl obj 3mf step
 out/parity.exe --time $REF out/sculta.exe tests/parity/scripts     # medians, ratio, exe size
