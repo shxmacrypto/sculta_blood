@@ -71,7 +71,8 @@ pub fn Bvh4.from_boxes(boxes: [sculta.math.Aabb]) -> Bvh4 {
     (v | (v << 2)) & 0x0924_9249
 }
 
-/// Put the primitives in order along a curve through a grid of cubes, then halve that order.
+/// Put the primitives in order along a curve through a grid of cubes, then split that order where
+/// it enters another cube.
 priv fn from_centers(boxes: [sculta.math.Aabb], move centers: Vec<sculta.math.Vec3>) -> Bvh4 {
     let n = centers.len()
     if n == 0 { return Bvh4.empty() }
@@ -93,11 +94,34 @@ priv fn from_centers(boxes: [sculta.math.Aabb], move centers: Vec<sculta.math.Ve
     let indices = Vec.with_capacity<u32>(n)
     for k in keys { indices.push((k & 0xFFFF_FFFF).to_u32()) }
     let nodes = Vec.with_capacity<BvhNode4>(n / 4 + 2)
-    let root = build_node(mut nodes, indices, 0, n, boxes)
+    let root = build_node(mut nodes, indices, keys, 0, n, 0, boxes)
     Bvh4 { nodes, indices, root_aabb: root }
 }
 
-priv fn build_node(mut nodes: Vec<BvhNode4>, items: [u32], lo: u64, hi: u64, boxes: [sculta.math.Aabb]) -> sculta.math.Aabb {
+/// Below this depth nodes are halved, which bounds the depth of the whole tree.
+const FREE_DEPTH: u64 = 8
+
+/// Where to split `lo..hi`: at the border of the largest cube the curve crosses there, or in the
+/// middle when that leaves less than an eighth on one side.
+priv fn split_at(keys: [u64], lo: u64, hi: u64, depth: u64) -> u64 {
+    let mid = lo + (hi - lo) / 2
+    if hi - lo <= MAX_LEAF || depth >= FREE_DEPTH { return mid }
+    let first = keys[lo] >> 32
+    let last = keys[hi - 1] >> 32
+    if first == last { return mid }
+    let top = 63 - (first ^ last).leading_zeros()
+    let border = ((last >> top) << top) << 32
+    let a = lo
+    let b = hi
+    while a < b {
+        let m = a + (b - a) / 2
+        if keys[m] < border { a = m + 1 } else { b = m }
+    }
+    let least = (hi - lo) / 8
+    if a - lo < least || hi - a < least { mid } else { a }
+}
+
+priv fn build_node(mut nodes: Vec<BvhNode4>, items: [u32], keys: [u64], lo: u64, hi: u64, depth: u64, boxes: [sculta.math.Aabb]) -> sculta.math.Aabb {
     let at = nodes.len()
     let inf = std.f32.INFINITY
     let node = BvhNode4 {
@@ -106,8 +130,8 @@ priv fn build_node(mut nodes: Vec<BvhNode4>, items: [u32], lo: u64, hi: u64, box
     }
     nodes.push(node)
     let total = sculta.math.Aabb.empty()
-    let mid = lo + (hi - lo) / 2
-    let ends: [u64; 5] = [lo, lo + (mid - lo) / 2, mid, mid + (hi - mid) / 2, hi]
+    let mid = split_at(keys, lo, hi, depth)
+    let ends: [u64; 5] = [lo, split_at(keys, lo, mid, depth), mid, split_at(keys, mid, hi, depth), hi]
     for lane in 0..4 {
         let a = ends[lane]
         let b = ends[lane + 1]
@@ -123,7 +147,7 @@ priv fn build_node(mut nodes: Vec<BvhNode4>, items: [u32], lo: u64, hi: u64, box
                 node.count[lane] = (b - a).to_u32()
             } else {
                 node.child[lane] = nodes.len().to_u32()
-                bb = build_node(mut nodes, items, a, b, boxes)
+                bb = build_node(mut nodes, items, keys, a, b, depth + 1, boxes)
             }
             node.min_x[lane] = f64_to_f32_down(bb.min.x)
             node.max_x[lane] = f64_to_f32_up(bb.max.x)
