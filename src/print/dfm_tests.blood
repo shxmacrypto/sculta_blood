@@ -1,0 +1,335 @@
+namespace sculta.print
+
+test "dfm: a clean box passes every check" {
+    let m = block(40.0, 40.0, 20.0, 0.0, 0.0, 10.0)
+    let r = look(m, "bambu_p1s", "PLA")?
+    assert r.printable && r.issues.len() == 0
+    assert r.face_severities.len() == m.faces.len()
+    for c in [Check.Watertight, Check.BuildVolume, Check.Overhangs, Check.FloatingIslands, Check.Bridges, Check.WallThickness, Check.BedAdhesion] { assert r.status(c) == .Pass }
+    assert r.stats.thin_wall_face_count == 0
+    assert close_to(r.stats.bed_contact_area_mm2, 1600.0, 1e-4)
+    assert r.face_severities.contains(SEV_BED)
+}
+
+test "dfm: only the faces at a hole are critical" {
+    let m = sculta.primitives.make_box(30.0, 30.0, 20.0, 1)
+    let _ = m.faces.pop()?
+    let r = look(m, "bambu_p1s", "PLA")?
+    assert !r.printable && r.status(.Watertight) == .Fail
+    let fine: u64 = 0
+    for s in r.face_severities { if s != SEV_CRITICAL { fine += 1 } }
+    assert fine >= 1
+}
+
+test "dfm: build volume and exclusion zones" {
+    let big = look(sculta.primitives.make_box(300.0, 300.0, 50.0, 1), "bambu_a1_mini", "PLA")?
+    assert !big.printable && big.status(.BuildVolume) == .Fail
+    let cutter = look(sculta.primitives.make_box(250.0, 250.0, 20.0, 1), "bambu_p1s", "PLA")?
+    assert !cutter.printable && cutter.status(.BuildVolume) == .Fail
+    assert mentions(cutter, .BuildVolume, "exclusion zone")
+    assert look(sculta.primitives.make_box(280.0, 280.0, 20.0, 1), "bambu_h2d_dual", "PLA")?.status(.BuildVolume) == .Pass
+    assert look(sculta.primitives.make_box(310.0, 280.0, 20.0, 1), "bambu_h2d_dual", "PLA")?.status(.BuildVolume) == .Fail
+}
+
+priv fn flare(deg: f64) -> sculta.mesh.PolyMesh { sculta.primitives.make_cone(10.0, 10.0 + 20.0 * sculta.math.to_radians(deg).tan(), 20.0, 32, 1) }
+
+test "dfm: overhangs count from vertical, and powder has none" {
+    let steep = look(flare(70.0), "bambu_a1", "PLA")?
+    assert steep.status(.Overhangs) == .Fail && steep.stats.overhang_area_mm2 > 100.0
+    assert look(flare(35.0), "bambu_a1", "PLA")?.status(.Overhangs) == .Pass
+    assert look_with(flare(48.0), "prusa_mk4s", "PLA", DfmOptions { overhang_deg: .Some(55.0) })?.status(.Overhangs) == .Pass
+    assert look(flare(70.0), "formlabs_fuse_1p", "SLS_PA12")?.status(.Overhangs) == .Pass
+}
+
+test "dfm: floating islands, also inside a bore and as a point" {
+    let two = block(40.0, 40.0, 20.0, 0.0, 0.0, 10.0)
+    two.append_mesh(block(12.0, 12.0, 10.0, 0.0, 0.0, 30.0))
+    let r = look(two, "bambu_p1s", "PLA")?
+    assert !r.printable && r.status(.FloatingIslands) == .Fail && r.stats.floating_island_count >= 1
+    let hole: Vec<(f64, f64)> = [(-10.0, -10.0), (10.0, -10.0), (10.0, 10.0), (-10.0, 10.0)]
+    let nested = sculta.curves.make_extrude_2d_with_holes([(-20.0, -20.0), (20.0, -20.0), (20.0, 20.0), (-20.0, 20.0)], [hole], 0.0, 30.0, 1)?
+    let peg = sculta.primitives.make_cylinder(4.0, 10.0, 16, 2)
+    peg.translate(sculta.math.v3(0.0, 0.0, 20.0))
+    nested.append_mesh(peg)
+    let n = look(nested, "bambu_p1s", "PLA")?
+    assert !n.printable && n.status(.FloatingIslands) == .Fail
+    let tip = block(40.0, 40.0, 5.0, 0.0, 0.0, 2.5)
+    let cone = sculta.primitives.make_cone(0.0, 8.0, 10.0, 16, 2)
+    cone.translate(sculta.math.v3(0.0, 0.0, 15.0))
+    tip.append_mesh(cone)
+    assert look(tip, "bambu_p1s", "PLA")?.status(.FloatingIslands) == .Fail
+}
+
+priv fn arch(gap: f64) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let x = gap * 0.5 + 3.0
+    let legs = join(block(6.0, 10.0, 15.0, -x, 0.0, 7.5), block(6.0, 10.0, 15.0, x, 0.0, 7.5))?
+    join(legs, block(gap + 12.0, 10.0, 5.0, 0.0, 0.0, 17.5))?
+}
+
+test "dfm: a bridge, a bridge too long, and a cantilever" {
+    let short = arch(12.0)?
+    let r = look(short, "bambu_p1s", "PLA")?
+    assert r.printable && r.status(.Bridges) == .Pass && r.stats.bridge_face_count > 0
+    assert look(short, "formlabs_form_4", "RESIN_STD")?.status(.Bridges) == .Fail
+    assert look(arch(40.0)?, "bambu_p1s", "PLA")?.status(.Bridges) == .Fail
+    let lip = look(join(block(15.0, 20.0, 25.0, 0.0, 0.0, 12.5), block(12.0, 20.0, 4.0, 13.5, 0.0, 23.0))?, "bambu_p1s", "PLA")?
+    assert lip.status(.Bridges) == .Fail && lip.stats.unsupported_ceiling_count > 0
+}
+
+test "dfm: thin walls of a shell, and the check left out" {
+    let thin = sculta.ops.shell_solid(block(20.0, 20.0, 20.0, 0.0, 0.0, 10.0), 0.35, true, 2)?
+    let r = look(thin, "bambu_p1s", "PLA")?
+    assert r.status(.WallThickness) == .Fail && r.status(.FloatingIslands) == .Pass
+    assert r.stats.thin_wall_face_count > 0 && thinnest(r) < 0.5
+    assert look_with(thin, "bambu_p1s", "PLA", DfmOptions { skip_wall_thickness: true })?.status(.WallThickness) == .Skipped
+}
+
+priv fn tipper() -> sculta.mesh.PolyMesh fails { sculta.Error } { join(block(10.0, 10.0, 10.0, 0.0, 0.0, 5.0), block(60.0, 10.0, 10.0, 25.0, 0.0, 15.0))? }
+
+test "dfm: a slender tower warns and a tipping part fails" {
+    let r = look(block(10.0, 10.0, 80.0, 0.0, 0.0, 40.0), "bambu_a1", "PLA")?
+    assert r.status(.BedAdhesion) == .Warn && close_to(r.stats.height_to_width_ratio, 8.0, 1e-3)
+    let t = look(tipper()?, "bambu_a1", "PLA")?
+    assert !t.printable && t.status(.BedAdhesion) == .Fail
+}
+
+priv fn two_parts(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh) -> sculta.scene.Scene fails { sculta.scene.SceneError } {
+    let s = sculta.scene.Scene.new()
+    s.strict_manifold = false
+    let _ = s.set_part("a", a.clone())?
+    let _ = s.set_part("b", b.clone())?
+    s
+}
+
+test "dfm: clearance between the parts of a scene" {
+    let tight = look_scene(two_parts(block(20.0, 20.0, 20.0, -10.05, 0.0, 10.0), block(20.0, 20.0, 20.0, 10.05, 0.0, 10.0))?, "formlabs_fuse_1p", "SLS_PA12", DfmOptions {})?
+    assert !tight.printable && tight.status(.Clearance) == .Fail
+    assert close_to(tight.stats.min_part_clearance_mm ?? 9.0, 0.10, 1e-3)
+    let wide = look_scene(two_parts(block(20.0, 20.0, 20.0, -10.4, 0.0, 10.0), block(20.0, 20.0, 20.0, 10.4, 0.0, 10.0))?, "formlabs_fuse_1p", "SLS_PA12", DfmOptions {})?
+    assert wide.printable && wide.status(.Clearance) == .Pass
+    assert close_to(wide.stats.min_part_clearance_mm ?? 9.0, 0.80, 1e-3)
+}
+
+test "dfm: colour swaps, purge and a material the printer cannot use" {
+    let m = block(20.0, 20.0, 5.0, 0.0, 0.0, 2.5)
+    for band in 1..6 {
+        let b = block(20.0, 20.0, 5.0, 0.0, 0.0, 2.5 + band.to_f64() * 5.0)
+        for i in 0..b.faces.len() { b.faces[i].mat_id = (band % 2).to_u16() }
+        m.append_mesh(b)
+    }
+    while m.materials.len() < 2 { m.materials.push(sculta.mesh.Material.default()) }
+    let one = look(m, "bambu_p1s", "PLA")?
+    let many = look(m, "prusa_xl", "PLA")?
+    assert one.stats.unique_materials == 2 && one.stats.ams_swap_count >= 5
+    assert one.stats.purge_mass_g > many.stats.purge_mass_g * 5.0
+    let wrong = look(m, "elegoo_mars_5_ultra", "PLA")?
+    assert !wrong.printable && wrong.status(.MaterialAndSwaps) == .Fail
+}
+
+test "dfm: a model standing on an edge" {
+    let m = sculta.mesh.PolyMesh.new()
+    add_points(mut m, [(-10.0, 0.0, 0.0), (10.0, 0.0, 0.0), (-10.0, -5.0, 20.0), (10.0, -5.0, 20.0), (-10.0, 5.0, 20.0), (10.0, 5.0, 20.0)])
+    let _ = m.add_face([0, 1, 3, 2], 1)
+    let _ = m.add_face([1, 0, 4, 5], 1)
+    let _ = m.add_face([2, 3, 5, 4], 1)
+    let _ = m.add_face([0, 2, 4], 1)
+    let _ = m.add_face([1, 5, 3], 1)
+    let _ = m.ensure_outward_winding()
+    let r = look(m, "bambu_p1s", "PLA")?
+    assert !r.printable && r.status(.BedAdhesion) == .Fail && r.stats.height_to_width_ratio.is_finite()
+}
+
+test "dfm: the ceiling of a closed hollow box is a bridge" {
+    let r = look(sculta.ops.shell_solid(block(16.0, 30.0, 20.0, 0.0, 0.0, 10.0), 2.0, false, 2)?, "bambu_p1s", "PLA")?
+    assert r.printable && r.status(.Bridges) == .Pass && r.stats.bridge_face_count > 0
+}
+
+test "dfm: parts that overlap have no clearance" {
+    let r = look_scene(two_parts(block(20.0, 20.0, 20.0, 0.0, 0.0, 10.0), block(20.0, 20.0, 20.0, 10.0, 0.0, 10.0))?, "bambu_p1s", "PLA", DfmOptions {})?
+    assert !r.printable && r.status(.Clearance) == .Fail && r.stats.min_part_clearance_mm == .Some(0.0)
+}
+
+test "dfm: a script in metres, checked in millimetres and written as JSON" {
+    provide { std.sys.Host } {
+        let l = load_script("bracket = box(0.04, 0.04, 0.02) | align(z, min, 0) | cut(cyl(0.006, 0.05))", "bracket", [])?
+        let u = l.resolve_units(.Auto, .None)?
+        assert u.scale_to_mm == 1000.0
+        let r = look_input(l.scaled_to_mm(u.scale_to_mm)?, "bambu_p1s", "PLA")?
+        assert r.printable && close_to(r.stats.size_mm[0], 40.0, 1e-3) && close_to(r.stats.size_mm[2], 20.0, 1e-3)
+        let j = J.new()
+        r.json(mut j, .Full)
+        let t = j.text()
+        assert jat(t, "printer_id") == "\"bambu_p1s\"" && jat(t, "printable") == "true"
+        assert jnum(t, "stats.volume_mm3") > 0.0 && jnum(t, "stats.height_to_width_ratio").is_finite()
+        assert jnum(t, "stats.volume_mm3") == r.stats.volume_mm3
+    }
+}
+
+test "dfm: a mushroom, solid and as a flanged pipe" {
+    let stem = sculta.primitives.make_cylinder(3.0, 10.0, 32, 1)
+    stem.translate(sculta.math.v3(0.0, 0.0, 5.0))
+    let cap = sculta.primitives.make_cylinder(10.0, 5.0, 32, 2)
+    cap.translate(sculta.math.v3(0.0, 0.0, 12.5))
+    let solid = join(stem, cap)?
+    let r = look(solid, "bambu_p1s", "PLA")?
+    assert !r.printable && r.status(.Bridges) == .Fail && r.stats.unsupported_ceiling_count > 0
+    let bore = sculta.primitives.make_cylinder(2.0, 20.0, 32, 4)
+    bore.translate(sculta.math.v3(0.0, 0.0, 7.5))
+    let p = look(carve(solid, bore)?, "bambu_p1s", "PLA")?
+    assert p.status(.FloatingIslands) == .Pass && p.status(.Bridges) == .Fail && p.stats.unsupported_ceiling_count > 0
+}
+
+priv fn alcove(gap: f64) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let x = gap * 0.5 + 2.0
+    let all = gap + 8.0
+    let sides = join(block(4.0, 14.0, 15.0, -x, 7.0, 7.5), block(4.0, 14.0, 15.0, x, 7.0, 7.5))?
+    let walls = join(sides, block(all, 4.0, 15.0, 0.0, 2.0, 7.5))?
+    join(walls, block(all, 14.0, 4.0, 0.0, 7.0, 17.0))?
+}
+
+test "dfm: a roof on two walls in an L fails, on three in a U bridges" {
+    let walls = join(block(4.0, 20.0, 15.0, 2.0, 10.0, 7.5), block(20.0, 4.0, 15.0, 10.0, 2.0, 7.5))?
+    let l = look(join(walls, block(20.0, 20.0, 4.0, 10.0, 10.0, 17.0))?, "bambu_p1s", "PLA")?
+    assert l.status(.Bridges) == .Fail && l.stats.unsupported_ceiling_count > 0
+    let u = look(alcove(10.0)?, "bambu_p1s", "PLA")?
+    assert u.status(.Bridges) == .Pass && u.stats.bridge_face_count > 0
+    assert look(alcove(40.0)?, "bambu_p1s", "PLA")?.status(.Bridges) == .Fail
+}
+
+/// A deck on pillars given as centre and width.
+priv fn deck(pillars: [(f64, f64)]) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let lo = std.f64.INFINITY
+    let hi = -std.f64.INFINITY
+    let all = block(pillars[0].1, 10.0, 15.0, pillars[0].0, 0.0, 7.5)
+    for i in 0..pillars.len() {
+        let p = pillars[i]
+        lo = lo.min(p.0 - 0.5 * p.1)
+        hi = hi.max(p.0 + 0.5 * p.1)
+        if i > 0 { all = join(all, block(p.1, 10.0, 15.0, p.0, 0.0, 7.5))? }
+    }
+    join(all, block(hi - lo, 10.0, 4.0, 0.5 * (lo + hi), 0.0, 17.0))?
+}
+
+test "dfm: bridges over several pillars are judged by the longest span" {
+    let e = sculta.primitives.make_extrude_2d([
+        (0.0, 0.0), (4.0, 0.0), (4.0, 15.0), (8.0, 15.0), (8.0, 0.0), (12.0, 0.0),
+        (12.0, 15.0), (52.0, 15.0), (52.0, 0.0), (56.0, 0.0), (56.0, 20.0), (0.0, 20.0),
+    ], 0.0, 10.0, 1)?
+    stand(mut e)
+    let r = look(e, "bambu_p1s", "PLA")?
+    assert r.status(.Bridges) == .Fail
+    let span: f64 = 0.0
+    for i in r.issues { if i.check == .Bridges { span = span.max(i.measured_value ?? 0.0) } }
+    assert span > 35.0
+    assert look(deck([(-22.0, 4.0), (-14.0, 4.0), (30.0, 4.0)])?, "bambu_p1s", "PLA")?.status(.Bridges) == .Fail
+    assert look(deck([(-28.0, 4.0), (-20.0, 4.0), (20.0, 4.0), (28.0, 4.0)])?, "bambu_p1s", "PLA")?.status(.Bridges) == .Fail
+    assert look(deck([(-16.0, 4.0), (0.0, 4.0), (16.0, 4.0)])?, "bambu_p1s", "PLA")?.status(.Bridges) == .Pass
+}
+
+test "dfm: an L around the cutter corner fits" {
+    let m = sculta.primitives.make_extrude_2d([(0.0, -125.0), (125.0, -125.0), (125.0, 125.0), (-125.0, 125.0), (-125.0, 0.0), (0.0, 0.0)], 0.0, 20.0, 1)?
+    let r = look(m, "bambu_p1s", "PLA")?
+    assert r.status(.BuildVolume) == .Pass && r.printable
+}
+
+test "dfm: a wide part does not hide one that tips" {
+    let t = tipper()?
+    t.translate(sculta.math.v3(-50.0, 0.0, 0.0))
+    let s = sculta.scene.Scene.new()
+    let _ = s.set_part("tipping_bracket", move t)?
+    let _ = s.set_part("wide_anchor", block(40.0, 40.0, 20.0, 50.0, 0.0, 10.0))?
+    let r = look_scene(s, "bambu_p1s", "PLA", DfmOptions {})?
+    assert !r.printable && r.status(.BedAdhesion) == .Fail && mentions(r, .BedAdhesion, "tipping_bracket")
+}
+
+test "dfm: parts keep their place on the plate when asked" {
+    let o = DfmOptions { plate_center_xy: false }
+    let fits = look_scene(two_parts(block(40.0, 40.0, 20.0, 55.0, 40.0, 10.0), block(40.0, 40.0, 20.0, 285.0, 260.0, 10.0))?, "bambu_h2d_dual", "PLA", o)?
+    assert fits.status(.BuildVolume) == .Pass
+    let zone = look_scene(two_parts(block(15.0, 40.0, 20.0, 12.5, 40.0, 10.0), block(40.0, 40.0, 20.0, 285.0, 40.0, 10.0))?, "bambu_h2d_dual", "PLA", o)?
+    assert zone.status(.BuildVolume) == .Fail && mentions(zone, .BuildVolume, "left_nozzle_only_zone")
+    let half = look_scene(two_parts(block(40.0, 40.0, 20.0, 0.0, 40.0, 10.0), block(40.0, 40.0, 20.0, 220.0, 40.0, 10.0))?, "bambu_h2d_dual", "PLA", o)?
+    assert half.status(.BuildVolume) == .Pass
+}
+
+test "dfm: a part in powder cannot tip" {
+    let m = tipper()?
+    assert look(m, "bambu_a1", "PLA")?.status(.BedAdhesion) == .Fail
+    let r = look(m, "formlabs_fuse_1p", "SLS_PA12")?
+    assert r.printable && r.status(.BedAdhesion) == .Pass && !mentions(r, .BedAdhesion, "")
+}
+
+test "dfm: a tall leaning wall is not an island" {
+    let walls: [[(f64, f64); 4]; 2] = [[(0.0, 0.0), (1.0, 0.0), (85.0, 120.0), (84.0, 120.0)], [(0.0, 0.0), (0.85, 0.0), (80.85, 80.0), (80.0, 80.0)]]
+    for wall in walls {
+        let m = sculta.primitives.make_extrude_2d(wall, 0.0, 20.0, 1)?
+        stand(mut m)
+        let r = look(m, "bambu_p1s", "PLA")?
+        assert r.status(.FloatingIslands) == .Pass && r.stats.floating_island_count == 0
+    }
+}
+
+test "dfm: a face with a bad vertex index fails without a crash" {
+    let m = sculta.mesh.PolyMesh.new()
+    add_points(mut m, [(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (0.0, 10.0, 0.0)])
+    let _ = m.add_face([0, 1, 99], 1)
+    let r = look(m, "bambu_p1s", "PLA")?
+    assert !r.printable && r.status(.Watertight) == .Fail
+    assert r.face_severities.len() == 1 && r.face_severities[0] == SEV_CRITICAL
+}
+
+test "dfm: a scene with a bad index, a NaN or an empty part" {
+    let a = block(20.0, 20.0, 20.0, -20.0, 0.0, 10.0)
+    let b = block(20.0, 20.0, 20.0, 20.0, 0.0, 10.0)
+    let oob = a.clone()
+    let _ = oob.add_face([0, 9999], 1)
+    let nan = a.clone()
+    nan.verts[0].x = std.f64.NAN
+    for bad in [oob, nan] {
+        let r = look_scene(two_parts(bad, b)?, "bambu_p1s", "PLA", DfmOptions {})?
+        assert !r.printable && r.status(.Watertight) == .Fail
+        assert r.status(.Clearance) == .Skipped && r.status(.BedAdhesion) == .Skipped
+    }
+    let r = look_scene(two_parts(a, sculta.mesh.PolyMesh.new())?, "bambu_p1s", "PLA", DfmOptions {})?
+    assert !r.printable && r.status(.Watertight) == .Fail && r.status(.Clearance) == .Skipped
+    assert mentions(r, .Watertight, "'b'") || mentions(r, .Watertight, "empty")
+}
+
+test "dfm: two pillars and an overhanging end fail" {
+    provide { std.sys.Host } {
+        let src = "p = box(0.010, 0.020, 0.020, at=(0.005, 0.010, 0.010))\n  | add(box(0.010, 0.010, 0.020, at=(0.025, 0.010, 0.010)))\n  | add(box(0.040, 0.020, 0.005, at=(0.020, 0.010, 0.0225)))"
+        let r = look_input(load_script(src, "p", [])?.scaled_to_mm(1000.0)?, "bambu_x1c", "PLA")?
+        assert !r.printable && r.status(.Bridges) == .Fail && r.stats.unsupported_ceiling_count > 0
+    }
+}
+
+test "dfm: the same report every time, first island first" {
+    let m = block(60.0, 60.0, 5.0, 0.0, 0.0, 2.5)
+    for i in 0..6 { m.append_mesh(block(5.0, 5.0, 5.0, -25.0 + 10.0 * i.to_f64(), 0.0, 20.0)) }
+    let first = ""
+    for _ in 0..24 {
+        let r = look(m, "bambu_p1s", "PLA")?
+        let j = J.new()
+        r.json(mut j, .Full)
+        if first.is_empty() {
+            first = j.text()
+            let at: Option<[f64; 3]> = .None
+            for i in r.issues { if i.check == .FloatingIslands && at.is_none() { at = i.location_mm } }
+            assert at is .Some(p) && p[0] == -25.0
+        }
+        assert j.text() == first
+    }
+}
+
+test "dfm: an empty mesh, a flat one and sizes far apart" {
+    let none = look(sculta.mesh.PolyMesh.new(), "bambu_p1s", "PLA")?
+    assert !none.printable && none.status(.Watertight) == .Fail && none.face_severities.len() == 0
+    let dot = sculta.mesh.PolyMesh.new()
+    for _ in 0..3 { let _ = dot.add_vert(sculta.math.v3(1.0, 1.0, 1.0)) }
+    let _ = dot.add_face([0, 1, 2], 1)
+    assert !look(dot, "bambu_p1s", "PLA")?.printable
+    let dust = look(sculta.primitives.make_box(1e-6, 1e-6, 1e-6, 1), "bambu_p1s", "PLA")?
+    assert !dust.printable && dust.stats.height_to_width_ratio.is_finite()
+    let moon = look(sculta.primitives.make_box(1e7, 1e7, 1e7, 1), "bambu_p1s", "PLA")?
+    assert !moon.printable && moon.status(.BuildVolume) == .Fail
+}

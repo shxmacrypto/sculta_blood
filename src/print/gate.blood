@@ -1,0 +1,515 @@
+/// The gate: checks bores and overall size of a finished mesh against a written spec.
+namespace sculta.print
+
+pub struct BoreRequirement {
+    pub id: str = ""
+    /// `x`, `y` or `z`. Without one, `axis` counts.
+    pub axis_label: Option<str> = .Some("z")
+    pub axis: [f64; 3] = [0.0, 0.0, 1.0]
+    /// Two coordinates across the axis, or all three.
+    pub center_mm: Vec<f64> = []
+    pub pos_tol_mm: f64 = 0.05
+    pub diameter_mm: Option<f64> = .None
+    pub nominal_shaft_diameter_mm: Option<f64> = .None
+    pub radial_clearance_mm: Option<f64> = .None
+    pub diameter_tol_mm: f64 = 0.05
+    pub blind: bool = false
+    pub depth_mm: Option<f64> = .None
+    pub depth_tol_mm: Option<f64> = .None
+    pub required: bool = true
+}
+
+pub struct BboxRequirement {
+    pub size_mm: [f64; 3]
+    pub tol_mm: f64 = 0.05
+    pub required: bool = true
+}
+
+pub struct SpecContract {
+    pub units: str = "mm"
+    pub bores: Vec<BoreRequirement> = []
+    pub bbox_mm: Option<BboxRequirement> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum FeatureStatus { Pass, Fail, Unchecked }
+
+pub struct ExpectedBore {
+    pub axis: sculta.math.Vec3
+    pub center_mm: Vec<f64>
+    pub pos_tol_mm: f64
+    pub diameter_mm: f64
+    pub diameter_tol_mm: f64
+    pub blind: bool
+    pub depth_mm: Option<f64>
+    pub depth_tol_mm: Option<f64>
+}
+
+@derive(Copy)
+pub struct MeasuredBore {
+    pub axis: sculta.math.Vec3
+    pub center: sculta.math.Vec3
+    pub diameter: f64
+    pub through: bool
+    pub depth: f64
+    pub arc_deg: f64
+}
+
+@derive(Copy)
+pub struct BoreErrors {
+    pub position_mm: f64
+    pub delta_mm: [f64; 3]
+    pub diameter_mm: f64 = 0.0
+    pub depth_mm: Option<f64> = .None
+}
+
+pub struct FeatureResult {
+    pub id: str
+    pub kind: str = "bore"
+    pub status: FeatureStatus = .Unchecked
+    pub required: bool
+    pub expected: Option<ExpectedBore> = .None
+    pub measured: Option<MeasuredBore> = .None
+    pub errors: Option<BoreErrors> = .None
+    pub fit: Option<FitResolution> = .None
+    pub reason: Option<str> = .None
+}
+
+pub struct SpecReport {
+    pub passed: bool = false
+    pub detected_bore_count: u64 = 0
+    pub features: Vec<FeatureResult> = []
+}
+
+/// Printer, nozzle, material and measured allowances behind a bore given as shaft and clearance.
+pub struct FitContext {
+    pub printer_id: str = "unknown"
+    pub nozzle_mm: f64 = 0.4
+    pub material_id: str = "unknown"
+    pub fits: FitCalibrationProfile = FitCalibrationProfile {}
+}
+
+
+pub fn BoreRequirement.unit_axis(b: BoreRequirement) -> sculta.math.Vec3 fails { sculta.Error } {
+    if b.axis_label is .Some(raw) {
+        let t: str = raw.trim().lower()
+        match t {
+            "x" | "+x" | "-x" => { return sculta.math.X }
+            "y" | "+y" | "-y" => { return sculta.math.Y }
+            "z" | "+z" | "-z" => { return sculta.math.v3(0.0, 0.0, 1.0) }
+            _ => { fail err("invalid bore axis '$t' (expected x, y, z, or [ax, ay, az])") }
+        }
+    }
+    let v = sculta.math.v3(b.axis[0], b.axis[1], b.axis[2])
+    if !v.is_finite() || v.len_sq() <= 1e-18 { fail err("bore axis vector must be finite and non-zero") }
+    v.normalized()
+}
+
+// ---- reading ------------------------------------------------------------------------------
+
+priv fn read_bore(src: str, n: sculta.sheet.json.Node) -> BoreRequirement fails { sculta.Error } {
+    let b = BoreRequirement {}
+    let seen: Vec<str> = []
+    for f in fields_of(src, n, "BoreRequirement")? {
+        let v: view sculta.sheet.json.Node = f.node
+        let known = true
+        match f.key {
+            "id" => { b.id = read_str(src, v)? }
+            "axis" => {
+                if v.v is .Str(s) {
+                    b.axis_label = .Some(s.clone())
+                } else {
+                    b.axis_label = .None
+                    b.axis = read_vec3("", v) catch { sculta.Error => fail sculta.sheet.json.located(src, "data did not match any variant of untagged enum BoreAxis", v.end) }
+                }
+            }
+            "center_mm" => { for c in items_of(src, v)? { b.center_mm.push(read_num(src, c)?) } }
+            "pos_tol_mm" => { b.pos_tol_mm = read_num(src, v)? }
+            "diameter_mm" => { b.diameter_mm = read_opt(src, v)? }
+            "nominal_shaft_diameter_mm" => { b.nominal_shaft_diameter_mm = read_opt(src, v)? }
+            "radial_clearance_mm" => { b.radial_clearance_mm = read_opt(src, v)? }
+            "diameter_tol_mm" => { b.diameter_tol_mm = read_num(src, v)? }
+            "kind" => { b.blind = read_word(src, v, ["through", "blind"], "`through` or `blind`")? == 1 }
+            "depth_mm" => { b.depth_mm = read_opt(src, v)? }
+            "depth_tol_mm" => { b.depth_tol_mm = read_opt(src, v)? }
+            "required" => { b.required = read_bool(src, v)? }
+            _ => { known = false }
+        }
+        if known { once(src, mut seen, f.key, f)? }
+    }
+    need(src, n, seen, ["id", "center_mm"])?
+    b
+}
+
+priv fn read_bbox(src: str, n: sculta.sheet.json.Node) -> BboxRequirement fails { sculta.Error } {
+    let b = BboxRequirement { size_mm: [0.0, 0.0, 0.0] }
+    let seen: Vec<str> = []
+    for f in fields_of(src, n, "BboxRequirement")? {
+        let known = true
+        match f.key {
+            "size_mm" => { b.size_mm = read_vec3(src, f.node)? }
+            "tol_mm" => { b.tol_mm = read_num(src, f.node)? }
+            "required" => { b.required = read_bool(src, f.node)? }
+            _ => { known = false }
+        }
+        if known { once(src, mut seen, f.key, f)? }
+    }
+    need(src, n, seen, ["size_mm"])?
+    b
+}
+
+priv fn read_contract(src: str, n: sculta.sheet.json.Node) -> SpecContract fails { sculta.Error } {
+    let c = SpecContract {}
+    let seen: Vec<str> = []
+    for f in fields_of(src, n, "SpecContract")? {
+        let known = true
+        match f.key {
+            "units" => { c.units = read_str(src, f.node)? }
+            "bores" => { for b in items_of(src, f.node)? { c.bores.push(read_bore(src, b)?) } }
+            "bbox_mm" => { if f.node.v is .Null { c.bbox_mm = .None } else { c.bbox_mm = .Some(read_bbox(src, f.node)?) } }
+            _ => { known = false }
+        }
+        if known { once(src, mut seen, f.key, f)? }
+    }
+    c
+}
+
+pub fn SpecContract.from_json_str(raw: str) -> SpecContract fails { sculta.Error } {
+    let n = sculta.sheet.json.parse(raw) catch { sculta.Error { msg } => fail err("invalid spec JSON: $msg") }
+    let c = read_contract(raw, n) catch { sculta.Error { msg } => fail err("invalid spec JSON: $msg") }
+    c.validate()?
+    c
+}
+
+pub fn SpecContract.from_node(n: sculta.sheet.json.Node) -> SpecContract fails { sculta.Error } {
+    let c = read_contract("", n) catch { sculta.Error { msg } => fail err("invalid spec object: $msg") }
+    c.validate()?
+    c
+}
+
+pub fn SpecContract.from_path(path: str) -> SpecContract needs { std.sys.Fs } fails { sculta.Error } {
+    SpecContract.from_json_str(read_text_file(path, "spec")?)?
+}
+
+priv fn bad_size(v: Option<f64>) -> bool { if v is .Some(x) { !x.is_finite() || x <= 0.0 } else { false } }
+
+pub fn SpecContract.validate(c: SpecContract) fails { sculta.Error } {
+    if c.units.trim().lower() != "mm" { fail err("spec units must be 'mm' (got '${c.units}')") }
+    if c.bores.len() == 0 && c.bbox_mm.is_none() { fail err("spec must contain at least one bore or bbox_mm requirement") }
+    let ids: Set<str> = Set.new()
+    for i in 0..c.bores.len() {
+        let b: view BoreRequirement = c.bores[i]
+        if b.id.trim().is_empty() { fail err("spec bore[$i] has empty id") }
+        if !ids.insert(b.id.clone()) { fail err("spec contains duplicate bore id '${b.id}'") }
+        let _ = b.unit_axis()?
+        let who = "spec bore '${b.id}'"
+        if b.center_mm.len() != 2 && b.center_mm.len() != 3 { fail err("$who center_mm must have 2 or 3 coordinates") }
+        for x in b.center_mm { if !x.is_finite() { fail err("$who center_mm must be finite") } }
+        if !b.pos_tol_mm.is_finite() || b.pos_tol_mm < 0.0 { fail err("$who pos_tol_mm must be >= 0") }
+        if !b.diameter_tol_mm.is_finite() || b.diameter_tol_mm < 0.0 { fail err("$who diameter_tol_mm must be >= 0") }
+        if b.diameter_mm.is_none() && b.nominal_shaft_diameter_mm.is_none() { fail err("$who must set either diameter_mm or nominal_shaft_diameter_mm") }
+        if bad_size(b.diameter_mm) { fail err("$who diameter_mm must be > 0") }
+        if bad_size(b.nominal_shaft_diameter_mm) { fail err("$who nominal_shaft_diameter_mm must be > 0") }
+        if bad_size(b.depth_mm) { fail err("$who depth_mm must be > 0") }
+    }
+    if c.bbox_mm is .Some(bb) {
+        for x in bb.size_mm { if !x.is_finite() || x <= 0.0 { fail err("spec bbox_mm.size_mm components must be finite and > 0") } }
+        if !bb.tol_mm.is_finite() || bb.tol_mm < 0.0 { fail err("spec bbox_mm.tol_mm must be finite and >= 0") }
+    }
+}
+
+// ---- measuring ----------------------------------------------------------------------------
+
+priv fn perp_basis(axis: sculta.math.Vec3) -> (sculta.math.Vec3, sculta.math.Vec3) {
+    let u = axis.cross(if axis.x.abs() < 0.9 { sculta.math.X } else { sculta.math.Y }).normalized()
+    (u, axis.cross(u).normalized())
+}
+
+priv fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by({ a, b => sculta.invariants.total_cmp(a, b) })
+    v[v.len() / 2]
+}
+
+/// Rays along the axis tell a through bore from a blind one and its depth; rings of rays across it
+/// check the fitted diameter.
+priv fn probe(m: sculta.mesh.PolyMesh, bvh: TriBvh, c: sculta.features.CylindricalFeature) -> MeasuredBore {
+    let center = sculta.math.v3(c.center[0], c.center[1], c.center[2])
+    let ax = sculta.math.v3(c.axis[0], c.axis[1], c.axis[2]).normalized()
+    let (u, v) = perp_basis(ax)
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    for p in m.verts {
+        let t = p.dot(ax)
+        lo = lo.min(t)
+        hi = hi.max(t)
+    }
+    let reach = (hi - lo).max(c.height).max(1.0) + 2.0
+    let step = (c.radius * 0.15).min(0.25)
+    let up: Vec<f64> = []
+    let down: Vec<f64> = []
+    for off in [sculta.math.ZERO, u.mul(step), u.mul(-step), v.mul(step), v.mul(-step)] {
+        let o = center.add(off)
+        if bvh.raycast(m, o, ax, NONE) is .Some(h) && h.t >= 1e-4 && h.t <= reach { up.push(h.t) }
+        if bvh.raycast(m, o, ax.neg(), NONE) is .Some(h) && h.t >= 1e-4 && h.t <= reach { down.push(h.t) }
+    }
+    let shut_up = up.len() >= 3
+    let shut_down = down.len() >= 3
+    let depth = if !shut_up && !shut_down { c.height.max(1e-6) }
+        else if shut_up && !shut_down { (center.dot(ax) + median(mut up) - lo).max(c.height) }
+        else if shut_down && !shut_up { (hi - (center.dot(ax) - median(mut down))).max(c.height) }
+        else { c.height }
+
+    let rings: Vec<f64> = []
+    let far = c.radius * 1.5 + 1.0
+    let half = (c.height * 0.3).min(depth * 0.3)
+    for dz in [-half, 0.0, half] {
+        let o = center.add_scaled(ax, dz)
+        for k in 0..16 {
+            let a = 2.0 * std.f64.PI * (k.to_f64() + 0.13) / 16.0
+            if bvh.raycast(m, o, u.mul(a.cos()).add_scaled(v, a.sin()), NONE) is .Some(h) && h.t >= 1e-4 && h.t <= far
+                && (h.t - c.radius).abs() <= c.radius * 0.25 + 0.2 { rings.push(h.t) }
+        }
+    }
+    let diameter = 2.0 * c.radius
+    if rings.len() >= 8 {
+        // The fitted circle does not suffer from the flats of a coarse hole, so it wins when close.
+        let d = 2.0 * median(mut rings)
+        if (d - diameter).abs() > diameter * 0.05 + 0.05 { diameter = d }
+    }
+    MeasuredBore { axis: ax, center, diameter, through: !shut_up && !shut_down, depth, arc_deg: c.arc_deg }
+}
+
+/// Offset of a bore from its wanted center, across the axis.
+priv fn offset(ax: sculta.math.Vec3, want: [f64], at: sculta.math.Vec3) -> sculta.math.Vec3 {
+    let target = if want.len() == 3 { sculta.math.v3(want[0], want[1], want[2]) }
+        else if ax.z.abs() >= 0.99 { sculta.math.v3(want[0], want[1], at.z) }
+        else if ax.x.abs() >= 0.99 { sculta.math.v3(at.x, want[0], want[1]) }
+        else if ax.y.abs() >= 0.99 { sculta.math.v3(want[0], at.y, want[1]) }
+        else {
+            let (u, v) = perp_basis(ax)
+            u.mul(want[0]).add(v.mul(want[1])).add(ax.mul(at.dot(ax)))
+        }
+    let d = at.sub(target)
+    d.sub(ax.mul(d.dot(ax)))
+}
+
+priv fn vec3_text(v: [f64; 3], d: u64) -> str { "[${fx(v[0], d)}, ${fx(v[1], d)}, ${fx(v[2], d)}]" }
+
+priv fn check_bbox(m: sculta.mesh.PolyMesh, want: BboxRequirement) -> FeatureResult {
+    let size = m.aabb().size().to_array()
+    let w = want.size_mm
+    let off = [size[0] - w[0], size[1] - w[1], size[2] - w[2]]
+    let worst = off[0].abs().max(off[1].abs()).max(off[2].abs())
+    let r = FeatureResult { id: "bbox_mm", kind: "bbox", status: .Pass, required: want.required, errors: .Some(BoreErrors { position_mm: worst, delta_mm: off }) }
+    if !(worst <= want.tol_mm + 1e-9) {
+        r.status = .Fail
+        r.reason = .Some("bbox size ${vec3_text(size, 3)} mm deviates by ${fx(worst, 4)} mm from ${vec3_text(w, 3)} ±${fx(want.tol_mm, 3)} mm")
+    }
+    r
+}
+
+/// A requirement paired with a bore, nearest pairs first.
+@derive(Copy)
+priv struct Pair { req: u64, det: u64, pos: f64, dia: f64 }
+
+/// Check `contract` in the coordinates of `m`, in millimetres. One bore never satisfies two
+/// requirements.
+pub fn verify_spec(m: sculta.mesh.PolyMesh, contract: SpecContract, ctx: FitContext) -> SpecReport {
+    let out = SpecReport {}
+    if m.verts.len() == 0 || m.faces.len() == 0 {
+        for b in contract.bores {
+            out.features.push(FeatureResult { id: b.id.clone(), required: b.required, reason: .Some("mesh is empty; bore could not be measured") })
+        }
+        return out
+    }
+    if contract.bbox_mm is .Some(bb) { out.features.push(check_bbox(m, bb)) }
+
+    let bvh = TriBvh.new(m, Topo.new(m))
+    let found = sculta.features.extract_features(m)
+    let bores: Vec<MeasuredBore> = []
+    for c in found.cylinders { if c.kind == "bore" { bores.push(probe(m, bvh, c)) } }
+    out.detected_bore_count = bores.len()
+
+    let pairs: Vec<Pair> = []
+    let first = out.features.len()
+    for i in 0..contract.bores.len() {
+        let req: view BoreRequirement = contract.bores[i]
+        let r = FeatureResult { id: req.id.clone(), required: req.required }
+        let ax = req.unit_axis() catch { sculta.Error { msg } => {
+            r.reason = .Some(msg)
+            sculta.math.ZERO
+        } }
+        let want = req.diameter_mm ?? 0.0
+        if r.reason.is_none() && req.nominal_shaft_diameter_mm is .Some(shaft) {
+            let fit = try resolve_bore_fit(ctx.fits, ctx.printer_id, ctx.nozzle_mm, ctx.material_id, BoreOrientation.from_axis(ax), shaft, req.radial_clearance_mm ?? 0.0)
+            match fit {
+                .Ok(f) => {
+                    want = req.diameter_mm ?? f.compensated_cutter_diameter_mm
+                    r.fit = .Some(f)
+                }
+                .Err(e) => { r.reason = .Some(e.msg.clone()) }
+            }
+        }
+        if r.reason.is_none() {
+            r.expected = .Some(ExpectedBore {
+                axis: ax, center_mm: req.center_mm.clone(), pos_tol_mm: req.pos_tol_mm, diameter_mm: want, diameter_tol_mm: req.diameter_tol_mm,
+                blind: req.blind, depth_mm: req.depth_mm, depth_tol_mm: req.depth_tol_mm,
+            })
+            r.status = .Fail
+            for d in 0..bores.len() {
+                if bores[d].axis.dot(ax).abs() < 0.99 { continue }
+                pairs.push(Pair { req: i, det: d, pos: offset(ax, req.center_mm, bores[d].center).len(), dia: (bores[d].diameter - want).abs() })
+            }
+        }
+        out.features.push(r)
+    }
+    pairs.sort_by({ a, b => if a.pos != b.pos { sculta.invariants.total_cmp(a.pos, b.pos) } else { sculta.invariants.total_cmp(a.dia, b.dia) } })
+    let taken: Vec<bool> = Vec.filled(bores.len(), false)
+    let match_of: Vec<u32> = Vec.filled(contract.bores.len(), NONE)
+    for p in pairs {
+        if match_of[p.req] != NONE || taken[p.det] { continue }
+        match_of[p.req] = p.det.to_u32()
+        taken[p.det] = true
+    }
+    for i in 0..contract.bores.len() {
+        let k = first + i
+        if out.features[k].status == .Unchecked { continue }
+        if match_of[i] == NONE {
+            let ax = contract.bores[i].unit_axis() catch { sculta.Error => sculta.math.ZERO }
+            out.features[k].reason = .Some("no unmatched bore parallel to ${vec3_text(ax.to_array(), 2)} found (detected ${bores.len()} total bore(s))")
+        } else {
+            judge(mut out.features[k], contract.bores[i], bores[match_of[i].to_u64()])
+        }
+    }
+    out.passed = !std.slice.any(out.features, { r => r.required && r.status != .Pass })
+    out
+}
+
+priv fn judge(mut r: FeatureResult, req: BoreRequirement, got: MeasuredBore) {
+    let .Some(e) = r.expected else { return }
+    let want = e.diameter_mm
+    let d = offset(e.axis, req.center_mm, got.center)
+    let pos = d.len()
+    let dia = got.diameter - want
+    let deep: Option<f64> = .None
+    if req.depth_mm is .Some(w) { deep = .Some(got.depth - w) }
+    let why = ""
+    if pos > req.pos_tol_mm + 1e-9 {
+        why.push("center offset ${fx(pos, 4)} mm (delta ${vec3_text(d.to_array(), 4)} mm) exceeds ±${fx(req.pos_tol_mm, 4)} mm")
+    }
+    if dia.abs() > req.diameter_tol_mm + 1e-9 {
+        also(mut why, "diameter ${fx(got.diameter, 4)} mm deviates by ${signed(dia, 4)} mm from ${fx(want, 4)} ±${fx(req.diameter_tol_mm, 4)} mm")
+    }
+    if got.through == req.blind {
+        also(mut why, "bore is ${kind_name(!got.through)} (depth ${fx(got.depth, 3)} mm), expected ${kind_name(req.blind)}")
+    }
+    if req.blind && deep is .Some(off) {
+        let tol = req.depth_tol_mm ?? req.diameter_tol_mm
+        if off.abs() > tol + 1e-9 {
+            also(mut why, "blind depth ${fx(got.depth, 4)} mm deviates by ${signed(off, 4)} mm from ${fx(req.depth_mm ?? 0.0, 4)} ±${fx(tol, 4)} mm")
+        }
+    }
+    r.measured = .Some(got)
+    r.errors = .Some(BoreErrors { position_mm: pos, delta_mm: d.to_array(), diameter_mm: dia, depth_mm: deep })
+    if why.is_empty() { r.status = .Pass } else { r.reason = .Some(why) }
+}
+
+priv fn also(mut why: str, more: str) {
+    if !why.is_empty() { why.push("; ") }
+    why.push(more)
+}
+priv fn kind_name(blind: bool) -> str { if blind { "blind" } else { "through" } }
+
+// ---- reporting ----------------------------------------------------------------------------
+
+pub fn SpecReport.count(r: SpecReport, s: FeatureStatus) -> u64 {
+    let n: u64 = 0
+    for f in r.features { if f.status == s { n += 1 } }
+    n
+}
+
+priv fn J.knum_some(mut j: J, k: str, v: Option<f64>) { if v is .Some(x) { j.knum(k, x) } }
+
+priv fn FeatureResult.json(f: FeatureResult, mut j: J) {
+    j.obj()
+    j.kstr("id", f.id)
+    j.kstr("kind", f.kind)
+    j.kstr("status", match f.status { .Pass => "pass", .Fail => "fail", .Unchecked => "unchecked" })
+    j.kbool("required", f.required)
+    j.kstr("units", "mm")
+    if f.expected is .Some(e) {
+        j.key("expected")
+        j.obj()
+        j.knums("axis", e.axis.to_array())
+        j.knums("center_mm", e.center_mm)
+        j.knum("pos_tol_mm", e.pos_tol_mm)
+        j.knum("diameter_mm", e.diameter_mm)
+        j.knum("diameter_tol_mm", e.diameter_tol_mm)
+        j.kstr("kind", kind_name(e.blind))
+        j.knum_some("depth_mm", e.depth_mm)
+        j.knum_some("depth_tol_mm", e.depth_tol_mm)
+        j.end()
+    }
+    if f.measured is .Some(g) {
+        j.key("measured")
+        j.obj()
+        j.knums("axis", g.axis.to_array())
+        j.knums("center_mm", g.center.to_array())
+        j.knum("diameter_mm", g.diameter)
+        j.kstr("kind", kind_name(!g.through))
+        j.kbool("through", g.through)
+        j.knum("depth_mm", g.depth)
+        j.knum("arc_deg", g.arc_deg)
+        j.end()
+    }
+    if f.errors is .Some(e) {
+        j.key("errors")
+        j.obj()
+        j.knum("position_error_mm", e.position_mm)
+        j.knums("delta_mm", e.delta_mm)
+        j.knum("diameter_error_mm", e.diameter_mm)
+        j.knum_some("depth_error_mm", e.depth_mm)
+        j.end()
+    }
+    if f.fit is .Some(x) {
+        j.key("fit")
+        x.json(mut j)
+    }
+    j.kstr_some("reason", f.reason)
+    j.end()
+}
+
+pub fn SpecReport.json(r: SpecReport, mut j: J) {
+    let pass = r.count(.Pass)
+    let failed = r.count(.Fail)
+    j.obj()
+    j.kbool("passed", r.passed)
+    j.kstr("units", "mm")
+    j.kint("checked_count", pass + failed)
+    j.kint("passed_count", pass)
+    j.kint("failed_count", failed)
+    j.kint("unchecked_count", r.count(.Unchecked))
+    j.kint("detected_bore_count", r.detected_bore_count)
+    j.key("features")
+    j.arr()
+    for f in r.features { f.json(mut j) }
+    j.end_arr()
+    j.key("unchecked")
+    j.arr()
+    for f in r.features {
+        if f.status != .Unchecked { continue }
+        j.obj()
+        j.kstr("id", f.id)
+        j.kstr_some("reason", f.reason)
+        j.end()
+    }
+    j.end_arr()
+    j.end()
+}
+
+pub fn SpecReport.text(r: SpecReport, mut out: str) {
+    out.push("  spec: ${if r.passed { "pass" } else { "fail" }} (passed=${r.count(.Pass)}, failed=${r.count(.Fail)}, unchecked=${r.count(.Unchecked)})\n")
+    for f in r.features {
+        if f.reason is .Some(why) { out.push("    [${match f.status { .Pass => "Pass", .Fail => "Fail", .Unchecked => "Unchecked" }}] ${f.id}: $why\n") }
+    }
+}

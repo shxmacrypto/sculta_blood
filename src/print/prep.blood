@@ -1,0 +1,293 @@
+/// What the checks need from a mesh. `Topo` depends only on how the faces join, so one serves every
+/// orientation tried; `Pose` holds what turning the mesh changes.
+namespace sculta.print
+
+pub const NONE: u32 = 0xFFFF_FFFF
+
+/// `items[start[i]..start[i + 1]]` for each `i`.
+pub struct Lists { pub start: Vec<u32>, pub items: Vec<u32> }
+
+@inline pub fn Lists.of(l: Lists, i: u64) -> [u32] { l.items[l.start[i].to_u64()..l.start[i + 1].to_u64()] }
+
+pub struct Topo {
+    pub inv: sculta.invariants.MeshInvariants
+    pub adj: sculta.mesh.EdgeAdjacency
+    /// Edge from each corner to the next one of its face; `NONE` when both are the same vertex.
+    pub corner_edge: Vec<u32>
+    pub tris: Vec<[u32; 3]>
+    /// Triangles of face `f` are `tris[tri_start[f]..tri_start[f + 1]]`.
+    pub tri_start: Vec<u32>
+    pub vert_faces: Lists
+    /// Ascending.
+    pub neighbors: Lists
+}
+
+/// Whether any corner points past the last vertex.
+pub fn has_bad_index(m: sculta.mesh.PolyMesh) -> bool {
+    let n = m.verts.len()
+    for c in m.corners { if c.to_u64() >= n { return true } }
+    false
+}
+
+pub fn all_finite(m: sculta.mesh.PolyMesh) -> bool {
+    for v in m.verts { if !v.is_finite() { return false } }
+    true
+}
+
+/// Turn counts in `start[i + 1]` into offsets.
+priv fn prefix(mut start: Vec<u32>) { for i in 1..start.len() { start[i] += start[i - 1] } }
+
+pub fn vertex_faces(m: sculta.mesh.PolyMesh) -> Lists {
+    let start: Vec<u32> = Vec.filled(m.verts.len() + 1, 0)
+    for f in m.faces { for k in f.start.to_u64()..f.start.to_u64() + f.n.to_u64() { start[m.corners[k].to_u64() + 1] += 1 } }
+    prefix(mut start)
+    let at = start.clone()
+    let items: Vec<u32> = Vec.filled(start[m.verts.len()].to_u64(), 0)
+    for fi in 0..m.faces.len() {
+        for v in m.loop_of(fi) {
+            items[at[v.to_u64()].to_u64()] = fi.to_u32()
+            at[v.to_u64()] += 1
+        }
+    }
+    Lists { start, items }
+}
+
+priv fn vertex_neighbors(n: u64, edges: [(u32, u32)]) -> Lists {
+    let start: Vec<u32> = Vec.filled(n + 1, 0)
+    for e in edges {
+        start[e.0.to_u64() + 1] += 1
+        start[e.1.to_u64() + 1] += 1
+    }
+    prefix(mut start)
+    let at = start.clone()
+    let items: Vec<u32> = Vec.filled(edges.len() * 2, 0)
+    for e in edges {
+        items[at[e.0.to_u64()].to_u64()] = e.1
+        at[e.0.to_u64()] += 1
+        items[at[e.1.to_u64()].to_u64()] = e.0
+        at[e.1.to_u64()] += 1
+    }
+    Lists { start, items }
+}
+
+pub fn Topo.new(m: sculta.mesh.PolyMesh) -> Topo {
+    let nf = m.faces.len()
+    let nv = m.verts.len()
+    let adj = m.build_adjacency()
+    // Edges are sorted by lower vertex, so each lookup scans the few that share it.
+    let first: Vec<u32> = Vec.filled(nv + 1, 0)
+    for e in adj.edges { first[e.0.to_u64() + 1] += 1 }
+    prefix(mut first)
+    let corner_edge: Vec<u32> = Vec.filled(m.corners.len(), NONE)
+    let tris: Vec<[u32; 3]> = Vec.with_capacity(m.corners.len())
+    let tri_start: Vec<u32> = Vec.with_capacity(nf + 1)
+    for fi in 0..nf {
+        let s = m.faces[fi].start.to_u64()
+        let n = m.faces[fi].n.to_u64()
+        for k in 0..n {
+            let u = m.corners[s + k]
+            let v = m.corners[s + (if k + 1 == n { 0 } else { k + 1 })]
+            if u == v { continue }
+            let hi = std.num.max(u, v)
+            let e = first[std.num.min(u, v).to_u64()].to_u64()
+            while adj.edges[e].1 != hi { e += 1 }
+            corner_edge[s + k] = e.to_u32()
+        }
+        tri_start.push(tris.len().to_u32())
+        m.triangulate_face_into(fi, mut tris)
+    }
+    tri_start.push(tris.len().to_u32())
+    let neighbors = vertex_neighbors(nv, adj.edges)
+    Topo { inv: sculta.invariants.MeshInvariants.compute(m), adj, corner_edge, tris, tri_start, vert_faces: vertex_faces(m), neighbors }
+}
+
+@inline pub fn Topo.tris_of(t: Topo, fi: u64) -> [[u32; 3]] { t.tris[t.tri_start[fi].to_u64()..t.tri_start[fi + 1].to_u64()] }
+
+/// The face across edge `e` when exactly two faces use it in opposite directions, else `NONE`.
+@inline pub fn Topo.across(t: Topo, e: u32, fi: u32) -> u32 {
+    if e == NONE { return NONE }
+    let i = e.to_u64()
+    let s = t.adj.start[i].to_u64()
+    if t.adj.start[i + 1].to_u64() - s != 2 || t.adj.forward[i] != 1 { return NONE }
+    let a = t.adj.faces[s]
+    if a != fi { a } else { t.adj.faces[s + 1] }
+}
+
+pub struct Pose {
+    pub normals: Vec<sculta.math.Vec3>
+    pub areas: Vec<f64>
+    /// Lowest and highest z of each face.
+    pub z0: Vec<f64>
+    pub z1: Vec<f64>
+    pub bbox: sculta.math.Aabb
+}
+
+pub fn Pose.new(m: sculta.mesh.PolyMesh) -> Pose {
+    let nf = m.faces.len()
+    let p = Pose { normals: Vec.with_capacity(nf), areas: Vec.with_capacity(nf), z0: Vec.with_capacity(nf), z1: Vec.with_capacity(nf), bbox: m.aabb() }
+    for fi in 0..nf {
+        let l = m.loop_of(fi)
+        let n = m.newell_of(l)
+        p.normals.push(n.normalized())
+        p.areas.push(n.len() * 0.5)
+        let lo = std.f64.INFINITY
+        let hi = std.f64.NEG_INFINITY
+        for v in l {
+            let z = m.verts[v.to_u64()].z
+            lo = lo.min(z)
+            hi = hi.max(z)
+        }
+        if lo > hi {
+            lo = 0.0
+            hi = 0.0
+        }
+        p.z0.push(lo)
+        p.z1.push(hi)
+    }
+    p
+}
+
+pub fn face_box(m: sculta.mesh.PolyMesh, fi: u64) -> sculta.math.Aabb {
+    let b = sculta.math.Aabb.empty()
+    for v in m.loop_of(fi) { b.include(m.verts[v.to_u64()]) }
+    b
+}
+
+/// Centre of mass of the solid, or the centre of its box when it has no volume.
+pub fn center_of_mass(m: sculta.mesh.PolyMesh, tris: [[u32; 3]], bbox: sculta.math.Aabb) -> sculta.math.Vec3 {
+    let o = bbox.min.add(bbox.max).mul(0.5)
+    let vol6: f64 = 0.0
+    let acc = sculta.math.ZERO
+    let vs: [sculta.math.Vec3] = m.verts
+    for t in tris {
+        let a = vs[t[0].to_u64()].sub(o)
+        let b = vs[t[1].to_u64()].sub(o)
+        let c = vs[t[2].to_u64()].sub(o)
+        let v6 = a.dot(b.cross(c))
+        if v6.is_finite() {
+            vol6 += v6
+            acc = acc.add_scaled(a.add(b).add(c), v6)
+        }
+    }
+    if vol6.abs() > 1e-12 && acc.is_finite() { o.add(acc.div(4.0 * vol6)) } else { o }
+}
+
+/// Triangles for rays, with unit normals. Slivers without area are left out.
+pub struct TriBvh {
+    pub tris: Vec<[u32; 3]>
+    pub faces: Vec<u32>
+    pub normals: Vec<sculta.math.Vec3>
+    pub bvh: sculta.bvh4.Bvh4
+}
+
+pub struct RayHit { pub t: f64, pub point: sculta.math.Vec3, pub face: u32, pub normal: sculta.math.Vec3 }
+
+/// Order `o` so that each half, quarter and so on is a compact group: halves at the median of the
+/// longest side.
+priv fn group_near(mut o: [u32], c: [sculta.math.Vec3]) {
+    let n = o.len()
+    if n <= 4 { return }
+    let b = sculta.math.Aabb.empty()
+    for i in o { b.include(c[i.to_u64()]) }
+    let e = b.max.sub(b.min)
+    let axis: u64 = if e.x >= e.y && e.x >= e.z { 0 } else if e.y >= e.z { 1 } else { 2 }
+    let mid = n / 2
+    let lo: u64 = 0
+    let hi = n - 1
+    while lo < hi {
+        let p = c[o[lo + (hi - lo) / 2].to_u64()].at(axis)
+        let i = lo
+        let j = hi
+        loop {
+            while c[o[i].to_u64()].at(axis) < p { i += 1 }
+            while c[o[j].to_u64()].at(axis) > p { j -= 1 }
+            if i >= j { break }
+            let t = o[i]
+            o[i] = o[j]
+            o[j] = t
+            i += 1
+            if j > 0 { j -= 1 }
+        }
+        // Left of `i` nothing is above `p`, right of `j` nothing is below it.
+        if mid <= j && j < hi { hi = j } else if mid >= i && i > lo { lo = i } else { break }
+    }
+    group_near(mut o[0..mid], c)
+    group_near(mut o[mid..n], c)
+}
+
+pub fn TriBvh.new(m: sculta.mesh.PolyMesh, topo: Topo) -> TriBvh {
+    let vs: [sculta.math.Vec3] = m.verts
+    let nt = topo.tris.len()
+    let owner: Vec<u32> = Vec.with_capacity(nt)
+    let centers: Vec<sculta.math.Vec3> = Vec.with_capacity(nt)
+    let order: Vec<u32> = Vec.with_capacity(nt)
+    for fi in 0..m.faces.len() {
+        for t in topo.tris_of(fi) {
+            let a = vs[t[0].to_u64()]
+            let b = vs[t[1].to_u64()]
+            let c = vs[t[2].to_u64()]
+            centers.push(a.min(b).min(c).add(a.max(b).max(c)))
+            owner.push(fi.to_u32())
+            let len = b.sub(a).cross(c.sub(a)).len()
+            if len.is_finite() && len >= 1e-12 { order.push(owner.len().to_u32() - 1) }
+        }
+    }
+    group_near(mut order.items.slice_mut(0, order.len()), centers)
+    let tris: Vec<[u32; 3]> = Vec.with_capacity(nt)
+    let faces: Vec<u32> = Vec.with_capacity(nt)
+    let normals: Vec<sculta.math.Vec3> = Vec.with_capacity(nt)
+    let boxes: Vec<sculta.math.Aabb> = Vec.with_capacity(nt)
+    for i in order {
+        let t = topo.tris[i.to_u64()]
+        let a = vs[t[0].to_u64()]
+        let b = vs[t[1].to_u64()]
+        let c = vs[t[2].to_u64()]
+        let n = b.sub(a).cross(c.sub(a))
+        tris.push(t)
+        faces.push(owner[i.to_u64()])
+        normals.push(n.div(n.len()))
+        boxes.push(sculta.math.Aabb { min: a.min(b).min(c), max: a.max(b).max(c) })
+    }
+    // One centre for all: the builder then halves the order given here, which suits rays far better
+    // than its own order made for quick building.
+    TriBvh { tris, faces, normals, bvh: sculta.bvh4.Bvh4.build(boxes.len(), { i => boxes[i] }, { i => sculta.math.ZERO }) }
+}
+
+/// Distance along `o + t d` to the triangle in `(lo, hi)`, or infinity.
+@inline priv fn ray_tri(o: sculta.math.Vec3, d: sculta.math.Vec3, v0: sculta.math.Vec3, v1: sculta.math.Vec3, v2: sculta.math.Vec3, lo: f64, hi: f64) -> f64 {
+    let e1 = v1.sub(v0)
+    let e2 = v2.sub(v0)
+    let h = d.cross(e2)
+    let a = e1.dot(h)
+    if a.abs() < 1e-12 { return std.f64.INFINITY }
+    let f = 1.0 / a
+    let s = o.sub(v0)
+    let u = f * s.dot(h)
+    if u < -1e-7 || u > 1.0 + 1e-7 { return std.f64.INFINITY }
+    let q = s.cross(e1)
+    let v = f * d.dot(q)
+    if v < -1e-7 || u + v > 1.0 + 1e-7 { return std.f64.INFINITY }
+    let t = f * e2.dot(q)
+    if t > lo && t < hi { t } else { std.f64.INFINITY }
+}
+
+/// First triangle beyond 1e-7 along unit `dir`, ignoring face `skip`.
+pub fn TriBvh.raycast(b: TriBvh, m: sculta.mesh.PolyMesh, origin: sculta.math.Vec3, dir: sculta.math.Vec3, skip: u32) -> Option<RayHit> {
+    let vs: [sculta.math.Vec3] = m.verts
+    let best = std.f64.INFINITY
+    let hit = NONE
+    b.bvh.traverse_ray_ordered(origin, dir, 1e-7, mut best, { leaf, cur =>
+        for ti in leaf {
+            let i = ti.to_u64()
+            if b.faces[i] == skip { continue }
+            let t = b.tris[i]
+            let d = ray_tri(origin, dir, vs[t[0].to_u64()], vs[t[1].to_u64()], vs[t[2].to_u64()], 1e-7, cur)
+            if d < cur {
+                cur = d
+                hit = ti
+            }
+        }
+    })
+    if hit == NONE { return .None }
+    .Some(RayHit { t: best, point: origin.add_scaled(dir, best), face: b.faces[hit.to_u64()], normal: b.normals[hit.to_u64()] })
+}

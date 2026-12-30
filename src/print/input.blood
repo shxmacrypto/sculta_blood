@@ -1,0 +1,183 @@
+/// Reading models: files, standard input, and scripts given as text.
+namespace sculta.print
+
+pub const DEFAULT_PRINTER: str = "bambu_p1s"
+pub const VERSION: str = "0.4.2"
+
+/// A model from a mesh file, or a scene from a script. `scene` wins when present.
+pub struct LoadedInput {
+    pub label: str
+    pub is_script: bool
+    /// Unit of the coordinates, when the format says.
+    pub unit: Option<sculta.units.Unit>
+    pub mesh: sculta.mesh.PolyMesh
+    pub scene: Option<sculta.scene.Scene> = .None
+}
+
+/// Unit of the coordinates written to a file of this type.
+pub fn export_format_output_unit(ext: str) -> str { if ext == "glb" || ext == "gltf" { "m" } else { "mm" } }
+
+@cold pub fn io_failure(e: std.sys.IoError) -> PrintError needs { std.sys.Fs } { runtime("I/O error: ${io_text(e)}") }
+
+pub fn LoadedInput.aabb(l: LoadedInput) -> sculta.math.Aabb { if l.scene is .Some(s) { scene_aabb(s) } else { l.mesh.aabb() } }
+pub fn LoadedInput.part_count(l: LoadedInput) -> u64 { if l.scene is .Some(s) { s.placed_nodes().len() } else { 1 } }
+
+/// The unit of the input, with `--scale` multiplied in.
+pub fn LoadedInput.resolve_units(l: LoadedInput, mode: UnitMode, scale: Option<f64>) -> UnitScale fails { PrintError } {
+    if scale is .Some(k) && (!k.is_finite() || k <= 0.0) { fail invalid_unit("scale must be finite and > 0, got ${show_num(k)}") }
+    let source = l.unit
+    if l.scene is .Some(s) { source = .Some(s.now.unit) }
+    let bb = l.aabb()
+    let u = resolve_input_unit(mode, .None, source, bb)?
+    let .Some(k) = scale else { return u }
+    let all = u.scale_to_mm * k
+    if !all.is_finite() || all <= 0.0 { fail invalid_unit("combined unit scale must be finite and > 0, got ${show_num(all)}") }
+    check_range(bb, all)?
+    u.scale_to_mm = all
+    if (k - 1.0).abs() > 1e-12 { u.warnings.push("applied --scale=${show_num(k)} multiplier (effective scale_to_mm=${show_num(all)})") }
+    u
+}
+
+pub fn LoadedInput.scaled_to_mm(l: LoadedInput, k: f64) -> LoadedInput fails { PrintError } {
+    if !k.is_finite() || k <= 0.0 { fail invalid_unit("scale must be finite and > 0, got ${show_num(k)}") }
+    let out = LoadedInput { label: l.label.clone(), is_script: l.is_script, unit: .Some(.Millimeter), mesh: scale_mesh_to_mm(l.mesh, k) }
+    let sound = all_finite(out.mesh)
+    if l.scene is .Some(s) {
+        let scaled = scale_scene_to_mm(s, k)
+        for n in scaled.placed_nodes() { if !all_finite(n.world_mesh()) { sound = false } }
+        out.scene = .Some(move scaled)
+    }
+    if !sound { fail invalid_mesh("mesh coordinates overflow finite f64 range when scaled to mm") }
+    out
+}
+
+/// All parts as one mesh, in world coordinates.
+pub fn merge_scene(s: sculta.scene.Scene) -> sculta.mesh.PolyMesh {
+    let m = sculta.mesh.PolyMesh.new()
+    for n in s.placed_nodes() { m.append_mesh(n.world_mesh()) }
+    m
+}
+pub fn LoadedInput.merged(l: LoadedInput) -> sculta.mesh.PolyMesh { if l.scene is .Some(s) { merge_scene(s) } else { l.mesh.clone() } }
+
+pub fn LoadedInput.audit(l: LoadedInput, printer: PrinterProfile, material: MaterialProfile, o: DfmOptions) -> DfmReport {
+    if l.scene is .Some(s) { audit_scene(s, printer, material, o) } else { audit_mesh(l.mesh, printer, material, o) }
+}
+
+/// Run a script. Its `load()` may only read files under `roots`; an empty list allows all.
+pub fn load_script(src: str, label: str, roots: [str]) -> LoadedInput needs { std.sys.Fs, std.sys.Clock } fails { PrintError } {
+    let s = sculta.scene.Scene.new()
+    s.strict_manifold = false
+    s.set_fs_import_roots(roots)
+    let _ = sculta.lang.eval_script(mut s, .Pipe, src) catch { sculta.Error { msg } => fail runtime("sculta-lang evaluation error: $msg") }
+    if s.placed_nodes().len() == 0 { fail invalid_mesh("sculta script produced no parts") }
+    LoadedInput { label: label.clone(), is_script: true, unit: .None, mesh: sculta.mesh.PolyMesh.new(), scene: .Some(move s) }
+}
+
+pub fn load_mesh_bytes(bytes: [u8], ext: str, label: str) -> LoadedInput fails { PrintError } {
+    let kind: str = ext.lower()
+    let mesh = sculta.import.import_mesh_bytes_with_opts(bytes, kind, .None) catch { sculta.Error { msg } => fail invalid_mesh(msg) }
+    LoadedInput { label: label.clone(), is_script: false, unit: if kind == "glb" { .Some(.Meter) } else { .None }, mesh }
+}
+
+priv fn first_word(line: str) -> str {
+    let t = line.trim()
+    let n: u64 = 0
+    while n < t.len() && t.byte(n) != ' ' && t.byte(n) != '\t' { n += 1 }
+    t[0..n].clone()
+}
+
+priv fn is_ascii_stl(text: str) -> bool {
+    let lines = text.trim().lines()
+    if lines.len() == 0 || first_word(lines[0]).lower() != "solid" || lines[0].contains("=") || lines[0].contains("|") { return false }
+    for i in 1..lines.len() { if first_word(lines[i]).lower() == "facet" && !lines[i].contains("=") { return true } }
+    false
+}
+
+/// Only OBJ statements, at least one of them a vertex or a face.
+priv fn is_obj(text: str) -> bool {
+    let found = false
+    for line in text.lines() {
+        let hash = line.find("#") catch { std.NotFound => line.len() }
+        let l = line[0..hash].trim()
+        if l.is_empty() { continue }
+        let tag = first_word(l)
+        let rest = l[tag.len()..l.len()].trim()
+        if rest.is_empty() { return false }
+        match tag {
+            "v" | "vn" | "vt" | "vp" | "f" | "l" | "p" => {
+                if rest.contains("=") || rest.contains("|") || rest.contains("(") { return false }
+                if tag == "v" || tag == "f" { found = true }
+            }
+            "o" | "g" | "s" | "mtllib" | "usemtl" => {
+                if rest.starts_with("=") || rest.contains("|") { return false }
+            }
+            _ => { return false }
+        }
+    }
+    found
+}
+
+/// A model from bytes without a name.
+pub fn load_sniffed(b: [u8], roots: [str]) -> LoadedInput needs { std.sys.Fs, std.sys.Clock } fails { PrintError } {
+    if b.len() == 0 { fail invalid_mesh("stdin input is empty") }
+    if b.len() >= 4 && b[0] == 'g' && b[1] == 'l' && b[2] == 'T' && b[3] == 'F' { return load_mesh_bytes(b, "glb", "stdin")? }
+    if std.slice.any(b, { c => c == 0 }) { return load_mesh_bytes(b, "stl", "stdin")? }
+    if b.len() >= 84 {
+        let n = b[80].to_u64() | (b[81].to_u64() << 8) | (b[82].to_u64() << 16) | (b[83].to_u64() << 24)
+        if n > 0 && 84 + n * 50 == b.len() { return load_mesh_bytes(b, "stl", "stdin")? }
+    }
+    let text = std.text.from_utf8_slice(b) catch { std.Malformed => return load_mesh_bytes(b, "stl", "stdin")? }
+    if is_ascii_stl(text) { return load_mesh_bytes(b, "stl", "stdin")? }
+    if is_obj(text) { return load_mesh_bytes(b, "obj", "stdin")? }
+    load_script(text, "stdin", roots)?
+}
+
+/// Load a file, or standard input for `-`. Files must lie under `roots` unless it is empty.
+pub fn load_input_path(path: str, roots: [str]) -> LoadedInput needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { PrintError } {
+    if path == "-" {
+        let bytes = std.sys.Stdio.read_all_bytes(std.u64.MAX) catch { e => fail runtime("I/O error: $e") }
+        return load_sniffed(bytes, roots)?
+    }
+    sculta.fs_roots.check_inside_roots(roots, path, "input path") catch { sculta.Error { msg } => fail runtime("I/O error: $msg") }
+    let ext: str = sculta.export.path_extension(path).lower()
+    let stem: str = sculta.import.file_stem(path)
+    if stem.is_empty() { stem = "sculta_part" }
+    match ext {
+        "sculta" => {
+            let bytes = std.sys.Fs.read(path) catch { e => fail io_failure(e) }
+            let text = std.text.from_utf8_slice(bytes) catch { std.Malformed => fail runtime("I/O error: stream did not contain valid UTF-8") }
+            load_script(text, stem, roots)?
+        }
+        "stl" | "obj" | "glb" => {
+            let bytes = std.sys.Fs.read(path) catch { e => fail io_failure(e) }
+            load_mesh_bytes(bytes, ext, stem)?
+        }
+        _ => {
+            let there = std.sys.Fs.exists(path) catch { std.sys.IoError => true }
+            if !there { fail io_failure(std.sys.IoError { kind: .NotFound, path: path.clone() }) }
+            fail export_error("unsupported input format '$path' (supported: .sculta, .stl, .obj, .glb)")
+        }
+    }
+}
+
+priv fn is_path(input: str) -> bool {
+    let t = input.trim()
+    if t.is_empty() || t.contains("\n") || t.contains("\r") || t.contains("#") || t.contains("|") { return false }
+    let ext: str = sculta.export.path_extension(t).lower()
+    match ext {
+        "sculta" | "stl" | "obj" | "glb" | "3mf" | "step" | "stp" => { return true }
+        _ => {}
+    }
+    if t.starts_with("/") || t.starts_with("./") || t.starts_with("../") || t.starts_with("~/") { return true }
+    t.contains("/") && !t.contains("(") && !t.contains("=")
+}
+
+/// Load a file or a script given as text.
+pub fn load_input_or_inline(input: str, roots: [str]) -> LoadedInput needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { PrintError } {
+    if input == "-" { fail invalid_mesh("stdin '-' is not supported in MCP mode") }
+    if input.trim().is_empty() { fail invalid_mesh("empty input") }
+    let code = input.contains("\n") || input.contains("=") || input.contains("|") || input.contains("(")
+    let there = if input.contains("\n") { false } else { std.sys.Fs.exists(input) catch { std.sys.IoError => false } }
+    let file = is_path(input) || (there && !sculta.fs_roots.is_dir(input))
+    if code && !file { load_script(input, "inline", roots)? } else { load_input_path(input, roots)? }
+}

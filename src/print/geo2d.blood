@@ -1,0 +1,156 @@
+/// Flat geometry the checks share: hulls, distances, crossings.
+namespace sculta.print
+
+@derive(Copy, Eq, Show)
+pub struct V2 { pub x: f64, pub y: f64 }
+
+@inline pub fn v2(x: f64, y: f64) -> V2 { V2 { x, y } }
+@inline pub fn xy(p: sculta.math.Vec3) -> V2 { V2 { x: p.x, y: p.y } }
+@inline pub fn V2.dist(a: V2, b: V2) -> f64 { V2.dist_sq(a, b).sqrt() }
+@inline pub fn V2.dist_sq(a: V2, b: V2) -> f64 { (b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y) }
+@inline pub fn V2.len(a: V2) -> f64 { (a.x * a.x + a.y * a.y).sqrt() }
+
+/// Twice the signed area of `o a b`: positive when `b` lies left of `o -> a`.
+@inline pub fn cross2(o: V2, a: V2, b: V2) -> f64 { (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x) }
+
+@inline priv fn turn_pop(mut h: Vec<V2>, from: u64, p: V2, eps: f64) {
+    while h.len() >= from + 2 && cross2(h[h.len() - 2], h[h.len() - 1], p) <= eps { h.truncate(h.len() - 1) }
+    h.push(p)
+}
+
+/// Counter-clockwise hull without collinear points. Skips points that are not finite.
+pub fn convex_hull_2d(pts: [V2]) -> Vec<V2> { convex_hull_tol(pts, 1e-9, 0.0) }
+
+/// Points closer than `tol` count once, and turns of area `eps` or less are straight.
+pub fn convex_hull_tol(pts: [V2], tol: f64, eps: f64) -> Vec<V2> {
+    let all: Vec<V2> = Vec.with_capacity(pts.len())
+    for p in pts { if p.x.is_finite() && p.y.is_finite() { all.push(p) } }
+    all.sort_by({ a, b => if a.x != b.x { sculta.invariants.total_cmp(a.x, b.x) } else { sculta.invariants.total_cmp(a.y, b.y) } })
+    let s: Vec<V2> = Vec.with_capacity(all.len())
+    for p in all {
+        if s.len() > 0 {
+            let q = s[s.len() - 1]
+            if (p.x - q.x).abs() < tol && (p.y - q.y).abs() < tol { continue }
+        }
+        s.push(p)
+    }
+    if s.len() <= 2 { return s }
+    let hull: Vec<V2> = Vec.with_capacity(s.len() + 1)
+    for p in s { turn_pop(mut hull, 0, p, eps) }
+    hull.truncate(hull.len() - 1)
+    let upper = hull.len()
+    for i in 0..s.len() { turn_pop(mut hull, upper, s[s.len() - 1 - i], eps) }
+    hull.truncate(hull.len() - 1)
+    hull
+}
+
+pub fn hull_area_2d(hull: [V2]) -> f64 {
+    if hull.len() < 3 { return 0.0 }
+    let a: f64 = 0.0
+    let p = hull[hull.len() - 1]
+    for q in hull {
+        a += p.x * q.y - q.x * p.y
+        p = q
+    }
+    0.5 * a.abs()
+}
+
+/// Narrowest width between two parallel lines around the hull.
+pub fn min_hull_caliper_width(hull: [V2]) -> f64 {
+    if hull.len() < 3 { return 0.0 }
+    let best = std.f64.INFINITY
+    let a = hull[hull.len() - 1]
+    for b in hull {
+        let len = a.dist(b)
+        if len >= 1e-12 {
+            let far: f64 = 0.0
+            for p in hull { far = far.max(cross2(a, b, p).abs() / len) }
+            best = best.min(far)
+        }
+        a = b
+    }
+    if best.is_finite() { best } else { 0.0 }
+}
+
+pub fn point_in_convex_hull_2d(q: V2, hull: [V2], tol: f64) -> bool {
+    if hull.len() < 3 { return false }
+    let a = hull[hull.len() - 1]
+    for b in hull {
+        let len = a.dist(b)
+        if len >= 1e-12 && cross2(a, b, q) / len < -tol { return false }
+        a = b
+    }
+    true
+}
+
+@inline pub fn dist_sq_pt_seg_2d(p: V2, a: V2, b: V2) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let l2 = dx * dx + dy * dy
+    if l2 < 1e-12 { return p.dist_sq(a) }
+    let t = (((p.x - a.x) * dx + (p.y - a.y) * dy) / l2).max(0.0).min(1.0)
+    p.dist_sq(v2(a.x + t * dx, a.y + t * dy))
+}
+@inline pub fn dist_pt_seg_2d(p: V2, a: V2, b: V2) -> f64 { dist_sq_pt_seg_2d(p, a, b).sqrt() }
+
+/// Whether every point lies within `tol` of one line.
+pub fn is_nearly_collinear_2d(pts: [V2], tol: f64) -> bool {
+    if pts.len() <= 2 { return true }
+    let a = pts[0]
+    let b = pts[pts.len() - 1]
+    let far = a.dist_sq(b)
+    for p in pts {
+        let d2 = a.dist_sq(p)
+        if d2 > far {
+            far = d2
+            b = p
+        }
+    }
+    let len = far.sqrt()
+    if len < 1e-6 { return true }
+    for p in pts { if cross2(a, b, p).abs() / len > tol { return false } }
+    true
+}
+
+/// Infinity for an empty line.
+pub fn min_pt_to_polyline_2d(p: V2, line: [V2]) -> f64 {
+    if line.len() == 0 { return std.f64.INFINITY }
+    let best = p.dist_sq(line[0])
+    for i in 1..line.len() { best = best.min(dist_sq_pt_seg_2d(p, line[i - 1], line[i])) }
+    best.sqrt()
+}
+
+/// Smallest distance from a point of one line to the other line.
+pub fn chain_gap_2d(a: [V2], b: [V2]) -> f64 {
+    let best = std.f64.INFINITY
+    for p in a { best = best.min(min_pt_to_polyline_2d(p, b)) }
+    for p in b { best = best.min(min_pt_to_polyline_2d(p, a)) }
+    best
+}
+
+/// Distance along the ray `o + t d` to the segment, beyond 1e-6; infinity when it misses.
+@inline pub fn ray_seg_2d(o: V2, d: V2, a: V2, b: V2) -> f64 {
+    let sx = b.x - a.x
+    let sy = b.y - a.y
+    let den = d.x * sy - d.y * sx
+    if den.abs() < 1e-12 { return std.f64.INFINITY }
+    let qx = a.x - o.x
+    let qy = a.y - o.y
+    let t = (qx * sy - qy * sx) / den
+    let s = (qx * d.y - qy * d.x) / den
+    if t > 1e-6 && s >= -1e-7 && s <= 1.0 + 1e-7 { t } else { std.f64.INFINITY }
+}
+
+/// Two directions square to `n` and to each other.
+@inline pub fn ortho_basis(n: sculta.math.Vec3) -> (sculta.math.Vec3, sculta.math.Vec3) {
+    let u = n.cross(if n.x.abs() < 0.9 { sculta.math.X } else { sculta.math.Y }).normalized()
+    (u, n.cross(u).normalized())
+}
+
+@inline pub fn closest_pt_on_seg_3d(p: sculta.math.Vec3, a: sculta.math.Vec3, b: sculta.math.Vec3) -> sculta.math.Vec3 {
+    let ab = b.sub(a)
+    let l2 = ab.len_sq()
+    if l2 < 1e-12 { return a }
+    a.add_scaled(ab, (p.sub(a).dot(ab) / l2).max(0.0).min(1.0))
+}
+@inline pub fn dist_pt_seg_3d(p: sculta.math.Vec3, a: sculta.math.Vec3, b: sculta.math.Vec3) -> f64 { p.sub(closest_pt_on_seg_3d(p, a, b)).len() }
