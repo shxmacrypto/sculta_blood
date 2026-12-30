@@ -117,9 +117,16 @@ pub fn load_cad_path_or_inline(input: str) -> LoadedCadInput needs { std.sys.Fs,
 pub fn load_cad_path_or_inline_with_roots(input: str, roots: [str]) -> LoadedCadInput needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     let text = input.trim()
     if text.is_empty() { fail Error.new(.InvalidGeometry, "empty input") }
-    if is_file(text) { return load_cad_path_with_roots(text, roots)? }
+    if names_file(text) { check_root(roots, text, "input path")? }
+    if !sculta.fs_roots.names_far_path(roots, text) && is_file(text) { return load_cad_path_with_roots(text, roots)? }
     if text.starts_with("ISO-10303-21;") { return .Scene(import_step_bytes(std.bytes.of_str(text))?.scene) }
     .Scene(eval_sculta_scene(text, roots, false)?)
+}
+
+/// One line that is an absolute path, which no script is. Outside the roots it is refused whether
+/// the file exists or not, so the answer does not tell which.
+priv fn names_file(text: str) -> bool {
+    !text.contains("\n") && std.path.is_abs_in(std.path.host_flavor(), text)
 }
 
 /// One line that names an existing file.
