@@ -20,7 +20,7 @@ priv fn check_grid(grid: [Vec<sculta.math.Vec3>], wrap_u: bool) -> (u64, u64) fa
 pub fn make_sheet(grid: [Vec<sculta.math.Vec3>], thickness: f64, wrap_u: bool, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
     let size = check_grid(grid, wrap_u)?
     let (rows, cols) = size
-    if !thickness.is_finite() || thickness <= 1e-6 { fail sculta.Error { msg: "sheet thickness must be finite and > 0 (got $thickness)" } }
+    if !thickness.is_finite() || thickness <= 1e-6 { fail sculta.Error { msg: "sheet thickness must be finite and > 0 (got ${sculta.mesh.display(thickness)})" } }
     let n_u = if wrap_u { cols } else { cols - 1 }
     let normals: Vec<sculta.math.Vec3> = Vec.filled(rows * cols, sculta.math.ZERO)
     for r in 0..rows - 1 {

@@ -1,0 +1,281 @@
+/// Printability report: nine checks, their issues, and one severity per face.
+namespace sculta.print
+
+/// Severity of a face, ascending. The number is the index of its name in `SEVERITY_NAMES`.
+pub const SEV_OK: u8 = 0
+pub const SEV_BED: u8 = 1
+pub const SEV_BRIDGE: u8 = 2
+pub const SEV_WARNING: u8 = 3
+pub const SEV_CRITICAL: u8 = 4
+pub const SEVERITY_NAMES: [str; 5] = ["Ok", "BedContact", "Bridge", "Warning", "Critical"]
+
+/// The checks, in the order reports list them.
+@derive(Copy, Eq, Show)
+pub enum Check { BedAdhesion, Bridges, BuildVolume, Clearance, FloatingIslands, MaterialAndSwaps, Overhangs, WallThickness, Watertight }
+
+pub const CHECK_KEYS: [str; 9] = [
+    "bed_adhesion", "bridges", "build_volume", "clearance", "floating_islands", "material_and_swaps", "overhangs", "wall_thickness",
+    "watertight",
+]
+
+pub fn Check.index(c: Check) -> u64 {
+    match c {
+        .BedAdhesion => 0, .Bridges => 1, .BuildVolume => 2, .Clearance => 3, .FloatingIslands => 4, .MaterialAndSwaps => 5,
+        .Overhangs => 6, .WallThickness => 7, .Watertight => 8,
+    }
+}
+pub fn Check.key(c: Check) -> str { CHECK_KEYS[c.index()] }
+
+@derive(Copy, Eq, Show)
+pub enum CheckStatus { Pass, Warn, Fail, Skipped }
+
+pub fn CheckStatus.key(s: CheckStatus) -> str {
+    match s { .Pass => "pass", .Warn => "warn", .Fail => "fail", .Skipped => "skipped" }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PlacementMode {
+    /// Centre on the usable build area and rest on the bed.
+    Auto,
+    /// Check the coordinates exactly as given, negative ones included.
+    Fixed,
+}
+
+pub fn PlacementMode.parse(raw: str) -> PlacementMode fails { sculta.Error } {
+    let t: str = raw.trim().lower()
+    match t {
+        "auto" => .Auto,
+        "fixed" => .Fixed,
+        _ => fail sculta.Error { msg: "placement must be 'auto' or 'fixed' (got '$t')" },
+    }
+}
+
+pub fn PlacementMode.as_str(p: PlacementMode) -> str { if p == .Auto { "auto" } else { "fixed" } }
+
+/// Where on the bed the checks place the model, kept by the 3MF export on request.
+pub struct CheckedPose {
+    pub mode: PlacementMode = .Auto
+    /// From input coordinates to bed coordinates.
+    pub translation_mm: [f64; 3] = [0.0, 0.0, 0.0]
+    pub checked_bbox_min_mm: [f64; 3] = [0.0, 0.0, 0.0]
+    pub checked_bbox_max_mm: [f64; 3] = [0.0, 0.0, 0.0]
+    /// The matrix of a 3MF `<item transform="...">`, when anything moves.
+    pub transform_3mf: Option<str> = .None
+}
+
+pub struct DfmOptions {
+    pub layer_height_mm: Option<f64> = .None
+    pub nozzle_mm: Option<f64> = .None
+    pub overhang_deg: Option<f64> = .None
+    pub min_wall_mm: Option<f64> = .None
+    pub min_clearance_mm: Option<f64> = .None
+    pub max_bridge_mm: Option<f64> = .None
+    pub infill_ratio: f64 = 0.15
+    pub wall_loops: u64 = 2
+    pub skip_wall_thickness: bool = false
+    pub plate_center_xy: bool = true
+    pub placement: PlacementMode = .Auto
+    pub slice_step_mm: Option<f64> = .None
+}
+
+pub struct DfmIssue {
+    pub check: Check
+    pub severity: u8
+    pub message: str
+    pub count: u64
+    pub affected_faces: Vec<u32> = []
+    pub location_mm: Option<[f64; 3]> = .None
+    pub measured_value: Option<f64> = .None
+    pub threshold_value: Option<f64> = .None
+}
+
+pub struct PrintStats {
+    pub volume_mm3: f64 = 0.0
+    pub volume_cm3: f64 = 0.0
+    pub surface_area_mm2: f64 = 0.0
+    pub bbox_min_mm: [f64; 3] = [0.0, 0.0, 0.0]
+    pub bbox_max_mm: [f64; 3] = [0.0, 0.0, 0.0]
+    pub size_mm: [f64; 3] = [0.0, 0.0, 0.0]
+    pub com_mm: [f64; 3] = [0.0, 0.0, 0.0]
+    pub bed_contact_area_mm2: f64 = 0.0
+    pub height_to_width_ratio: f64 = 0.0
+    pub overhang_face_count: u64 = 0
+    pub overhang_area_mm2: f64 = 0.0
+    pub bridge_face_count: u64 = 0
+    pub unsupported_ceiling_count: u64 = 0
+    pub thin_wall_face_count: u64 = 0
+    pub min_wall_measured_mm: Option<f64> = .None
+    pub floating_island_count: u64 = 0
+    pub ams_swap_count: u64 = 0
+    pub unique_materials: u64 = 0
+    pub part_mass_g: f64 = 0.0
+    pub purge_mass_g: f64 = 0.0
+    pub total_mass_g: f64 = 0.0
+    pub print_time_min: f64 = 0.0
+    pub swap_time_min: f64 = 0.0
+    pub total_time_min: f64 = 0.0
+    pub min_part_clearance_mm: Option<f64> = .None
+}
+
+pub struct DfmReport {
+    pub printable: bool
+    pub printer_id: str
+    pub material_id: str
+    pub checked_pose: CheckedPose
+    /// By `Check.index`.
+    pub checks: Vec<CheckStatus>
+    pub issues: Vec<DfmIssue> = []
+    pub stats: PrintStats
+    pub face_severities: Vec<u8>
+}
+
+@inline pub fn DfmReport.status(r: DfmReport, c: Check) -> CheckStatus { r.checks[c.index()] }
+@inline pub fn DfmReport.set(mut r: DfmReport, c: Check, s: CheckStatus) { r.checks[c.index()] = s }
+
+/// `Warn`, unless the check already failed.
+pub fn DfmReport.warn(mut r: DfmReport, c: Check) { if r.status(c) == .Pass { r.set(c, .Warn) } }
+
+@inline pub fn DfmReport.bump(mut r: DfmReport, fi: u64, sev: u8) {
+    if sev > r.face_severities[fi] { r.face_severities[fi] = sev }
+}
+
+pub fn DfmReport.bump_all(mut r: DfmReport, faces: [u32], sev: u8) { for f in faces { r.bump(f.to_u64(), sev) } }
+
+pub fn DfmReport.count_issues(r: DfmReport, sev: u8) -> u64 {
+    let n: u64 = 0
+    for i in r.issues { if i.severity == sev { n += 1 } }
+    n
+}
+
+pub fn DfmReport.settle(mut r: DfmReport) { r.printable = r.count_issues(SEV_CRITICAL) == 0 }
+
+@inline pub fn finite_or_zero(v: f64) -> f64 { if v.is_finite() { v } else { 0.0 } }
+
+pub fn CheckedPose.json(p: CheckedPose, mut j: J) {
+    j.obj()
+    j.kstr("mode", p.mode.as_str())
+    j.knums("translation_mm", p.translation_mm)
+    j.knums("checked_bbox_min_mm", p.checked_bbox_min_mm)
+    j.knums("checked_bbox_max_mm", p.checked_bbox_max_mm)
+    j.kstr_some("transform_3mf", p.transform_3mf)
+    j.end()
+}
+
+pub fn PrintStats.json(s: PrintStats, mut j: J) {
+    j.obj()
+    j.knum("volume_mm3", s.volume_mm3)
+    j.knum("volume_cm3", s.volume_cm3)
+    j.knum("surface_area_mm2", s.surface_area_mm2)
+    j.knums("bbox_min_mm", s.bbox_min_mm)
+    j.knums("bbox_max_mm", s.bbox_max_mm)
+    j.knums("size_mm", s.size_mm)
+    j.knums("com_mm", s.com_mm)
+    j.knum("bed_contact_area_mm2", s.bed_contact_area_mm2)
+    j.knum("height_to_width_ratio", s.height_to_width_ratio)
+    j.kint("overhang_face_count", s.overhang_face_count)
+    j.knum("overhang_area_mm2", s.overhang_area_mm2)
+    j.kint("bridge_face_count", s.bridge_face_count)
+    j.kint("unsupported_ceiling_count", s.unsupported_ceiling_count)
+    j.kint("thin_wall_face_count", s.thin_wall_face_count)
+    j.kopt("min_wall_measured_mm", s.min_wall_measured_mm)
+    j.kint("floating_island_count", s.floating_island_count)
+    j.kint("ams_swap_count", s.ams_swap_count)
+    j.kint("unique_materials", s.unique_materials)
+    j.knum("part_mass_g", s.part_mass_g)
+    j.knum("purge_mass_g", s.purge_mass_g)
+    j.knum("total_mass_g", s.total_mass_g)
+    j.knum("print_time_min", s.print_time_min)
+    j.knum("swap_time_min", s.swap_time_min)
+    j.knum("total_time_min", s.total_time_min)
+    j.kopt("min_part_clearance_mm", s.min_part_clearance_mm)
+    j.end()
+}
+
+pub fn DfmIssue.json(i: DfmIssue, mut j: J, with_faces: bool) {
+    j.obj()
+    j.kstr("check", i.check.key())
+    j.kstr("severity", SEVERITY_NAMES[i.severity.to_u64()])
+    j.kstr("message", i.message)
+    j.kint("count", i.count)
+    if with_faces {
+        j.key("affected_faces")
+        j.arr()
+        for f in i.affected_faces { j.int(f.to_u64()) }
+        j.end_arr()
+    }
+    if i.location_mm is .Some(p) { j.knums("location_mm", p) } else { j.kopt("location_mm", .None) }
+    j.kopt("measured_value", i.measured_value)
+    j.kopt("threshold_value", i.threshold_value)
+    j.end()
+}
+
+@derive(Copy, Eq, Show)
+pub enum Detail {
+    /// Verdict and totals.
+    Summary,
+    /// Every issue and measurement, without lists of faces.
+    Compact,
+    /// Also the faces of each issue and the severity of every face.
+    Full,
+}
+
+pub fn DfmReport.checks_json(r: DfmReport, mut j: J) {
+    j.key("checks")
+    j.obj()
+    for i in 0..9 { j.kstr(CHECK_KEYS[i], r.checks[i].key()) }
+    j.end()
+}
+
+pub fn DfmReport.issues_json(r: DfmReport, mut j: J, with_faces: bool) {
+    j.key("issues")
+    j.arr()
+    for i in r.issues { i.json(mut j, with_faces) }
+    j.end_arr()
+    j.key("stats")
+    r.stats.json(mut j)
+}
+
+/// The fields of the report, inside an object the caller opened.
+pub fn DfmReport.json_fields(r: DfmReport, mut j: J, detail: Detail) {
+    j.kbool("printable", r.printable)
+    j.kstr("printer_id", r.printer_id)
+    j.kstr("material_id", r.material_id)
+    j.key("checked_pose")
+    r.checked_pose.json(mut j)
+    r.checks_json(mut j)
+    if detail == .Summary {
+        j.kint("issue_count", r.issues.len())
+        j.kint("fail_count", r.count_issues(SEV_CRITICAL))
+        j.kint("warn_count", r.count_issues(SEV_WARNING))
+        j.knums("size_mm", r.stats.size_mm)
+        j.knum("volume_cm3", r.stats.volume_cm3)
+        j.knum("total_mass_g", r.stats.total_mass_g)
+        j.knum("total_time_min", r.stats.total_time_min)
+        return
+    }
+    r.issues_json(mut j, detail == .Full)
+    if detail == .Full {
+        j.key("face_severities")
+        j.arr()
+        for s in r.face_severities { j.str(SEVERITY_NAMES[s.to_u64()]) }
+        j.end_arr()
+    }
+}
+
+pub fn DfmReport.json(r: DfmReport, mut j: J, detail: Detail) {
+    j.obj()
+    r.json_fields(mut j, detail)
+    j.end()
+}
+
+/// Record an issue, mark its faces, and lower the status of its check.
+pub fn DfmReport.flag(mut r: DfmReport, check: Check, severity: u8, move faces: Vec<u32>, count: u64, message: str, location: Option<[f64; 3]>, measured: Option<f64>, threshold: Option<f64>) {
+    r.bump_all(faces, severity)
+    r.note(check, severity, faces, count, message, location, measured, threshold)
+}
+
+/// The same without marking the faces.
+pub fn DfmReport.note(mut r: DfmReport, check: Check, severity: u8, move faces: Vec<u32>, count: u64, message: str, location: Option<[f64; 3]>, measured: Option<f64>, threshold: Option<f64>) {
+    if severity == SEV_CRITICAL { r.set(check, .Fail) } else { r.warn(check) }
+    r.issues.push(DfmIssue { check, severity, message: message.clone(), count, affected_faces: faces, location_mm: location, measured_value: measured, threshold_value: threshold })
+}

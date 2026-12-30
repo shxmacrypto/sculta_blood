@@ -1,0 +1,360 @@
+namespace sculta.cad
+
+priv const PI: f64 = std.f64.PI
+
+test "step import: the drilled plate of Open CASCADE" {
+    provide { std.sys.Host } {
+        let step = case_file("occt_plate", [])?
+        let sum = inspect_step_bytes(step)?
+        assert sum.solids.len() == 1 && count_of(sum.total_surfaces, "Cylinder") == 1 && count_of(sum.total_curves, "Circle") == 2
+        let got = import_step_bytes(step)?
+        assert sound(got)?
+        let mesh = got.scene.get_part("PlateWithHole")?
+        assert (mesh.signed_volume() - 6728.76).abs() < 15.0 && cylinder_of(mesh, 5.0)
+    }
+}
+
+test "step import: a hole away from the middle" {
+    provide { std.sys.Host } {
+        let holes: [(f64, f64, f64); 4] = [(0.0, 0.0, 3.0), (5.0, 4.0, 3.0), (-8.0, -6.0, 3.0), (12.0, -9.0, 2.5)]
+        for (hx, hy, r) in holes {
+            let step = case_file("plate_offset_hole", [("hx", fixed(hx, 6)), ("hy", fixed(hy, 6)), ("r", fixed(r, 6)), ("sx", fixed(hx + r, 6)), ("sy", fixed(hy, 6))])?
+            let got = import_step_bytes(step)?
+            assert sound(got)?
+            assert (got.scene.get_part("PlateWithHole")?.signed_volume() - (7200.0 - PI * r * r * 6.0)).abs() < 15.0
+        }
+    }
+}
+
+test "step import: a cylinder whose seam starts anywhere" {
+    provide { std.sys.Host } {
+        for deg in [0.0f64, 37.0, 123.5] {
+            let a = deg * PI / 180.0
+            let got = import_step_bytes(case_file("occt_cylinder", [("sx", fixed(5.0 * std.f64.cos(a), 8)), ("sy", fixed(5.0 * std.f64.sin(a), 8))])?)?
+            assert sound(got)?
+            let mesh = got.scene.get_part("Cylinder")?
+            assert (mesh.signed_volume() - 621.17).abs() < 12.0 && cylinder_of(mesh, 5.0)
+        }
+    }
+}
+
+test "step import: a cone to its apex" {
+    provide { std.sys.Host } {
+        let got = import_step_bytes(case_file("occt_cone", [])?)?
+        assert sound(got)?
+        assert (got.scene.get_part("Cone")?.signed_volume() - 258.82).abs() < 10.0
+    }
+}
+
+test "step import: a ball cut by a plane is the cap and not the ball" {
+    provide { std.sys.Host } {
+        let north = import_step_bytes(case_file("sphere_cap", [])?)?
+        assert sound(north)?
+        assert count_of(north.summary.total_surfaces, "Sphere") == 1 && count_of(north.summary.total_surfaces, "Plane") == 1
+        let inv = sculta.invariants.MeshInvariants.compute(north.scene.get_part(north.scene.part_names()[0])?)
+        assert (inv.bbox_min[2] - 3.5).abs() < 1e-4 && (inv.bbox_max[2] - 7.5).abs() < 1e-3
+        let cap = PI * 16.0 * (3.0 * 6.5 - 4.0) / 3.0
+        assert (inv.signed_volume - cap).abs() < 0.035 * cap
+
+        let south = import_step_bytes(case_file("bowl", [])?)?
+        assert sound(south)?
+        assert count_of(south.summary.total_surfaces, "Sphere") == 1
+        let mesh = south.scene.get_part("Bowl")?
+        let bb = mesh.aabb()
+        assert (bb.min.z + 3.7).abs() < 1e-3 && (bb.max.z + 1.2).abs() < 1e-3
+        let bowl = PI * 6.25 * (3.0 * 3.7 - 2.5) / 3.0
+        assert (mesh.signed_volume() - bowl).abs() < 0.044 * bowl
+    }
+}
+
+test "step import: a cylinder with a window in its side" {
+    provide { std.sys.Host } {
+        let got = import_step_bytes(case_file("cylinder_window", [("xw", fixed(std.f64.sqrt(21.0), 12))])?)?
+        assert sound(got)?
+        assert (got.scene.get_part("cyl_window")?.signed_volume() - 707.586).abs() < 15.0
+        let s = built("units(\"mm\")\npart = cyl(5, 10, segs=32, z0=0) | cut(box(10, 4, 4, at=(5, 0, 5)))")?
+        let back = import_step_bytes(s.export_scene_bytes("step")?)?
+        assert back.is_watertight()
+        assert (back.scene.get_part("part")?.signed_volume() - s.get_part("part")?.signed_volume()).abs() < 12.0
+    }
+}
+
+test "step import: a cylinder with a hole across it" {
+    provide { std.sys.Host } {
+        let n: u64 = 24
+        let (pos, neg, rp, rn, mults, knots) = ("", "", "", "", "2", "0.")
+        for i in 0..n {
+            let t = 2.0 * PI * i.to_f64() / n.to_f64()
+            let (y, z) = (1.5 * std.f64.cos(t), 5.0 + 1.5 * std.f64.sin(t))
+            let x = std.f64.sqrt(25.0 - y * y)
+            pos.push("#${1000 + i} = CARTESIAN_POINT('',(${fixed(x, 12)},${fixed(y, 12)},${fixed(z, 12)}));\n")
+            neg.push("#${2000 + i} = CARTESIAN_POINT('',(${fixed(-x, 12)},${fixed(y, 12)},${fixed(z, 12)}));\n")
+            rp.push("#${1000 + i},")
+            rn.push("#${2000 + i},")
+            mults.push(if i + 1 < n { ",1" } else { ",2" })
+            knots.push(",${i + 1}.")
+        }
+        let step = case_file("cylinder_crosshole", [("pts_pos", pos), ("pts_neg", neg), ("ref_pos", "${rp}#1000"), ("ref_neg", "${rn}#2000"), ("mults", mults), ("knots", knots)])?
+        let got = import_step_bytes(step)?
+        assert sound(got)?
+        assert (got.scene.get_part("cyl_crosshole")?.signed_volume() - 715.516).abs() < 15.0
+    }
+}
+
+test "step import: a Bezier profile pulled along a line" {
+    provide { std.sys.Host } {
+        let got = import_step_bytes(case_file("extruded_bezier", [])?)?
+        assert sound(got)?
+        let mesh = got.scene.get_part("ExtrudedBezier")?
+        let sz = mesh.aabb().size()
+        assert (sz.x - 10.0).abs() < 1e-3 && (sz.y - 4.0).abs() < 1e-2 && (sz.z - 3.0).abs() < 1e-3
+        assert (mesh.signed_volume() - 80.0).abs() < 0.6
+    }
+}
+
+test "step import: ten reads of a dome are the same to the bit" {
+    provide { std.sys.Host } {
+        let step = case_file("dome", [])?
+        let first = import_step_bytes(step)?
+        let base = first.scene.get_part("DomePatch")?.clone()
+        assert base.faces.len() > 20
+        for _ in 1..10 {
+            let again = import_step_bytes(step)?
+            let mesh = again.scene.get_part("DomePatch")?
+            assert mesh.verts.len() == base.verts.len() && mesh.faces.len() == base.faces.len()
+            for i in 0..base.verts.len() {
+                assert mesh.verts[i].x.to_bits() == base.verts[i].x.to_bits() && mesh.verts[i].y.to_bits() == base.verts[i].y.to_bits() && mesh.verts[i].z.to_bits() == base.verts[i].z.to_bits()
+            }
+            assert mesh.corners == base.corners && mesh.faces == base.faces
+        }
+    }
+}
+
+test "step import: a cavity counts in the summary and in the volume" {
+    provide { std.sys.Host } {
+        let s = built("units(\"mm\")\n_c = box(4,4,4)\nb = box(10,10,10) | cut(_c)")?
+        let step = s.export_scene_bytes("step")?
+        let sum = inspect_step_bytes(step)?
+        assert sum.solids.len() == 1 && sum.solids[0].face_count == 12
+        let got = import_step_bytes(step)?
+        assert sound(got)?
+        assert (got.scene.get_part(got.scene.part_names()[0])?.signed_volume() - 936.0).abs() < 0.01
+    }
+}
+
+test "step import: grooves, a bent flange and three crossing cylinders" {
+    provide { std.sys.Host } {
+        for x in ["-21", "21"] {
+            let s = built("units(\"mm\")\n_foot = cyl(30, 12, segs=64, z0=0)\n_neck = cyl(22, 20.5, segs=64, z0=11.5)\npost = _foot | add(_neck) | cut(cyl(3, 40, z0=7, at=($x, 0, 0)))")?
+            let text = std.text.from_utf8(s.export_scene_bytes("step")?)?
+            assert text.contains("MANIFOLD_SOLID_BREP") && text.contains("CYLINDRICAL_SURFACE(")
+        }
+        let s = built("""
+            units("mm")
+            t = 2
+            ri = 3
+            ro = ri + t
+            leg = 12
+            _outer = [(ro * sin(rad(5 * k)), ro - ro * cos(rad(5 * k))) for k in range(9)]
+            _inner = [(ri * sin(rad(40 - 5 * k)), ro - ri * cos(rad(40 - 5 * k))) for k in range(9)]
+            _tip = [(r * sin(rad(40)) + leg * cos(rad(40)), ro - r * cos(rad(40)) + leg * sin(rad(40))) for r in [ro, ri]]
+            _side = [(-0.2, 0)] + _outer + _tip + _inner + [(-0.2, t)]
+            _flange = extrude2d(_side, -12, 12) | rot(90, 0, 0) | move(20, 0, 0)
+            bracket = box(40, 24, t, z0=0) | add(_flange)
+            """)?
+        let got = import_step_bytes(s.export_scene_bytes("step")?)?
+        assert got.is_watertight()
+        assert (got.scene.get_part("bracket")?.signed_volume() - s.get_part("bracket")?.signed_volume()).abs() < 1.0
+        let hub = built("units(\"mm\")\nhub = cyl(2.5, 14) | add(cyl(2.5, 14, axis=x)) | add(cyl(2.5, 14, axis=y))")?
+        let text = std.text.from_utf8(hub.export_scene_bytes("step")?)?
+        assert text.contains("MANIFOLD_SOLID_BREP") && !text.contains("NaN")
+    }
+}
+
+/// The STEP file of a 10 mm cube, with its upper plane replaced by `surface` (an entity without its number).
+priv fn cube_with_top(surface: str, extra: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { sculta.Error, sculta.scene.SceneError, std.Malformed } {
+    let step = std.text.from_utf8(built("units(\"mm\")\nb = box(10,10,10)")?.export_scene_bytes("step")?)?
+    let lines = step.lines()
+    let out = ""
+    let data = false
+    for line in lines {
+        if line == "DATA;" { data = true }
+        if data && line == "ENDSEC;" { out.push(extra) }
+        if is_top_plane(lines, line) {
+            out.push(line[..line.find("=") ?? 0])
+            out.push("=$surface\n")
+        } else {
+            out.push(line)
+            out.push("\n")
+        }
+    }
+    out
+}
+
+priv fn line_of(lines: [str], id: str) -> str {
+    for l in lines { if l.starts_with("$id=") { return l.clone() } }
+    ""
+}
+
+priv fn is_top_plane(lines: [str], line: str) -> bool {
+    if !line.contains("=PLANE(") { return false }
+    let axis = line_of(lines, "#${line.split("#")[2].replace(");", "")}")
+    line_of(lines, "#${axis.split("#")[2].split(",")[0]}").contains(",5.00000000))")
+}
+
+test "step import: a rational patch written as a complex entity" {
+    provide { std.sys.Host } {
+        let step = cube_with_top("(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,1,((#9101,#9102),(#9103,#9104),(#9105,#9106)),.UNSPECIFIED.,.F.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS((3,3),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(((0.7,0.7),(0.7,0.7),(0.7,0.7)))REPRESENTATION_ITEM('')SURFACE());",
+            "#9101=CARTESIAN_POINT('',(5.,-5.,5.));\n#9102=CARTESIAN_POINT('',(-5.,-5.,5.));\n#9103=CARTESIAN_POINT('',(5.,1.5,5.));\n#9104=CARTESIAN_POINT('',(-5.,1.5,5.));\n#9105=CARTESIAN_POINT('',(5.,5.,5.));\n#9106=CARTESIAN_POINT('',(-5.,5.,5.));\n")?
+        assert count_of(inspect_step_bytes(step)?.total_surfaces, "BSplineSurface") == 1
+        let got = import_step_bytes(step)?
+        assert sound(got)?
+        assert (got.scene.get_part(got.scene.part_names()[0])?.signed_volume() - 1000.0).abs() < 0.5
+    }
+}
+
+test "step import: a dished patch takes 40 mm3 from the cube" {
+    provide { std.sys.Host } {
+        let step = cube_with_top("B_SPLINE_SURFACE_WITH_KNOTS('',2,2,((#9201,#9202,#9203),(#9204,#9205,#9206),(#9207,#9208,#9209)),.UNSPECIFIED.,.F.,.F.,.F.,(3,3),(3,3),(0.,1.),(0.,1.),.UNSPECIFIED.);",
+            "#9201=CARTESIAN_POINT('',(-5.,-5.,5.));\n#9202=CARTESIAN_POINT('',(-5.,0.,5.));\n#9203=CARTESIAN_POINT('',(-5.,5.,5.));\n#9204=CARTESIAN_POINT('',(0.,-5.,5.));\n#9205=CARTESIAN_POINT('',(0.,0.,1.4));\n#9206=CARTESIAN_POINT('',(0.,5.,5.));\n#9207=CARTESIAN_POINT('',(5.,-5.,5.));\n#9208=CARTESIAN_POINT('',(5.,0.,5.));\n#9209=CARTESIAN_POINT('',(5.,5.,5.));\n")?
+        let got = import_step_bytes(step)?
+        assert sound(got)?
+        assert (got.scene.get_part(got.scene.part_names()[0])?.signed_volume() - 960.0).abs() < 4.0
+    }
+}
+
+test "step import: a rational curve written as a complex entity" {
+    provide { std.sys.Host } {
+        let step = case_file("complex_curve", [])?
+        assert count_of(inspect_step_bytes(step)?.total_curves, "BSpline") == 1
+        assert import_step_bytes(step)?.is_watertight()
+    }
+}
+
+test "step import: groups come back as an assembly" {
+    provide { std.sys.Host } {
+        let s = built("""
+            units("mm")
+            base = box(50, 30, 6) | group("rig/frame")
+            cap = box(30, 20, 4) | on(base) | group("rig/frame")
+            _dowel = cyl(2, 12)
+            inst(_dowel, at=[(40, 0, 0), (40, 12, 0)], group="rig/hardware", name="dowel")
+            feet = box(5, 3, 8) | array(2, (14, 0, 0)) | move(-60, 9, 0) | group("rig/hardware")
+            """)?
+        let step = s.export_scene_bytes("step")?
+        let sum = inspect_step_bytes(step)?
+        let edges = [("${n.parent}>${n.child}") for n in sum.assembly]
+        for want in ["sculta_scene>rig", "rig>frame", "frame>base", "frame>cap", "rig>hardware", "hardware>dowel_0", "hardware>dowel_1", "hardware>feet"] { assert edges.contains(want) }
+        let names = [n.name.clone() for n in sum.solids]
+        assert names.contains("feet_0") && names.contains("feet_1")
+        assert import_step_bytes(step)?.is_watertight()
+    }
+}
+
+test "step import: a spline with a billion knots is refused, or skipped when the rest is sound" {
+    provide { std.sys.Host } {
+        assert (try import_step_bytes(case_file("hostile_knots", [])?)).is_err()
+        let step = cube_with_top("B_SPLINE_SURFACE_WITH_KNOTS('',1,1,((#990001,#990002),(#990003,#990004)),.UNSPECIFIED.,.F.,.F.,.F.,(1000000000,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.);",
+            "#990001=CARTESIAN_POINT('',(0.,0.,0.));\n#990002=CARTESIAN_POINT('',(0.,1.,0.));\n#990003=CARTESIAN_POINT('',(1.,0.,0.));\n#990004=CARTESIAN_POINT('',(1.,1.,0.));\n")?
+        let got = import_step_bytes(step)?
+        assert count_of(got.skipped_faces, "BSplineSurface") == 1 && !got.is_watertight()
+    }
+}
+
+test "step import: repeated references count once" {
+    provide { std.sys.Host } {
+        let faces = "#20"
+        for _ in 1..50_000 { faces.push(",#20") }
+        let bounds = "#19"
+        for _ in 1..256 { bounds.push(",#19") }
+        let step = case_file("repeated_refs", [("repeated_faces", faces), ("repeated_bounds", bounds), ("repeated_edges", "#16,#17,#18,#16,#17,#18")])?
+        let t0 = std.sys.Clock.now()
+        let sum = inspect_step_bytes(step)?
+        assert sum.solids.len() == 1 && sum.solids[0].face_count == 1
+        let got = import_step_bytes(step)?
+        assert got.scene.get_part("dup_test")?.faces.len() == 1
+        assert std.sys.Clock.now() - t0 < 1_000_000_000
+    }
+}
+
+priv fn row_of(l: u64, w: u64) -> str { std.text.join(["#${100 + l * w + j}" for j in 0..w], ",") }
+
+test "step import: colours that lead to each other end quickly" {
+    provide { std.sys.Host } {
+        let (w, layers): (u64, u64) = (12, 8)
+        let step = "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('DAG'),'2;1');\nFILE_NAME('dag.step','','','','','','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n#1 = PRESENTATION_STYLE_ASSIGNMENT((${row_of(0, w)}));\n"
+        for l in 0..layers {
+            let args = if l + 1 < layers { row_of(l + 1, w) } else { "" }
+            for j in 0..w { step.push("#${100 + l * w + j} = SURFACE_STYLE_USAGE(.BOTH.,($args));\n") }
+        }
+        step.push("ENDSEC;\nEND-ISO-10303-21;\n")
+        let t0 = std.sys.Clock.now()
+        assert inspect_step_bytes(step)?.colors.is_empty()
+        assert std.sys.Clock.now() - t0 < 500_000_000
+    }
+}
+
+test "step import: a file over the size limit is refused before it is read" {
+    let huge: Vec<u8> = Vec.filled(MAX_STEP_BYTES + 1, ' ')
+    assert why(try inspect_step_bytes(huge)).contains("exceeds max size")
+    assert why(try import_step_bytes(huge)).contains("exceeds max size")
+}
+
+test "step import: solids, colours and links come back" {
+    provide { std.sys.Host } {
+        let s = built("""
+            units("mm")
+            base = box(40, 30, 10)
+              | cut(cyl(5, 20, segs=32))
+              | mat("steel", color=(0.55, 0.65, 0.78))
+            pin = cyl(4.5, 18, segs=32)
+              | move(0, 0, 4)
+              | mat("brass", color=(0.85, 0.72, 0.30))
+            """)?
+        let step = s.export_scene_bytes("step")?
+        let sum = inspect_step_bytes(step)?
+        assert sum.unit == "mm" && sum.solids.len() == 2 && !sum.assembly.is_empty() && sum.colors.len() >= 2
+        assert count_of(sum.total_surfaces, "Plane") >= 6 && count_of(sum.total_surfaces, "Cylinder") >= 2
+        let got = import_step_bytes(step)?
+        assert got.scene.part_names().len() == 2
+        for name in got.scene.part_names() {
+            let mesh = got.scene.get_part(name)?
+            assert mesh.faces.len() >= 6 && !mesh.surfaces.is_empty()
+        }
+    }
+}
+
+test "step import: colours are listed in the order of the file" {
+    provide { std.sys.Host } {
+        let src = ""
+        for i in 0..6 { src.push("p$i = box(1,1,1) | mat(\"m$i\", color=(0.${i + 1}, 0.5, 0.2)) | move(${3 * i}, 0, 0)\n") }
+        let step = built(src)?.export_scene_bytes("step")?
+        let first = inspect_step_bytes(step)?.colors
+        assert first.len() == 6
+        for _ in 1..24 { assert inspect_step_bytes(step)?.colors == first }
+    }
+}
+
+test "step import: curved solids keep their volume, holes and pieces" {
+    provide { std.sys.Host } {
+        for shape in [
+            "torus(10, 3)",
+            "torus(18, 5) | rot(11, 31, 21) | move(4, -1, 20)",
+            "sphere(15) | cut(cyl(5, 40))",
+            "sphere(15) | cut(cyl(5, 40), at=(7, 0, 0))",
+            "box(30, 20, 8) | cut(cyl(4, 20)) | rot(15, 25, 0)",
+            "cone(6, 3, 10) | rot(15, 25, 0)",
+            "cone(6, 0, 10) | rot(15, 25, 0)",
+            "pipe(6, 4, 10) | rot(15, 25, 0)",
+        ] {
+            let s = built("units(\"mm\")\np = $shape")?
+            let was = s.get_invariants("p")?
+            let got = import_step_bytes(s.export_scene_bytes("step")?)?
+            assert got.is_watertight()
+            let now = got.scene.get_invariants("p")?
+            assert now.components == was.components && now.genus == was.genus
+            assert !sculta.boolean.has_self_intersections(got.scene.get_part("p")?)
+            assert (now.volume / was.volume - 1.0).abs() < 0.02
+        }
+    }
+}

@@ -1,0 +1,437 @@
+/// The tool server: JSON-RPC lines on standard input and output.
+namespace sculta.print
+
+/// The answer to `tools/list`, one line per tool.
+priv const TOOLS: str = """
+    [{"description":"Audit 3D printability (9 DFM checks) on .sculta/.stl/.obj/.glb or Sculta-Pipe script; optional heatmap PNG.","inputSchema":{"properties":{"calibration":{},"heatmap_out":{"type":"string"},"input":{"type":"string"},"material":{"type":"string"},"nozzle":{"type":"number"},"placement":{"enum":["auto","fixed"],"type":"string"},"printer":{"type":"string"},"scale":{"type":"number"},"spec":{},"unit":{"enum":["auto","m","mm"],"type":"string"}},"required":["input"],"type":"object"},"name":"print_check"},
+    {"description":"Auto-orient part for minimal overhangs/islands and bed stability; optional oriented mesh or heatmap PNG.","inputSchema":{"properties":{"heatmap_out":{"type":"string"},"input":{"type":"string"},"material":{"type":"string"},"out":{"type":"string"},"printer":{"type":"string"},"scale":{"type":"number"},"unit":{"enum":["auto","m","mm"],"type":"string"}},"required":["input"],"type":"object"},"name":"print_prep"},
+    {"description":"Export mm-scaled Deflate .3mf (slicer configs + thumbnail), .step, .stl, .obj, or .glb.","inputSchema":{"properties":{"input":{"type":"string"},"material":{"type":"string"},"nozzle":{"type":"number"},"orient":{"type":"boolean"},"out":{"type":"string"},"placement":{"enum":["fixed","auto"],"type":"string"},"printer":{"type":"string"},"scale":{"type":"number"},"unit":{"enum":["auto","m","mm"],"type":"string"}},"required":["input","out"],"type":"object"},"name":"print_export"},
+    {"description":"List built-in FDM/MSLA/SLS printers, materials, and M2-M5 heat-set inserts (compact summary by default; pass printer/material or detail='full' for all fields).","inputSchema":{"properties":{"calibration":{},"detail":{"enum":["summary","full"],"type":"string"},"fit":{"type":"object"},"material":{"type":"string"},"nozzle":{"type":"number"},"printer":{"type":"string"},"tech":{"enum":["fdm","sla","msla","sls"],"type":"string"}},"type":"object"},"name":"print_profiles"}]
+    """
+
+
+/// Field `key` of a request, `null` counting as absent.
+priv fn arg(a: sculta.sheet.json.Node, key: str) -> Option<view sculta.sheet.json.Node> from { a } {
+    let .Some(i) = sculta.sheet.json.get(a, key) else { return .None }
+    let .Obj(fields) = a.v else { return .None }
+    if fields[i].node.v is .Null { return .None }
+    .Some(fields[i].node)
+}
+
+/// The first of `keys` that is given.
+priv fn str_arg(a: sculta.sheet.json.Node, keys: [str]) -> Option<str> fails { sculta.Error } {
+    for k in keys {
+        if arg(a, k) is .Some(n) {
+            if n.v is .Str(s) { return .Some(s.clone()) }
+            fail err("'$k' must be a string")
+        }
+    }
+    .None
+}
+priv fn full_arg(a: sculta.sheet.json.Node, keys: [str]) -> Option<str> fails { sculta.Error } {
+    let v = str_arg(a, keys)?
+    if v is .Some(s) && s.trim().is_empty() { fail err("'${keys[0]}' must not be empty") }
+    v
+}
+priv fn num_arg(a: sculta.sheet.json.Node, key: str) -> Option<f64> fails { sculta.Error } {
+    let .Some(n) = arg(a, key) else { return .None }
+    let .Some(x) = number_of(n) else { fail err("'$key' must be a positive finite number") }
+    if !x.is_finite() || x <= 0.0 { fail err("'$key' must be finite and > 0, got ${show_num(x)}") }
+    .Some(x)
+}
+
+/// The model of a request, in millimetres, and what it is printed with.
+priv struct Job { mm: LoadedInput, unit: UnitScale, printer: PrinterProfile, material: MaterialProfile }
+
+priv fn profiles_of(a: sculta.sheet.json.Node, more: bool) -> (PrinterProfile, MaterialProfile) fails { sculta.Error, PrintError } {
+    let pk: Vec<str> = ["printer", "printer_id"]
+    let mk: Vec<str> = ["material", "material_id"]
+    if more {
+        pk.push("profile")
+        mk.push("filament")
+    }
+    let printer = str_arg(a, pk)? ?? DEFAULT_PRINTER
+    if get_printer(printer).is_none() { fail unknown_printer(printer) }
+    resolve_profiles(printer, str_arg(a, mk)?)?
+}
+
+priv fn job_of(a: sculta.sheet.json.Node, roots: [str]) -> Job needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { sculta.Error, PrintError } {
+    let .Some(input) = str_arg(a, ["input", "path", "file", "code", "script"])? else { fail err("missing 'input' string") }
+    let (printer, material) = profiles_of(a, true)?
+    let mode: UnitMode = .Auto
+    if str_arg(a, ["unit", "units"])? is .Some(u) { mode = UnitMode.parse(u)? }
+    let scale = num_arg(a, "scale")?
+    let l = load_input_or_inline(input, roots)?
+    let unit = l.resolve_units(mode, scale)?
+    let mm = l.scaled_to_mm(unit.scale_to_mm)?
+    Job { mm: move mm, unit, printer, material }
+}
+
+priv fn check_out(roots: [str], path: Option<str>) needs { std.sys.Fs } fails { sculta.Error } {
+    if path is .Some(p) { sculta.fs_roots.check_inside_roots(roots, p, "output path")? }
+}
+
+priv fn fits_arg(a: sculta.sheet.json.Node, roots: [str]) -> FitCalibrationProfile needs { std.sys.Fs } fails { sculta.Error } {
+    let .Some(n) = arg(a, "calibration") else { return FitCalibrationProfile {} }
+    match n.v {
+        .Obj(_) => { return FitCalibrationProfile.from_node(n)? }
+        .Str(s) => {
+            let t = s.trim()
+            if t.starts_with("{") { return FitCalibrationProfile.from_json_str(t)? }
+            sculta.fs_roots.check_inside_roots(roots, t, "calibration path")?
+            return FitCalibrationProfile.from_path(t)?
+        }
+        _ => { fail err("'calibration' must be a JSON object or file path string") }
+    }
+}
+
+priv fn spec_arg(a: sculta.sheet.json.Node, roots: [str]) -> Option<SpecContract> needs { std.sys.Fs } fails { sculta.Error } {
+    let .Some(n) = arg(a, "spec") else { return .None }
+    match n.v {
+        .Obj(_) => { return .Some(SpecContract.from_node(n)?) }
+        .Str(s) => {
+            let t = s.trim()
+            if t.starts_with("{") { return .Some(SpecContract.from_json_str(t)?) }
+            sculta.fs_roots.check_inside_roots(roots, t, "spec path")?
+            return .Some(SpecContract.from_path(t)?)
+        }
+        _ => { fail err("'spec' must be a JSON object or file path string") }
+    }
+}
+
+priv fn heatmap_of(l: LoadedInput, r: DfmReport, path: Option<str>) -> Option<Vec<u8>> needs { std.sys.Fs } fails { sculta.Error, PrintError } {
+    let .Some(p) = path else { return .None }
+    .Some(save_heatmap(l, r, p) catch {
+        PrintError { usage: u, msg } => fail PrintError { usage: u, msg },
+        std.sys.IoError { kind, path: at, .. } => fail err("failed writing heatmap '$p': ${io_text(std.sys.IoError { kind, path: at })}"),
+    })
+}
+
+priv fn save_out(path: str, bytes: [u8]) needs { std.sys.Fs } fails { sculta.Error } {
+    std.sys.Fs.write_atomic(path, bytes) catch { e => fail err("failed writing '$path': ${io_text(e)}") }
+}
+
+priv fn report_json(mut j: J, r: DfmReport, parts: u64, unit: UnitScale, spec: Option<SpecReport>, heatmap: Option<str>) {
+    let ok = r.printable
+    if spec is .Some(s) && !s.passed { ok = false }
+    j.obj()
+    j.kbool("printable", ok)
+    j.kstr("printer_id", r.printer_id)
+    j.kstr("material_id", r.material_id)
+    j.kint("part_count", parts)
+    j.key("checked_pose")
+    r.checked_pose.json(mut j)
+    j.key("unit_scale")
+    unit.json(mut j)
+    r.checks_json(mut j)
+    r.issues_json(mut j, false)
+    j.kint("ams_swaps", r.stats.ams_swap_count)
+    j.knum("purge_grams", r.stats.purge_mass_g)
+    if spec is .Some(s) {
+        j.key("spec_report")
+        s.json(mut j)
+    }
+    j.kstr_some("heatmap_out", heatmap)
+    j.end()
+}
+
+priv fn tool_check(a: sculta.sheet.json.Node, roots: [str], mut j: J) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { sculta.Error, PrintError } {
+    let heatmap = full_arg(a, ["heatmap_out"])?
+    check_out(roots, heatmap)?
+    let o = DfmOptions {}
+    if str_arg(a, ["placement"])? is .Some(p) { o.placement = PlacementMode.parse(p)? }
+    o.nozzle_mm = num_arg(a, "nozzle")?
+    let spec = spec_arg(a, roots)?
+    let fits = fits_arg(a, roots)?
+    let w = job_of(a, roots)?
+    let r = w.mm.audit(w.printer, w.material, o)
+    let verdict: Option<SpecReport> = .None
+    if spec is .Some(c) {
+        verdict = .Some(verify_spec(w.mm.merged(), c, FitContext { printer_id: w.printer.id.clone(), nozzle_mm: o.nozzle_mm ?? w.printer.default_nozzle_mm, material_id: w.material.id.clone(), fits }))
+    }
+    let png = heatmap_of(w.mm, r, heatmap)?
+    report_json(mut j, r, w.mm.part_count(), w.unit, verdict, heatmap)
+    png
+}
+
+priv fn tool_prep(a: sculta.sheet.json.Node, roots: [str], mut j: J) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { sculta.Error, PrintError } {
+    let out = full_arg(a, ["out", "output", "out_path"])?
+    let heatmap = full_arg(a, ["heatmap_out"])?
+    check_out(roots, out)?
+    check_out(roots, heatmap)?
+    let w = job_of(a, roots)?
+    let (turned, r) = w.mm.auto_orient(w.printer, w.material, DfmOptions {})?
+    if out is .Some(p) {
+        save_out(p, turned.export_bytes(extension_of(p), w.printer, w.material, Export3mfOptions { part_name: turned.label.clone() })?)?
+    }
+    let png = heatmap_of(turned, r.report, heatmap)?
+    j.obj()
+    j.kbool("rotated_from_input", r.rotated)
+    j.kint("candidates_evaluated", r.candidates.len())
+    j.key("best")
+    r.candidates[r.best].json(mut j)
+    j.key("top_candidates")
+    j.arr()
+    let left: u64 = 3
+    for c in r.candidates {
+        if c.index == r.best || left == 0 { continue }
+        left -= 1
+        c.json(mut j)
+    }
+    j.end_arr()
+    j.key("report")
+    report_json(mut j, r.report, turned.part_count(), w.unit, .None, heatmap)
+    j.kstr_some("out", out)
+    j.kstr_some("heatmap_out", heatmap)
+    j.end()
+    png
+}
+
+priv fn tool_export(a: sculta.sheet.json.Node, roots: [str], mut j: J) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { sculta.Error, PrintError } {
+    let .Some(out) = full_arg(a, ["out", "output", "out_path"])? else { fail err("missing 'out' path") }
+    check_out(roots, .Some(out.clone()))?
+    let orient = false
+    if arg(a, "orient") is .Some(n) {
+        let .Bool(b) = n.v else { fail err("'orient' must be a boolean") }
+        orient = b
+    }
+    let o = DfmOptions { placement: .Fixed }
+    if str_arg(a, ["placement"])? is .Some(p) { o.placement = PlacementMode.parse(p)? }
+    let nozzle = num_arg(a, "nozzle")?
+    o.nozzle_mm = nozzle
+    let Job { mm, unit, printer, material } = job_of(a, roots)?
+    let e = build_export(move mm, out, orient, printer, material, move o, Export3mfOptions { nozzle_mm: nozzle })?
+    save_out(out, e.bytes)?
+    e.json(mut j, out, printer, material, "unit_scale", unit)
+}
+
+/// `text` with the keys of every object sorted.
+priv fn sorted(mut j: J, from: J) { if (try sculta.sheet.json.parse(from.text())).ok() is .Some(n) { j.node(n) } }
+
+priv fn tool_profiles(a: sculta.sheet.json.Node, roots: [str], mut j: J) needs { std.sys.Fs } fails { sculta.Error, PrintError } {
+    if arg(a, "fit") is .Some(fit) {
+        if !(fit.v is .Obj(_)) { fail err("'fit' must be an object") }
+        let (printer, material) = profiles_of(a, false)?
+        let nozzle = num_arg(a, "nozzle")? ?? printer.default_nozzle_mm
+        let shaft = fit_number(fit, "nominal_shaft_diameter_mm", "shaft_mm")?
+        let clearance = fit_number(fit, "radial_clearance_mm", "clearance_mm")?
+        let bore = BoreOrientation.parse(fit.str_of("orientation") ?? "vertical")?
+        resolve_bore_fit(fits_arg(a, roots)?, printer.id, nozzle, material.id, bore, shaft, clearance)?.json(mut j)
+        return
+    }
+    let tech: Option<Tech> = .None
+    if str_arg(a, ["tech", "technology"])? is .Some(t) { tech = .Some(parse_tech(t)?) }
+    let printer = full_arg(a, ["printer", "printer_id"])?
+    let material = full_arg(a, ["material", "material_id"])?
+    let detail: str = (str_arg(a, ["detail"])? ?? "summary").trim().lower()
+    if detail != "summary" && detail != "full" { fail err("'detail' must be 'summary' or 'full', got '$detail'") }
+    let all = J.new()
+    if printer.is_some() || material.is_some() {
+        all.obj()
+        if printer is .Some(id) {
+            let .Some(p) = get_printer(id) else { fail unknown_printer(id) }
+            all.key("printer")
+            p.json(mut all)
+        }
+        if material is .Some(id) {
+            let .Some(m) = get_material(id) else { fail unknown_material(id) }
+            all.key("material")
+            m.json(mut all)
+        }
+        all.end()
+    } else if detail == "full" {
+        profiles_json(mut all, tech)
+    } else {
+        profiles_brief(mut j, tech)
+        return
+    }
+    sorted(mut j, all)
+}
+
+priv fn fit_number(fit: sculta.sheet.json.Node, key: str, short: str) -> f64 fails { sculta.Error } {
+    let at = sculta.sheet.json.get(fit, key)
+    if (fit.f64_of(if at.is_some() { key } else { short })) is .Some(x) { return x }
+    fail err("'fit.$key' (or '$short') is required")
+}
+
+/// Run a tool: its text, whether it failed, and a picture to show.
+priv fn call_tool(name: str, a: sculta.sheet.json.Node, roots: [str]) -> (str, bool, Option<Vec<u8>>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let j = J.new()
+    let png: Option<Vec<u8>> = .None
+    run_tool(name, a, roots, mut j, mut png) catch {
+        sculta.Error { msg } => return ("ERR: $msg", true, .None),
+        PrintError { msg, .. } => return ("ERR: $msg", true, .None),
+    }
+    (j.text(), false, move png)
+}
+
+priv fn run_tool(name: str, a: sculta.sheet.json.Node, roots: [str], mut j: J, mut png: Option<Vec<u8>>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { sculta.Error, PrintError } {
+    if !(a.v is .Obj(_)) { fail err("'arguments' must be an object") }
+    match name {
+        "print_check" => { png = tool_check(a, roots, mut j)? }
+        "print_prep" => { png = tool_prep(a, roots, mut j)? }
+        "print_export" => tool_export(a, roots, mut j)?,
+        "print_profiles" => tool_profiles(a, roots, mut j)?,
+        _ => { fail err("unknown tool '$name'") }
+    }
+}
+
+priv fn rpc_error(code: str, msg: str, id: str) -> str {
+    let j = J.new()
+    j.obj()
+    j.key("error")
+    j.obj()
+    j.key("code")
+    j.raw(code)
+    j.kstr("message", msg)
+    j.end()
+    j.key("id")
+    j.raw(id)
+    j.kstr("jsonrpc", "2.0")
+    j.end()
+    j.text()
+}
+
+/// Where each tool call is noted, one JSON line per call.
+pub struct Journal {
+    pub path: Option<str> = .None
+    pub calls: u64 = 0
+    pub failed: bool = false
+    pub warned: bool = false
+}
+
+priv fn Journal.note(mut g: Journal, tool: str, args: sculta.sheet.json.Node, text: str, failed: bool, started: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let .Some(path) = g.path else { return }
+    g.calls += 1
+    let retry = g.failed && !failed
+    g.failed = failed
+    let ms = (std.sys.Clock.now() - started).to_f64() / 1e6
+    let input: u64 = 0
+    if args.str_of("input") is .Some(s) { input = s.len() }
+    let lines = text.lines()
+    let j = J.new()
+    j.obj()
+    j.key("args")
+    j.node(args)
+    j.kint("images", 0)
+    j.knum("ms", (ms * 100.0).round() / 100.0)
+    j.kbool("ok", !failed)
+    j.kstr("rec", "r${g.calls}")
+    j.kint("rev", 0)
+    j.kstr("server", "sculta-print")
+    j.kbool("stale_export", false)
+    j.kbool("stale_render", false)
+    j.kstr("summary", if lines.len() > 0 { lines[0] } else { "" })
+    j.key("telemetry")
+    j.obj()
+    j.kint("args_bytes", sculta.sheet.json.compact(args).len())
+    j.kint("code_bytes", input)
+    j.kint("image_bytes", 0)
+    j.kstrs("image_dims", [])
+    j.kbool("is_retry", retry)
+    j.kint("resp_text_bytes", text.len())
+    j.end()
+    j.kstr("text", text)
+    j.kstr("tool", tool)
+    j.end()
+    j.o.push_byte('\n')
+    append(path, j.o) catch { e => {
+        if !g.warned { std.sys.Stdio.eprintln("WARN: could not write MCP journal '$path': ${io_text(e)}") }
+        g.warned = true
+    } }
+}
+
+priv fn append(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = sculta.import.parent_dir(path)
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+/// The answer to one line, or nothing for a blank line or a notification.
+pub fn answer(line: str, roots: [str], mut log: Journal) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let text = line.trim()
+    if text.is_empty() { return .None }
+    let started = std.sys.Clock.now()
+    let req = sculta.sheet.json.parse(text) catch { sculta.Error { msg } => return .Some(rpc_error("-32700", "parse error: $msg", "null")) }
+    let .Obj(fields) = req.v else { return .Some(rpc_error("-32600", "invalid request: expected JSON object", "null")) }
+    let .Some(at) = sculta.sheet.json.get(req, "id") else { return .None }
+    let id = sculta.sheet.json.compact(fields[at].node)
+    let method = req.str_of("method") ?? ""
+    let body = ""
+    match method {
+        "initialize" => { body = "{\"capabilities\":{\"tools\":{}},\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"sculta-print-mcp\",\"version\":\"$VERSION\"}}" }
+        "ping" => { body = "{}" }
+        "tools/list" => { body = "{\"tools\":${TOOLS.replace("\n", "")}}" }
+        "tools/call" => {
+            let none = sculta.sheet.json.null()
+            let params = arg(req, "params") ?? none
+            let args = arg(params, "arguments") ?? none
+            let name = params.str_of("name") ?? ""
+            let is_call = params.v is .Obj(_)
+            if !is_call || name.trim().is_empty() {
+                log.note(name, args, "", true, started)
+                return .Some(rpc_error("-32602", if is_call { "invalid params: missing non-empty tool 'name'" } else { "invalid params: expected object" }, id))
+            }
+            let empty = sculta.sheet.json.obj([])
+            let given: view sculta.sheet.json.Node = if args.v is .Null { empty } else { args }
+            let (said, failed, png) = call_tool(name, given, roots)
+            log.note(name, args, said, failed, started)
+            let j = J.new()
+            j.obj()
+            j.key("content")
+            j.arr()
+            j.obj()
+            j.kstr("text", said)
+            j.kstr("type", "text")
+            j.end()
+            if png is .Some(p) {
+                j.obj()
+                j.kstr("data", sculta.codecs.base64_encode(p))
+                j.kstr("mimeType", "image/png")
+                j.kstr("type", "image")
+                j.end()
+            }
+            j.end_arr()
+            j.kbool("isError", failed)
+            j.end()
+            body = j.text()
+        }
+        _ => { return .Some(rpc_error("-32601", "method not found: $method", id)) }
+    }
+    .Some("{\"id\":$id,\"jsonrpc\":\"2.0\",\"result\":$body}")
+}
+
+/// Take `--log PATH` or `--log=PATH` out of `args`; `env_log` counts without one.
+pub fn take_log(args: [str], env_log: Option<str>, mut rest: Vec<str>) -> Option<str> fails { PrintError } {
+    let path: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let s = args[i]
+        i += 1
+        if s == "--log" {
+            let v: str = if i < args.len() { args[i].trim().clone() } else { "" }
+            if v.is_empty() { fail usage("--log requires a file path") }
+            path = .Some(v)
+            i += 1
+        } else if s.starts_with("--log=") {
+            let v: str = s[6..].trim().clone()
+            if v.is_empty() { fail usage("--log= requires a non-empty file path") }
+            path = .Some(v)
+        } else {
+            rest.push(s.clone())
+        }
+    }
+    if path.is_some() { return path }
+    if env_log is .Some(v) && !v.trim().is_empty() { return .Some(v.trim().clone()) }
+    .None
+}
+
+/// Serve until standard input ends.
+pub fn run_mcp(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { PrintError } {
+    let rest: Vec<str> = []
+    let log = Journal { path: take_log(args, std.sys.Env.var("SCULTA_MCP_LOG"), mut rest)? }
+    let roots = sculta.fs_roots.parse_mcp_root_args(rest, std.sys.Env.var(sculta.fs_roots.ROOT_ENV)) catch { sculta.Error { msg } => fail usage(msg) }
+    sculta.sheet.json.serve() { line => answer(line, roots, mut log) } catch { e => fail runtime("I/O error: ${io_text(e)}") }
+}

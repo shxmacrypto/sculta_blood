@@ -1,0 +1,171 @@
+namespace sculta.lang
+
+priv fn lint_of(src: str, opts: sculta.invariants.LintOptions) -> sculta.invariants.LintReport needs { std.sys.Fs, std.sys.Clock } fails { sculta.Error } {
+    let s = strict()
+    let _ = eval_script(mut s, .Pipe, src)?
+    s.lint(opts)
+}
+
+priv fn usual() -> sculta.invariants.LintOptions { sculta.invariants.LintOptions {} }
+
+/// The codes a script is linted with, each once, in order; "clean" for a report without findings.
+priv fn codes(src: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { sculta.Error } {
+    let out: Vec<str> = []
+    for f in lint_of(src, usual())?.findings { if !out.contains(f.code) { out.push(f.code.clone()) } }
+    if out.is_empty() { "clean" } else { std.text.join(out, " ") }
+}
+
+priv fn wrong_codes(rows: [(str, str)]) -> str needs { std.sys.Fs, std.sys.Clock } fails { sculta.Error } {
+    let out = ""
+    for (src, want) in rows {
+        let got = codes(src)?
+        if got != want { out.push("$src\n  got $got, want $want\n") }
+    }
+    out
+}
+
+test "lint: every kind of mistake is named" {
+    provide { std.sys.Host } {
+        let rows: [(str, str); 7] = [
+            ("a = box(1, 1, 1) | add(box(1, 1, 1, at=(4, 0, 0)))", "FLOATING_SHELL"),
+            ("sheet = box(10, 10, 0.02)", "THIN_WALL EXTREME_ASPECT"),
+            ("needle = box(25, 0.5, 0.5)", "EXTREME_ASPECT"),
+            ("a = box(2, 2, 1, z0=0)\nb = box(2, 2, 1, z0=1.0005)", "GRAZING_GAP"),
+            ("a = box(2, 2, 2, at=(0, 0, 0))\nb = box(2, 2, 2, at=(1, 0, 0))", "PART_INTERSECTION"),
+            ("block = box(3, 3, 1) | cut(cyl(0.4, 2, segs=24))\npin = cyl(0.6, 1.4, segs=24)", "PART_INTERSECTION"),
+            ("b = box(2, 2, 2)", "clean"),
+        ]
+        let wrong = wrong_codes(rows)?
+        assert wrong == ""
+        assert lint_of(rows[3].0, usual())?.contacts[0].kind == .NearGap
+        assert lint_of(rows[4].0, usual())?.contacts[0].kind == .Intersecting
+        let raw = lint_of(rows[6].0, sculta.invariants.LintOptions { include_raw_box: true })?
+        assert !raw.clean && (raw.critique_text() ?? "").contains("lint[INFO|RAW_BOX]: b:")
+    }
+}
+
+test "lint: copies that were asked for do not float, stray bodies do" {
+    provide { std.sys.Host } {
+        let pair = "box(1,1,1, at=[(0,0,0),(3,0,0)])"
+        let stray = "box(1,1,1) | add(box(1,1,1,at=(0,0,5)))"
+        let rows: [(str, str); 14] = [
+            ("units(\"mm\")\np = cyl(0.3,0.32, at=[[0,0,0],[3,0,0],[6,0,0]])", "clean"),
+            ("p = $pair | move(0,1,0)", "clean"),
+            ("_p = $pair\ninst(_p, at=(0,0,0))", "clean"),
+            ("p = cyl(0.3,0.32) | add(cyl(0.3,0.32, at=(3,0,0)))", "FLOATING_SHELL"),
+            ("p = $pair | add($pair | move(0,4,0))", "FLOATING_SHELL"),
+            ("p = box(10,10,0.02, at=[(0,0,0),(12,0,0)])", "THIN_WALL EXTREME_ASPECT"),
+            ("p = box(1,1,1) | array(6,(2,0,0),union=false)", "clean"),
+            ("p = box(1,1,1) | radial(6,r=4,union=false)", "clean"),
+            ("p = box(1,1,1) | pattern_linear(3,(2,0,0),union=false) | array(2,(0,3,0),union=false)", "clean"),
+            ("p = box(1,1,1,at=[(0,0,0),(0,0,3)]) | pattern_radial(4,r=3,union=false)", "clean"),
+            ("p = $stray | array(3,(2,0,0),union=false)", "FLOATING_SHELL"),
+            ("p = box(1,1,1) | radial(4,r=3,union=false) | add(box(1,1,1,at=(0,0,5)))", "FLOATING_SHELL"),
+            ("p = box(1,1,1) | array(3,(2,0,0),union=true)", "FLOATING_SHELL"),
+            ("p = box(10,10,0.02) | array(2,(12,0,0),union=false)", "THIN_WALL EXTREME_ASPECT"),
+        ]
+        let wrong = wrong_codes(rows)?
+        assert wrong == ""
+    }
+}
+
+test "lint: gears, shafts, cards and letters that fit are clean" {
+    provide { std.sys.Host } {
+        let wheel = "units(\"mm\")\nwheel = gear(40, module=2, h=8, bore=5) | rot(0, 0, 180 / 40)\n"
+        let rows: [(str, str); 6] = [
+            ("${wheel}shaft = cyl(5, 20) | rot(0, 0, 180 / 40)", "clean"),
+            ("${wheel}shaft = cyl(4.9, 20)", "clean"),
+            ("${wheel}shaft = cyl(5, 20)", "PART_INTERSECTION"),
+            ("units(\"mm\")\npcb = box(100, 80, 1.6)", "clean"),
+            ("units(\"mm\")\ncard = box(120, 80, 1.0)", "clean"),
+            ("units(\"mm\")\nm = 1.5\np = gear(12, module=m, h=8, bore=3, z0=0)\nw = gear(36, module=m, h=8, bore=6, z0=0) | rot(0, 0, 180/36) | move(m*(12+36)/2, 0, 0)", "clean"),
+        ]
+        let wrong = wrong_codes(rows)?
+        assert wrong == ""
+        assert !lint_of(rows[4].0, sculta.invariants.LintOptions.for_profile(.Print))?.clean
+        assert !codes("lbl = text3d(\"SCULTA\", height=1.0, depth=0.2)")?.contains("FLOATING_SHELL")
+    }
+}
+
+test "lint: parts used up by a later step are left out, siblings and clashes are not" {
+    provide { std.sys.Host } {
+        let bracket = """
+plate = box(2.0, 1.0, 0.4, at=(0, 0, -0.8))
+wall = box(0.4, 1.0, 2.0, at=(-0.8, 0, 0))
+h1 = cyl(0.25, 0.8, segs=32, at=(0.4, 0, -0.8))
+h2 = cyl(0.25, 0.8, segs=32, axis=x, at=(-0.8, 0, 0.4))
+bracket = plate | add(wall) | cut(h1) | cut(h2)
+"""
+        let s = scene_of(bracket)?
+        for n in ["plate", "wall", "h1", "h2"] { assert s.is_consumed_operand(n) }
+        assert !s.is_consumed_operand("bracket") && codes(bracket)? == "clean"
+        assert lint_of(bracket, sculta.invariants.LintOptions { include_consumed_helpers: true })?.contacts.len() > 0
+
+        let chain = scene_of("raw = box(4, 2, 0.5)\nbev = raw | bevel(vertical, 0.2, segs=2)\nout = bev | cut(cyl(0.4, 2))")?
+        assert std.text.join(chain.consumed_helper_names(), " ") == "bev raw" && chain.lint(usual()).clean
+        let legs = scene_of("leg_l = cyl(0.4, 3, segs=20) | move(-2, 0, 0)\nleg_r = leg_l | move(4, 0, 0)\nleg_c = leg_l | bevel(top_rim, 0.05) | move(0, 3, 0)")?
+        assert !legs.is_consumed_operand("leg_l") && legs.lint(usual()).clean
+        assert codes("a = box(2, 2, 2)\nb = a | move(0.5, 0, 0)")? == "PART_INTERSECTION"
+
+        // A refused statement and a helper leave the part in the scene.
+        let bare = scene_of("a = box(2, 2, 2)")?
+        assert put(mut bare, "a | add(box(2, 2, 2, at=(0.5, 0, 0)))") != ""
+        assert !bare.is_consumed_operand("a")
+        assert put(mut bare, "_tmp = a | add(box(2, 2, 2, at=(0.5, 0, 0)))") == "" && !bare.is_consumed_operand("a")
+    }
+}
+
+test "lint: an intent turns a warning into a remark" {
+    provide { std.sys.Host } {
+        let r = lint_of("""
+ground = box(10, 10, 1, z0=-1)
+rock = sphere(0.5, at=(0, 0, 0.2)) | intent("seated")
+wall = box(20, 1, 5, at=(0, 0, 2.5))
+trim = box(1, 1, 1, at=(0, 1.004, 2.5)) | intent("reveal")
+cove = box(600, 400, 1, at=(0, -500, 0)) | intent("display")
+drawers = box(1, 1, 1, at=(0, 10, 0)) | array(6, (2, 0, 0), union=false)
+""", usual())?
+        assert r.clean && !r.has_warnings()
+        let seen: Vec<str> = [f.code.clone() for f in r.findings]
+        assert seen.contains("PART_INTERSECTION") && seen.contains("THIN_WALL")
+    }
+}
+
+test "lint: the visual profile lets small hardware sit in a part but still lists the contact" {
+    provide { std.sys.Host } {
+        let src = "p1 = box(20, 20, 10, at=(0, 0, 5))\np2 = cyl(1.2, 4, at=(0, 0, 9.5))"
+        assert codes(src)? == "PART_INTERSECTION"
+        let r = lint_of(src, sculta.invariants.LintOptions.for_profile(.Visual))?
+        for f in r.findings { assert f.code != "PART_INTERSECTION" }
+        assert r.contacts.len() == 1 && r.contacts[0].kind == .Intersecting
+    }
+}
+
+test "lint: contacts reach instances and large scenes, and a full budget says nothing" {
+    provide { std.sys.Host } {
+        let src = "body=box(3,3,3,at=(5,0,0))\n_pin=box(1,1,1)\ninst(_pin, at=(5,0,0), name=\"pin\")\n"
+        for i in 0..64 { src.push("other$i=box(1,1,1,at=(${20 + i * 2},0,0))\n") }
+        let r = lint_of(src, usual())?
+        assert r.contacts.len() == 1 && r.contacts[0].a == "body" && r.contacts[0].b == "pin" && r.contacts[0].kind == .Intersecting
+        assert codes("_p=box(1,1,1)\ninst(_p,at=[(0,3*i,0) for i in range(65)])")? == "clean"
+        // 91 overlapping boxes make 4,095 pairs. One more pair fills the budget exactly.
+        let full = lint_of("_p=box(1,1,1)\ninst(_p,at=[(0.01*i,0,0) for i in range(91)])\na=box(1,1,1,at=(10,0,0))\nb=box(1,1,1,at=(11,0,0))", usual())?
+        assert full.contacts.len() == 4096
+        for f in full.findings { assert f.code != "CONTACT_CHECK_INCOMPLETE" }
+    }
+}
+
+test "lint: a wrinkled seam under subsurf is reported, a creased one is not" {
+    provide { std.sys.Host } {
+        let blob = "_blob = ellipsoid(1.3, 1.2, 1.1, segs=48, rings=24) | add(capsule(0.5, 1.2, segs=32) | rot(0, 40, 0), at=(1, 0.13, 0.35))\n"
+        let s = strict()
+        let seen = eval_script(mut s, .Pipe, "${blob}blob = _blob | subsurf(1)")?
+        assert seen.warnings.len() == 1 && seen.warnings[0].contains("crease=true") && seen.warnings[0].contains("crease=20")
+        let found: Vec<str> = [f.code.clone() for f in s.lint(usual()).findings]
+        assert found.contains("SUBSURF_SEAM_WRINKLE")
+        let creased = strict()
+        assert eval_script(mut creased, .Pipe, "${blob}blob = _blob | subsurf(1, crease=true)")?.warnings.len() == 0
+        let (convex, concave) = sculta.ops.count_sharp_dihedral_edges(creased.get_part("blob")?, 15.0)
+        assert convex == 0 && concave > 0
+    }
+}

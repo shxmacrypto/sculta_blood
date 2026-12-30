@@ -1,0 +1,163 @@
+/// Shapes and readers shared by the tests of this namespace.
+namespace sculta.print
+
+priv fn block(sx: f64, sy: f64, sz: f64, x: f64, y: f64, z: f64) -> sculta.mesh.PolyMesh {
+    let m = sculta.primitives.make_box(sx, sy, sz, 1)
+    m.translate(sculta.math.v3(x, y, z))
+    m
+}
+
+priv fn join(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh) -> sculta.mesh.PolyMesh fails { sculta.Error } { sculta.boolean.boolean_op(a, b, .Union, .None, 9)? }
+priv fn carve(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh) -> sculta.mesh.PolyMesh fails { sculta.Error } { sculta.boolean.boolean_op(a, b, .Difference, .None, 9)? }
+
+/// Out through STL and back in.
+priv fn via_stl(m: sculta.mesh.PolyMesh) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    sculta.import.import_mesh_bytes(sculta.export.export_mesh_bytes(m, "stl")?, "stl")?
+}
+
+/// Turn a profile drawn in XY and extruded along Z upright.
+priv fn stand(mut m: sculta.mesh.PolyMesh) {
+    for i in 0..m.verts.len() {
+        let v = m.verts[i]
+        m.verts[i] = sculta.math.v3(v.x, -v.z, v.y)
+    }
+}
+
+/// Check with the default settings.
+priv fn look(m: sculta.mesh.PolyMesh, printer: str, material: str) -> DfmReport fails { PrintError } { look_with(m, printer, material, DfmOptions {})? }
+priv fn look_with(m: sculta.mesh.PolyMesh, printer: str, material: str, o: DfmOptions) -> DfmReport fails { PrintError } {
+    let (p, f) = resolve_profiles(printer, .Some(material.clone()))?
+    audit_mesh(m, p, f, o)
+}
+priv fn look_scene(s: sculta.scene.Scene, printer: str, material: str, o: DfmOptions) -> DfmReport fails { PrintError } {
+    let (p, f) = resolve_profiles(printer, .Some(material.clone()))?
+    audit_scene(s, p, f, o)
+}
+priv fn look_input(l: LoadedInput, printer: str, material: str) -> DfmReport fails { PrintError } {
+    let (p, f) = resolve_profiles(printer, .Some(material.clone()))?
+    l.audit(p, f, DfmOptions {})
+}
+priv fn turn(m: sculta.mesh.PolyMesh, printer: str) -> OrientResult fails { PrintError } {
+    let (p, f) = resolve_profiles(printer, .Some("PLA"))?
+    auto_orient(m, p, f, DfmOptions {})?
+}
+
+/// Smallest wall found, or infinity.
+priv fn thinnest(r: DfmReport) -> f64 { r.stats.min_wall_measured_mm ?? std.f64.INFINITY }
+priv fn mentions(r: DfmReport, c: Check, word: str) -> bool {
+    for i in r.issues { if i.check == c && i.message.contains(word) { return true } }
+    false
+}
+priv fn close_to(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() < tol }
+
+/// The value at a dotted path of a JSON text, compact; empty when there is none.
+priv fn jat(text: str, path: str) -> str {
+    let root = sculta.sheet.json.parse(text) catch { sculta.Error => return "not json" }
+    let n = root
+    for step in path.split(".") {
+        let next: Option<sculta.sheet.json.Node> = .None
+        if n.v is .Arr(items) {
+            let i = std.num.parse_u64(step) catch { std.Malformed => return "", std.Overflow => return "" }
+            if i < items.len() { next = .Some(items[i].clone()) }
+        } else if n.v is .Obj(fields) {
+            if sculta.sheet.json.get(n, step) is .Some(i) { next = .Some(fields[i].node.clone()) }
+        }
+        let .Some(found) = next else { return "" }
+        n = found
+    }
+    sculta.sheet.json.compact(n)
+}
+priv fn jnum(text: str, path: str) -> f64 { std.num.parse_f64(jat(text, path)) catch { std.Malformed => std.f64.NAN } }
+priv fn jstr(text: str, path: str) -> str {
+    let raw = jat(text, path)
+    let n = sculta.sheet.json.parse(raw) catch { sculta.Error => return "" }
+    if n.v is .Str(s) { s.clone() } else { "" }
+}
+/// Number of items of the array at `path`.
+priv fn jlen(text: str, path: str) -> u64 {
+    let n = sculta.sheet.json.parse(jat(text, path)) catch { sculta.Error => return 0 }
+    if n.v is .Arr(items) { items.len() } else { 0 }
+}
+priv fn quoted(s: str) -> str {
+    let j = J.new()
+    j.str(s)
+    j.text()
+}
+priv fn count_of(text: str, word: str) -> u64 { text.split(word).len() - 1 }
+
+/// Run a command line. Standard output, or the message of the failure, and the exit status.
+priv fn cli(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let out = ""
+    let status = run(args, mut out) catch { PrintError { usage: wrong, msg } => {
+        out = msg
+        if wrong { 2 } else { 1 }
+    } }
+    (status, out)
+}
+/// The same with `input` on standard input.
+priv fn cli_on(args: [str], input: [u8]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(input)
+        cli(args)
+    }
+}
+
+/// Methods and names in the directory of a ZIP file, `8 name` per line.
+priv fn zip_list(b: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i + 46 <= b.len() {
+        if b[i] == 'P' && b[i + 1] == 'K' && b[i + 2] == 1 && b[i + 3] == 2 {
+            let n = u16_at(b, i + 28)
+            let name = std.text.from_utf8_slice(b[i + 46..i + 46 + n]) catch { std.Malformed => "?" }
+            out.push("${u16_at(b, i + 10)} $name")
+            i += 46 + n
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+/// One file of a ZIP archive as text; its checksum is verified on the way.
+priv fn unzipped(b: [u8], name: str) -> str fails { sculta.Error } {
+    for e in sculta.codecs.read_zip_entries(b, 1 << 28)? {
+        if e.name == name { return std.text.from_utf8_slice(e.data) catch { std.Malformed => "binary" } }
+    }
+    fail err("no $name in the archive")
+}
+priv fn png_size(b: [u8]) -> (u64, u64) {
+    if b.len() < 33 || b[0] != 0x89 || b[1] != 'P' || b[2] != 'N' || b[3] != 'G' || b[12] != 'I' || b[13] != 'H' { return (0, 0) }
+    (b[18].to_u64() << 8 | b[19].to_u64(), b[22].to_u64() << 8 | b[23].to_u64())
+}
+
+priv fn push_le32(mut o: Vec<u8>, v: u64) { for k in 0..4 { o.push((v >> (8 * k) & 255).to_u8()) } }
+priv fn glb_of(json: str, bin: [u8]) -> Vec<u8> {
+    let text = json.clone()
+    while text.len() % 4 != 0 { text.push(" ") }
+    let data: Vec<u8> = [b for b in bin]
+    while data.len() % 4 != 0 { data.push(0) }
+    let o: Vec<u8> = std.bytes.of_str("glTF")
+    push_le32(mut o, 2)
+    push_le32(mut o, 28 + text.len() + data.len())
+    push_le32(mut o, text.len())
+    push_le32(mut o, 0x4E4F_534A)
+    for b in std.bytes.of_str(text) { o.push(b) }
+    push_le32(mut o, data.len())
+    push_le32(mut o, 0x004E_4942)
+    for b in data { o.push(b) }
+    o
+}
+priv const FAR_OFFSET_GLB: str = """
+    {"asset":{"version":"2.0"},"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+    "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","byteOffset":18446744073709551610}],
+    "bufferViews":[{"buffer":0,"byteOffset":10,"byteLength":36}]}
+    """
+priv const HUGE_COUNT_GLB: str = """
+    {"asset":{"version":"2.0"},"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}],
+    "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},
+    {"bufferView":0,"componentType":5125,"count":4611686018427387904,"type":"SCALAR"}],
+    "bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36}]}
+    """
+
+priv fn add_points(mut m: sculta.mesh.PolyMesh, pts: [(f64, f64, f64)]) { for p in pts { let _ = m.add_vert(sculta.math.v3(p.0, p.1, p.2)) } }
+priv fn add_faces(mut m: sculta.mesh.PolyMesh, faces: [Vec<u32>]) { for f in faces { let _ = m.add_face(f, 1) } }

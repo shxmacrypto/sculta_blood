@@ -1,0 +1,148 @@
+/// The engine process of the HTTP server. A Blood trap ends the process it happens in, so each
+/// worker of the server hands its POST requests to a process of its own. When that one dies, the
+/// client gets a 500 and the next request starts another.
+///
+/// Parent to engine: `METHOD TARGET BODYLEN\n` and the body.
+/// Engine to parent: `STATUS REASONLEN TYPELEN HEADERLEN BODYLEN\n` and those four.
+namespace sculta.server
+
+/// What one worker of the server holds.
+priv struct Engine {
+    /// This program; without it the requests run in the server itself.
+    program: Option<str>
+    /// The running engine, if any.
+    child: Vec<std.sys.PipeChild>
+}
+
+priv fn new_engine(program: Option<str>) -> Engine { Engine { program: program.clone(), child: Vec.new_linear() } }
+
+priv fn stop_engine(move e: Engine) needs { std.sys.Process } {
+    e.child.drain_with({ move child => std.sys.PipeChild.abort(move child) })
+}
+
+/// The routes that run a script are the ones that can trap.
+priv fn runs_script(method: str, target: str) -> bool {
+    let question = target.find("?") ?? target.len()
+    let path = target[0..question]
+    method == "POST" && (path == "/v1/eval" || path == "/v1/process")
+}
+
+priv fn dispatch(mut e: Engine, method: str, target: str, body: [u8], workers: u64) -> Response needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if e.program.is_none() || !runs_script(method, target) { return route(method, target, body, workers) }
+    ask(mut e, method, target, body)
+}
+
+priv fn engine_failure(problem: str) -> Response { refusal(500, "Internal Server Error", problem) }
+
+priv fn ask(mut e: Engine, method: str, target: str, body: [u8]) -> Response needs { std.sys.Process, std.sys.Stdio } {
+    // An engine that was idle may be gone; a fresh one is started before the request is sent.
+    if e.child.is_empty() {
+        let program: str = e.program.clone() ?? ""
+        let none: Vec<str> = []
+        let spawned = try { sculta.cli.spawn_worker(program, "serve", none)? } catch {
+            std.sys.IoError { kind, .. } => {
+                sculta.cli.err_line("WARN: Sculta could not start its engine process: ${sculta.cli.os_reason(kind)}")
+                return engine_failure("internal error: the engine could not be started")
+            },
+        }
+        e.child.push_linear(move spawned)
+    }
+    let child = try { e.child.pop_linear()? } catch {
+        std.NotFound => return engine_failure("internal error: the engine could not be started")
+    }
+    match ask_child(mut child, method, target, body) {
+        .Some(response) => {
+            e.child.push_linear(move child)
+            response
+        },
+        .None => {
+            std.sys.PipeChild.abort(move child)
+            engine_failure("internal error: the engine stopped while handling this request")
+        },
+    }
+}
+
+priv fn ask_child(mut child: std.sys.PipeChild, method: str, target: str, body: [u8]) -> Option<Response> needs { std.sys.Process } {
+    let head = "$method $target ${body.len()}\n"
+    try {
+        child.write_all(std.bytes.of_str(head).view_of())?
+        child.write_all(body)?
+    } catch { std.sys.IoError { .. } => return .None }
+    let got = std.bytes.Bytes.new()
+    loop {
+        if response_of(got.view_of()) is .Some(response) { return .Some(response) }
+        let n = (try child.read_some(mut got)).ok() ?? 0
+        if n == 0 { return .None }
+    }
+}
+
+/// The first line of `data` as words and where the rest starts.
+priv fn head_line(data: [u8]) -> Option<(Vec<str>, u64)> {
+    let end: u64 = 0
+    while end < data.len() && data[end] != '\n' { end += 1 }
+    if end == data.len() { return .None }
+    let .Ok(line) = try std.text.from_utf8_slice(data[0..end]) else { return .None }
+    .Some((line.split(" "), end + 1))
+}
+
+priv fn number(text: str) -> u64 { (try std.num.parse_u64(text)).ok() ?? 0 }
+
+priv fn text_of(data: [u8]) -> str { (try std.text.from_utf8_slice(data)).ok() ?? "" }
+
+priv fn response_frame(r: Response) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(r.body.len() + 256)
+    out.push_str("${r.status} ${r.reason.len()} ${r.content_type.len()} ${r.headers.len()} ${r.body.len()}\n")
+    out.push_str(r.reason)
+    out.push_str(r.content_type)
+    out.push_str(r.headers)
+    out.push_bytes(r.body.view_of())
+    out
+}
+
+/// The response in `data`, once all of it is there.
+priv fn response_of(data: [u8]) -> Option<Response> {
+    let .Some(head) = head_line(data) else { return .None }
+    if head.0.len() != 5 { return .None }
+    let at = head.1
+    let reason_end = at + number(head.0[1])
+    let type_end = reason_end + number(head.0[2])
+    let headers_end = type_end + number(head.0[3])
+    let body_end = headers_end + number(head.0[4])
+    if data.len() < body_end { return .None }
+    let body = std.bytes.Bytes.with_capacity(body_end - headers_end)
+    body.push_bytes(data[headers_end..body_end])
+    .Some(Response {
+        status: (number(head.0[0]) & 0xFFFF).to_u16(),
+        reason: text_of(data[at..reason_end]),
+        content_type: text_of(data[reason_end..type_end]),
+        headers: text_of(data[type_end..headers_end]),
+        body: std.bytes.Bytes.into_vec(move body),
+    })
+}
+
+/// The engine process: answer the server's requests until it closes the pipe.
+pub fn serve_engine(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let fault = std.sys.Env.var(sculta.cli.FAULT_VAR) ?? ""
+    let data = std.bytes.Bytes.new()
+    loop {
+        loop {
+            if request_length(data.view_of()) is .Some(total) && data.len() >= total { break }
+            let got = (try std.sys.Stdio.read_in(mut data)).ok() ?? 0
+            if got == 0 { return 0 }
+        }
+        let .Some(head) = head_line(data.view_of()) else { return 0 }
+        let body = data.view_of()[head.1..head.1 + number(head.0[2])]
+        if !fault.is_empty() && text_of(body).contains(fault) { assert false }
+        let response = route(head.0[0], head.0[1], body, 1)
+        let frame = response_frame(response)
+        try { std.sys.Stdio.write_out(frame.view_of())? } catch { std.sys.IoError { .. } => return 0 }
+        data.clear()
+    }
+}
+
+/// How long the request at the start of `data` is, once its first line is there.
+priv fn request_length(data: [u8]) -> Option<u64> {
+    let .Some(head) = head_line(data) else { return .None }
+    if head.0.len() != 3 { return .None }
+    .Some(head.1 + number(head.0[2]))
+}

@@ -112,6 +112,8 @@ PolyMesh.scale(mut m: PolyMesh, s: sculta.math.Vec3)
 PolyMesh.set_smooth_spans(mut m: PolyMesh, move spans: Vec<SmoothSpan>)
 PolyMesh.set_tangent_mode(mut m: PolyMesh, mode: Option<TangentMode>)
 PolyMesh.translate(mut m: PolyMesh, delta: sculta.math.Vec3)
+display(x: f64) -> str
+display32(x: f32) -> str
 ```
 
 ## sculta.op_cache

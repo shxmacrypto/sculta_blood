@@ -1,0 +1,107 @@
+namespace sculta.lang
+
+priv fn within(x: f32, lo: f64, hi: f64) -> bool { x.to_f64() >= lo - 1e-5 && x.to_f64() <= hi + 1e-5 }
+
+test "surface: uv() and vcolor() take a lambda or a macro" {
+    provide { std.sys.Host } {
+        let s = scene_of("""
+def wood_uv(p, n) = (0.55 + 0.40 * clamp(p[1] + 0.5, 0, 1), p[0] * 2.0)
+board = box(2.0, 0.4, 0.1)
+  | uv(fn=(p, n) -> (0.25 + 0.5 * clamp(p[0] + 1.0, 0, 2) / 2.0, p[1] + 0.5))
+  | vcolor(fn=(p, n) -> (0.2 + 0.6 * clamp(n[2], 0, 1), 0.4, 0.3, clamp(p[2] + 0.5, 0, 1)))
+crate = box(2.0, 0.4, 0.1) | uv(fn=wood_uv) | vcolor(fn=p -> (clamp(p[0] + 1.0, 0, 1), 0.5, 0.25, 0.8))
+""")?
+        let b = s.get_part("board")?
+        assert b.uvs.len() == b.corners.len() && b.colors.len() == b.corners.len()
+        for uv in b.uvs { assert within(uv[0], 0.25, 0.75) }
+        for c in b.colors { assert within(c[0], 0.2, 0.8) && within(c[1], 0.4, 0.4) && within(c[2], 0.3, 0.3) && within(c[3], 0.0, 1.0) }
+        let c = s.get_part("crate")?
+        assert c.uvs.len() == c.corners.len() && c.colors.len() == c.corners.len()
+        for uv in c.uvs { assert within(uv[0], 0.55, 0.95) }
+        for x in c.colors { assert within(x[1], 0.5, 0.5) && within(x[2], 0.25, 0.25) && within(x[3], 0.8, 0.8) }
+    }
+}
+
+test "surface: box_uv keeps to its scale, its part of the atlas and its grain" {
+    provide { std.sys.Host } {
+        let s = scene_of("""
+wall = box(4, 0.5, 2) | box_uv(scale=0.25)
+tile = box(2, 2, 2) | box_uv(scale=1.0, rect=(0.25, 0.5, 0.5, 0.75))
+plank = box(3.0, 0.4, 0.1) | box_uv(scale=1.0, axis=x, rect=(0.55, 0.0, 0.95, 1.0))
+""")?
+        for uv in s.get_part("tile")?.uvs { assert within(uv[0], 0.25, 0.5) && within(uv[1], 0.5, 0.75) }
+        for uv in s.get_part("plank")?.uvs { assert within(uv[0], 0.55, 0.95) }
+        // Along the grain the texture repeats every metre; a 4 by 2 m wall at 0.25 spans 1 by 0.5.
+        let rows: [(str, str, f64, f64); 2] = [("wall", "front", 1.0, 0.5), ("plank", "top", 0.4, 3.0)]
+        for (part, tag, du, dv) in rows {
+            let m = s.get_part(part)?
+            for fi in 0..m.faces.len() {
+                if !m.has_tag(fi, tag) { continue }
+                let lo: [f64; 2] = [1e9, 1e9]
+                let hi: [f64; 2] = [-1e9, -1e9]
+                let from = m.faces[fi].start.to_u64()
+                for k in from..from + m.faces[fi].n.to_u64() {
+                    for a in 0..2 {
+                        lo[a] = lo[a].min(m.uvs[k][a].to_f64())
+                        hi[a] = hi[a].max(m.uvs[k][a].to_f64())
+                    }
+                }
+                assert (hi[0] - lo[0] - du).abs() < 1e-4 && (hi[1] - lo[1] - dv).abs() < 1e-4
+            }
+        }
+    }
+}
+
+test "surface: a colour ramp follows the height and refuses bad stops" {
+    provide { std.sys.Host } {
+        let s = scene_of("slab = box(4, 4, 20, z0=0) | vcolor(ramp=[(0, (0.2, 0.6, 0.2)), (8, (0.8, 0.7, 0.4)), (18, (0.95, 0.95, 0.95))], axis=z)")?
+        let m = s.get_part("slab")?
+        for k in 0..m.corners.len() {
+            let c = m.colors[k]
+            if m.verts[m.corners[k].to_u64()].z < 0.01 { assert within(c[0], 0.2, 0.2) && within(c[1], 0.6, 0.6) } else { assert within(c[0], 0.95, 0.95) && within(c[2], 0.95, 0.95) }
+        }
+        assert error_of("p = box(1,1,1) | vcolor(ramp=[(0, (1,0,0))])").contains("at least 2 stops")
+        assert error_of("p = box(1,1,1) | vcolor(ramp=[(5, (1,0,0)), (2, (0,1,0))])").contains("must not decrease")
+        assert error_of("p = box(1,1,1) | vcolor(low=(0,0,0), high=(1,1,1), ramp=[(0,(0,0,0)),(1,(1,1,1))])").contains("not both")
+        assert error_of("p = box(1,1,1) | vcolor(low=(0.1,0.2,0.3))").contains("both low= and high=")
+        assert error_of("p = box(1,1,1) | vcolor(steps=1)").contains("steps must be 0")
+    }
+}
+
+test "surface: a material reaches the faces of a slope" {
+    provide { std.sys.Host } {
+        let s = scene_of("ground = cone(10, 4, 6, segs=32, z0=0) | mat(\"sand\", color=(0.85, 0.78, 0.55)) | mat(\"cliff\", color=(0.45, 0.43, 0.40), faces=slope(40, 90))")?
+        let m = s.get_part("ground")?
+        let cliff: u64 = 0
+        for fi in 0..m.faces.len() {
+            let steep = m.face_normal(fi).z.abs() < 0.99
+            assert m.materials[m.faces[fi].mat_id.to_u64()].name == (if steep { "cliff" } else { "sand" })
+            if steep { cliff += 1 }
+        }
+        assert cliff == 32
+        assert error_of("a = box(1,1,1) | mat(\"x\", faces=slope(90, 45))").contains("slope")
+    }
+}
+
+test "surface: an imprint splits the face and leaves the solid" {
+    provide { std.sys.Host } {
+        let s = scene_of("""
+units("mm")
+labeled = box(120, 40, 10) | imprint(text("PART 01", height=12), faces=top) | mat("ink", color=(0.1, 0.1, 0.1), faces=imprint)
+square = box(20, 20, 4) | imprint([(-4, -4), (4, -4), (4, 4), (-4, 4)], faces=top)
+halved = box(20, 20, 4) | imprint([(-10, 0, 2), (10, 0, 2)])
+""")?
+        let rows: [(str, f64, u64); 3] = [("labeled", 48000.0, 11), ("square", 1600.0, 7), ("halved", 1600.0, 7)]
+        for (n, vol, least) in rows {
+            let inv = s.get_invariants(n)?
+            assert inv.is_valid_solid() && (inv.volume - vol).abs() < 1e-6
+            let step = std.text.from_utf8_slice(s.export_mesh_bytes(s.get_part(n)?, "step")?)?
+            let faces = step.split("=ADVANCED_FACE(").len() - 1
+            assert if least == 7 { faces == 7 } else { faces >= least }
+        }
+        let area = 0.0
+        let m = s.get_part("square")?
+        for fi in 0..m.faces.len() { if m.has_tag(fi, "imprint") { area += m.face_area(fi) } }
+        assert (area - 64.0).abs() < 1e-6
+    }
+}

@@ -80,3 +80,20 @@ test "fs_roots: a link that leaves the root is refused" {
         assert (try check_inside_roots(roots, std.path.join(link, "a.glb"), "output path")).is_err()
     }
 }
+
+test "fs_roots: system texts tell a missing file from a missing folder" {
+    provide { std.sys.Host } {
+        let base = std.r#test.TempDir.with_prefix("sculta-texts")?.keep()
+        let file = io_text(std.path.join(base, "none.stl"), .NotFound)
+        let folder = io_text(std.path.join(std.path.join(base, "none"), "a.stl"), .NotFound)
+        if std.path.host_flavor() == .Windows {
+            assert file == "The system cannot find the file specified. (os error 2)"
+            assert folder == "The system cannot find the path specified. (os error 3)"
+            assert io_text(base, .IsDir) == "Access is denied. (os error 5)"
+        } else {
+            assert file == "No such file or directory (os error 2)" && folder == file
+            assert io_text(base, .IsDir) == "Is a directory (os error 21)"
+        }
+        assert io_text("x", .Other { code: 32 }) == "os error 32"
+    }
+}

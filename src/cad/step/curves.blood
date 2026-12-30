@@ -1,0 +1,316 @@
+namespace sculta.cad
+
+/// Placement: origin, axis and the X direction across it.
+@derive(Copy)
+struct Axes { o: sculta.math.Vec3, z: sculta.math.Vec3, x: sculta.math.Vec3 }
+
+/// Closed boundary of a face, without repeating the first point.
+struct Loop { pts: Vec<sculta.math.Vec3>, outer: bool }
+
+/// One use of an edge curve in a loop.
+@derive(Copy)
+struct EdgeUse { id: u64, forward: bool }
+
+struct FaceRef { bounds: Vec<(u64, bool)>, surface: u64, same_sense: bool }
+
+fn Step.triple(d: Step, id: u64, kind: Kind) -> Option<sculta.math.Vec3> {
+    let .Some(e) = d.get_kind(id, kind) else { return .None }
+    let a = d.args(e)
+    if a.n < 2 { return .None }
+    let xyz: [f64; 3] = [0.0; 3]
+    let n: u64 = 0
+    each_piece(d.text, a.at[1]) { b =>
+        if n < 3 && as_f64(b) is .Some(x) {
+            xyz[n] = x
+            n += 1
+        }
+    }
+    if n == 3 { .Some(sculta.math.v3(xyz[0], xyz[1], xyz[2])) } else { .None }
+}
+
+fn Step.point(d: Step, id: u64) -> Option<sculta.math.Vec3> { d.triple(id, .Point) }
+
+fn Step.direction(d: Step, id: u64) -> Option<sculta.math.Vec3> {
+    let .Some(v) = d.triple(id, .Direction) else { return .None }
+    if v.len_sq() > 1e-24 { .Some(v.normalized()) } else { .None }
+}
+
+fn Step.direction_arg(d: Step, a: Args, i: u64) -> Option<sculta.math.Vec3> {
+    let .Some(id) = d.ref_arg(a, i) else { return .None }
+    d.direction(id)
+}
+
+fn Step.vertex(d: Step, id: u64) -> Option<sculta.math.Vec3> {
+    let .Some(e) = d.get_kind(id, .Vertex) else { return .None }
+    let .Some(p) = d.ref_arg(d.args(e), 1) else { return .None }
+    d.point(p)
+}
+
+/// X or Y, whichever is well away from `v`.
+@inline fn across(v: sculta.math.Vec3) -> sculta.math.Vec3 { if v.x.abs() < 0.9 { sculta.math.X } else { sculta.math.Y } }
+
+fn Step.axes(d: Step, id: u64) -> Option<Axes> {
+    let .Some(e) = d.get_kind(id, .Axis2) else { return .None }
+    let a = d.args(e)
+    let .Some(p) = d.ref_arg(a, 1) else { return .None }
+    let .Some(o) = d.point(p) else { return .None }
+    let z = d.direction_arg(a, 2) ?? sculta.math.Z
+    let raw = d.direction_arg(a, 3) ?? across(z)
+    let ortho = raw.add_scaled(z, -raw.dot(z))
+    .Some(Axes { o, z, x: if ortho.len_sq() > 1e-20 { ortho.normalized() } else { z.cross(across(z)).normalized() } })
+}
+
+fn Step.points(d: Step, list: Span) -> Vec<sculta.math.Vec3> {
+    let out: Vec<sculta.math.Vec3> = []
+    each_piece(d.text, list) { b =>
+        if as_ref(b) is .Some(id) { if d.point(id) is .Some(p) { out.push(p) } }
+    }
+    out
+}
+
+fn Step.face_ref(d: Step, id: u64) -> Option<FaceRef> {
+    let .Some(e) = d.get_kind(id, .Face) else { return .None }
+    let a = d.args(e)
+    if a.n < 4 { return .None }
+    let .Some(surface) = d.ref_arg(a, 2) else { return .None }
+    let bounds: Vec<(u64, bool)> = [(b, d.get_kind(b, .OuterBound).is_some()) for b in d.unique_refs(a.at[1])]
+    .Some(FaceRef { bounds, surface, same_sense: d.bool_arg(a, 3) ?? true })
+}
+
+/// Edges of a face bound in walking order.
+fn Step.bound_edges(d: Step, bound: u64) -> Vec<EdgeUse> {
+    let out: Vec<EdgeUse> = []
+    let .Some(be) = d.get(bound) else { return out }
+    let b = d.args(be)
+    let .Some(loop_id) = d.ref_arg(b, 1) else { return out }
+    let sense = d.bool_arg(b, 2) ?? true
+    let .Some(le) = d.get_kind(loop_id, .EdgeLoop) else { return out }
+    let l = d.args(le)
+    if l.n < 2 { return out }
+    for id in d.unique_refs(l.at[1]) {
+        let .Some(oe) = d.get_kind(id, .OrientedEdge) else { continue }
+        let o = d.args(oe)
+        if d.ref_arg(o, 3) is .Some(curve) { out.push(EdgeUse { id: curve, forward: (d.bool_arg(o, 4) ?? true) == sense }) }
+    }
+    if !sense { out.reverse() }
+    out
+}
+
+/// Ends, curve and sense of an `EDGE_CURVE`.
+fn Step.edge_curve(d: Step, id: u64) -> Option<(u64, u64, u64, bool)> {
+    let .Some(e) = d.get_kind(id, .EdgeCurve) else { return .None }
+    let a = d.args(e)
+    let .Some(v0) = d.ref_arg(a, 1) else { return .None }
+    let .Some(v1) = d.ref_arg(a, 2) else { return .None }
+    let .Some(c) = d.ref_arg(a, 3) else { return .None }
+    .Some((v0, v1, c, d.bool_arg(a, 4) ?? true))
+}
+
+/// The curve behind surface, seam, intersection and trimmed curves.
+fn Step.curve(d: Step, id: u64) -> Option<Entity> {
+    let at = id
+    for _ in 0..8 {
+        let .Some(e) = d.get(at) else { return .None }
+        if e.kind != .CurveWrapper { return .Some(e) }
+        let .Some(next) = d.ref_arg(d.args(e), 1) else { return .None }
+        at = next
+    }
+    d.get(at)
+}
+
+const ARC_SEGS: f64 = 24.0
+
+/// Points along one use of an edge, both ends included. Replaces `out`.
+fn Step.sample_edge(d: Step, use_: EdgeUse, mut out: Vec<sculta.math.Vec3>) {
+    out.clear()
+    let .Some(ec) = d.edge_curve(use_.id) else { return }
+    let .Some(p0) = d.vertex(ec.0) else { return }
+    let .Some(p1) = d.vertex(ec.1) else { return }
+    let start = if use_.forward { p0 } else { p1 }
+    let end = if use_.forward { p1 } else { p0 }
+    let sense = use_.forward == ec.3
+    if d.curve(ec.2) is .Some(c) {
+        if c.kind == .Circle || c.kind == .Ellipse {
+            d.sample_conic(c, start, end, sense, mut out)
+        } else if c.kind == .CurveSpline || c.kind == .Complex {
+            d.sample_spline(c, mut out)
+            if !sense { out.reverse() }
+        }
+    }
+    if out.len() < 2 {
+        out.clear()
+        out.push(start)
+        out.push(end)
+    }
+}
+
+priv fn Step.sample_conic(d: Step, c: Entity, start: sculta.math.Vec3, end: sculta.math.Vec3, sense: bool, mut out: Vec<sculta.math.Vec3>) {
+    let a = d.args(c)
+    let .Some(ax) = d.ref_arg(a, 1) else { return }
+    let .Some(ra) = d.f64_arg(a, 2) else { return }
+    let .Some(rb) = d.f64_arg(a, if c.kind == .Circle { 2 } else { 3 }) else { return }
+    let .Some(f) = d.axes(ax) else { return }
+    let y = f.z.cross(f.x).normalized()
+    let tau = std.f64.TAU
+    let ang: fn(sculta.math.Vec3, sculta.math.Vec3, sculta.math.Vec3, f64, f64) -> f64 = { v, x, y, ra, rb =>
+        std.f64.atan2(v.dot(y) / rb.max(1e-12), v.dot(x) / ra.max(1e-12))
+    }
+    let a0 = ang(start.sub(f.o), f.x, y, ra, rb)
+    let sweep = if sense { tau } else { -tau }
+    if start.sub(end).len() > 1e-6 * ra.max(rb).max(1.0) {
+        sweep = ang(end.sub(f.o), f.x, y, ra, rb) - a0
+        if sense && sweep <= 0.0 { sweep += tau }
+        if !sense && sweep >= 0.0 { sweep -= tau }
+        // Two angles of -180 and 180 degrees are one turn apart.
+        if sense && sweep <= 0.0 { sweep += tau }
+        if !sense && sweep >= 0.0 { sweep -= tau }
+    }
+    let steps = std.num.clamp((sweep.abs() / tau * ARC_SEGS).ceil().to_u64(), 4, 64)
+    for i in 0..=steps {
+        let (sa, ca) = std.f64.sin_cos(a0 + sweep * (i.to_f64() / steps.to_f64()))
+        out.push(f.o.add_scaled(f.x, ra * ca).add_scaled(y, rb * sa))
+    }
+}
+
+/// B-spline, rational or not. Falls back to the control points.
+priv fn Step.sample_spline(d: Step, c: Entity, mut out: Vec<sculta.math.Vec3>) {
+    let degree: Option<u64> = .None
+    let ctrl: Vec<sculta.math.Vec3> = []
+    let mults: Vec<u64> = []
+    let knots: Vec<f64> = []
+    let weights: Vec<f64> = []
+    let rational = false
+    if c.kind == .CurveSpline {
+        let a = d.args(c)
+        if a.n > 2 { ctrl = d.points(a.at[2]) }
+        if a.n > 7 {
+            degree = d.count_arg(a, 1)
+            mults = d.counts(a.at[6])
+            knots = d.floats(a.at[7])
+        }
+    } else {
+        let .Some(s) = d.record(c, "B_SPLINE_CURVE") else { return }
+        let a = d.args_in(s)
+        if a.n > 1 { ctrl = d.points(a.at[1]) }
+        if d.record(c, "B_SPLINE_CURVE_WITH_KNOTS") is .Some(ks) {
+            let k = d.args_in(ks)
+            degree = d.count_arg(a, 0)
+            if k.n > 0 { mults = d.counts(k.at[0]) }
+            if k.n > 1 { knots = d.floats(k.at[1]) }
+        }
+        if d.record(c, "RATIONAL_B_SPLINE_CURVE") is .Some(ws) {
+            let w = d.args_in(ws)
+            if w.n > 0 {
+                weights = d.floats(w.at[0])
+                rational = true
+            }
+        }
+    }
+    let segs = std.num.clamp(ctrl.len() * 4, 16, 48)
+    if degree is .Some(p) {
+        if p >= 2 {
+            // A rational curve without weights is malformed.
+            if !(rational && weights.len() == 0) {
+                if eval_bspline_curve_step(p, mults, knots, ctrl, weights, segs) is .Some(pts) {
+                    out.append_move(move pts)
+                    return
+                }
+            }
+        }
+    }
+    out.append_copy(ctrl)
+}
+
+/// Splits a cyclic loop at seams, edges walked once each way, into its closed rims. Seams that
+/// cross, as on a whole torus, stay together. Rims come out in the order of the walk.
+fn split_seams(move edges: Vec<EdgeUse>) -> Vec<Vec<EdgeUse>> {
+    let out: Vec<Vec<EdgeUse>> = []
+    let todo: Vec<Vec<EdgeUse>> = [edges]
+    while todo.len() > 0 {
+        let es = todo.pop() catch { NotFound { .. } => return out }
+        if es.len() == 0 { continue }
+        let .Some(cut) = find_seam(es) else {
+            out.push(es)
+            continue
+        }
+        let (i, j) = cut
+        let rest: Vec<EdgeUse> = Vec.with_capacity(es.len())
+        push_all(mut rest, es.view_of()[j + 1..es.len()])
+        push_all(mut rest, es.view_of()[0..i])
+        let inside: Vec<EdgeUse> = Vec.with_capacity(j - i)
+        push_all(mut inside, es.view_of()[i + 1..j])
+        // The inner part is finished first.
+        todo.push(rest)
+        todo.push(inside)
+    }
+    out
+}
+
+/// The first pair of opposite uses of one edge that no other such pair crosses.
+priv fn find_seam(es: [EdgeUse]) -> Option<(u64, u64)> {
+    let n = es.len()
+    if n < 2 { return .None }
+    // Uses of one edge are neighbours here, in walking order.
+    let order: Vec<(u64, u32)> = Vec.with_capacity(n)
+    for i in 0..n { order.push((es[i].id, i.to_u32())) }
+    order.sort()
+    // Uses of the same edge after each use, as places in `order`.
+    let place: Vec<u32> = Vec.filled<u32>(n, 0)
+    let any = false
+    for k in 0..n {
+        place[order[k].1.to_u64()] = k.to_u32()
+        any = any || (k > 0 && order[k].0 == order[k - 1].0)
+    }
+    if !any { return .None }
+    for i in 0..n {
+        for k in place[i].to_u64() + 1..n {
+            if order[k].0 != es[i].id { break }
+            let j = order[k].1.to_u64()
+            if es[j].forward == es[i].forward { continue }
+            let crosses = false
+            for m in i + 1..j {
+                // Another use of the edge at `m`, the other way round and outside `i..=j`.
+                let q = place[m].to_u64()
+                while q > 0 && order[q - 1].0 == es[m].id { q -= 1 }
+                while q < n && order[q].0 == es[m].id {
+                    let o = order[q].1.to_u64()
+                    if (o < i || o > j) && es[o].forward != es[m].forward { crosses = true }
+                    q += 1
+                }
+                if crosses { break }
+            }
+            if !crosses { return .Some((i, j)) }
+        }
+    }
+    .None
+}
+
+/// Sampled boundary loops of a face. Fails when they hold more points than an import may.
+fn Step.face_loops(d: Step, bounds: [(u64, bool)]) -> Vec<Loop> fails { Error } {
+    let out: Vec<Loop> = []
+    let seg: Vec<sculta.math.Vec3> = []
+    let total: u64 = 0
+    for b in bounds {
+        let rims = split_seams(d.bound_edges(b.0))
+        for k in 0..rims.len() {
+            let pts: Vec<sculta.math.Vec3> = []
+            for e in rims[k] {
+                d.sample_edge(e, mut seg)
+                for p in seg {
+                    if pts.len() == 0 || p.sub(pts[pts.len() - 1]).len() > 1e-7 { pts.push(p) }
+                }
+                if total + pts.len() > MAX_STEP_OUTPUT_VERTS { fail too_many_verts() }
+            }
+            if pts.len() >= 2 && pts[0].sub(pts[pts.len() - 1]).len() <= 1e-7 { pts.truncate(pts.len() - 1) }
+            total += pts.len()
+            // A seam may split one periodic bound into two rims, of which one is the outer one.
+            if pts.len() >= 3 { out.push(Loop { pts, outer: b.1 && k == 0 }) }
+        }
+    }
+    out
+}
+
+@cold
+fn too_many_verts() -> Error { step_err("STEP import exceeds global output vertex budget ($MAX_STEP_OUTPUT_VERTS)") }
+@cold
+fn too_many_faces() -> Error { step_err("STEP import exceeds global output face budget ($MAX_STEP_OUTPUT_FACES)") }

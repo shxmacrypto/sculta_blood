@@ -1,0 +1,73 @@
+/// Reading specs and calibrations: fields in document order, with the reader's error sentences.
+/// `src` is the text a value came from, or "" for part of a message, whose errors have no position.
+namespace sculta.print
+
+pub fn fields_of(src: str, n: sculta.sheet.json.Node, what: str) -> [sculta.sheet.json.Field] from { n } fails { sculta.Error } {
+    if n.v is .Obj(f) { return f }
+    fail sculta.sheet.json.wrong_type(src, n, "struct $what")
+}
+
+pub fn items_of(src: str, n: sculta.sheet.json.Node) -> [sculta.sheet.json.Node] from { n } fails { sculta.Error } {
+    if n.v is .Arr(items) { return items }
+    fail sculta.sheet.json.wrong_type(src, n, "a sequence")
+}
+
+/// Note `key` as read. The same key twice is an error.
+pub fn once(src: str, mut seen: Vec<str>, key: str, f: sculta.sheet.json.Field) fails { sculta.Error } {
+    if seen.contains(key) { fail sculta.sheet.json.located(src, "duplicate field `$key`", f.key_end) }
+    seen.push(key.clone())
+}
+
+pub fn need(src: str, n: sculta.sheet.json.Node, seen: Vec<str>, keys: [str]) fails { sculta.Error } {
+    for k in keys { if !seen.contains(k) { fail sculta.sheet.json.located(src, "missing field `$k`", n.end) } }
+}
+
+pub fn number_of(n: sculta.sheet.json.Node) -> Option<f64> {
+    match n.v {
+        .Int(x) => .Some(x.to_f64()),
+        .Num(x) => .Some(x),
+        _ => .None,
+    }
+}
+pub fn read_num(src: str, n: sculta.sheet.json.Node) -> f64 fails { sculta.Error } {
+    let .Some(x) = number_of(n) else { fail sculta.sheet.json.wrong_type(src, n, "f64") }
+    x
+}
+pub fn read_opt(src: str, n: sculta.sheet.json.Node) -> Option<f64> fails { sculta.Error } {
+    if n.v is .Null { return .None }
+    .Some(read_num(src, n)?)
+}
+pub fn read_str(src: str, n: sculta.sheet.json.Node) -> str fails { sculta.Error } {
+    if n.v is .Str(s) { return s.clone() }
+    fail sculta.sheet.json.wrong_type(src, n, "a string")
+}
+pub fn read_bool(src: str, n: sculta.sheet.json.Node) -> bool fails { sculta.Error } {
+    if n.v is .Bool(b) { return b }
+    fail sculta.sheet.json.wrong_type(src, n, "a boolean")
+}
+pub fn read_vec3(src: str, n: sculta.sheet.json.Node) -> [f64; 3] fails { sculta.Error } {
+    let .Arr(items) = n.v else { fail sculta.sheet.json.wrong_type(src, n, "an array of length 3") }
+    let out = [0.0f64, 0.0, 0.0]
+    for i in 0..3 {
+        if i >= items.len() { fail sculta.sheet.json.located(src, "invalid length $i, expected an array of length 3", n.end) }
+        out[i] = read_num(src, items[i])?
+    }
+    if items.len() > 3 { fail sculta.sheet.json.located(src, "trailing characters", items[3].start + 1) }
+    out
+}
+
+/// The word of an enum. `choices` ends the sentence about an unknown one.
+pub fn read_word(src: str, n: sculta.sheet.json.Node, words: [str], choices: str) -> u64 fails { sculta.Error } {
+    let .Str(s) = n.v else {
+        if src.is_empty() { fail sculta.sheet.json.wrong_type(src, n, "string or map") }
+        fail sculta.sheet.json.located(src, "expected value", n.end)
+    }
+    for i in 0..words.len() { if words[i] == s { return i } }
+    fail sculta.sheet.json.located(src, "unknown variant `$s`, expected $choices", n.end)
+}
+
+/// The text of a file, with the system's reason when it cannot be read.
+pub fn read_text_file(path: str, what: str) -> str needs { std.sys.Fs } fails { sculta.Error } {
+    let raw = std.sys.Fs.read(path) catch { e => fail sculta.Error { msg: "failed reading $what '$path': ${io_text(e)}" } }
+    std.text.from_utf8_slice(raw) catch { std.Malformed => fail sculta.Error { msg: "failed reading $what '$path': stream did not contain valid UTF-8" } }
+}

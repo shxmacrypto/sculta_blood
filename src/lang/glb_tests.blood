@@ -1,0 +1,420 @@
+namespace sculta.lang
+
+/// The JSON chunk of a GLB.
+fn glb_text(glb: [u8]) -> str {
+    if glb.len() < 20 { return "" }
+    let n = glb[12].to_u64() | glb[13].to_u64() << 8 | glb[14].to_u64() << 16 | glb[15].to_u64() << 24
+    std.text.from_utf8_slice(glb[20..20 + n]) catch { std.Malformed { .. } => "" }
+}
+
+/// The numbers of `key` in the node called `name`, with spaces; "-" when there are none.
+priv fn node_numbers(glb: [u8], name: str, key: str) -> str fails { std.json.Bad } {
+    let nodes = std.json.Cursor.new(std.bytes.of_str(glb_text(glb))).field("nodes")?
+    loop {
+        let .Some(n) = nodes.next_elem()? else { return "no node" }
+        if (n.opt_str("name")? ?? "") != name { continue }
+        let .Some(list) = n.opt_field(key)? else { return "-" }
+        let out: Vec<str> = []
+        loop {
+            let .Some(x) = list.next_elem()? else { break }
+            // -0 and 0 are the same place.
+            out.push(num_text(x.as_f64()? + 0.0))
+        }
+        return std.text.join(out, " ")
+    }
+}
+
+priv fn count(text: str, what: str) -> u64 { text.split(what).len() - 1 }
+
+/// Bounds of the positions of every part of a file, in the order of their least x.
+priv fn boxes(glb: [u8]) -> Vec<sculta.math.Aabb> fails { sculta.Error } {
+    let out: Vec<sculta.math.Aabb> = [p.1.aabb() for p in sculta.import.read_glb_parts(glb, .None)?]
+    out.sort_by { a, b => if a.min.x < b.min.x { .Less } else if a.min.x > b.min.x { .Greater } else { .Equal } }
+    out
+}
+
+/// "a/b/part" for every node with a mesh, sorted.
+priv fn mesh_paths(glb: [u8]) -> str fails { sculta.Error } {
+    let out: Vec<str> = []
+    for (name, group, _) in sculta.import.read_glb_parts_with_groups(glb, .None)? { out.push(if group.is_empty() { name.clone() } else { "$group/$name" }) }
+    out.sort()
+    std.text.join(out, " ")
+}
+
+test "glb: nested group pivots include later descendants and keep part origins" {
+    provide { std.sys.Host } {
+        let s = scene_of("""
+units("mm")
+foot = box(2000,2000,2000,at=(1000,2000,3000)) | pivot("base") | group(" rig /",pivot="base")
+top = box(2000,2000,2000,at=(-5000,4000,7000)) | mirror("x", union=false) | pivot("center")
+group("rig/arm/head", ["top"], pivot=(4000,3000,6000))
+far = box(1,1,1,at=(90000,0,0)) | group("rig2")
+""")?
+        // World bounds [0,1,2]..[6,5,8] m. Translations are local, in (x, z, -y).
+        let y = s.export_scene_glb_bytes(true)?
+        assert node_numbers(y, "rig", "translation")? == "3 2 -3"
+        assert node_numbers(y, "foot", "translation")? == "-2 0 1"
+        assert node_numbers(y, "arm", "translation")? == "-3 -2 3"
+        assert node_numbers(y, "head", "translation")? == "4 6 -3"
+        assert node_numbers(y, "top", "translation")? == "1 1 -1"
+        assert node_numbers(s.export_scene_glb_bytes(false)?, "rig", "translation")? == "3 3 2"
+    }
+}
+
+test "glb: a group pivot keeps the placements of a shared mesh" {
+    provide { std.sys.Host } {
+        let s = scene_of("a = box(2,2,2,at=(4,1,3)) | group(\"pair\",pivot=\"center\")\nb = box(2,2,2,at=(8,1,3)) | group(\"pair\")")?
+        let glb = s.export_scene_glb_bytes(true)?
+        assert node_numbers(glb, "pair", "translation")? == "6 3 -1"
+        assert count(glb_text(glb), "\"primitives\":") == 1
+        let b = boxes(glb)?
+        assert b.len() == 2 && b[0].center().x == 4.0 && b[1].center().x == 8.0
+    }
+}
+
+test "glb: turned instances stay around the pivot of their group in both profiles" {
+    provide { std.sys.Host } {
+        let s = scene_of("""
+_box = box(1,2,3,at=(1,0,0))
+inst(_box, at=[(4*i,1,3) for i in range(64)], rot=(0,0,90), scale=(2,1,1), name="row")
+group("bank", "row", pivot="center")
+""")?
+        for opts in [sculta.instancing.GlbSceneOptions.default(), sculta.instancing.GlbSceneOptions.realtime()] {
+            let glb = s.export_scene_glb_bytes_with_options(opts)?
+            assert node_numbers(glb, "bank", "translation")? == "126 3 -3"
+            if opts.gpu_instancing {
+                assert glb_text(glb).contains("\"extensionsRequired\":[\"EXT_mesh_gpu_instancing\"]")
+            } else {
+                assert node_numbers(glb, "row_0", "translation")? == "-126 0 2"
+            }
+            let b = boxes(glb)?
+            assert b.len() == 64
+            for i in 0..64 { assert b[i].center().sub(sculta.math.v3(4.0 * i.to_f64(), 3.0, 3.0)).len() < 1e-5 }
+        }
+    }
+}
+
+test "glb: the origin pivot changes nothing and refused group edits leave the file as it was" {
+    provide { std.sys.Host } {
+        let s = scene_of("a = box(1,2,3,at=(5,0,1)) | group(\"g\")")?
+        let before = s.export_scene_glb_bytes(true)?
+        assert put(mut s, "group(\"g\", [\"a\"], pivot=\"origin\")") == ""
+        assert s.export_scene_glb_bytes(true)? == before
+        for src in [
+            "group(\"g\", [\"a\"], pivot=\"side\")", "group(\"g\", [\"a\"], \"base\")", "group(\"g\", [\"a\"], pivot=(1e80,0,0))",
+            "a = box(1,1,1) | group(\"g\", pivot=(1,2))", "group(\"/\", \"a\", pivot=\"center\")", "group(\"g\", \"a\", pivot=\"center\")\ndel(\"missing\")",
+        ] {
+            assert put(mut s, src) != ""
+            assert s.export_scene_glb_bytes(true)? == before
+        }
+    }
+}
+
+test "glb: mapping the vertices of a scene keeps its group pivots" {
+    provide { std.sys.Host } {
+        let s = scene_of("a = box(2,2,2,at=(4,5,6)) | group(\"rig\", pivot=\"base\")")?
+        let twice = s.map_world_vertices { p => p.mul(2.0) }
+        assert node_numbers(twice.export_scene_glb_bytes(true)?, "rig", "translation")? == "8 10 -10"
+    }
+}
+
+test "glb: part pivots move the node, not the part" {
+    provide { std.sys.Host } {
+        let plain = scene_of("crate = box(2, 1, 0.5) | move(3, 4, 5)")?.export_scene_glb_bytes(true)?
+        assert node_numbers(plain, "crate", "translation")? == "-"
+        let base = scene_of("pivot(\"base\")\ncrate = box(2, 1, 0.5) | move(3, 4, 5)")?.export_scene_glb_bytes(true)?
+        assert node_numbers(base, "crate", "translation")? == "3 4.75 -4"
+        let (a, b) = (boxes(plain)?, boxes(base)?)
+        assert a[0].min.sub(b[0].min).len() < 1e-5 && a[0].max.sub(b[0].max).len() < 1e-5
+
+        let hinge = scene_of("""
+pivot("center")
+door = box(1, 0.05, 2) | move(0.5, 0, 1) | pivot((0, 0, 0))
+lamp = box(0.5, 0.5, 0.5) | move(0, 0, 3) | pivot("base")
+crate = box(1, 1, 1) | move(5, 0, 0)
+""")?.export_scene_glb_bytes(true)?
+        assert node_numbers(hinge, "door", "translation")? == "-"
+        assert node_numbers(hinge, "lamp", "translation")? == "0 2.75 0"
+        assert node_numbers(hinge, "crate", "translation")? == "5 0 0"
+
+        let mm = scene_of("units(\"mm\")\npivot(\"base\")\nbolt = box(10, 10, 40) | move(100, 0, 20)")?
+        assert node_numbers(mm.export_mesh_bytes(mm.get_part("bolt")?, "glb")?, "sculta_mesh", "translation")? == "0.10000000149011612 0 0"
+    }
+}
+
+/// Vertices of the first mesh of a scene with only `src`.
+priv fn glb_vertices(src: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { sculta.Error, sculta.scene.SceneError, std.json.Bad } {
+    let glb = scene_of(src)?.export_scene_glb_bytes(true)?
+    std.json.Cursor.new(std.bytes.of_str(glb_text(glb))).field("accessors")?.index(0)?.field("count")?.as_u64()?
+}
+
+test "glb: smooth() and flat() alone set the default, a part's own choice wins" {
+    provide { std.sys.Host } {
+        let flat = glb_vertices("ball = sphere(1) | flat()")?
+        assert glb_vertices("ball = sphere(1)")? * 2 < flat
+        assert glb_vertices("smooth(50)\nball = sphere(1)")? * 2 < flat
+        assert glb_vertices("smooth(50)\nball = sphere(1) | flat()")? == flat
+        assert glb_vertices("smooth(40)\nflat()\nball = sphere(1)")? == flat
+        assert glb_vertices("flat()\nball = sphere(1) | smooth(60)")? * 2 < flat
+        // The same default reaches the normals of an OBJ.
+        let round = scene_of("smooth(60)\na = cyl(0.5, 1.0, segs=12)")?
+        let faceted = scene_of("flat()\na = cyl(0.5, 1.0, segs=12)")?
+        assert round.export_scene_bytes("obj")? != faceted.export_scene_bytes("obj")?
+    }
+}
+
+test "glb: export settings roll back with the scene" {
+    provide { std.sys.Host } {
+        let s = scene_of("a = box(1, 1, 1)")?
+        let before = s.export_scene_glb_bytes(true)?
+        s.checkpoint("before")
+        assert put(mut s, "pivot(\"base\")\nsmooth(30)") == ""
+        assert s.export_scene_glb_bytes(true)? != before
+        s.rollback("before")?
+        assert s.export_scene_glb_bytes(true)? == before
+        assert put(mut s, "pivot(\"sideways\")").contains("unknown pivot 'sideways'")
+        assert put(mut s, "pivot((1, 2, 3))").contains("applies to one part")
+        assert put(mut s, "smooth(30, weighted=false)").contains("only an angle")
+    }
+}
+
+test "glb: files say how they were made and what was checked" {
+    provide { std.sys.Host } {
+        let j = glb_text(scene_of("units(\"mm\")\npivot(\"base\")\nbolt = cyl(5, 40)")?.export_scene_glb_bytes(true)?)
+        for part in ["\"sculta_unit\":\"mm\"", "\"generator\":\"sculta-core ", "\"watertight\":true", "\"non_manifold_edges\":0", "\"components\":1", "\"pivot\":\"base\""] { assert j.contains(part) }
+    }
+}
+
+test "glb: merge() makes one mesh with a primitive per material" {
+    provide { std.sys.Host } {
+        let s = scene_of("""
+_wall = box(4, 2, 3) | mat("brick", color=(0.7, 0.25, 0.2))
+_trim = box(4.2, 2.2, 0.2, z0=3.0) | mat("concrete", color=(0.6, 0.6, 0.6))
+building = merge([_wall, _trim])
+""")?
+        assert s.get_invariants("building")?.is_valid_solid()
+        let j = std.json.Cursor.new(std.bytes.of_str(glb_text(s.export_scene_bytes("glb")?)))
+        let meshes = j.field("meshes")?
+        let prims = meshes.index(0)?.field("primitives")?
+        let n: u64 = 0
+        loop {
+            let .Some(_) = prims.next_elem()? else { break }
+            n += 1
+        }
+        assert n == 2 && (try meshes.index(1)).is_err()
+    }
+}
+
+test "glb: cameras and lights of a script reach the file" {
+    provide { std.sys.Host } {
+        let s = scene_of("""
+units("m")
+a = box(1, 1, 1)
+camera(eye=(4, -5, 3), target=(0, 0, 0.5), fov=35, name="hero_cam")
+sun(at=(5, -5, 8), target=(0, 0, 0), color=(1.0, 0.95, 0.85), intensity=3.0, name="key_sun")
+light("point", at=(-2, 2, 3), color=(0.4, 0.6, 1.0), intensity=15.0, name="fill_pt")
+""")?
+        assert s.cameras().len() == 1 && s.lights().len() == 2
+        let j = glb_text(s.export_scene_bytes("glb")?)
+        assert j.contains("\"name\":\"hero_cam\"") && j.contains("\"type\":\"perspective\"") && j.contains("\"KHR_lights_punctual\"")
+        assert count(j, "\"type\":\"directional\"") == 1 && count(j, "\"type\":\"point\"") == 1
+    }
+}
+
+test "glb: equal parts share a mesh, instance sets a node each" {
+    provide { std.sys.Host } {
+        let src = ""
+        for i in 0..48 { src.push("bar_$i = cyl(0.05, 1.2, segs=16) | rot(0, 0, 360*$i/48) | move(2*cos(2*pi*$i/48), 2*sin(2*pi*$i/48), 0.6)\n") }
+        let bars = scene_of(src)?
+        let shared = bars.export_scene_glb_bytes(true)?
+        let raw = bars.export_scene_glb_bytes_with_options(sculta.instancing.GlbSceneOptions { deduplicate: false })?
+        assert count(glb_text(raw), "\"primitives\":") == 48 && count(glb_text(shared), "\"primitives\":") == 1
+        assert shared.len() * 5 < raw.len()
+        let back = sculta.import.read_glb_bytes(shared)?
+        assert back.triangulated().faces.len() == 48 * bars.get_part("bar_0")?.triangulated().faces.len()
+
+        let s = strict()
+        let seen = eval_script(mut s, .Pipe, """
+drum = pipe(1.65, 1.50, 0.75, segs=24, z0=0) | mat("stone", color=(0.82, 0.77, 0.68)) | group("pavilion/drum")
+_bar = cyl(0.03, 0.65, segs=12) | mat("wood", color=(0.45, 0.30, 0.18))
+inst(_bar, at=[(1.58 * cos(2 * pi * i / 480), 1.58 * sin(2 * pi * i / 480), 0.37) for i in range(480)], rot=[(0, 0, i * 360 / 480) for i in range(480)], group="pavilion/drum/grille", name="grille_bar")
+_stud = sphere(0.05, segs=12)
+inst(_stud, at=[(1.64 * cos(2 * pi * i / 24), 1.64 * sin(2 * pi * i / 24), 0.75) for i in range(24)], group="pavilion/roof/rim", name="stud")
+""")?
+        assert s.total_instance_count() == 504
+        assert seen.text.contains("insts=504") && seen.text.contains("grille_bar x480 [pavilion/drum/grille]") && seen.text.lines().len() <= 14
+        let core = s.export_scene_glb_bytes(true)?
+        let gpu = s.export_scene_glb_bytes_with_options(sculta.instancing.GlbSceneOptions.realtime())?
+        assert count(glb_text(core), "\"primitives\":") == 3 && count(glb_text(gpu), "\"primitives\":") == 3
+        assert !glb_text(core).contains("extensionsRequired") && glb_text(gpu).contains("\"extensionsRequired\":[\"EXT_mesh_gpu_instancing\"]")
+        assert gpu.len() < core.len() && core.len() < 120000
+        assert glb_text(core).contains("\"scenes\":[{\"nodes\":[0]}]")
+        s.checkpoint("full")
+        assert put(mut s, "del(\"grille_bar\")") == "" && s.total_instance_count() == 24
+        s.rollback("full")?
+        assert s.total_instance_count() == 504
+    }
+}
+
+test "glb: GPU instances come back where the plain nodes are" {
+    provide { std.sys.Host } {
+        let s = scene_of("_box = box(1, 2, 3)\ninst(_box, at=[(4*i, i, -i) for i in range(64)], rot=(20,30,40), scale=(1,2,3), name=\"box\")")?
+        let a = boxes(s.export_scene_glb_bytes_with_options(sculta.instancing.GlbSceneOptions.realtime())?)?
+        let b = boxes(s.export_scene_glb_bytes(true)?)?
+        assert a.len() == 64 && b.len() == 64
+        for i in 0..64 { assert a[i].min.sub(b[i].min).len() < 1e-5 && a[i].max.sub(b[i].max).len() < 1e-5 }
+    }
+}
+
+test "glb: a bore keeps its own material through a bevel and a round trip" {
+    provide { std.sys.Host } {
+        let s = scene_of("plate=box(6,6,2) | mat(\"brass\") | cut(cyl(1,4) | mat(\"black\"))\nresult=plate | bevel(top_rim,0.2,segs=3)")?
+        let m = sculta.import.read_glb_bytes(s.export_mesh_bytes(s.get_part("result")?, "glb")?)?
+        let bore: u64 = 0
+        for fi in 0..m.faces.len() {
+            let inside = m.face_normal(fi).z.abs() < 1e-6
+            for v in m.loop_of(fi) {
+                let p = m.verts[v.to_u64()]
+                if (p.x * p.x + p.y * p.y).sqrt() > 1.00001 { inside = false }
+            }
+            if inside { bore += 1 }
+            assert m.materials[m.faces[fi].mat_id.to_u64()].name == (if inside { "black" } else { "brass" })
+        }
+        assert bore >= 32
+    }
+}
+
+test "glb: a loaded scene keeps its parent nodes, a root part leaves its old group" {
+    provide { std.sys.Host } {
+        let source = scene_of("_p = box(1,2,1)\na = _p | group(\"house/floor\")\nb = _p | move(3,0,0)\ngroup(\"house/roof\", [\"b\"])\nc = box(1,1,1, at=(6,0,0))")?
+        let file = source.export_scene_glb_bytes(true)?
+        assert mesh_paths(file)? == "c house/floor/a house/roof/b"
+        let s = scene_of("c = box(1,1,1) | group(\"old\")")?
+        s.insert_asset("house.glb", file)
+        assert put(mut s, "load_scene(\"house.glb\")") == ""
+        assert s.part_group("a") == .Some("house/floor") && s.part_group("b") == .Some("house/roof") && s.part_group("c").is_none()
+        assert mesh_paths(s.export_scene_glb_bytes(true)?)? == "c house/floor/a house/roof/b"
+    }
+}
+
+/// A GLB with `json` and the corners of one triangle.
+priv fn triangle_glb(json: str) -> Vec<u8> {
+    let text = json.clone()
+    while text.len() % 4 != 0 { text.push(" ") }
+    let b = std.bytes.Bytes.new()
+    b.push_str("glTF")
+    b.push_u32_le(2)
+    b.push_u32_le((12 + 8 + text.len() + 8 + 36).to_u32())
+    b.push_u32_le(text.len().to_u32())
+    b.push_str("JSON")
+    b.push_str(text)
+    b.push_u32_le(36)
+    b.push_u32_le(0x004E4942)
+    let xyz: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    for x in xyz { b.push_u32_le(std.f32.to_bits(x)) }
+    std.bytes.Bytes.into_vec(b)
+}
+
+const ARM: str = """
+{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],
+"nodes":[{"name":"body","children":[1],"translation":[3,0,0]},{"name":"arm","children":[2],"matrix":[0,1,0,0,-1,0,0,0,0,0,1,0,0,2,0,1]},{"name":"hand","mesh":0}],
+"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+"buffers":[{"byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],
+"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}]}
+"""
+
+priv fn arm_scene(load: str) -> sculta.scene.Scene needs { std.sys.Fs, std.sys.Clock } fails { sculta.Error } {
+    let s = sculta.scene.Scene.new()
+    s.strict_manifold = false
+    s.insert_asset("arm.glb", triangle_glb(ARM))
+    let _ = eval_script(mut s, .Pipe, load)?
+    s
+}
+
+test "glb: kept frames survive an edit in world space, others than rigid ones are refused" {
+    provide { std.sys.Host } {
+        let s = arm_scene("load_scene(\"arm.glb\", frames=true)\nhand = hand | move(1,0,0)")?
+        let glb = s.export_scene_glb_bytes(true)?
+        assert node_numbers(glb, "arm", "translation")? == "0 2 0"
+        assert node_numbers(glb, "arm", "rotation")?.contains("0.70710")
+        assert (sculta.import.read_glb_bytes(glb)?.aabb().min.x - 3.0).abs() < 1e-6
+        for bad in ["\"scale\":[1,2,1]", "\"scale\":[-1,1,1]", "\"scale\":[1,1,0]", "\"matrix\":[1,0,0,0,0.2,1,0,0,0,0,1,0,0,0,0,1]"] {
+            s.insert_asset("bad.glb", triangle_glb(ARM.replace("\"translation\":[3,0,0]", bad).replace("body", "new")))
+            assert put(mut s, "load_scene(\"bad.glb\", frames=true)").contains("rigid")
+            assert s.export_scene_glb_bytes(true)? == glb
+        }
+    }
+}
+
+test "glb: a world pivot combines with imported axes and can be taken back" {
+    provide { std.sys.Host } {
+        let s = arm_scene("load_scene(\"arm.glb\", frames=true)")?
+        let original = s.export_scene_glb_bytes(true)?
+        assert put(mut s, "group(\"body/arm\", \"hand\", pivot=(4,0,3))") == ""
+        let glb = s.export_scene_glb_bytes(true)?
+        // The point (4, 3, 0) of the file, seen from the body at (3, 0, 0).
+        assert node_numbers(glb, "arm", "translation")? == "1 3 0"
+        let bb = sculta.import.read_glb_bytes(glb)?.aabb()
+        assert bb.min.sub(sculta.math.v3(2.0, 0.0, 2.0)).len() < 1e-6 && bb.max.sub(sculta.math.v3(3.0, 0.0, 3.0)).len() < 1e-6
+        assert put(mut s, "group(\"body/arm\", \"hand\", pivot=\"origin\")") == ""
+        assert s.export_scene_glb_bytes(true)? == original
+        assert put(mut s, "group(\"body/arm\", \"hand\", pivot=(4,0,3))\nload_scene(\"arm.glb\")") == ""
+        assert s.export_scene_glb_bytes(true)? == arm_scene("load_scene(\"arm.glb\")")?.export_scene_glb_bytes(true)?
+    }
+}
+
+test "glb: textures of a material make the round trip" {
+    provide { std.sys.Host } {
+        let png: Vec<u8> = [
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0x0D, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1F, 0x15, 0xC4, 0x89,
+            0, 0, 0, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0, 0x1F, 0, 5, 0, 1, 0xFF, 0x89, 0x99, 0x3D, 0x1D, 0, 0, 0, 0, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ]
+        let s = sculta.scene.Scene.new()
+        s.insert_asset("albedo.png", png.clone())
+        s.insert_asset("glow.png", png)
+        assert put(mut s, "panel = box(4, 4, 0.5) | box_uv(scale=1.0) | mat(\"sign\", color=(1, 1, 1), texture=\"albedo.png\", emissive=(1, 0.9, 0.7), emissive_texture=\"glow.png\")") == ""
+        let back = sculta.import.read_glb_bytes(s.export_mesh_bytes(s.get_part("panel")?, "glb")?)?
+        assert back.materials.len() == 1 && back.materials[0].base_color_tex.is_some() && back.materials[0].emissive_tex.is_some()
+    }
+}
+
+test "glb: only unwrapped parts carry tangents, and decals follow their part" {
+    provide { std.sys.Host } {
+        let s = scene_of("plain = box(10, 10, 10)")?
+        assert !glb_text(s.export_scene_glb_bytes(true)?).contains("TANGENT")
+        let u = scene_of("b = box(20, 14, 8) | bevel(vertical, 2, segs=3) | unwrap()")?
+        let j = glb_text(u.export_scene_glb_bytes(true)?)
+        assert j.contains("\"TANGENT\"") && j.contains("\"TEXCOORD_0\"")
+
+        let d = scene_of("""
+units("mm")
+laser_box = box(14, 30, 6, z0=0)
+  | decal_anchor("caution", size=(10.5, 18.7), at=(0, -4, 6), normal=top, up=-x, mode="foil_sticker")
+  | move(13.6, -25.2, 25.8)
+""")?
+        assert put(mut d, "decal_anchor(\"serial_no\", part=\"laser_box\", size=(1.5, 12.0), at=(6.6, -25.2, 29.0), normal=left, up=-y, mode=\"silkscreen\")") == ""
+        let doc = std.json.Cursor.new(std.bytes.of_str(glb_text(d.export_scene_glb_bytes(true)?)))
+        let first = doc.field("asset")?.field("extras")?.field("sculta_decals")?.index(0)?
+        assert first.opt_str("name")? == .Some("caution") && first.opt_str("part")? == .Some("laser_box") && first.opt_str("mode")? == .Some("foil_sticker")
+        let at = first.field("origin")?
+        // (13.6, -29.2, 31.8) mm in Y-up metres.
+        assert (at.index(0)?.as_f64()? - 0.0136).abs() < 1e-6 && (at.index(1)?.as_f64()? - 0.0318).abs() < 1e-6 && (at.index(2)?.as_f64()? - 0.0292).abs() < 1e-6
+        d.undo()?
+        assert d.get_part("laser_box")?.decal_anchors.len() == 1
+    }
+}
+
+test "step: solids and voids keep their shells" {
+    provide { std.sys.Host } {
+        let rows: [(str, u64, u64, u64); 3] = [
+            ("p=box(1,1,1) | array(2,(3,0,0))", 2, 2, 0),
+            ("p=box(4,4,4) | cut(box(2,2,2))", 2, 0, 1),
+            ("p=box(4,4,4) | cut(box(2,2,2)) | array(2,(6,0,0))", 4, 0, 2),
+        ]
+        for (src, shells, plain, hollow) in rows {
+            let step = std.text.from_utf8_slice(scene_of(src)?.export_scene_bytes("step")?)?
+            assert count(step, "=CLOSED_SHELL(") == shells && count(step, "=MANIFOLD_SOLID_BREP(") == plain
+            assert count(step, "=BREP_WITH_VOIDS(") == hollow && count(step, "=ORIENTED_CLOSED_SHELL(") == hollow
+        }
+    }
+}

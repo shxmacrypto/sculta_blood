@@ -1,0 +1,136 @@
+/// JSON as the Rust program writes it: fields in the order of the structs. Where Rust goes through
+/// a map, `sculta.cli.sorted_json` sorts the finished text.
+namespace sculta.cad
+
+struct Js { s: str = "", comma: bool = false }
+
+fn Js.item(mut j: Js) {
+    if j.comma { j.s.push(",") }
+    j.comma = true
+}
+
+fn Js.open(mut j: Js, bracket: str) {
+    j.item()
+    j.s.push(bracket)
+    j.comma = false
+}
+
+fn Js.close(mut j: Js, bracket: str) {
+    j.s.push(bracket)
+    j.comma = true
+}
+
+fn Js.key(mut j: Js, k: str) {
+    j.item()
+    j.s.push("\"$k\":")
+    j.comma = false
+}
+
+fn Js.raw(mut j: Js, text: str) {
+    j.item()
+    j.s.push(text)
+}
+
+fn Js.text(mut j: Js, v: str) {
+    j.item()
+    sculta.scene.push_json_str(mut j.s, v)
+}
+
+fn Js.num(mut j: Js, v: f64) {
+    j.item()
+    sculta.scene.push_json_f64(mut j.s, v)
+}
+
+fn Js.put(mut j: Js, k: str, v: str) {
+    j.key(k)
+    j.text(v)
+}
+
+fn Js.put_num(mut j: Js, k: str, v: f64) {
+    j.key(k)
+    j.num(v)
+}
+
+fn Js.put_int(mut j: Js, k: str, v: u64) {
+    j.key(k)
+    j.raw("$v")
+}
+
+fn Js.put_flag(mut j: Js, k: str, v: bool) {
+    j.key(k)
+    j.raw(if v { "true" } else { "false" })
+}
+
+fn Js.put_nums(mut j: Js, k: str, v: [f64]) {
+    j.key(k)
+    j.open("[")
+    for x in v { j.num(x) }
+    j.close("]")
+}
+
+fn Js.put_xyz(mut j: Js, k: str, v: sculta.math.Vec3) { j.put_nums(k, v.to_array()) }
+
+fn Js.put_texts(mut j: Js, k: str, v: [str]) {
+    j.key(k)
+    j.open("[")
+    for x in v { j.text(x) }
+    j.close("]")
+}
+
+/// `null` when there is none.
+fn Js.put_opt_num(mut j: Js, k: str, v: Option<f64>) {
+    j.key(k)
+    if v is .Some(x) { j.num(x) } else { j.raw("null") }
+}
+
+/// Counts by name, as an object.
+fn Js.put_counts(mut j: Js, k: str, v: [(str, u64)]) {
+    j.key(k)
+    j.open("{")
+    for c in v {
+        j.item()
+        sculta.scene.push_json_str(mut j.s, c.0)
+        j.s.push(":${c.1}")
+    }
+    j.close("}")
+}
+
+/// The variant of an enum without the name of its type: `Pass` for `CncCheckStatus.Pass`.
+fn variant(shown: str) -> str {
+    let dot = shown.find(".") ?? 0
+    if dot > 0 { shown[dot + 1..].clone() } else { shown.clone() }
+}
+
+/// Laid out over lines with two spaces per level.
+fn pretty(text: str) -> str { std.json.format_pretty(text) catch { std.json.Bad { .. } => text.clone() } }
+
+/// `x` with `n` decimals.
+fn fixed(x: f64, n: u64) -> str {
+    if x.is_finite() { std.text.fmt_f64_fixed_ties_even(x, n) } else { sculta.ops.fmt_num(x) }
+}
+
+/// The same with a sign in front, `+` included.
+fn signed(x: f64, n: u64) -> str {
+    let s = fixed(x, n)
+    if s.starts_with("-") || s == "NaN" { s } else { "+$s" }
+}
+
+/// A text in quotes, escaped as Rust's `{:?}` does.
+fn debug_text(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        match c {
+            '"' => out.push("\\\""),
+            '\\' => out.push("\\\\"),
+            '\n' => out.push("\\n"),
+            '\r' => out.push("\\r"),
+            '\t' => out.push("\\t"),
+            0 => out.push("\\0"),
+            _ => {
+                if c < 32 || c == 127 { out.push("\\u{${std.text.fmt_hex_u64(c.to_u64(), 0)}}") } else { std.text.push_char(mut out, c) }
+            }
+        }
+    }
+    out.push("\"")
+    out
+}

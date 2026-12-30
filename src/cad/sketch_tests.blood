@@ -1,0 +1,75 @@
+namespace sculta.cad
+
+priv fn at(entity: str) -> EntityRef { EntityRef { entity: entity.clone() } }
+priv fn edge(entity: str, anchor: str) -> EntityRef { EntityRef { entity: entity.clone(), anchor: .Some(anchor.clone()) } }
+
+/// A plate of 30 mm height with two equal holes, and the pitch of the holes as a measured value.
+priv fn plate(width: f64, end_offset: bool, conflict: bool) -> SketchSpec {
+    let rules: Vec<SketchConstraint> = [
+        SketchConstraint { rule: .Horizontal, name: "left_on_centerline", a: at("hole_l"), b: edge("plate", "center") },
+        SketchConstraint { rule: .SymmetricX, name: "holes_symmetric", a: at("hole_l"), b: at("hole_r") },
+        SketchConstraint { rule: .Radius, name: "hole_l_radius", a: at("hole_l"), value: 2.0 },
+        SketchConstraint { rule: .EqualRadius, name: "equal_holes", a: at("hole_l"), b: at("hole_r") },
+        SketchConstraint { rule: .DistanceX, name: "ref_center_pitch", a: at("hole_l"), b: at("hole_r"), driving: false },
+    ]
+    if end_offset { rules.push(SketchConstraint { rule: .DistanceX, name: "end_offset_8mm", a: edge("plate", "left"), b: at("hole_l"), value: 8.0 }) }
+    if conflict { rules.push(SketchConstraint { rule: .DistanceX, name: "conflict_pitch_40mm", a: at("hole_l"), b: at("hole_r"), value: 40.0 }) }
+    SketchSpec {
+        entities: [
+            SketchEntity { shape: .Rect, id: "plate", at: [0.0, 0.0, width, 30.0], fixed_center: true, fixed_size: true },
+            SketchEntity { shape: .Circle, id: "hole_l", at: [-10.0, 3.0, 1.5, 0.0] },
+            SketchEntity { shape: .Circle, id: "hole_r", at: [10.0, -2.0, 3.0, 0.0] },
+        ],
+        constraints: rules,
+    }
+}
+
+priv fn is_hole(e: SketchEntity, x: f64) -> bool { (e.at[0] - x).abs() < 1e-6 && e.at[1].abs() < 1e-6 && (e.at[2] - 2.0).abs() < 1e-6 }
+
+test "sketch: a plate with two holes, complete, loose and in conflict" {
+    for (width, x) in [(60.0f64, 22.0f64), (80.0, 32.0)] {
+        let r = solve_sketch(plate(width, true, false))?
+        assert r.status == .FullyConstrained && r.converged && r.degrees_of_freedom == 0 && r.conflicting_constraints.is_empty()
+        assert is_hole(r.entities[1], -x) && is_hole(r.entities[2], x)
+        assert r.reference_dimensions.len() == 1 && r.reference_dimensions[0].0 == "ref_center_pitch"
+        assert (r.reference_dimensions[0].1 - 2.0 * x).abs() < 1e-5
+    }
+    let loose = solve_sketch(plate(60.0, false, false))?
+    assert loose.status == .UnderConstrained && loose.degrees_of_freedom == 1
+    let spec = plate(60.0, true, true)
+    let clash = solve_sketch(spec)?
+    assert clash.status == .Conflicting && !clash.conflicting_constraints.is_empty()
+    assert clash.entities == spec.entities
+}
+
+test "sketch: two circles touch" {
+    let r = solve_sketch(SketchSpec {
+        entities: [
+            SketchEntity { shape: .Circle, id: "c1", at: [0.0, 0.0, 5.0, 0.0], fixed_center: true, fixed_size: true },
+            SketchEntity { shape: .Circle, id: "c2", at: [12.0, 1.0, 3.0, 0.0], fixed_size: true },
+        ],
+        constraints: [
+            SketchConstraint { rule: .FixY, name: "on_x_axis", a: at("c2") },
+            SketchConstraint { rule: .TangentCircles, name: "tangent_ext", a: at("c1"), b: at("c2") },
+        ],
+    })?
+    assert r.status == .FullyConstrained
+    assert (r.entities[1].at[0] - 8.0).abs() < 1e-5 && r.entities[1].at[1].abs() < 1e-5
+}
+
+test "sketch: nothing, unknown names and values that are no numbers" {
+    if (try solve_sketch(SketchSpec { entities: [], constraints: [] })) is .Ok(r) { assert r.entities.is_empty() && r.degrees_of_freedom == 0 }
+    let lost = plate(60.0, true, false)
+    lost.constraints[0].a = at("nobody")
+    assert why(try solve_sketch(lost)).contains("nobody")
+    let odd = plate(60.0, true, false)
+    odd.constraints[0].b = edge("plate", "somewhere")
+    assert why(try solve_sketch(odd)).contains("somewhere")
+    for bad in [std.f64.NAN, std.f64.INFINITY] {
+        let s = plate(60.0, true, false)
+        s.constraints[5].value = bad
+        if (try solve_sketch(s)) is .Ok(r) { assert r.status == .Conflicting }
+        let e = plate(bad, true, false)
+        if (try solve_sketch(e)) is .Ok(r) { assert r.status == .Conflicting }
+    }
+}

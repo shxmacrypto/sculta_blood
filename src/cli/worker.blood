@@ -1,0 +1,32 @@
+/// The engine process of a server. A Blood trap ends the process it happens in, so `sculta mcp`
+/// and `sculta serve` run the engine in a child of themselves and start a new one after a trap.
+namespace sculta.cli
+
+/// First argument of an engine process; the second is `mcp` or `serve`.
+pub const WORKER_FLAG: str = "--sculta-worker"
+/// In an engine process: a request holding this environment variable's text traps, for the tests.
+pub const FAULT_VAR: str = "SCULTA_FAULT_INJECT"
+
+/// The path of the running program.
+pub fn own_program() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.os.target() is .Linux && (try std.sys.Fs.resolve("/proc/self/exe")).is_ok() { return .Some("/proc/self/exe") }
+    let .Some(raw) = std.sys.Env.arg0_bytes() else { return .None }
+    let name = std.text.from_utf8_lossy(raw.view_of())
+    let windows = std.os.target() is .Windows
+    let bare = !name.contains("/") && !name.contains("\\")
+    if bare && std.sys.which(name, .BinaryOnly) is .Some(found) { return .Some(found) }
+    if (try std.sys.Fs.resolve(name)) is .Ok(path) { return .Some(path) }
+    if windows && (try std.sys.Fs.resolve("$name.exe")) is .Ok(path) { return .Some(path) }
+    .None
+}
+
+/// A new engine process of the given kind, with this server's own options. Its standard error is
+/// ours, so warnings and trap messages still reach whoever reads the server's log.
+pub fn spawn_worker(program: str, kind: str, args: [str]) -> std.sys.PipeChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args.push(WORKER_FLAG.clone())
+    cmd.args.push(kind.clone())
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.stderr = .Inherit
+    std.sys.spawn_stdin(cmd)?
+}

@@ -191,15 +191,17 @@ section(flange, 0.0)
   try {
     booleanSession.eval("base = box(2,2,2)");
     booleanSession.tx("checkpoint", "clean");
-    const shifted = booleanSession.eval(
+    // Accepted difference from the former Rust module: it solved this grazing Boolean only by
+    // shifting the tool and flagged the result; the Blood engine solves it exactly.
+    const grazing = booleanSession.eval(
       "p = base | add(box(1,1,1) | rot(0,0,0.0000001), at=(1.499999,1,1.5))", { strict: false }
     );
-    assert.equal(shifted.boolean_approximate, true);
-    assert.match(shifted.text, /SCULTA_BOOLEAN_APPROXIMATE/);
+    assert.equal(grazing.boolean_approximate, false);
+    assert.doesNotMatch(grazing.text, /SCULTA_BOOLEAN_APPROXIMATE/);
     for (const data of [booleanSession.exportBytes("glb"), booleanSession.exportSceneBytes("glb")]) {
       const glb = Buffer.from(data);
       const doc = JSON.parse(glb.toString("utf8", 20, 20 + glb.readUInt32LE(12)));
-      assert.equal(doc.asset.extras.boolean_approximate, true);
+      assert.ok(!doc.asset.extras?.boolean_approximate);
     }
     booleanSession.tx("rollback", "clean");
     const exact = booleanSession.eval("p = base | add(box(1,1,1), at=(1.5,1.5,1.5))");
@@ -742,14 +744,16 @@ section(flange, 0.0)
   }
   assert.equal(strictFailCode, 3, "strict invariant violation must exit with code 3");
 
-  const shiftedOut = join(tmp, "shifted.stl");
-  const shiftedCli = spawnSync(process.execPath, [cli, "eval", "--json", "--out", shiftedOut, "-"], {
+  // Accepted difference from the former Rust module: the grazing Boolean is solved exactly, so
+  // the CLI writes the file instead of refusing it with SCULTA_BOOLEAN_APPROXIMATE.
+  const grazingOut = join(tmp, "grazing.stl");
+  const grazingCli = spawnSync(process.execPath, [cli, "eval", "--json", "--out", grazingOut, "-"], {
     input: "p=box(2,2,2)|add(box(1,1,1)|rot(0,0,0.0000001),at=(1.499999,1,1.5))",
     encoding: "utf-8",
   });
-  assert.equal(shiftedCli.status, 3, shiftedCli.stderr);
-  assert.match(JSON.parse(shiftedCli.stdout).error, /invariant violation on 'p': SCULTA_BOOLEAN_APPROXIMATE/);
-  assert.ok(!existsSync(shiftedOut));
+  assert.equal(grazingCli.status, 0, grazingCli.stderr);
+  assert.equal(JSON.parse(grazingCli.stdout).boolean_approximate, false);
+  assert.ok(existsSync(grazingOut));
 
   // A JSON caller should learn when only the last part was written, even with several outputs.
   for (const command of ["eval", "lint"]) {
@@ -899,7 +903,8 @@ section(flange, 0.0)
     assert.equal(inspJson.invariants.watertight, true);
 
     const loadedEval = execFileSync(process.execPath, [cli, "eval", "--strict", "-"], {
-      input: `a = load(${JSON.stringify(fixtureStl)})\n`,
+      // A script string keeps its backslashes: name a Windows path with "/".
+      input: `a = load(${JSON.stringify(fixtureStl.replaceAll("\\", "/"))})\n`,
       encoding: "utf-8",
     });
     assert.ok(loadedEval.includes("WT=ok") && loadedEval.includes("NM=0"), `CLI load(): ${loadedEval}`);
@@ -1308,80 +1313,84 @@ section(flange, 0.0)
   const outsideDir = join(tmp, "outside");
   mkdirSync(rootDir, { recursive: true });
   mkdirSync(outsideDir, { recursive: true });
-  symlinkSync(outsideDir, join(rootDir, "link"));
-  symlinkSync(join(outsideDir, "dangling-target.stl"), join(rootDir, "dangling.stl"));
-  const rootReqs = [
-    { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "eval", arguments: { code: "r = box(1,1,1)", out: [join(rootDir, "in.stl"), join(outsideDir, "out.stl")] } } },
-    { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "export", arguments: { path: join(rootDir, "link", "via-link.stl") } } },
-    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "export", arguments: { path: join(rootDir, "..", "outside", "dotdot.stl") } } },
-    { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "eval", arguments: { code: `l = load("${join(outsideDir, "t.obj")}")` } } },
-    { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "export", arguments: { path: join(rootDir, "dangling.stl") } } },
-    { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "export", arguments: { paths: [join(rootDir, "nested", "ok.glb")] } } },
-  ];
-  const rootResponses = await new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [join(ROOT, "bin", "sculta-mcp.mjs"), "--root", rootDir], {
-      stdio: ["pipe", "pipe", "pipe"],
+  // Needs file symlinks and shell-script stand-ins for Blender, which Windows does not allow a
+  // normal account to make or run.
+  if (process.platform !== "win32") {
+    symlinkSync(outsideDir, join(rootDir, "link"));
+    symlinkSync(join(outsideDir, "dangling-target.stl"), join(rootDir, "dangling.stl"));
+    const rootReqs = [
+      { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "eval", arguments: { code: "r = box(1,1,1)", out: [join(rootDir, "in.stl"), join(outsideDir, "out.stl")] } } },
+      { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "export", arguments: { path: join(rootDir, "link", "via-link.stl") } } },
+      { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "export", arguments: { path: join(rootDir, "..", "outside", "dotdot.stl") } } },
+      { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "eval", arguments: { code: `l = load("${join(outsideDir, "t.obj")}")` } } },
+      { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "export", arguments: { path: join(rootDir, "dangling.stl") } } },
+      { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "export", arguments: { paths: [join(rootDir, "nested", "ok.glb")] } } },
+    ];
+    const rootResponses = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [join(ROOT, "bin", "sculta-mcp.mjs"), "--root", rootDir], {
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      let out = "";
+      let err = "";
+      child.stdout.on("data", (d) => (out += d.toString()));
+      child.stderr.on("data", (d) => (err += d.toString()));
+      child.on("error", reject);
+      child.on("close", (code) => {
+        if (code !== 0) return reject(new Error(`MCP --root exited ${code}: ${err}`));
+        resolve(out.trim().split("\n").map((l) => JSON.parse(l)));
+      });
+      child.stdin.write(rootReqs.map((r) => JSON.stringify(r)).join("\n") + "\n");
+      child.stdin.end();
     });
-    let out = "";
-    let err = "";
-    child.stdout.on("data", (d) => (out += d.toString()));
-    child.stderr.on("data", (d) => (err += d.toString()));
-    child.on("error", reject);
-    child.on("close", (code) => {
-      if (code !== 0) return reject(new Error(`MCP --root exited ${code}: ${err}`));
-      resolve(out.trim().split("\n").map((l) => JSON.parse(l)));
+    for (const i of [0, 1, 2, 3, 4]) {
+      assert.equal(rootResponses[i].result.isError, true, rootResponses[i].result.content[0].text);
+      assert.ok(rootResponses[i].result.content[0].text.includes("outside the allowed --root"), rootResponses[i].result.content[0].text);
+    }
+    assert.equal(existsSync(join(rootDir, "in.stl")), false, "mixed in/out request must write nothing");
+    assert.equal(existsSync(join(outsideDir, "via-link.stl")), false);
+    assert.equal(existsSync(join(outsideDir, "dangling-target.stl")), false);
+    assert.equal(rootResponses[5].result.isError, true); // scene empty after refused eval, but path accepted
+    assert.ok(rootResponses[5].result.content[0].text.includes("no parts"), rootResponses[5].result.content[0].text);
+    // A .blend goes where the root check said it would: root/deep links to root/x/y/z, so
+    // root/deep/../../newdir is root/x/newdir on disk, not tmp/newdir as read on paper.
+    // A stand-in Blender writes the file named in save_as_mainfile.
+    mkdirSync(join(rootDir, "x", "y", "z"), { recursive: true });
+    symlinkSync(join(rootDir, "x", "y", "z"), join(rootDir, "deep"));
+    const fakeBlender = join(tmp, "fake-blender.cjs");
+    writeFileSync(
+      fakeBlender,
+      "#!/usr/bin/env node\nconst m = process.argv.at(-1).match(/save_as_mainfile\\(filepath=(\".*\")\\)/);\nrequire(\"fs\").writeFileSync(JSON.parse(m[1]), \"BLEND\");\n",
+      { mode: 0o755 }
+    );
+    const fakeBrokenBlender = join(__dirname, "fixtures", "blender-python-error.sh");
+    // Blender's own exit code is 0 when a Python script raises, so the bridge must ask for another one.
+    const failedBlend = join(rootDir, "failed.blend");
+    const blenderFailure = spawnSync(process.execPath, [cli, "eval", "--json", "--out", failedBlend], {
+      ...boxInput,
+      env: { ...process.env, BLENDER_BIN: fakeBrokenBlender },
     });
-    child.stdin.write(rootReqs.map((r) => JSON.stringify(r)).join("\n") + "\n");
-    child.stdin.end();
-  });
-  for (const i of [0, 1, 2, 3, 4]) {
-    assert.equal(rootResponses[i].result.isError, true, rootResponses[i].result.content[0].text);
-    assert.ok(rootResponses[i].result.content[0].text.includes("outside the allowed --root"), rootResponses[i].result.content[0].text);
+    assert.equal(blenderFailure.status, 1, blenderFailure.stderr);
+    assert.match(JSON.parse(blenderFailure.stdout).error, /Simulated Blender Python exception/);
+    assert.equal(existsSync(failedBlend), false);
+    const blendReqs = [
+      { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "eval", arguments: { code: "r = box(1,1,1)" } } },
+      { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "export", arguments: { path: rootDir + "/deep/../../newdir/b.blend" } } },
+      // root/link/.. is tmp on disk, though it reads as root on paper.
+      { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "export", arguments: { path: rootDir + "/link/../escape.stl" } } },
+    ];
+    const blendRun = spawnSync(process.execPath, [join(ROOT, "bin", "sculta-mcp.mjs"), "--root", rootDir], {
+      input: blendReqs.map((r) => JSON.stringify(r)).join("\n") + "\n",
+      env: { ...process.env, BLENDER_BIN: fakeBlender },
+      encoding: "utf-8",
+    });
+    const [, blendResp, escapeResp] = blendRun.stdout.trim().split("\n").map((l) => JSON.parse(l));
+    const blendText = blendResp.result.content[0].text;
+    const escapeText = escapeResp.result.content[0].text;
+    assert.ok(escapeText.includes("outside the allowed --root"), escapeText);
+    assert.equal(existsSync(join(tmp, "escape.stl")), false, escapeText);
+    assert.equal(existsSync(join(tmp, "newdir")), false, `.blend export left the root: ${blendText}`);
+    assert.ok(existsSync(join(rootDir, "x", "newdir", "b.blend")), blendText);
   }
-  assert.equal(existsSync(join(rootDir, "in.stl")), false, "mixed in/out request must write nothing");
-  assert.equal(existsSync(join(outsideDir, "via-link.stl")), false);
-  assert.equal(existsSync(join(outsideDir, "dangling-target.stl")), false);
-  assert.equal(rootResponses[5].result.isError, true); // scene empty after refused eval, but path accepted
-  assert.ok(rootResponses[5].result.content[0].text.includes("no parts"), rootResponses[5].result.content[0].text);
-  // A .blend goes where the root check said it would: root/deep links to root/x/y/z, so
-  // root/deep/../../newdir is root/x/newdir on disk, not tmp/newdir as read on paper.
-  // A stand-in Blender writes the file named in save_as_mainfile.
-  mkdirSync(join(rootDir, "x", "y", "z"), { recursive: true });
-  symlinkSync(join(rootDir, "x", "y", "z"), join(rootDir, "deep"));
-  const fakeBlender = join(tmp, "fake-blender.cjs");
-  writeFileSync(
-    fakeBlender,
-    "#!/usr/bin/env node\nconst m = process.argv.at(-1).match(/save_as_mainfile\\(filepath=(\".*\")\\)/);\nrequire(\"fs\").writeFileSync(JSON.parse(m[1]), \"BLEND\");\n",
-    { mode: 0o755 }
-  );
-  const fakeBrokenBlender = join(__dirname, "fixtures", "blender-python-error.sh");
-  // Blender's own exit code is 0 when a Python script raises, so the bridge must ask for another one.
-  const failedBlend = join(rootDir, "failed.blend");
-  const blenderFailure = spawnSync(process.execPath, [cli, "eval", "--json", "--out", failedBlend], {
-    ...boxInput,
-    env: { ...process.env, BLENDER_BIN: fakeBrokenBlender },
-  });
-  assert.equal(blenderFailure.status, 1, blenderFailure.stderr);
-  assert.match(JSON.parse(blenderFailure.stdout).error, /Simulated Blender Python exception/);
-  assert.equal(existsSync(failedBlend), false);
-  const blendReqs = [
-    { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "eval", arguments: { code: "r = box(1,1,1)" } } },
-    { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "export", arguments: { path: rootDir + "/deep/../../newdir/b.blend" } } },
-    // root/link/.. is tmp on disk, though it reads as root on paper.
-    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "export", arguments: { path: rootDir + "/link/../escape.stl" } } },
-  ];
-  const blendRun = spawnSync(process.execPath, [join(ROOT, "bin", "sculta-mcp.mjs"), "--root", rootDir], {
-    input: blendReqs.map((r) => JSON.stringify(r)).join("\n") + "\n",
-    env: { ...process.env, BLENDER_BIN: fakeBlender },
-    encoding: "utf-8",
-  });
-  const [, blendResp, escapeResp] = blendRun.stdout.trim().split("\n").map((l) => JSON.parse(l));
-  const blendText = blendResp.result.content[0].text;
-  const escapeText = escapeResp.result.content[0].text;
-  assert.ok(escapeText.includes("outside the allowed --root"), escapeText);
-  assert.equal(existsSync(join(tmp, "escape.stl")), false, escapeText);
-  assert.equal(existsSync(join(tmp, "newdir")), false, `.blend export left the root: ${blendText}`);
-  assert.ok(existsSync(join(rootDir, "x", "newdir", "b.blend")), blendText);
   // Started from a folder outside the root, as an MCP client does, a relative path lands in the
   // root (the same as native); the journal stays where --log asked for it.
   const relReqs = [

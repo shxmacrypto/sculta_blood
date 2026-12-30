@@ -43,11 +43,11 @@ pub fn make_revolve_with_max_segs(profile: [(f64, f64)], segs_in: u64, max_segs:
     if profile.len() < 2 { fail sculta.Error { msg: "revolve profile requires at least 2 (r, z) points" } }
     for i in 0..profile.len() {
         let (r, z) = profile[i]
-        if !r.is_finite() || !z.is_finite() { fail sculta.Error { msg: "revolve: profile point $i is not finite (r=$r, z=$z)" } }
+        if !r.is_finite() || !z.is_finite() { fail sculta.Error { msg: "revolve: profile point $i is not finite (r=${sculta.mesh.display(r)}, z=${sculta.mesh.display(z)})" } }
     }
     for i in 0..profile.len() {
         let r = profile[i].0
-        if r < 0.0 { fail sculta.Error { msg: "revolve: profile point $i has a negative radius ($r); keep the outline at r >= 0" } }
+        if r < 0.0 { fail sculta.Error { msg: "revolve: profile point $i has a negative radius (${sculta.mesh.display(r)}); keep the outline at r >= 0" } }
     }
     let segs = clamp_count(segs_in, 3, clamp_count(max_segs, 3, MAX_CHORD_SEGS))
     // Drop consecutive duplicates, then join open ends to the axis.

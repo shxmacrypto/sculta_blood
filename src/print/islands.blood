@@ -1,0 +1,125 @@
+/// Floating islands: material that starts in the air. Found from local low points of the surface
+/// and from outlines that rest on nothing in the layer below.
+namespace sculta.print
+
+priv struct Islands { hit: Vec<bool>, places: Vec<[f64; 3]> = [], plateaus: Vec<f64> = [] }
+
+/// Flat groups of vertices with no lower neighbour, above the bed, under a face looking down.
+priv fn low_points(m: sculta.mesh.PolyMesh, topo: Topo, pose: Pose, bed_top: f64, mut out: Islands) {
+    let vs: [sculta.math.Vec3] = m.verts
+    let nv = vs.len()
+    let dsu = sculta.invariants.dsu_new(nv)
+    for e in topo.adj.edges {
+        if (vs[e.0.to_u64()].z - vs[e.1.to_u64()].z).abs() <= 1e-4 { sculta.invariants.dsu_union(mut dsu, e.0, e.1) }
+    }
+    let lowest: Vec<f64> = Vec.filled(nv, std.f64.INFINITY)
+    for v in 0..nv {
+        let r = sculta.invariants.dsu_find(mut dsu, v.to_u32()).to_u64()
+        lowest[r] = lowest[r].min(vs[v].z)
+    }
+    // Per group: 1 = a neighbour is lower, 2 = a face looks down.
+    let flags: Vec<u8> = Vec.filled(nv, 0)
+    for v in 0..nv {
+        let r = sculta.invariants.dsu_find(mut dsu, v.to_u32())
+        let z = lowest[r.to_u64()]
+        if z <= bed_top { continue }
+        for nb in topo.neighbors.of(v) {
+            if vs[nb.to_u64()].z < z - 1e-4 && sculta.invariants.dsu_find(mut dsu, nb) != r {
+                flags[r.to_u64()] |= 1
+                break
+            }
+        }
+        for f in topo.vert_faces.of(v) {
+            if pose.normals[f.to_u64()].z < -1e-3 {
+                flags[r.to_u64()] |= 2
+                break
+            }
+        }
+    }
+    // Groups in the order of their first vertex: the report names the first one.
+    let slot: Vec<u32> = Vec.filled(nv, NONE)
+    let sums: Vec<(V2, f64)> = []
+    for v in 0..nv {
+        let r = sculta.invariants.dsu_find(mut dsu, v.to_u32()).to_u64()
+        if flags[r] != 2 { continue }
+        if slot[r] == NONE {
+            slot[r] = sums.len().to_u32()
+            sums.push((v2(0.0, 0.0), 0.0))
+            out.plateaus.push(lowest[r])
+        }
+        let (s, n) = sums[slot[r].to_u64()]
+        sums[slot[r].to_u64()] = (v2(s.x + vs[v].x, s.y + vs[v].y), n + 1.0)
+        for f in topo.vert_faces.of(v) { out.hit[f.to_u64()] = true }
+    }
+    for i in 0..sums.len() {
+        let (s, n) = sums[i]
+        out.places.push([s.x * (1.0 / n), s.y * (1.0 / n), out.plateaus[i]])
+    }
+}
+
+/// Up to 128 heights: regular steps, and just above every flat face and low point.
+priv fn slice_levels(pose: Pose, plateaus: [f64], layer_h: f64, step: Option<f64>) -> Vec<f64> {
+    let z_min = pose.bbox.min.z
+    let z_max = pose.bbox.max.z
+    let dz = (step ?? ((z_max - z_min) / 48.0).max(layer_h * 2.0).min(2.5)).max(0.05)
+    let all: Vec<f64> = [z_min + 0.25 * layer_h]
+    let z = z_min + dz
+    while z < z_max - 1e-4 && all.len() < 96 {
+        all.push(z)
+        z += dz
+    }
+    for p in plateaus {
+        z = p + 0.25 * layer_h
+        if z > z_min + 1e-4 && z < z_max - 1e-4 { all.push(z) }
+    }
+    for i in 0..pose.z0.len() {
+        if pose.normals[i].z.abs() > 0.98 {
+            z = pose.z0[i] + 0.25 * layer_h
+            if z > z_min + 1e-4 && z < z_max - 1e-4 { all.push(z) }
+        }
+    }
+    all.sort_by({ a, b => sculta.invariants.total_cmp(a, b) })
+    let out: Vec<f64> = []
+    for v in all {
+        if out.len() == 0 || (v - out[out.len() - 1]).abs() > 1e-3 { out.push(v) }
+        if out.len() >= 128 { break }
+    }
+    out
+}
+
+pub fn check_islands(m: sculta.mesh.PolyMesh, topo: Topo, pose: Pose, bed_top: f64, layer_h: f64, nozzle: f64, step: Option<f64>, mut r: DfmReport) {
+    let found = Islands { hit: Vec.filled(m.faces.len(), false) }
+    low_points(m, topo, pose, bed_top, mut found)
+    let z_min = pose.bbox.min.z
+    if pose.bbox.max.z - z_min > layer_h * 0.5 {
+        let levels = slice_levels(pose, found.plateaus, layer_h, step)
+        let tol = (0.5 * nozzle).max(0.15)
+        let cuts = Sections.new(m, topo, levels)
+        let below = cuts.at_level(m, topo, 0, levels[0])
+        for k in 1..levels.len() {
+            let z = levels[k]
+            let here = cuts.at_level(m, topo, k, z)
+            // The layer right below `z`, cut only when the last level is further down.
+            let close: Option<Slice> = .None
+            for li in 0..here.loops.len() {
+                let l = here.loops[li]
+                if l.hole || here.rests_on(li, below, tol) { continue }
+                if z - levels[k - 1] > layer_h + 1e-6 {
+                    if close.is_none() { close = .Some(cuts.at_height(m, topo, (z - layer_h).max(z_min + 0.25 * layer_h))) }
+                    if close is .Some(c) && here.rests_on(li, c, tol) { continue }
+                }
+                for f in here.faces[l.f0..l.f1] { found.hit[f.to_u64()] = true }
+                let p = here.pts[l.p0]
+                found.places.push([p.x, p.y, z])
+            }
+            below = here
+        }
+    }
+
+    let faces: Vec<u32> = []
+    for i in 0..found.hit.len() { if found.hit[i] { faces.push(i.to_u32()) } }
+    if faces.len() == 0 { return }
+    let n = std.num.max(found.places.len(), 1)
+    r.stats.floating_island_count = n
+    r.flag(.FloatingIslands, SEV_CRITICAL, faces, n, "detected $n floating island region(s) disconnected from underlying layers/bed", found.places.get_cloned(0), .Some(n.to_f64()), .Some(0.0))
+}

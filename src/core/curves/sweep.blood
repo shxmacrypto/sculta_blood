@@ -130,7 +130,7 @@ pub fn make_sweep_advanced_ex(profile_2d: [(f64, f64)], path: [sculta.math.Vec3]
     if scales is .Some(list) {
         ring_scales = eval_pchip_scales(list, n, closed, "sweep")?
     } else {
-        if !scale_end.is_finite() || scale_end < 0.0 { fail sculta.Error { msg: "sweep scale_end must be finite and >= 0 (got $scale_end)" } }
+        if !scale_end.is_finite() || scale_end < 0.0 { fail sculta.Error { msg: "sweep scale_end must be finite and >= 0 (got ${sculta.mesh.display(scale_end)})" } }
         let end = scale_end.min(100.0)
         if closed && end <= 1e-6 { fail sculta.Error { msg: "sweep: closed loop requires scale_end > 0" } }
         for i in 0..n { ring_scales.push((1.0 + (end - 1.0) * (i.to_f64() / (n - 1).to_f64())).max(0.0)) }
@@ -196,7 +196,7 @@ pub fn make_sweep_advanced_ex(profile_2d: [(f64, f64)], path: [sculta.math.Vec3]
 /// Check a tube's arguments and reduce its path to the points that matter at the scale of
 /// `radius`: repeats shrink to the first, and a path back at its start counts as closed.
 pub fn tidy_tube_path(points: [sculta.math.Vec3], radius: f64, closed: bool) -> (Vec<sculta.math.Vec3>, bool) fails { sculta.Error } {
-    if !radius.is_finite() || radius <= 1e-9 { fail sculta.Error { msg: "tube requires radius > 0 (got $radius)" } }
+    if !radius.is_finite() || radius <= 1e-9 { fail sculta.Error { msg: "tube requires radius > 0 (got ${sculta.mesh.display(radius)})" } }
     if points.len() < 2 { fail sculta.Error { msg: "tube requires at least 2 path points" } }
     if points.len() > 256 { fail sculta.Error { msg: "tube path exceeds maximum of 256 points" } }
     for i in 0..points.len() { if !points[i].is_finite() { fail sculta.Error { msg: "tube: path point $i is not finite" } } }
@@ -290,9 +290,9 @@ pub fn eval_catmull_rom_3d(pts: [sculta.math.Vec3], segs_per_span: u64, closed: 
 /// Superellipse profile `(|x|/a)^n + (|y|/b)^n = 1`.
 pub fn make_superellipse_2d(a: f64, b: f64, exp_n: f64, segs_in: u64) -> Vec<(f64, f64)> fails { sculta.Error } {
     if !a.is_finite() || a <= 1e-9 || !b.is_finite() || b <= 1e-9 {
-        fail sculta.Error { msg: "superellipse: semi-axes must be finite and > 0 (got a=$a, b=$b)" }
+        fail sculta.Error { msg: "superellipse: semi-axes must be finite and > 0 (got a=${sculta.mesh.display(a)}, b=${sculta.mesh.display(b)})" }
     }
-    if !exp_n.is_finite() || exp_n <= 0.1 || exp_n > 64.0 { fail sculta.Error { msg: "superellipse: exponent n must be in (0.1, 64] (got $exp_n)" } }
+    if !exp_n.is_finite() || exp_n <= 0.1 || exp_n > 64.0 { fail sculta.Error { msg: "superellipse: exponent n must be in (0.1, 64] (got ${sculta.mesh.display(exp_n)})" } }
     let segs = sculta.primitives.clamp_count(segs_in, 8, 256)
     let p = 2.0 / exp_n
     let out: Vec<(f64, f64)> = []
@@ -306,7 +306,7 @@ pub fn make_superellipse_2d(a: f64, b: f64, exp_n: f64, segs_in: u64) -> Vec<(f6
 /// Almond profile of length `a` along X and width `b` along Y.
 pub fn make_lens_2d(a: f64, b: f64, segs: u64) -> Vec<(f64, f64)> fails { sculta.Error } {
     if !a.is_finite() || a <= 1e-9 || !b.is_finite() || b <= 1e-9 {
-        fail sculta.Error { msg: "lens: length a and width b must be finite and > 0 (got a=$a, b=$b)" }
+        fail sculta.Error { msg: "lens: length a and width b must be finite and > 0 (got a=${sculta.mesh.display(a)}, b=${sculta.mesh.display(b)})" }
     }
     let hl = a * 0.5
     let hw = b * 0.5
@@ -387,7 +387,7 @@ pub fn fillet_2d_per_corner(pts_in: [(f64, f64, f64)], segs_in: u64, closed: boo
     for p in pts_in {
         let (x, y, r) = p
         if !x.is_finite() || !y.is_finite() || !r.is_finite() { fail sculta.Error { msg: "fillet2d requires finite coordinates and radii" } }
-        if r < 0.0 { fail sculta.Error { msg: "fillet2d radius must be >= 0 (got $r)" } }
+        if r < 0.0 { fail sculta.Error { msg: "fillet2d radius must be >= 0 (got ${sculta.mesh.display(r)})" } }
         if pts.len() > 0 && std.f64.hypot(x - pts[pts.len() - 1].0, y - pts[pts.len() - 1].1) <= 1e-9 { continue }
         pts.push(p)
     }

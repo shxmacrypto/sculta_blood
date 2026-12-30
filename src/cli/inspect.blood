@@ -46,7 +46,7 @@ priv fn load(scene: sculta.scene.Scene, path: str, unit: sculta.units.Unit, yup:
             }
         },
         "gltf" => {
-            let parts = try gltf_parts(path, yup)
+            let parts = try gltf_parts(path, yup, scene.import_limits)
             match move parts {
                 .Ok(p) => scale_parts(.Meter, unit, move p)?,
                 .Err(_) => whole(scene, path, yup)?,
@@ -119,6 +119,7 @@ priv fn inspect(args: [str]) -> u8 needs { std.sys.Host } fails { Exit } {
     let t0 = std.sys.Clock.now()
     let scene = sculta.scene.Scene.new()
     scene.set_unit(unit)
+    apply_import_limits(mut scene, .None, .None)
     try {
         // Multi-part files are welded part by part, so touching parts keep separate vertices.
         let loaded = load(scene, path, unit, yup)?
@@ -170,8 +171,8 @@ priv fn inspect(args: [str]) -> u8 needs { std.sys.Host } fails { Exit } {
     }
 }
 
-priv fn gltf_parts(path: str, yup: Option<bool>) -> Vec<(str, sculta.mesh.PolyMesh)> needs { std.sys.Fs } fails { sculta.Error } {
-    let options = sculta.import.GltfOptions { yup: yup, separate_parts: true }
+priv fn gltf_parts(path: str, yup: Option<bool>, limits: sculta.import.Limits) -> Vec<(str, sculta.mesh.PolyMesh)> needs { std.sys.Fs } fails { sculta.Error } {
+    let options = sculta.import.GltfOptions { yup: yup, separate_parts: true, limits: limits }
     let import = sculta.import.read_gltf_file_bytes(read_bytes(path)?, sculta.import.parent_dir(path), options)?
     let out: Vec<(str, sculta.mesh.PolyMesh)> = []
     for part in import.parts { out.push((part.name.clone(), part.mesh.clone())) }

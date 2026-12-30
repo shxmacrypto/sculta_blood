@@ -1,0 +1,32 @@
+/// Mechanical CAD on top of the kernel: STEP import, NURBS, workplanes, sketches, joints, ISO 286
+/// fits, parameters, CNC checks, spatial queries, a command line and an MCP server.
+namespace sculta.cad
+
+/// This program counts its versions apart from the engine.
+pub const CAD_VERSION: str = "0.1.0"
+
+@derive(Copy, Eq, Show)
+pub enum ErrorKind { StepParse, Nurbs, InvalidOption, InvalidFit, InvalidGeometry, Export, Scene, Lang, Io }
+
+/// `msg` is the whole sentence, prefix included.
+@derive(Eq, Show)
+pub struct Error { pub kind: ErrorKind, pub msg: str }
+
+@cold
+pub fn Error.new(kind: ErrorKind, what: str) -> Error {
+    let prefix = match kind {
+        .StepParse => "STEP parse error",
+        .Nurbs => "NURBS error",
+        .InvalidOption => "invalid CNC profile or option",
+        .InvalidFit => "ISO 286 fit error",
+        .InvalidGeometry => "invalid or empty geometry",
+        .Export => "export error",
+        .Scene => "scene error",
+        .Lang => "sculta-lang evaluation error",
+        .Io => "I/O error",
+    }
+    Error { kind, msg: "$prefix: $what" }
+}
+
+/// A NaN gives the lower bound.
+@inline fn clamp_f(x: f64, lo: f64, hi: f64) -> f64 { x.max(lo).min(hi) }
