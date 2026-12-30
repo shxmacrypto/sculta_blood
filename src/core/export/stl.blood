@@ -67,11 +67,11 @@ pub fn write_stl_binary_bytes(m: sculta.mesh.PolyMesh) -> Vec<u8> fails { sculta
 pub fn write_stl_binary(m: sculta.mesh.PolyMesh, path: str) needs { std.sys.Fs } fails { sculta.Error } { save_file(path, write_stl_binary_bytes(m)?)? }
 
 priv fn push_coords(mut out: std.bytes.Bytes, p: sculta.math.Vec3) {
-    out.push_str(fmt_coord(p.x))
+    push_coord(mut out, p.x)
     out.push_byte(' ')
-    out.push_str(fmt_coord(p.y))
+    push_coord(mut out, p.y)
     out.push_byte(' ')
-    out.push_str(fmt_coord(p.z))
+    push_coord(mut out, p.z)
 }
 
 /// ASCII STL with `solid <name>`; characters outside `[A-Za-z0-9_]` become `_`.
