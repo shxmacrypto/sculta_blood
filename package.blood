@@ -4,7 +4,12 @@ Package {
     src: "src"
     entry: "sculta.cli.main"
     // The WebAssembly module (src/wasm): its export names and the C file that holds its globals,
-    // which is empty on other targets.
-    ffi: Ffi { symbols: ["sculta_*", "sc_*"], common: Link { c_sources: ["src/wasm/glue.c"] } }
+    // which is empty on other targets. On Windows only the servers need sockets and random bytes:
+    // loading these at start would cost every command a quarter of its start time.
+    ffi: Ffi {
+        symbols: ["sculta_*", "sc_*"]
+        common: Link { c_sources: ["src/wasm/glue.c"] }
+        windows: Link { ld_flags: ["-Wl,/DELAYLOAD:ws2_32.dll", "-Wl,/DELAYLOAD:bcrypt.dll"] }
+    }
     windows: Windows { product: "Sculta", description: "3D modeling for AI agents" }
 }

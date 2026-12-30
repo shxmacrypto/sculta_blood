@@ -426,7 +426,7 @@ pub fn write_grouped_scene_step_bytes_with_unit(parts: [(str, Option<str>, view 
     for p in parts {
         if p.2.verts.len() == 0 || p.2.faces.len() == 0 { continue }
         used += 1
-        size += if p.2.surfaces.len() > 0 { p.2.surfaces.len() * 1600 } else { p.2.verts.len() * 120 + p.2.faces.len() * 700 }
+        size += if p.2.surfaces.len() > 0 { p.2.surfaces.len() * 1600 } else { p.2.verts.len() * 120 + p.2.faces.len() * 900 }
         if p.1 is .Some(g) { for seg in g.split("/") { if seg.trim() != "" { grouped = true } } }
     }
     if used == 0 { fail sculta.Error { msg: "cannot export empty scene to STEP" } }
@@ -516,5 +516,5 @@ pub fn write_step(m: sculta.mesh.PolyMesh, path: str) needs { std.sys.Fs } fails
 
 pub fn write_step_with_unit(m: sculta.mesh.PolyMesh, path: str, unit: sculta.units.Unit) needs { std.sys.Fs } fails { sculta.Error } {
     let bytes = write_step_bytes_with_unit(m, unit)?
-    std.sys.Fs.write(path, bytes) catch { std.sys.IoError { kind, .. } => fail sculta.Error { msg: "create $path: ${sculta.fs_roots.io_text(path, kind)}" } }
+    sculta.fs_roots.write_plain(path, bytes) catch { std.sys.IoError { kind, .. } => fail sculta.Error { msg: "create $path: ${sculta.fs_roots.io_text(path, kind)}" } }
 }

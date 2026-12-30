@@ -53,23 +53,33 @@ priv fn push_obj_records(mut out: std.bytes.Bytes, m: sculta.mesh.PolyMesh, yup:
     let vn_map: Map<(i64, i64, i64), u64> = Map.new()
     let corner_vn: Vec<u64> = Vec.with_capacity(m.corners.len())
     let vn_count: u64 = 0
+    // The last corner written at each vertex: the faces around one mostly share its normal.
+    let seen: Vec<(sculta.math.Vec3, u64)> = Vec.filled(m.verts.len(), (sculta.math.ZERO, 0))
     for fi in 0..m.faces.len() {
-        let fallback = m.face_normal(fi)
-        for ci in 0..m.faces[fi].n.to_u64() {
-            let raw = normals[offs[fi] + ci]
-            let n = if raw.len_sq() > 1e-18 { raw.normalized() } else if fallback.len_sq() > 1e-18 { fallback.normalized() } else { sculta.math.v3(0.0, 0.0, 1.0) }
+        let slot = offs[fi]
+        for v in m.loop_of(fi) {
+            let raw = normals[slot]
+            slot += 1
+            let solid = raw.len_sq() > 1e-18
+            let memo = seen[v.to_u64()]
+            if solid && memo.0 == raw {
+                corner_vn.push(memo.1)
+                continue
+            }
+            let n = if solid { raw } else { m.face_normal(fi) }
+            let n = if n.len_sq() > 1e-18 { n.normalized() } else { sculta.math.v3(0.0, 0.0, 1.0) }
             let n = if yup { sculta.math.v3(n.x, n.z, -n.y) } else { n }
             let key = (round_key(n.x, 1e5), round_key(n.y, 1e5), round_key(n.z, 1e5))
-            if vn_map.lookup(key) is .Some(id) {
-                corner_vn.push(id)
-            } else {
+            let id = vn_map.lookup(key) ?? vn_count
+            if id == vn_count {
                 vn_map.insert(key, vn_count)
-                corner_vn.push(vn_count)
                 vn_count += 1
                 out.push_str("vn ")
                 push_fixed6_xyz(mut out, n)
                 out.push_byte('\n')
             }
+            corner_vn.push(id)
+            seen[v.to_u64()] = (raw, id)
         }
     }
 
@@ -155,7 +165,7 @@ pub fn write_obj(m: sculta.mesh.PolyMesh, path: str) needs { std.sys.Fs } fails 
 
 /// Write `bytes` to `path`.
 pub fn save_file(path: str, move bytes: Vec<u8>) needs { std.sys.Fs } fails { sculta.Error } {
-    std.sys.Fs.write(path, bytes) catch {
+    sculta.fs_roots.write_plain(path, bytes) catch {
         std.sys.IoError { kind, .. } => fail sculta.Error { msg: "create $path: ${sculta.fs_roots.io_text(path, kind)}" },
     }
 }

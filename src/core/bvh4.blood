@@ -71,7 +71,8 @@ pub fn Bvh4.from_boxes(boxes: [sculta.math.Aabb]) -> Bvh4 {
     (v | (v << 2)) & 0x0924_9249
 }
 
-/// Put the primitives in order along a curve through a grid of cubes, then halve that order.
+/// Put the primitives in order along a curve through a grid of cubes, then split that order where
+/// it enters another cube.
 priv fn from_centers(boxes: [sculta.math.Aabb], move centers: Vec<sculta.math.Vec3>) -> Bvh4 {
     let n = centers.len()
     if n == 0 { return Bvh4.empty() }
@@ -93,11 +94,34 @@ priv fn from_centers(boxes: [sculta.math.Aabb], move centers: Vec<sculta.math.Ve
     let indices = Vec.with_capacity<u32>(n)
     for k in keys { indices.push((k & 0xFFFF_FFFF).to_u32()) }
     let nodes = Vec.with_capacity<BvhNode4>(n / 4 + 2)
-    let root = build_node(mut nodes, indices, 0, n, boxes)
+    let root = build_node(mut nodes, indices, keys, 0, n, 0, boxes)
     Bvh4 { nodes, indices, root_aabb: root }
 }
 
-priv fn build_node(mut nodes: Vec<BvhNode4>, items: [u32], lo: u64, hi: u64, boxes: [sculta.math.Aabb]) -> sculta.math.Aabb {
+/// Below this depth nodes are halved, which bounds the depth of the whole tree.
+const FREE_DEPTH: u64 = 8
+
+/// Where to split `lo..hi`: at the border of the largest cube the curve crosses there, or in the
+/// middle when that leaves less than an eighth on one side.
+priv fn split_at(keys: [u64], lo: u64, hi: u64, depth: u64) -> u64 {
+    let mid = lo + (hi - lo) / 2
+    if hi - lo <= MAX_LEAF || depth >= FREE_DEPTH { return mid }
+    let first = keys[lo] >> 32
+    let last = keys[hi - 1] >> 32
+    if first == last { return mid }
+    let top = 63 - (first ^ last).leading_zeros()
+    let border = ((last >> top) << top) << 32
+    let a = lo
+    let b = hi
+    while a < b {
+        let m = a + (b - a) / 2
+        if keys[m] < border { a = m + 1 } else { b = m }
+    }
+    let least = (hi - lo) / 8
+    if a - lo < least || hi - a < least { mid } else { a }
+}
+
+priv fn build_node(mut nodes: Vec<BvhNode4>, items: [u32], keys: [u64], lo: u64, hi: u64, depth: u64, boxes: [sculta.math.Aabb]) -> sculta.math.Aabb {
     let at = nodes.len()
     let inf = std.f32.INFINITY
     let node = BvhNode4 {
@@ -106,8 +130,8 @@ priv fn build_node(mut nodes: Vec<BvhNode4>, items: [u32], lo: u64, hi: u64, box
     }
     nodes.push(node)
     let total = sculta.math.Aabb.empty()
-    let mid = lo + (hi - lo) / 2
-    let ends: [u64; 5] = [lo, lo + (mid - lo) / 2, mid, mid + (hi - mid) / 2, hi]
+    let mid = split_at(keys, lo, hi, depth)
+    let ends: [u64; 5] = [lo, split_at(keys, lo, mid, depth), mid, split_at(keys, mid, hi, depth), hi]
     for lane in 0..4 {
         let a = ends[lane]
         let b = ends[lane + 1]
@@ -123,7 +147,7 @@ priv fn build_node(mut nodes: Vec<BvhNode4>, items: [u32], lo: u64, hi: u64, box
                 node.count[lane] = (b - a).to_u32()
             } else {
                 node.child[lane] = nodes.len().to_u32()
-                bb = build_node(mut nodes, items, a, b, boxes)
+                bb = build_node(mut nodes, items, keys, a, b, depth + 1, boxes)
             }
             node.min_x[lane] = f64_to_f32_down(bb.min.x)
             node.max_x[lane] = f64_to_f32_up(bb.max.x)
@@ -157,20 +181,115 @@ pub fn Bvh4.visit_box(b: Bvh4, lo: sculta.math.Vec3, hi: sculta.math.Vec3, visit
     let top: u64 = 1
     while top > 0 {
         top -= 1
-        let n = nodes[stack[top].to_u64()]
+        let n: view BvhNode4 = nodes[stack[top].to_u64()]
         let hx_ok = (std.simd.f32x4.from_array(n.max_x) >= lx) & (std.simd.f32x4.from_array(n.min_x) <= hx)
         let hy_ok = (std.simd.f32x4.from_array(n.max_y) >= ly) & (std.simd.f32x4.from_array(n.min_y) <= hy)
         let hz_ok = (std.simd.f32x4.from_array(n.max_z) >= lz) & (std.simd.f32x4.from_array(n.min_z) <= hz)
         let hit = (hx_ok & hy_ok & hz_ok).bitmask()
-        for lane in 0..4 {
-            if (hit >> lane.to_u32()) & 1 == 1 && n.child[lane] != EMPTY_CHILD {
-                let c = n.child[lane]
-                let count = n.count[lane].to_u64()
-                if count > 0 {
-                    if !visit(indices[c.to_u64()..c.to_u64() + count]) { return false }
+        while hit != 0 {
+            let lane = hit.trailing_zeros().to_u64()
+            hit &= hit - 1
+            let c = n.child[lane]
+            if c == EMPTY_CHILD { continue }
+            let count = n.count[lane].to_u64()
+            if count > 0 {
+                if !visit(indices[c.to_u64()..c.to_u64() + count]) { return false }
+            } else {
+                stack[top] = c
+                top += 1
+            }
+        }
+    }
+    true
+}
+
+/// Two subtrees still to compare in `leaf_pairs`. The same node twice means its lanes against each
+/// other; a leaf in `a` brings its padded box along.
+@derive(Copy)
+priv struct Twin {
+    a: u32
+    count: u32
+    b: u32
+    lo: [f32; 3]
+    hi: [f32; 3]
+}
+
+/// Bit per lane of `n` whose box touches `lo..hi`.
+@inline priv fn lanes_touching(n: BvhNode4, lo: [f32; 3], hi: [f32; 3]) -> u32 {
+    let x = (std.simd.f32x4.from_array(n.max_x) >= std.simd.f32x4.splat(lo[0])) & (std.simd.f32x4.from_array(n.min_x) <= std.simd.f32x4.splat(hi[0]))
+    let y = (std.simd.f32x4.from_array(n.max_y) >= std.simd.f32x4.splat(lo[1])) & (std.simd.f32x4.from_array(n.min_y) <= std.simd.f32x4.splat(hi[1]))
+    let z = (std.simd.f32x4.from_array(n.max_z) >= std.simd.f32x4.splat(lo[2])) & (std.simd.f32x4.from_array(n.min_z) <= std.simd.f32x4.splat(hi[2]))
+    (x & y & z).bitmask()
+}
+
+/// Visit every leaf with itself, then every two leaves whose boxes come within `eps` once, in no
+/// particular order. `visit` returns `false` to stop, which makes this return `false` too.
+/// Much cheaper than one `visit_box` per primitive.
+pub fn Bvh4.leaf_pairs(b: Bvh4, eps: f64, visit: ([u32], [u32]) -> bool) -> bool {
+    if b.nodes.len() == 0 { return true }
+    let nodes = b.nodes.view_of()
+    let indices = b.indices.view_of()
+    let none: [f32; 3] = [0.0, 0.0, 0.0]
+    let stack = Vec.with_capacity<Twin>(128)
+    stack.push(Twin { a: 0, count: 0, b: 0, lo: none, hi: none })
+    while stack.len() > 0 {
+        let e = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        let nb: view BvhNode4 = nodes[e.b.to_u64()]
+        if e.count > 0 {
+            let leaf = indices[e.a.to_u64()..e.a.to_u64() + e.count.to_u64()]
+            let hit = lanes_touching(nb, e.lo, e.hi)
+            while hit != 0 {
+                let k = hit.trailing_zeros().to_u64()
+                hit &= hit - 1
+                let c = nb.child[k]
+                if c == EMPTY_CHILD { continue }
+                if nb.count[k] == 0 {
+                    stack.push(Twin { a: e.a, count: e.count, b: c, lo: e.lo, hi: e.hi })
+                } else if !visit(leaf, indices[c.to_u64()..c.to_u64() + nb.count[k].to_u64()]) {
+                    return false
+                }
+            }
+            continue
+        }
+        let same = e.a == e.b
+        let na: view BvhNode4 = nodes[e.a.to_u64()]
+        for i in 0..4 {
+            let ca = na.child[i]
+            if ca == EMPTY_CHILD { continue }
+            let count = na.count[i]
+            let lo: [f32; 3] = [f64_to_f32_down(na.min_x[i].to_f64() - eps), f64_to_f32_down(na.min_y[i].to_f64() - eps), f64_to_f32_down(na.min_z[i].to_f64() - eps)]
+            let hi: [f32; 3] = [f64_to_f32_up(na.max_x[i].to_f64() + eps), f64_to_f32_up(na.max_y[i].to_f64() + eps), f64_to_f32_up(na.max_z[i].to_f64() + eps)]
+            let hit = lanes_touching(nb, lo, hi)
+            if same {
+                // Each two lanes once: only the later ones.
+                hit &= 14u32 << i.to_u32()
+                if count == 0 {
+                    stack.push(Twin { a: ca, count: 0, b: ca, lo, hi })
                 } else {
-                    stack[top] = c
-                    top += 1
+                    let leaf = indices[ca.to_u64()..ca.to_u64() + count.to_u64()]
+                    if !visit(leaf, leaf) { return false }
+                }
+            }
+            while hit != 0 {
+                let k = hit.trailing_zeros().to_u64()
+                hit &= hit - 1
+                let cb = nb.child[k]
+                if cb == EMPTY_CHILD { continue }
+                let other = nb.count[k]
+                if count == 0 && other == 0 {
+                    stack.push(Twin { a: ca, count: 0, b: cb, lo, hi })
+                } else if count > 0 && other > 0 {
+                    if !visit(indices[ca.to_u64()..ca.to_u64() + count.to_u64()], indices[cb.to_u64()..cb.to_u64() + other.to_u64()]) { return false }
+                } else if count > 0 {
+                    stack.push(Twin { a: ca, count, b: cb, lo, hi })
+                } else {
+                    // The leaf is in the other node: it takes the first place, with its padded box.
+                    stack.push(Twin {
+                        a: cb, count: other, b: ca,
+                        lo: [f64_to_f32_down(nb.min_x[k].to_f64() - eps), f64_to_f32_down(nb.min_y[k].to_f64() - eps), f64_to_f32_down(nb.min_z[k].to_f64() - eps)],
+                        hi: [f64_to_f32_up(nb.max_x[k].to_f64() + eps), f64_to_f32_up(nb.max_y[k].to_f64() + eps), f64_to_f32_up(nb.max_z[k].to_f64() + eps)],
+                    })
                 }
             }
         }

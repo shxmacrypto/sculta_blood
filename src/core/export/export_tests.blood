@@ -165,6 +165,15 @@ test "fixed-point fast path matches exact formatting" {
     }
 }
 
+test "push_coord writes what fmt_coord gives" {
+    let values: [f64; 15] = [0.0, -0.0, 0.0099999, 0.01, -0.01, 0.0000005, 1.0, -1.5, 0.125, 9999999.0, 10000000.0, -12345678.25, 123.4567895, 1e12, std.f64.INFINITY]
+    for v in values {
+        let out = std.bytes.Bytes.new()
+        push_coord(mut out, v)
+        assert std.text.from_utf8_lossy(out) == fmt_coord(v)
+    }
+}
+
 test "GLB positions are metres" {
     let m = box_mesh(100.0, 50.0, 20.0)
     let mm = text_of(write_glb_bytes_with_unit(m, true, .Millimeter)?)
