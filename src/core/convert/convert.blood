@@ -701,7 +701,7 @@ pub fn export_loaded_to_file(loaded: LoadedConversion, output: str, format_overr
         if !parent.is_empty() {
             try { std.sys.Fs.make_dir_all(parent)? } catch { e => fail io_error(parent, "$e") }
         }
-        try { std.sys.Fs.write(output, bytes)? } catch { e => fail io_error(output, "$e") }
+        try { sculta.fs_roots.write_plain(output, bytes)? } catch { e => fail io_error(output, "$e") }
     }
     build_report(loaded, format, opts, written)?
 }

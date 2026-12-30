@@ -53,7 +53,7 @@ priv fn lower(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len())
     for i in 0..s.len() {
         let c = s.byte(i)
-        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+        sculta.out.byte(mut out, if c >= 'A' && c <= 'Z' { c + 32 } else { c })
     }
     out.to_str() ?? s.clone()
 }

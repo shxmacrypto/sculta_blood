@@ -428,10 +428,13 @@ pub fn take_log(args: [str], env_log: Option<str>, mut rest: Vec<str>) -> Option
     .None
 }
 
-/// Serve until standard input ends.
-pub fn run_mcp(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { PrintError } {
+/// Serve until standard input ends, as the server or as its engine process.
+pub fn run_mcp(args: [str], is_engine: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process } fails { PrintError } {
     let rest: Vec<str> = []
     let log = Journal { path: take_log(args, std.sys.Env.var("SCULTA_MCP_LOG"), mut rest)? }
     let roots = sculta.fs_roots.parse_mcp_root_args(rest, std.sys.Env.var(sculta.fs_roots.ROOT_ENV)) catch { sculta.Error { msg } => fail usage(msg) }
-    sculta.sheet.json.serve() { line => answer(line, roots, mut log) } catch { e => fail runtime("I/O error: ${io_text(e)}") }
+    sculta.sheet.json.serve_guarded("print", args, is_engine, { line, earlier =>
+        log.calls = std.num.max(log.calls, earlier)
+        answer(line, roots, mut log)
+    }) catch { e => fail runtime("I/O error: ${io_text(e)}") }
 }

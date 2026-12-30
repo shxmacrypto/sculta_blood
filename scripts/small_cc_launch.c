@@ -1,5 +1,5 @@
 /* Blood starts its C compiler as a program whose name must contain "clang". This one runs
-   `python small_cc.py ARGS...`; scripts/build_small.sh compiles it. */
+   `python small_cc.py ARGS...`; scripts/build_small.py compiles it. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,7 +13,7 @@ int main(void) {
     const char *rest = GetCommandLineA();
     if (*rest == '"') rest = strchr(rest + 1, '"') + 1;
     else while (*rest && *rest != ' ') rest++;
-    if (snprintf(line, sizeof line, "python \"%s\"%s", getenv("SMALL_CC_PY"), rest) >= (int)sizeof line) return 98;
+    if (snprintf(line, sizeof line, "\"%s\" \"%s\"%s", getenv("SMALL_CC_PYTHON"), getenv("SMALL_CC_PY"), rest) >= (int)sizeof line) return 98;
     if (!*rev) return 97;
     STARTUPINFOA si = {sizeof si};
     PROCESS_INFORMATION pi;

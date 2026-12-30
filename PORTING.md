@@ -2,10 +2,10 @@
 
 Goal: replace every Rust crate with Blood, with the same scripts, commands and results, but faster and smaller. Limits for the main program (`sculta.exe` = CLI + MCP + HTTP server): **1.2 MB**, start under 8 ms, half of the Rust time on `bench/csg`. Extra tools (print, cad, sheet, fem) are separate programs.
 
-The Rust in `crates/` is the reference. It stays until parity is proven. Never edit it. Compiled reference programs: `C:/Users/you/AppData/Local/sculta-ref/*.exe`.
+The Rust in `crates/` is the reference. It stays until parity is proven. Never edit it. Compiled reference programs: `%LOCALAPPDATA%/sculta-ref/*.exe`.
 
 ## Setup
-`source env.sh` in Git Bash, then `export BLOOD_JOBS=4` (many agents share this PC). Read the `blood` skill first: `C:/Users/you/.claude/skills/blood/SKILL.md` and its `references/`. `blood guide TOPIC` and `blood map --sig 'std.x.*'` answer the rest. Blood is pre-alpha: never write it from memory.
+`source env.sh` in Git Bash, then `export BLOOD_JOBS=4` (many agents share this PC). Read the `blood` skill first: `~/.claude/skills/blood/SKILL.md` and its `references/`. `blood guide TOPIC` and `blood map --sig 'std.x.*'` answer the rest. Blood is pre-alpha: never write it from memory.
 
 Loop: edit, `blood check`, `blood test -k NAME`. Before you finish: `blood check`, all your tests, `blood lint` (ignore `unwired_export`: other modules are being written at the same time).
 

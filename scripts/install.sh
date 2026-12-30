@@ -1,66 +1,77 @@
 #!/bin/sh
-# Install the native `sculta` CLI and `sculta-mcp` server from the latest GitHub Release.
-# Linux (x86_64, aarch64; static musl) and macOS (Apple Silicon, Intel).
+# Build Sculta from this checkout with Blood and install it.
+# Linux (x86_64, arm64) and macOS (Apple silicon). Windows: scripts/install.ps1.
 #
-#   curl -fsSL https://raw.githubusercontent.com/wrong-nebula/sculta/main/scripts/install.sh | sh
+#   sh scripts/install.sh
 #
-# Env: SCULTA_VERSION=v0.6.0 (default: latest), SCULTA_INSTALL_DIR (default: ~/.local/bin).
-# Windows: use scripts/install.ps1. Anywhere with Node 18+: `npx -y sculta-3d`.
+# Env: SCULTA_INSTALL_DIR (default: ~/.local/bin)
+#      SCULTA_PROGRAMS    (default: "sculta sculta-print sculta-cad sculta-sheet sculta-fem")
+#      BLOOD              (default: blood on PATH)
+#      SCULTA_BUILD       (small: smallest programs, needs Python 3; fast: larger, a little faster)
 set -eu
 
-REPO="wrong-nebula/sculta"
-VERSION="${SCULTA_VERSION:-latest}"
+BLOOD_VERSION=0.0.26
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 DIR="${SCULTA_INSTALL_DIR:-$HOME/.local/bin}"
+PROGRAMS="${SCULTA_PROGRAMS:-sculta sculta-print sculta-cad sculta-sheet sculta-fem}"
+BLOOD="${BLOOD:-blood}"
 
-os=$(uname -s)
-arch=$(uname -m)
-case "$arch" in
-  x86_64|amd64) arch=x86_64 ;;
-  arm64|aarch64) arch=aarch64 ;;
-  *) echo "sculta: unsupported CPU '$arch'; use 'npx -y sculta-3d' instead" >&2; exit 1 ;;
-esac
-case "$os" in
-  Linux) asset="sculta-linux-$arch-musl.tar.gz" ;;
-  Darwin) asset="sculta-macos-$arch.tar.gz" ;;
-  *) echo "sculta: unsupported OS '$os'; on Windows run scripts/install.ps1, or use 'npx -y sculta-3d'" >&2; exit 1 ;;
+die() { echo "sculta: $*" >&2; exit 1; }
+
+command -v "$BLOOD" >/dev/null 2>&1 ||
+  die "Blood $BLOOD_VERSION is needed: https://github.com/anomalyco/blood/releases/tag/v$BLOOD_VERSION"
+found=$("$BLOOD" --version | awk '{ print $2; exit }')
+[ "$found" = "$BLOOD_VERSION" ] || die "Blood $BLOOD_VERSION is needed, found ${found:-unknown}"
+
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) exe=.exe ;;
+  *) exe= ;;
 esac
 
-if [ "$VERSION" = latest ]; then
-  url="https://github.com/$REPO/releases/latest/download/$asset"
-else
-  url="https://github.com/$REPO/releases/download/$VERSION/$asset"
-fi
+python=
+for p in python3 python; do
+  if "$p" -c 'import sys; sys.exit(sys.version_info < (3, 8))' >/dev/null 2>&1; then python=$p; break; fi
+done
+
+# build ENTRY FILE: the small build, or a plain one when Python or link-time optimisation is missing.
+build() {
+  if [ "${SCULTA_BUILD:-small}" = small ]; then
+    if [ -n "$python" ] && BLOOD="$BLOOD" "$python" scripts/build_small.py "$1" "$2"; then return 0; fi
+    echo "sculta: the small build did not work here, making a larger one" >&2
+  fi
+  "$BLOOD" build -o "$2" --release "$1"
+}
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-echo "sculta: downloading $url"
-download() {
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsSL "$1" -o "$2"
-  else
-    wget -qO "$2" "$1"
-  fi
-}
-download "$url" "$tmp/$asset"
-download "${url%.tar.gz}.sha256" "$tmp/checksums"
-expected=$(awk -v name="$asset" '$2 == name { print $1 }' "$tmp/checksums")
-if command -v sha256sum >/dev/null 2>&1; then
-  digest=$(sha256sum "$tmp/$asset")
-else
-  digest=$(shasum -a 256 "$tmp/$asset")
-fi
-if [ -z "$expected" ] || [ "$expected" != "${digest%% *}" ]; then
-  echo "sculta: SHA-256 verification failed for $asset" >&2
-  exit 1
-fi
-tar -xzf "$tmp/$asset" -C "$tmp" sculta sculta-mcp
-mkdir -p "$DIR"
-for bin in sculta sculta-mcp; do
-  install -m 0755 "$tmp/$bin" "$DIR/$bin"
-  echo "sculta: installed $DIR/$bin"
+
+# Build everything first, so a failed build installs nothing.
+cd "$ROOT"
+for name in $PROGRAMS; do
+  case "$name" in
+    sculta) entry=sculta.cli.main ;;
+    sculta-print|sculta-cad|sculta-sheet|sculta-fem) entry="sculta.${name#sculta-}.main" ;;
+    *) die "unknown program '$name'" ;;
+  esac
+  echo "sculta: building $name"
+  build "$entry" "$tmp/$name$exe"
 done
 
-"$DIR/sculta" --version
+mkdir -p "$DIR"
+for name in $PROGRAMS; do
+  cp "$tmp/$name$exe" "$DIR/$name$exe.new"
+  chmod 0755 "$DIR/$name$exe.new"
+  mv -f "$DIR/$name$exe.new" "$DIR/$name$exe"
+  echo "sculta: installed $DIR/$name$exe"
+  if [ "$name" = sculta ]; then
+    # A copy under one of these names starts that server directly.
+    for alias in sculta-mcp sculta-server; do
+      cp "$DIR/sculta$exe" "$DIR/$alias$exe"
+      echo "sculta: installed $DIR/$alias$exe"
+    done
+  fi
+done
+
 case ":$PATH:" in
   *":$DIR:"*) ;;
   *) echo "sculta: add $DIR to your PATH, e.g.  export PATH=\"$DIR:\$PATH\"" ;;

@@ -13,11 +13,11 @@ When an agent drives a desktop engine through an imperative Python API like `bpy
 
 ## Four core design decisions in Sculta
 
-Sculta addresses those failure modes at the kernel level rather than wrapping a desktop program in a thin adapter.
+Sculta (the original Rust project and this Blood port of it) addresses those failure modes at the kernel level rather than wrapping a desktop program in a thin adapter.
 
 ### Semantic selectors instead of integer indices
 
-Every primitive and operation in `sculta-core` preserves topological lineage and tags faces semantically (`top`, `bottom`, `front`, `back`, `left`, `right`, `hole`, `bevel`, `side`). Edge selectors such as `vertical`, `top_rim`, `outer_rim`, and `sharp` resolve dynamically against current geometry rather than hard-coded vertex numbers. An agent can bevel every vertical corner after five boolean cuts without knowing how many vertices the booleans created.
+Every primitive and operation in the core preserves topological lineage and tags faces semantically (`top`, `bottom`, `front`, `back`, `left`, `right`, `hole`, `bevel`, `side`). Edge selectors such as `vertical`, `top_rim`, `outer_rim`, and `sharp` resolve dynamically against current geometry rather than hard-coded vertex numbers. An agent can bevel every vertical corner after five boolean cuts without knowing how many vertices the booleans created.
 
 ### Watertightness as a default invariant, not an afterthought
 
@@ -31,16 +31,11 @@ Exploratory modeling naturally involves failed booleans or overly aggressive bev
 
 Instead of returning silent success or forcing an agent to render and decode images on every intermediate step, Sculta emits a compact observation channel (roughly `100` tokens) summarizing vertex/face counts, watertightness, non-manifold edge count, genus, volume, bounding box, semantic tag distribution, and the delta from the previous state. Visual PNG and SVG renders remain available when the caller wants spatial verification, while routine geometric checks stay cheap and deterministic.
 
-## Why Sculta enforces strict contributor budgets
+## A small core
 
-Sculta's [`CONTRIBUTING.md`](../../CONTRIBUTING.md) treats four constraints as non-negotiable architectural invariants rather than cosmetic targets:
-
-- **Small binary footprint (`~6–9 MB` native, `~3 MB` WASM)**: Zero heavy C++ geometry kernels, no GPU driver stack, and no runtime dependencies in the npm package keep cold starts in milliseconds across laptops, edge workers, AWS Lambda, CI containers, and air-gapped VMs.
-- **Sub-800-token MCP surface (`723` `o200k` tokens)**: Every tool schema attached to an MCP session consumes context on every turn of a conversation. Keeping the core MCP interface to four tools (`eval`, `inspect`, `tx`, `export`) and deferring niche operators behind on-demand `inspect(topic)` queries preserves context headroom for actual user tasks.
-- **Strict manifoldness by default**: Opting out of watertightness requires an explicit choice rather than happening silently.
-- **Opt-in crates for specialized surfaces**: Capabilities such as the HTTP microservice (`sculta-server`), WebAssembly bindings (`sculta-wasm`), and planned domain addons stay outside Cargo's `default-members` so users who only need the core CLI or MCP server never pay their compile-time or dependency cost.
+Few dependencies, no GPU and a four-tool MCP server keep Sculta usable on laptops, CI runners and containers, and keep the tool schema cheap for an agent. Specialised work (printing, CAD, sheet metal, stress checks) is in separate programs, so the core does not pay for it.
 
 ## Further reading
 
-- [Architecture](architecture.md) for how the six Rust crates, transactional kernel, and four runtime surfaces fit together.
-- [Extended Benchmark Report](../EXTENDED_BENCHMARK_REPORT.md) and [Independent Automated Verification Report](../VERIFICATION_REPORT.md) for empirical measurements comparing Sculta against headless `bpy`.
+- [Architecture](architecture.md) for how the core, the transactional kernel and the surfaces fit together.
+- [Extended Benchmark Report](../EXTENDED_BENCHMARK_REPORT.md) and [Independent Automated Verification Report](../VERIFICATION_REPORT.md) for measurements of the original Rust version against headless `bpy`.

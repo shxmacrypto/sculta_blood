@@ -765,7 +765,7 @@ fn json_value(v: std.json.Value) -> Val fails { sculta.Error } {
                 for k in i + 1..keys.len() { if keys[k] == keys[i] { again = true } }
                 if !again { order.push(i) }
             }
-            order.sort_by { x, y => keys[x].cmp(keys[y]) }
+            sculta.sort.by(mut order, { x, y => keys[x].cmp(keys[y]) })
             let out = Vec.with_capacity<Val>(order.len())
             for i in order { out.push(.List([.Str(keys[i].clone()), json_value(values[i])?])) }
             .List(move out)

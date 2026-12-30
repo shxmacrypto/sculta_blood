@@ -1,16 +1,26 @@
-# Multi-stage minimal headless Sculta HTTP microservice (~15 MB final scratch image)
-FROM rust:1.83-alpine AS builder
-RUN apk add --no-cache musl-dev
+# Sculta HTTP server, built with Blood. Not yet built on a test machine.
+FROM debian:trixie-slim AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates clang curl lld libc6-dev python3
+RUN set -eu; \
+    ver=0.0.26; \
+    case "$(uname -m)" in \
+      x86_64) host=linux-x86_64; sum=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6 ;; \
+      aarch64) host=linux-arm64; sum=5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870 ;; \
+      *) echo "no Blood release for $(uname -m)" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL "https://github.com/anomalyco/blood/releases/download/v$ver/blood-$ver-$host.tar.gz" -o /tmp/blood.tar.gz; \
+    echo "$sum  /tmp/blood.tar.gz" | sha256sum -c -; \
+    mkdir -p /opt/blood; tar -xzf /tmp/blood.tar.gz -C /opt/blood; rm /tmp/blood.tar.gz
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
-COPY crates ./crates
+COPY package.blood ./
+COPY src ./src
 COPY grammar ./grammar
-RUN RUSTFLAGS="--remap-path-prefix=/root=/home -C target-feature=+crt-static" \
-    cargo build --locked --profile static-release -p sculta-server -p sculta-cli
+COPY scripts ./scripts
+RUN BLOOD=/opt/blood/blood BLOOD_CC=/usr/bin/clang SCULTA_PROGRAMS=sculta SCULTA_INSTALL_DIR=/out sh scripts/install.sh
 
-FROM scratch
-COPY --from=builder /src/target/static-release/sculta-server /sculta-server
-COPY --from=builder /src/target/static-release/sculta /sculta
+FROM debian:trixie-slim
+COPY --from=builder /out/sculta /usr/local/bin/sculta
 ENV SCULTA_BIND=0.0.0.0:8080
 EXPOSE 8080
-ENTRYPOINT ["/sculta-server"]
+USER nobody
+ENTRYPOINT ["/usr/local/bin/sculta", "serve"]

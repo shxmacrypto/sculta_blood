@@ -1,0 +1,99 @@
+namespace sculta.box_grid
+
+/// Turn the corner order of face `fi` around.
+priv fn reverse_face(mut m: sculta.mesh.PolyMesh, fi: u64) {
+    let s = m.faces[fi].start.to_u64()
+    let x = m.corners[s + 1]
+    m.corners[s + 1] = m.corners[s + 3]
+    m.corners[s + 3] = x
+}
+
+priv fn grid_error(m: sculta.mesh.PolyMesh, depth: u32, fill: f64) -> str {
+    match try sharp_box_grid(m, depth, fill, 2) { .Ok(_) => "", .Err(e) => e.msg }
+}
+priv fn frame_error(m: sculta.mesh.PolyMesh, width: f64) -> str {
+    match try box_frame(m, width, 2) { .Ok(_) => "", .Err(e) => e.msg }
+}
+
+test "frame turns the edges into bars of known volume" {
+    let cases: [([f64; 3], f64); 3] = [([2.0, 4.0, 8.0], 0.2), ([3.0, 3.0, 3.0], 1.0), ([5.0, 0.75, 1.5], 0.7)]
+    for (size, width) in cases {
+        for turn: u64 in 0..4 {
+            let panels = sculta.primitives.make_box(size[0], size[1], size[2], 1)
+            for i in 0..8 { panels.verts[i] = panels.verts[i].add(sculta.math.v3(1.0, -2.0, 0.5)) }
+            // Another face order and another first corner.
+            let faces = panels.faces.clone()
+            for i in 0..6 { panels.faces[(i + turn) % 6] = faces[i] }
+            let s = panels.faces[turn].start.to_u64()
+            let ring: [u32; 4] = [panels.corners[s], panels.corners[s + 1], panels.corners[s + 2], panels.corners[s + 3]]
+            for i: u64 in 0..4 { panels.corners[s + (i + turn) % 4] = ring[i] }
+            let frame = box_frame(panels, width, 2)?
+            let bars = sculta.invariants.MeshInvariants.compute(frame.mesh)
+            assert bars.is_valid_solid() && bars.genus == 5
+            assert frame.mesh.verts.len() == 40 && frame.mesh.faces.len() == 48
+            let volume = 2.0 * width * width * (size[0] + size[1] + size[2] - width)
+            assert (bars.signed_volume - volume).abs() < 1e-12
+            for q in 0..48 {
+                assert frame.source_faces[q] == q / 8
+                let mid = panels.face_centroid(q / 8)
+                let n = panels.face_normal(q / 8)
+                let on: u64 = 0
+                for v in frame.mesh.loop_of(q) { if frame.mesh.verts[v.to_u64()].sub(mid).dot(n).abs() < 1e-12 { on += 1 } }
+                assert on == 2
+            }
+        }
+    }
+}
+
+test "frame refuses bad widths and boxes" {
+    let panels = sculta.primitives.make_box(2.0, 4.0, 8.0, 1)
+    assert frame_error(panels, 2.0) == "box_frame: width (2) must be strictly smaller than shortest side (2)"
+    let bad: [f64; 4] = [0.0, -0.1, std.f64.NAN, std.f64.INFINITY]
+    for w in bad { assert frame_error(panels, w) == "box_frame: width must be finite and positive" }
+    reverse_face(mut panels, 3)
+    assert frame_error(panels, 0.2) == "box_frame: face 3 is not an outward-oriented box panel"
+    assert frame_error(sculta.mesh.PolyMesh.new(), 0.2) == "box_frame: expected an 8-vertex, 6-face axis-aligned box (got V=0, F=0)"
+    let odd = sculta.primitives.make_box(2.0, 4.0, 8.0, 1)
+    odd.verts[2].x = 0.3
+    assert frame_error(odd, 0.2) == "box_frame: vertex does not lie on axis-aligned box corners"
+    odd.verts[2].x = std.f64.NAN
+    assert frame_error(odd, 0.2) != ""
+}
+
+test "sharp grid keeps the box exact" {
+    let cases: [([f64; 3], u32, f64); 3] = [([2.0, 3.0, 5.0], 4, 0.9), ([1.0, 1.0, 1.0], 3, 0.7), ([6.0, 0.5, 2.5], 5, 0.8)]
+    for (size, depth, fill) in cases {
+        let cell = size[0].max(size[1]).max(size[2]) / (fill * (1u64 << depth).to_f64())
+        let spans: [u64; 3] = [0; 3]
+        for k in 0..3 { spans[k] = 2 * (size[k] / (2.0 * cell)).floor().to_u64() + 1 }
+        let block = sculta.primitives.make_box(size[0], size[1], size[2], 1)
+        let grid = sharp_box_grid(block, depth, fill, 2)?
+        let per_panel: [u64; 3] = [spans[0] * spans[1], spans[0] * spans[2], spans[1] * spans[2]]
+        let full: [f64; 3] = [size[0] * size[1], size[0] * size[2], size[1] * size[2]]
+        let quads: [u64; 6] = [0; 6]
+        let areas: [f64; 6] = [0.0; 6]
+        for i in 0..grid.source_faces.len() {
+            let p = grid.source_faces[i]
+            let n = block.face_normal(p)
+            assert grid.mesh.face_centroid(i).sub(block.face_centroid(p)).dot(n).abs() < 1e-12
+            assert grid.mesh.face_normal(i).sub(n).len() < 1e-9
+            quads[p] += 1
+            areas[p] += grid.mesh.face_area(i)
+        }
+        for p: u64 in 0..6 { assert quads[p] == per_panel[p / 2] && (areas[p] - full[p / 2]).abs() < 1e-9 }
+        assert grid.mesh.faces.len() == grid.source_faces.len() && grid.mesh.verts.len() == grid.source_faces.len() + 2
+        assert sculta.invariants.MeshInvariants.compute(grid.mesh).is_valid_solid()
+        assert (grid.mesh.signed_volume() - size[0] * size[1] * size[2]).abs() < 1e-9
+    }
+}
+
+test "sharp grid refuses bad options" {
+    let block = sculta.primitives.make_box(2.0, 3.0, 5.0, 1)
+    assert grid_error(block, 4, 0.5) == "sharp_box_grid: Z box boundary lies on a lattice sample (fill=0.5)"
+    assert grid_error(block, 0, 0.9) == "sharp_box_grid: depth must be in 1..=7 (got 0)"
+    assert grid_error(block, 8, 0.9) == "sharp_box_grid: depth must be in 1..=7 (got 8)"
+    assert grid_error(block, 4, 1.0) == "sharp_box_grid: fill must be finite and strictly between 0 and 1 (got 1)"
+    assert grid_error(block, 4, 0.0) != "" && grid_error(block, 4, std.f64.NAN) != ""
+    reverse_face(mut block, 4)
+    assert grid_error(block, 4, 0.9) == "sharp_box_grid: face 4 is not an outward-oriented box panel"
+}

@@ -56,7 +56,7 @@ priv fn with_glb(bytes: [u8], out: str, operator: str, label: str) needs { std.s
         std.sys.IoError { .. } => fail invalid("write temp glb: no temporary directory"),
     }
     let tmp = "${dir.path()}/in.glb"
-    let written = try std.sys.Fs.write(tmp, sculta.codecs.to_vec(bytes))
+    let written = try sculta.fs_roots.write_plain(tmp, bytes)
     let py = "import bpy; bpy.ops.wm.read_factory_settings(use_empty=True); bpy.ops.import_scene.gltf(filepath=${py_quoted(tmp)}); $operator(filepath=${py_quoted(out)})"
     let result: Result<(), sculta.Error> = if written.is_ok() { try run_blender_python(py, label) } else { .Err(invalid("write temp glb $tmp: cannot write file")) }
     std.r#test.TempDir.close_quiet(move dir)

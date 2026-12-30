@@ -12,15 +12,29 @@ pub fn push_fixed6(mut out: std.bytes.Bytes, v: f64) {
         // Away from a tie the rounding direction is certain.
         if frac < 0.499 || frac > 0.501 {
             let n = whole.to_u64() + if frac > 0.5 { 1 } else { 0 }
-            if is_negative(v) { sculta.out.byte(mut out, '-') }
-            out.push_u64(n / 1000000)
-            sculta.out.byte(mut out, '.')
+            // At most ten digits before the point, the point, six after it and a sign.
+            let text: [u8; 20] = ['0'; 20]
+            let at: u64 = 20
             let rest = n % 1000000
-            let d: u64 = 100000
-            while d > 0 {
-                sculta.out.byte(mut out, ((rest / d) % 10).to_u8() + '0')
-                d /= 10
+            while at > 14 {
+                at -= 1
+                text[at] = (rest % 10).to_u8() + '0'
+                rest /= 10
             }
+            at -= 1
+            text[at] = '.'
+            let left = n / 1000000
+            loop {
+                at -= 1
+                text[at] = (left % 10).to_u8() + '0'
+                left /= 10
+                if left == 0 { break }
+            }
+            if is_negative(v) {
+                at -= 1
+                text[at] = '-'
+            }
+            out.push_bytes(text[at..20])
             return
         }
     }
@@ -40,6 +54,12 @@ pub fn push_fixed2_str(mut out: str, v: f64) { out.push(std.text.fmt_f64_fixed_t
 pub fn push_fixed8_str(mut out: str, v: f64) { out.push(std.text.fmt_f64_fixed_ties_even(v, 8)) }
 pub fn push_fixed10_str(mut out: str, v: f64) { out.push(std.text.fmt_f64_fixed_ties_even(v, 10)) }
 pub fn push_usize_str(mut out: str, n: u64) { std.text.push_u64(mut out, n) }
+
+/// `fmt_coord(v)` onto `out`.
+pub fn push_coord(mut out: std.bytes.Bytes, v: f64) {
+    let a = if v < 0.0 { -v } else { v }
+    if v == 0.0 || (a >= 1e-2 && a < 1e7) { push_fixed6(mut out, if v == 0.0 { 0.0 } else { v }) } else { sculta.out.text(mut out, fmt_coord(v)) }
+}
 
 /// The coordinate format of ASCII STL, PLY and OFF: more digits for very small and large values.
 pub fn fmt_coord(v: f64) -> str {

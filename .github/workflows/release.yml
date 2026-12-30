@@ -1,0 +1,101 @@
+name: Release binaries
+
+# Builds every program with Blood on each system, with the small build of scripts/build_small.py. Archives are attached only when a maintainer
+# publishes a GitHub release; a manual run keeps them as workflow artifacts.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: sculta-linux-x86_64
+            deb_arch: amd64
+          - os: ubuntu-24.04-arm
+            name: sculta-linux-arm64
+            deb_arch: arm64
+          - os: macos-15
+            name: sculta-macos-arm64
+          - os: windows-latest
+            name: sculta-windows-x86_64
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: ./.github/actions/setup-blood
+      - name: Build (Linux, macOS)
+        if: runner.os != 'Windows'
+        run: SCULTA_INSTALL_DIR="$PWD/out" sh scripts/install.sh
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -InstallDir out
+      - name: Smoke test
+        shell: bash
+        run: |
+          out/sculta --version
+          printf 'flange = box(4,2,0.4) | cut(cyl(0.5,1))\n' > smoke.sculta
+          out/sculta eval --strict --out smoke.glb --render smoke.png smoke.sculta | tee smoke.txt
+          grep -q "WT=ok" smoke.txt
+          test -s smoke.glb
+          test -s smoke.png
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | out/sculta-mcp | grep -q '"eval"'
+      - name: Package (Linux, macOS)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir dist
+          tar -czf "dist/${{ matrix.name }}.tar.gz" -C out .
+          cd dist
+          if command -v sha256sum >/dev/null; then sha256sum *.tar.gz; else shasum -a 256 *.tar.gz; fi > "${{ matrix.name }}.sha256"
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Compress-Archive -Path out/*.exe -DestinationPath "dist/${{ matrix.name }}.zip"
+          Get-FileHash dist/*.zip -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |
+            Set-Content "dist/${{ matrix.name }}.sha256"
+      - name: Sandbox kit and .deb (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p kit deb/DEBIAN deb/usr/bin
+          cp out/sculta sandbox/sculta.py skills/sculta/SKILL.md kit/
+          (cd kit && zip -9 "../dist/sculta-sandbox-${{ matrix.name }}.zip" sculta sculta.py SKILL.md)
+          version=$(sed -n 's/^ *version: "\([^"]*\)".*/\1/p' package.blood | head -n 1)
+          cp -a out/. deb/usr/bin/
+          printf 'Package: sculta\nVersion: %s\nSection: graphics\nPriority: optional\nArchitecture: %s\nDepends: libc6\nMaintainer: Sculta Contributors <https://github.com/wrong-nebula/sculta>\nDescription: Headless 3D polyhedral modeling engine and MCP server\n' \
+            "$version" "${{ matrix.deb_arch }}" > deb/DEBIAN/control
+          dpkg-deb --root-owner-group --build deb "dist/sculta_${version}_${{ matrix.deb_arch }}.deb"
+          cd dist && sha256sum *.zip *.deb >> "${{ matrix.name }}.sha256"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+
+  attach:
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          merge-multiple: true
+      - name: Attach verified archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat *.sha256 | sha256sum -c -
+          gh release upload "$GITHUB_REF_NAME" *.tar.gz *.zip *.deb *.sha256 --repo "$GITHUB_REPOSITORY" --clobber

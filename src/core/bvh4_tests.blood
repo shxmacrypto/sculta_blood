@@ -126,3 +126,28 @@ test "empty, equal and non-finite input" {
     odd.query_aabb(same[0], 0.0, mut out)
     assert out.len() == 9
 }
+
+test "leaf pairs meet every two touching boxes exactly once" {
+    for n in [1u64, 2, 4, 5, 17, 65, 400] {
+        let boxes = random_boxes(n, n + 3)
+        // Boxes of very different spacing make the tree lopsided.
+        for i in 0..n / 2 {
+            let p = sculta.math.v3(1.0, 1.0, 1.0).mul(100.0 * std.f64.pow(0.9, i.to_f64()))
+            boxes[i] = sculta.math.Aabb { min: p, max: p.mul(1.05) }
+        }
+        let bvh = Bvh4.from_boxes(boxes)
+        let met: Vec<u32> = Vec.filled(n * n, 0)
+        let done = bvh.leaf_pairs(0.1, { a, b =>
+            let same = a[0] == b[0]
+            for i in a { for j in b { if !same || i < j { met[std.num.min(i, j).to_u64() * n + std.num.max(i, j).to_u64()] += 1 } } }
+            true
+        })
+        assert done
+        for i in 0..n { for j in i + 1..n {
+            let times = met[i * n + j]
+            assert times <= 1 && (times == 1 || !boxes[i].overlaps(boxes[j], 0.1))
+        } }
+        assert !bvh.leaf_pairs(0.1, { _, _ => false })
+    }
+    assert Bvh4.empty().leaf_pairs(0.1, { _, _ => false })
+}

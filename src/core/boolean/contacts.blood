@@ -117,7 +117,8 @@ priv fn Arr.add_pairs_around(mut k: Arr, fa: u32, kb: Host, b: u32, p: u32) {
 }
 
 pub fn Arr.new_point(mut k: Arr, p: sculta.math.Vec3) -> u32 {
-    k.pos.push(p)
+    // Adding zero turns -0.0 into 0.0.
+    k.pos.push(p.add(sculta.math.ZERO))
     (k.pos.len() - 1).to_u32()
 }
 
@@ -165,9 +166,11 @@ pub fn Arr.edge_piercing(k: Arr, e: Edge, on_a: bool, fi: u32) -> Option<sculta.
     let db = b.dot(f.n) - f.d
     if !((da > k.eps && db < -k.eps) || (da < -k.eps && db > k.eps)) { return .None }
     let p = a.add_scaled(b.sub(a), da / (da - db))
-    if f.n.x.abs() == 1.0 { p.x = f.d * f.n.x }
-    if f.n.y.abs() == 1.0 { p.y = f.d * f.n.y }
-    if f.n.z.abs() == 1.0 { p.z = f.d * f.n.z }
+    // On a plane across an axis the point takes that coordinate from the facet itself.
+    let o = k.point(k.half[f.h0.to_u64()].org)
+    if f.n.x.abs() == 1.0 { p.x = o.x }
+    if f.n.y.abs() == 1.0 { p.y = o.y }
+    if f.n.z.abs() == 1.0 { p.z = o.z }
     if e.contact != NONE && k.meets(e.contact, on_a, fi) { return .None }
     if k.in_facet(f, p) { .Some(p) } else { .None }
 }
@@ -371,7 +374,7 @@ pub fn Arr.build_seams(mut k: Arr) -> bool {
                     u = d
                 }
             }
-            u = u.normalized()
+            u = direction(u)
             sine = 0.0
         }
         let off: f64 = 0.0

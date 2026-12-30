@@ -2,13 +2,13 @@ namespace sculta.boolean
 
 /// `a op b`, checked for a lost result; whether it is proven free of self-intersections and a closed
 /// oriented manifold; and whether every edge the operation made is closed.
-priv fn certified(a0: sculta.mesh.PolyMesh, known: Option<(bool, bool)>, b: sculta.mesh.PolyMesh, op: BoolOp, b_name: Option<str>, op_id: u32) -> (sculta.mesh.PolyMesh, (bool, bool), bool) fails { sculta.Error } {
-    if refine_cylinders(a0, b) is .Some(finer) { return certified_as_is(finer, .None, b, op, b_name, op_id)? }
-    certified_as_is(a0, known, b, op, b_name, op_id)?
+priv fn certified(a0: sculta.mesh.PolyMesh, known: Option<(bool, bool)>, b: sculta.mesh.PolyMesh, op: BoolOp, b_name: Option<str>, op_id: u32, quads: bool = false) -> (sculta.mesh.PolyMesh, (bool, bool), bool) fails { sculta.Error } {
+    if refine_cylinders(a0, b) is .Some(finer) { return certified_as_is(finer, .None, b, op, b_name, op_id, quads)? }
+    certified_as_is(a0, known, b, op, b_name, op_id, quads)?
 }
 
-priv fn certified_as_is(a: sculta.mesh.PolyMesh, known: Option<(bool, bool)>, b: sculta.mesh.PolyMesh, op: BoolOp, b_name: Option<str>, op_id: u32) -> (sculta.mesh.PolyMesh, (bool, bool), bool) fails { sculta.Error } {
-    let r = combine(a, b, op, b_name, op_id)
+priv fn certified_as_is(a: sculta.mesh.PolyMesh, known: Option<(bool, bool)>, b: sculta.mesh.PolyMesh, op: BoolOp, b_name: Option<str>, op_id: u32, quads: bool) -> (sculta.mesh.PolyMesh, (bool, bool), bool) fails { sculta.Error } {
+    let r = combine(a, b, op, b_name, op_id, quads)
     if lost_result_reason(a, b, op, r.mesh) is .Some(msg) { fail sculta.Error { msg } }
     let (a_si, a_closed) = known ?? a.certificates()
     let nf = r.mesh.faces.len()
@@ -124,6 +124,7 @@ pub fn union_components(m: sculta.mesh.PolyMesh, op_id: u32) -> sculta.mesh.Poly
     let acc = sculta.mesh.PolyMesh.new()
     for p in 0..count {
         let sub = shell_of(m)
+        if p > 0 { sub.nudges = [] }
         for v in 0..slot.len() { slot[v] = NONE }
         for fi in 0..part.len() {
             if part[fi].to_u64() != p { continue }

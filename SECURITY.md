@@ -1,17 +1,16 @@
 # Security Policy
 
-## Reporting a Vulnerability
+This is a fork and Blood port of [wrong-nebula/sculta](https://github.com/wrong-nebula/sculta). It has no releases yet.
 
-Please **do not** open a public GitHub issue for security vulnerabilities.
+## Reporting a vulnerability
 
-Instead, report vulnerabilities privately through GitHub's Private Vulnerability Reporting:
-1. Open the repository's **Security** tab on GitHub (`https://github.com/wrong-nebula/sculta/security/advisories/new`).
-2. Describe the affected component (`sculta` CLI, `sculta-mcp`, `sculta-server`, `sculta-cad`, `sculta-print`, or the `sculta-3d` npm/WASM package), reproduction steps, and potential impact.
+Please **do not** open a public issue for a security vulnerability. Report it privately with GitHub's Private Vulnerability Reporting, from the **Security** tab of this repository. If the problem is also in the original Rust version, report it to the original project the same way.
 
-We will acknowledge reports and coordinate a fix before public disclosure.
+Say which program is affected (`sculta`, `sculta mcp`, `sculta serve`, `sculta-cad`, `sculta-print`, `sculta-sheet`, `sculta-fem`), how to reproduce it, and what an attacker gains.
 
-## Hardening Defaults for Agents & Servers
+## Hardening defaults for agents and servers
 
-- **MCP file-access confinement:** Start `sculta-mcp` (native or `npx -y -p sculta-3d sculta-mcp`), `sculta-cad --mcp`, and `sculta-print --mcp` with `--root <project-dir>` (repeatable) or `SCULTA_MCP_ROOT=<dir>` whenever an agent may process untrusted inputs.
-- **CLI filesystem sandboxing:** Pass `--no-fs` (or `--fs-root <dir>`) when evaluating untrusted scripts via `sculta eval`.
-- **Release verification:** Static release archives ship with `.sha256` checksums, and npm releases are published with `--provenance` attestations from GitHub Actions.
+- **MCP file access:** start `sculta mcp`, `sculta-cad --mcp` and `sculta-print --mcp` with `--root <project-dir>` (repeatable) or `SCULTA_MCP_ROOT` whenever an agent may process untrusted input.
+- **Command line:** pass `--no-fs` or `--fs-root <dir>` when you evaluate an untrusted script.
+- **HTTP server:** `sculta serve` refuses file access from scripts. It has no authentication and no TLS, so keep it on `127.0.0.1` or behind a proxy that adds both.
+- **Toolchain:** Blood is pre-alpha. The install scripts check the Blood version, not the toolchain's signature: download Blood from its own release page and compare the archive with its `SHA256SUMS.txt`.

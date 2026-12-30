@@ -23,7 +23,7 @@ pub fn parse_worker_count(raw: Option<str>, fallback: u64) -> u64 {
 }
 
 priv fn help() -> str {
-    "sculta-server ${sculta.VERSION} — headless pure-Rust 3D HTTP microservice\nUSAGE: sculta-server [--bind 127.0.0.1:8080] [--workers 4]\nENDPOINTS:\nGET  /health\nGET  /spec[?dialect=compact|gbnf=1|topic=patterns|deform|curves|uv|remesh|scene|stdlib|limits]\nPOST /v1/eval\nPOST /v1/process"
+    "sculta-server ${sculta.VERSION} — headless 3D HTTP microservice\nUSAGE: sculta-server [--bind 127.0.0.1:8080] [--workers 4]\nENDPOINTS:\nGET  /health\nGET  /spec[?dialect=compact|gbnf=1|topic=patterns|deform|curves|uv|remesh|scene|stdlib|limits]\nPOST /v1/eval\nPOST /v1/process"
 }
 
 /// The configuration, or `None` after printing the help.
@@ -137,7 +137,7 @@ priv fn send_503(move stream: std.os.Fd, reason: str) needs { std.sys.Net, std.s
 /// Send the response, giving up on a client that has not taken it all after `limit_ns`.
 priv fn write_response(stream: std.os.Fd, resp: Response, limit_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let out = std.bytes.Bytes.with_capacity(resp.body.len() + 256)
-    out.push_str("HTTP/1.1 ${resp.status} ${resp.reason}\r\nContent-Type: ${resp.content_type}\r\nContent-Length: ${resp.body.len()}\r\nConnection: close\r\n${resp.headers}\r\n")
+    sculta.out.text(mut out, "HTTP/1.1 ${resp.status} ${resp.reason}\r\nContent-Type: ${resp.content_type}\r\nContent-Length: ${resp.body.len()}\r\nConnection: close\r\n${resp.headers}\r\n")
     out.push_bytes(resp.body.view_of())
     send_within(stream, out, std.sys.Clock.now() + limit_ns)
 }

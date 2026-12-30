@@ -1,0 +1,189 @@
+/// Solid frames and sharp surface grids made from an axis-aligned box.
+namespace sculta.box_grid
+
+/// Closed frame along the 12 edges of a box: 40 vertices, 48 quads.
+pub struct BoxFrame {
+    pub mesh: sculta.mesh.PolyMesh
+    /// Input face behind each quad.
+    pub source_faces: Vec<u64>
+}
+
+/// Box surface divided into quads that share their vertices across the edges.
+pub struct SharpBoxGrid {
+    pub mesh: sculta.mesh.PolyMesh
+    /// Input face behind each quad.
+    pub source_faces: Vec<u64>
+}
+
+/// Corners are numbered by bits: 1 for the high x side, 2 for y, 4 for z.
+priv struct ValidBox {
+    box: sculta.math.Aabb
+    corner_of: [u64; 8]
+    normals: [sculta.math.Vec3; 6]
+    /// Input face of the sides -X, +X, -Y, +Y, -Z, +Z.
+    panels: [u64; 6]
+}
+
+@cold priv fn refuse(caller: str, why: str) -> ValidBox fails { sculta.Error } { fail sculta.Error { msg: "$caller: $why" } }
+
+/// Outward direction of corner `c`: 1 or -1 on each axis.
+priv fn diagonal(c: u64) -> sculta.math.Vec3 { sculta.math.v3(side_of(c, 0), side_of(c, 1), side_of(c, 2)) }
+@inline priv fn side_of(c: u64, axis: u32) -> f64 { if (c >> axis) & 1 == 1 { 1.0 } else { -1.0 } }
+
+priv fn check_box(m: sculta.mesh.PolyMesh, caller: str) -> ValidBox fails { sculta.Error } {
+    if m.verts.len() != 8 || m.faces.len() != 6 { return refuse(caller, "expected an 8-vertex, 6-face axis-aligned box (got V=${m.verts.len()}, F=${m.faces.len()})")? }
+    let box = m.aabb()
+    let size = box.size()
+    if !size.is_finite() || size.x.min(size.y).min(size.z) <= 1e-12 { return refuse(caller, "degenerate box extents")? }
+    let tol = (size.len() * 1e-7).max(1e-10)
+    let corner_of: [u64; 8] = [0; 8]
+    let seen: u64 = 0
+    for vi in 0..8u64 {
+        let c: u64 = 0
+        for k: u64 in 0..3 {
+            let x = m.verts[vi].at(k)
+            if (x - box.min.at(k)).abs() <= tol { continue }
+            if !((x - box.max.at(k)).abs() <= tol) { return refuse(caller, "vertex does not lie on axis-aligned box corners")? }
+            c = c | (1u64 << k.to_u32())
+        }
+        if (seen >> c.to_u32()) & 1 == 1 { return refuse(caller, "duplicate box corner vertex")? }
+        seen = seen | (1u64 << c.to_u32())
+        corner_of[vi] = c
+    }
+    let normals: [sculta.math.Vec3; 6] = [sculta.math.ZERO; 6]
+    let panels: [u64; 6] = [6; 6]
+    for fi in 0..6u64 {
+        let l = m.loop_of(fi)
+        if l.len() != 4 { return refuse(caller, "face $fi is not a quad")? }
+        let all: u64 = 7
+        let any: u64 = 0
+        for v in l {
+            all = all & corner_of[v.to_u64()]
+            any = any | corner_of[v.to_u64()]
+        }
+        let panel: u64 = 6
+        for k: u64 in 0..3 {
+            if panel < 6 { break }
+            if (all >> k.to_u32()) & 1 == 1 { panel = 2 * k + 1 } else if (any >> k.to_u32()) & 1 == 0 { panel = 2 * k }
+        }
+        if panel == 6 { return refuse(caller, "face $fi is not aligned with a box face")? }
+        if panels[panel] < 6 { return refuse(caller, "duplicate box panel")? }
+        panels[panel] = fi
+        let s: f64 = if panel % 2 == 1 { 1.0 } else { -1.0 }
+        let want = if panel / 2 == 0 { sculta.math.v3(s, 0.0, 0.0) } else if panel / 2 == 1 { sculta.math.v3(0.0, s, 0.0) } else { sculta.math.v3(0.0, 0.0, s) }
+        let n = m.face_normal(fi)
+        if n.len_sq() <= 1e-12 || n.normalized().dot(want) < 1.0 - 1e-6 { return refuse(caller, "face $fi is not an outward-oriented box panel")? }
+        for k: u64 in 0..4 {
+            let d = corner_of[l[k].to_u64()] ^ corner_of[l[(k + 1) % 4].to_u64()]
+            if d != 1 && d != 2 && d != 4 { return refuse(caller, "face $fi has non-perimeter corner order")? }
+        }
+        normals[fi] = want
+    }
+    ValidBox { box, corner_of, normals, panels }
+}
+
+/// Closed solid frame along the edges of an axis-aligned box. Each side of each face gives an outer
+/// and an inner quad; the bars reach `width / 2` to both sides of the edges.
+pub fn box_frame(mesh: sculta.mesh.PolyMesh, width: f64, op_id: u32) -> BoxFrame fails { sculta.Error } {
+    if !width.is_finite() || width <= 0.0 { fail sculta.Error { msg: "box_frame: width must be finite and positive" } }
+    let v = check_box(mesh, "box_frame")?
+    let size = v.box.size()
+    let shortest = size.x.min(size.y).min(size.z)
+    if width >= shortest - 1e-12 { fail sculta.Error { msg: "box_frame: width (${sculta.mesh.display(width)}) must be strictly smaller than shortest side (${sculta.mesh.display(shortest)})" } }
+    let half = width * 0.5
+    let out = sculta.mesh.PolyMesh.new()
+    out.materials = mesh.materials.clone()
+    // Vertex 2c is outside corner c, 2c + 1 inside.
+    for c: u64 in 0..8 {
+        let d = diagonal(c)
+        let p = sculta.math.v3(if d.x > 0.0 { v.box.max.x } else { v.box.min.x }, if d.y > 0.0 { v.box.max.y } else { v.box.min.y }, if d.z > 0.0 { v.box.max.z } else { v.box.min.z })
+        let _ = out.add_vert(p.add(d.mul(half)))
+        let _ = out.add_vert(p.sub(d.mul(half)))
+    }
+    let source_faces: Vec<u64> = Vec.with_capacity(48)
+    for fi in 0..mesh.faces.len() {
+        let l = mesh.loop_of(fi)
+        let n = v.normals[fi]
+        let first = out.verts.len().to_u32()
+        for vi in l {
+            let d = diagonal(v.corner_of[vi.to_u64()])
+            let _ = out.add_vert(mesh.verts[vi.to_u64()].sub(d.sub(n.mul(d.dot(n))).mul(half)))
+        }
+        for k: u32 in 0..4 {
+            let j = (k + 1) % 4
+            let c0 = 2 * v.corner_of[l[k.to_u64()].to_u64()].to_u32()
+            let c1 = 2 * v.corner_of[l[j.to_u64()].to_u64()].to_u32()
+            let outer = out.add_face([c0, c1, first + j, first + k], op_id)
+            let inner = out.add_face([first + k, first + j, c1 + 1, c0 + 1], op_id)
+            out.faces[outer].mat_id = mesh.faces[fi].mat_id
+            out.faces[inner].mat_id = mesh.faces[fi].mat_id
+            source_faces.push(fi)
+            source_faces.push(fi)
+        }
+    }
+    BoxFrame { mesh: out, source_faces }
+}
+
+/// The two ends of a side and the cell middles between them.
+priv fn axis_stops(c: f64, extent: f64, h: f64, label: str, fill: f64) -> Vec<f64> fails { sculta.Error } {
+    let half = extent * 0.5
+    let ratio = half / h
+    if (ratio - ratio.round()).abs() <= 1e-9 { fail sculta.Error { msg: "sharp_box_grid: $label box boundary lies on a lattice sample (fill=${sculta.mesh.display(fill)})" } }
+    let m = ratio.floor()
+    let out: Vec<f64> = [c - half]
+    for i in 0..2 * m.to_u64() { out.push(c + (i.to_f64() + 0.5 - m) * h) }
+    out.push(c + half)
+    out
+}
+
+/// Quad grid over the six sides of an axis-aligned box, with exact hard edges. The longest side is
+/// `fill` of `2^depth` cells; the other stops lie at cell middles.
+pub fn sharp_box_grid(mesh: sculta.mesh.PolyMesh, depth: u32, fill: f64, op_id: u32) -> SharpBoxGrid fails { sculta.Error } {
+    if depth < 1 || depth > 7 { fail sculta.Error { msg: "sharp_box_grid: depth must be in 1..=7 (got $depth)" } }
+    if !fill.is_finite() || fill <= 0.0 || fill >= 1.0 { fail sculta.Error { msg: "sharp_box_grid: fill must be finite and strictly between 0 and 1 (got ${sculta.mesh.display(fill)})" } }
+    let v = check_box(mesh, "sharp_box_grid")?
+    let size = v.box.size()
+    let mid = v.box.center()
+    let h = size.x.max(size.y).max(size.z) / (fill * (1u64 << depth).to_f64())
+    let xs = axis_stops(mid.x, size.x, h, "X", fill)?
+    let ys = axis_stops(mid.y, size.y, h, "Y", fill)?
+    let zs = axis_stops(mid.z, size.z, h, "Z", fill)?
+    let top: [u64; 3] = [xs.len() - 1, ys.len() - 1, zs.len() - 1]
+    let step: [u64; 3] = [ys.len() * zs.len(), zs.len(), 1]
+    let out = sculta.mesh.PolyMesh.new()
+    out.materials = mesh.materials.clone()
+    let total = 2 * (top[0] * top[1] + top[0] * top[2] + top[1] * top[2])
+    let source_faces: Vec<u64> = Vec.with_capacity(total)
+    out.faces.reserve(total)
+    out.corners.reserve(4 * total)
+    out.verts.reserve(total + 2)
+    // Vertex of each lattice point, made on first use.
+    let vert_at = Vec.filled<u32>(xs.len() * step[0], 0xFFFF_FFFF)
+    for panel: u64 in 0..6 {
+        let axis = panel / 2
+        let high = panel % 2 == 1
+        let u: u64 = if axis == 0 { 1 } else { 0 }
+        let w: u64 = if axis == 2 { 1 } else { 2 }
+        let base = if high { top[axis] * step[axis] } else { 0 }
+        // u then w turns towards +X, -Y and +Z.
+        let u_first = high != (axis == 1)
+        for i in 0..top[u] {
+            for j in 0..top[w] {
+                let p = base + i * step[u] + j * step[w]
+                let second = p + if u_first { step[u] } else { step[w] }
+                let fourth = p + if u_first { step[w] } else { step[u] }
+                let ring: [u64; 4] = [p, second, p + step[u] + step[w], fourth]
+                let quad: [u32; 4] = [0; 4]
+                for k in 0..4 {
+                    let at = ring[k]
+                    if vert_at[at] == 0xFFFF_FFFF { vert_at[at] = out.add_vert(sculta.math.v3(xs[at / step[0]], ys[at / zs.len() % ys.len()], zs[at % zs.len()])) }
+                    quad[k] = vert_at[at]
+                }
+                let fi = out.add_face(quad, op_id)
+                out.faces[fi].mat_id = mesh.faces[v.panels[panel]].mat_id
+                source_faces.push(v.panels[panel])
+            }
+        }
+    }
+    SharpBoxGrid { mesh: out, source_faces }
+}

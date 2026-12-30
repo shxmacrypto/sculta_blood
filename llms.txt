@@ -1,48 +1,44 @@
-# Sculta
+# Sculta (Blood version)
 
-> A ~6–9 MB native / ~3 MB WASM pure-Rust headless 3D polyhedral modeling engine built for AI agents — Unix CLI, WASM library, and minimal-schema MCP server. Single static binary, zero GPU required, strict watertight solid verification, ~16.9 ms cold-start eval + export.
+> A headless 3D polyhedral modeling engine for AI agents: command line, MCP server and HTTP server in one program. No GPU, strict watertight solid verification. This is the Blood port of https://github.com/wrong-nebula/sculta (a fork; the Rust sources in `crates/` are the reference). It has no releases yet: build from source.
 
-## Repository Map
+## Repository map
 
-- [Cross-engine goal planner](https://github.com/wrong-nebula/sculta/blob/main/examples/goal-planner/README.md): Request named products from one engine or combine compatible producers in any dependency order.
-- [skills/sculta/SKILL.md](skills/sculta/SKILL.md): Ready-to-use Agent Skill (`name: sculta`) with token-efficient workflow, full syntax cheat sheet, verified recipes, and troubleshooting
-- [docs/agent-setup.md](docs/agent-setup.md): Step-by-step agent-driven setup runbook (interactive install, MCP wiring, skill install, and verified smoke test)
-- [README.md](README.md): Overview, quickstart, npm/CLI/MCP usage, and full 12-model / 9-lab benchmarks
-- [AGENTS.md](AGENTS.md): Step-by-step integration guide for AI agents (MCP, CLI, constrained decoding, feedback loop)
-- [grammar/sculta_pipe.gbnf](grammar/sculta_pipe.gbnf): Formal GBNF grammar for zero-syntax-error constrained decoding (llama.cpp, vLLM, XGrammar)
-- [crates/sculta-core](crates/sculta-core): Pure-Rust double-precision polyhedral mesh kernel, BVH booleans, bevel, shell, subsurf, gear, loft, thread, sweep, text3d, spatial queries, pure-Rust PNG/SVG renderer, and universal 20-format converter (GLB/glTF, analytic B-Rep STEP, 3MF, STL, OBJ, PLY, OFF, OpenUSD USDA/USDZ, Collada DAE, AMF, X3D, VRML WRL, FBX, MagicaVoxel VOX, 2D↔3D DXF/SVG, Blend bridge)
-- [crates/sculta-lang](crates/sculta-lang): `Sculta-Pipe` declarative modeling language evaluator
-- [crates/sculta-cli](crates/sculta-cli): `sculta` CLI (`eval`, `lint`, `inspect`, `convert`, `render`, `draw`, `spec`)
-- [crates/sculta-mcp](crates/sculta-mcp): `sculta-mcp` stdio JSON-RPC 2.0 MCP server (4 tools, ~1,300 o200k tokens)
-- [crates/sculta-server](crates/sculta-server): Zero-dependency multi-threaded HTTP/1.1 headless microservice (`/health`, `/spec`, `/v1/eval`, `/v1/process`) + `Dockerfile`
-- [crates/sculta-wasm](crates/sculta-wasm): Zero-dependency WebAssembly core (`wasm/sculta.wasm`, powers `sculta` on npm)
-- [lib/edge.mjs](lib/edge.mjs): Pure Web-standard WASM API with zero `node:*` imports and automatic trap-recovery eviction (browsers, Vercel/Netlify Edge, Deno Deploy, Supabase Edge Functions, Fastly Compute)
-- [lib/workerd.mjs](lib/workerd.mjs): Zero-boilerplate Cloudflare Workers entry (`workerd` condition, statically imports `../wasm/sculta.wasm`)
-- [sandbox/sculta.py](sandbox/sculta.py): Zero-dependency Python wrapper for air-gapped sandboxes (ChatGPT VM / Code Interpreter, AWS Lambda Python layers, Colab, Modal); auto-handles `noexec` mounts
-- [docs/README.md](docs/README.md): Diataxis onboarding hub ([tutorial](docs/tutorials/first-part.md), [how-to guides](docs/how-to/embed-wasm-js.md), [CLI/API/format references](docs/reference/apis.md), [why Sculta & architecture](docs/explanation/architecture.md))
-- [docs/VERIFICATION_REPORT.md](docs/VERIFICATION_REPORT.md): Independent geometric, slicer, Blender import, fuzz, and MCP verification
-- [docs/EXTENDED_BENCHMARK_REPORT.md](docs/EXTENDED_BENCHMARK_REPORT.md): Full 12-model / 9-lab cross-lab & reasoning-effort scaling study
+- [README.md](README.md): overview, install, programs, differences from the Rust version
+- [AGENTS.md](AGENTS.md): integration guide for AI agents (MCP, CLI, grammar)
+- [skills/sculta/SKILL.md](skills/sculta/SKILL.md): agent skill with syntax cheat sheet and recipes
+- [docs/agent-setup.md](docs/agent-setup.md): setup runbook an agent can follow
+- [docs/README.md](docs/README.md): tutorial, how-to guides and references
+- [docs/tutorials/first-part.md](docs/tutorials/first-part.md): build a first part
+- [docs/how-to/embed-wasm-js.md](docs/how-to/embed-wasm-js.md): the JavaScript package
+- [docs/reference/cli.md](docs/reference/cli.md): command line reference
+- [docs/reference/apis.md](docs/reference/apis.md): MCP, HTTP and JavaScript reference
+- [docs/reference/language-and-formats.md](docs/reference/language-and-formats.md): language, units and formats
+- [grammar/sculta_pipe.gbnf](grammar/sculta_pipe.gbnf): GBNF grammar for constrained decoding
+- [src/core](src/core): mesh kernel, booleans, operations, renderer, import and export
+- [src/lang](src/lang): `Sculta-Pipe` parser and evaluator
+- [src/cli](src/cli), [src/mcp](src/mcp), [src/server](src/server): the `sculta` program
+- [src/print](src/print), [src/cad](src/cad), [src/sheet](src/sheet), [src/fem](src/fem): `sculta-print`, `sculta-cad`, `sculta-sheet`, `sculta-fem`
+- [PROGRESS.md](PROGRESS.md): state of the port
+- [sandbox/sculta.py](sandbox/sculta.py): Python wrapper for offline sandboxes
+- [python/](python): typed Python CAD API
 
-## Quick Commands
+## Quick commands
+
+<!-- doc-test: skip (a release build takes minutes; CI builds it) -->
+```bash
+blood build -o out/sculta --release
+```
 
 ```bash
-# Build release binaries (~6–9 MB each, stripped native)
-cargo build --release
-
-# Print the concise language spec (~820 o200k tokens) or formal GBNF grammar
-./target/release/sculta spec
-./target/release/sculta spec --gbnf
-
-# Evaluate a Sculta-Pipe script, verify watertightness, export .glb/.step/.3mf/.stl/.obj/.blend, render 4-view .png, draw .svg blueprint (add --scene for multi-part assemblies)
-./target/release/sculta eval --strict --out part.glb --render preview.png --draw blueprint.svg script.sculta
-
-# Convert 3D/2D files or .sculta scripts across 20 formats (units, axes, --extrude, --section, --voxel-res, --ascii)
-./target/release/sculta convert in.fbx -o out.glb,out.usdz,out.step,preview.png
-./target/release/sculta-cad convert part.step -o part.glb,part.3mf,cut.dxf --section 0
-
-# Run stdio MCP server (4 tools: eval, inspect, tx, export)
-./target/release/sculta-mcp
+sculta spec                       # the language reference
+sculta spec --gbnf                # the grammar
+echo 'part = box(2, 1, 0.5)' > script.sculta
+sculta eval --strict --out part.glb --render preview.png --draw blueprint.svg script.sculta
+sculta convert part.glb -o part.3mf,part.step,preview.png
 ```
+
+`sculta mcp --root <dir>` starts the MCP server; `sculta serve` the HTTP server.
 
 ## Sculta-Pipe Language Reference (Z-up; numbers are in your model unit, default meters)
 
@@ -65,7 +61,7 @@ cargo build --release
   - `sweep([(x,y), ...], [(x,y,z), ...], closed=false, up=)` (`up=(0,0,1)` keeps the section upright on turning/climbing paths)
   - `text3d("TEXT", height=0.5, depth=0.1)` (`size=` alias supported)
   - `sheet([[(x,y,z),...],...], t=0.02)` (thickened surface through a grid of points)
-  - `load("path.glb|obj|stl", yup=)` (import mesh or uploaded asset key in `sculta-server`)
+  - `load("path.glb|obj|stl", yup=)` (import mesh or uploaded asset key in `sculta serve`)
 - Pipeline Ops (`mesh | op(...)` or `op(mesh, ...)`):
   - Booleans: `add(b, at=)`, `cut(b, at=)`, `intersect(b)` (batch-accelerated when `at=[...]`)
   - Modeling: `bevel(edges, w, segs=1)` (`vertical|top_rim|bottom_rim|outer_rim|sharp|all`), `shell(t, open_top=true)`, `extrude(faces, d)`, `inset(faces, amt, depth=0)` (`top|bottom|sides|all`), `subsurf(levels=1, crease=false)`, `mirror(x|y|z)`, `pattern_linear(n, step)` / `array(n, step)`, `pattern_radial(n, r=, axis=z)` / `radial(n, r=, axis=z)`, `map_surface(target, mode="project"|"wrap"|"radial", offset=0)`, `decimate(ratio=0.5, faces=)`, `remesh(voxel_size=0.0)`
@@ -79,16 +75,13 @@ cargo build --release
   - `features(part)` (alias `facts(part)`) — compile & cache compact CAD facts (planar mounting regions, cylindrical bores/bosses with axis/radius/center/height, XYZ symmetry, opposite-wall thickness); also available via MCP `inspect({ part })` and CLI `sculta inspect <file.(glb|obj|stl)>`
   - `del("name")` — remove a named part from `scene.parts`
 
-## Supported Runtimes & Deployment Targets
+## Where it runs
 
-- **Edge & Browsers (zero `node:*` imports):** Cloudflare Workers (zero boilerplate — `workerd` condition auto-imports `sculta.wasm` via `lib/workerd.mjs`), Vercel Edge / Netlify Edge / Fastly (`import wasm from "sculta-3d/sculta.wasm"; await exportMesh(code, "glb", { wasm })`), Deno Deploy, Supabase Edge Functions, and browsers/Web Workers (`loadSculta(fetch("/sculta.wasm"))`).
-- **Cloud & Serverless:** AWS Lambda (`x86_64` & `aarch64` via `sculta` Node runtime, static `musl` binary, or Lambda Layer with `sandbox/sculta.py`), AWS ECS/Fargate/App Runner, Cloudflare Containers, Google Cloud Run, Fly.io, Azure Container Apps, Railway, Render (via ~15 MB `FROM scratch` `Dockerfile`).
-- **Agent VMs & Notebooks:** `boat.dev`, Modal, E2B, Daytona, Google Colab, Kaggle, Codespaces (`npx -y sculta-3d` or native binary).
-- **No-Network Sandboxes (ChatGPT VM / Custom GPTs, air-gapped containers):** Upload `sculta-sandbox-linux-x86_64.zip` from GitHub Releases (static `x86_64-unknown-linux-musl` `sculta` binary + `sandbox/sculta.py` + `SKILL.md`).
+Linux x86-64 and arm64, macOS 15+ on Apple silicon, Windows 10/11 x86-64 (experimental in Blood). The WebAssembly package in `lib/`, `bin/` and `wasm/` (module written in Blood, `src/wasm/`) is for Node.js, browsers and edge workers. The `sculta-3d` package on npm is the original project's release, not this fork.
 
-## MCP Tools (`sculta-mcp`, ~1,300 o200k tokens total)
+## MCP tools (`sculta mcp`)
 
 1. `eval({ code, strict? })` — Run transactional Sculta-Pipe code (auto-rollback on error; scalar variables persist across calls); returns compact ~100-token diff (`V`, `F`, `WT`, `NM`, `B`, `g` genus, `vol`, `bbox`, `size`, tags, query results).
 2. `inspect({ part?, topic? })` — Return current scene summary without mutating state, compiled CAD facts for `part` (planes, bores/bosses, symmetry, wall thickness), or an on-demand domain spec (`patterns|deform|curves|uv|remesh|scene|stdlib|limits`).
 3. `tx({ action: "checkpoint"|"rollback"|"undo"|"reset", tag? })` — Instant O(1) copy-on-write state control (snapshots both geometry and scalar variables).
-4. `export({ path, part?, scene?, size? })` — Export to `.glb` (PBR + UVs via `unwrap()`), `.step`, `.3mf`, `.stl`, `.obj`, `.svg` blueprint, `.blend` (via Blender bridge), or render a 4-view `.png` preview (`scene: true` exports/renders all named parts together for `.glb`, `.blend`, `.png`, and `.svg`).
+4. `export({ path, part?, scene?, size? })` — Export to `.glb` (PBR + UVs via `unwrap()`), `.step`, `.3mf`, `.stl`, `.obj`, `.svg` blueprint, `.blend` (via a local Blender), or render a 4-view `.png` preview (`scene: true` exports/renders all named parts together for `.glb`, `.blend`, `.png`, and `.svg`).

@@ -1,11 +1,11 @@
-"""Stands in for clang (`BLOOD_CC`) in a size build. scripts/build_small.sh sets it up.
+"""Stands in for clang (`BLOOD_CC`) in a size build. scripts/build_small.py sets it up.
 
 Every call goes to the real clang, with two changes:
 
 * Before a shard is compiled, its trap sites are trimmed. A site keeps the function name and the line
   number, but no longer carries a "file.blood:line" text: `integer_overflow in sculta.mesh.f (line 42)`.
   Those texts are 8 % of the program.
-* In the final link, WS2_32.dll and bcrypt.dll load at their first use, not at every start.
+* In the final link on Windows, WS2_32.dll and bcrypt.dll load at their first use, not at every start.
 """
 import os, re, subprocess, sys
 
@@ -41,7 +41,8 @@ def main():
         with open(mine, "w", encoding="utf-8", newline="") as f:
             f.write(text)
         args[-1] = mine
-    elif "-flto=full" in args and any(a.startswith("@") for a in args):
+    elif os.name == "nt" and "-flto=full" in args and any(a.startswith("@") for a in args):
+        # Not in package.blood: there it turns off the result cache of `blood test`.
         args += ["-Wl,/delayload:WS2_32.dll", "-Wl,/delayload:bcrypt.dll", "-ldelayimp"]
     code = subprocess.run([CLANG] + args).returncode
     if mine:

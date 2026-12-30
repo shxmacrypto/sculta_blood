@@ -8,8 +8,8 @@ pub struct Exit { code: u8 }
 /// One line on stdout. `false` when a downstream pipe (`head`, `grep -q`) has closed.
 pub fn out_line(line: str) -> bool needs { std.sys.Stdio } fails { Exit } {
     let b = std.bytes.Bytes.with_capacity(line.len() + 1)
-    b.push_str(line)
-    b.push_byte('\n')
+    sculta.out.text(mut b, line)
+    sculta.out.byte(mut b, '\n')
     try { std.sys.Stdio.write_out_or_broken_pipe(b.view_of())? } catch {
         std.sys.IoError { kind, .. } => {
             std.sys.Stdio.eprintln("ERR: stdout write failed: ${kind}")
@@ -67,7 +67,7 @@ pub fn os_reason(kind: std.sys.IoKind) -> str {
 }
 
 pub fn write_file(path: str, move bytes: Vec<u8>) needs { std.sys.Fs } fails { sculta.Error } {
-    try { std.sys.Fs.write(path, bytes)? } catch {
+    try { sculta.fs_roots.write_plain(path, bytes)? } catch {
         std.sys.IoError { kind, .. } => fail sculta.Error { msg: os_reason(kind) },
     }
 }

@@ -1,0 +1,238 @@
+namespace sculta.boolean
+
+/// The source face on the low and high side of each axis, when `m` is an exact axis-aligned box with
+/// eight corners and six outward quads.
+priv fn box_sides(m: sculta.mesh.PolyMesh, box: sculta.math.Aabb) -> Option<[[u32; 2]; 3]> {
+    if m.verts.len() != 8 || m.faces.len() != 6 { return .None }
+    // Bit k of a corner tells whether it lies on the high side of axis k.
+    let code: [u32; 8] = [0; 8]
+    let seen: u32 = 0
+    for i in 0..8u64 {
+        for k: u64 in 0..3 {
+            let x = m.verts[i].at(k)
+            if x == box.max.at(k) { code[i] = code[i] | (1u32 << k.to_u32()) } else if x != box.min.at(k) { return .None }
+        }
+        seen = seen | (1u32 << code[i])
+    }
+    if seen != 255 { return .None }
+    let out: [[u32; 2]; 3] = [[NONE, NONE], [NONE, NONE], [NONE, NONE]]
+    for fi in 0..6u64 {
+        let l = m.loop_of(fi)
+        if l.len() != 4 { return .None }
+        let c = code[l[0].to_u64()]
+        let u = c ^ code[l[1].to_u64()]
+        let v = c ^ code[l[3].to_u64()]
+        if !is_bit(u) || !is_bit(v) || u == v || code[l[2].to_u64()] != c ^ u ^ v { return .None }
+        let normal = 7 ^ u ^ v
+        let axis: u64 = if normal == 1 { 0 } else if normal == 2 { 1 } else { 2 }
+        let next: u32 = if axis == 2 { 1 } else { normal << 1 }
+        // Swapping the two directions, or turning one around, turns the face around.
+        let up = ((u == next) != (c & u != 0)) != (c & v != 0)
+        let high = c & normal != 0
+        let at: u64 = if high { 1 } else { 0 }
+        if up != high || out[axis][at] != NONE { return .None }
+        out[axis][at] = fi.to_u32()
+    }
+    .Some(out)
+}
+@inline priv fn is_bit(x: u32) -> bool { x == 1 || x == 2 || x == 4 }
+
+/// Points of a box result. `apart`: the boxes only meet along an edge or at a corner, and keep
+/// their own copies of it.
+priv struct BoxPoints { side: Vec<u32>, apart: bool }
+
+priv fn BoxPoints.find(mut p: BoxPoints, mut w: Writer, side: u32, at: sculta.math.Vec3) -> u32 {
+    for i in 0..w.out.verts.len() { if w.out.verts[i] == at && (!p.apart || p.side[i] == side) { return i.to_u32() } }
+    p.side.push(side)
+    w.out.add_vert(at)
+}
+
+/// Keep face `fi` of a box whole, with the points of the result that lie on its sides.
+priv fn BoxPoints.keep_face(mut p: BoxPoints, mut w: Writer, m: sculta.mesh.PolyMesh, side: u32, fi: u64, attrs: sculta.mesh.Face) {
+    let l = m.loop_of(fi)
+    let start = w.out.corners.len()
+    let first = m.faces[fi].start.to_u64()
+    let cuts: Vec<(f64, u32)> = []
+    for i: u64 in 0..4 {
+        let a = m.verts[l[i].to_u64()]
+        let b = m.verts[l[(i + 1) % 4].to_u64()]
+        let v = p.find(mut w, side, a)
+        w.out.corners.push(v)
+        w.copy_corner(m, first + i)
+        let lo = a.min(b)
+        let hi = a.max(b)
+        cuts.clear()
+        for j in 0..w.out.verts.len() {
+            let q = w.out.verts[j]
+            if q != a && q != b && q.min(lo) == lo && q.max(hi) == hi && (!p.apart || p.side[j] == side) { cuts.push((q.sub(a).len_sq(), j.to_u32())) }
+        }
+        cuts.sort_by { x, y => if x.0 < y.0 { .Less } else if x.0 > y.0 { .Greater } else { .Equal } }
+        for (_, j) in cuts {
+            w.out.corners.push(j)
+            if w.uvs || w.colors { w.blend_corner(m, fi, w.out.verts[j.to_u64()]) }
+        }
+    }
+    w.finish_face(attrs, start)
+}
+
+/// Combine two axis-aligned boxes exactly. Their planes divide space into at most 27 cells, and the
+/// result keeps whole cell sides. `None` when an operand is no such box, or two planes are
+/// within rounding of each other.
+pub fn combine_boxes(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, box_a: sculta.math.Aabb, box_b: sculta.math.Aabb, op: BoolOp, b_name: Option<str>, op_id: u32) -> Option<sculta.mesh.PolyMesh> {
+    let .Some(sides_a) = box_sides(a, box_a) else { return .None }
+    let .Some(sides_b) = box_sides(b, box_b) else { return .None }
+    let planes: [[f64; 4]; 3] = [[0.0; 4]; 3]
+    let flat: u64 = 0
+    for k: u64 in 0..3 {
+        let p: [f64; 4] = [box_a.min.at(k), box_a.max.at(k), box_b.min.at(k), box_b.max.at(k)]
+        for i in 1..4u64 {
+            let j = i
+            while j > 0 && p[j] < p[j - 1] {
+                let x = p[j]
+                p[j] = p[j - 1]
+                p[j - 1] = x
+                j -= 1
+            }
+        }
+        let eps = 16.0 * std.f64.EPSILON * (p[3] - p[0])
+        for i in 0..3 { if p[i] != p[i + 1] && p[i + 1] - p[i] <= eps { return .None } }
+        planes[k] = p
+        if box_a.max.at(k) <= box_b.min.at(k) || box_b.max.at(k) <= box_a.min.at(k) { flat += 1 }
+    }
+    let w = Writer.new(a, b, true, b_name, op_id, op == .Difference)
+    let pts = BoxPoints { side: [], apart: flat > 1 }
+    if op == .Union && !box_a.overlaps(box_b, 0.0) {
+        pts.apart = true
+        for fi in 0..6 { pts.keep_face(mut w, a, 0, fi, a.faces[fi]) }
+        for fi in 0..6 {
+            let f = w.tool_face(b, b.faces[fi])
+            pts.keep_face(mut w, b, 1, fi, f)
+        }
+        return .Some(std.mem.replace(mut w.out, sculta.mesh.PolyMesh.new()))
+    }
+    let uncut: Vec<(u32, u32)> = []
+    for axis: u64 in 0..3 {
+        let u = (axis + 1) % 3
+        let v = (axis + 2) % 3
+        for i in 0..4u64 {
+            let p = planes[axis][i]
+            if i > 0 && p == planes[axis][i - 1] { continue }
+            if p < box_b.min.at(axis) || p > box_b.max.at(axis) {
+                if op != .Intersect { uncut.push((0, sides_a[axis][if p == box_a.max.at(axis) { 1 } else { 0 }])) }
+                continue
+            }
+            if p < box_a.min.at(axis) || p > box_a.max.at(axis) {
+                if op == .Union { uncut.push((1, sides_b[axis][if p == box_b.max.at(axis) { 1 } else { 0 }])) }
+                continue
+            }
+            for iu in 0..3 {
+                let u0 = planes[u][iu]
+                let u1 = planes[u][iu + 1]
+                if !(u0 < u1) { continue }
+                for iv in 0..3 {
+                    let v0 = planes[v][iv]
+                    let v1 = planes[v][iv + 1]
+                    if !(v0 < v1) { continue }
+                    // Whether each box fills the cell below and the cell above this side.
+                    let in_a = box_a.min.at(u) <= u0 && u1 <= box_a.max.at(u) && box_a.min.at(v) <= v0 && v1 <= box_a.max.at(v)
+                    let in_b = box_b.min.at(u) <= u0 && u1 <= box_b.max.at(u) && box_b.min.at(v) <= v0 && v1 <= box_b.max.at(v)
+                    let a0 = in_a && box_a.min.at(axis) < p && p <= box_a.max.at(axis)
+                    let a1 = in_a && box_a.min.at(axis) <= p && p < box_a.max.at(axis)
+                    let b0 = in_b && box_b.min.at(axis) < p && p <= box_b.max.at(axis)
+                    let b1 = in_b && box_b.min.at(axis) <= p && p < box_b.max.at(axis)
+                    let below = fills(op, a0, b0)
+                    if below == fills(op, a1, b1) { continue }
+                    let from_a = a0 != a1
+                    let fi = (if from_a { sides_a[axis][if a0 { 1 } else { 0 }] } else { sides_b[axis][if b0 { 1 } else { 0 }] }).to_u64()
+                    let attrs = if from_a { a.faces[fi] } else { w.tool_face(b, b.faces[fi]) }
+                    let start = w.out.corners.len()
+                    for s: u64 in 0..4 {
+                        let c = if below { s } else { 3 - s }
+                        let x: [f64; 3] = [0.0; 3]
+                        x[axis] = p
+                        x[u] = if c == 1 || c == 2 { u1 } else { u0 }
+                        x[v] = if c >= 2 { v1 } else { v0 }
+                        let at = sculta.math.v3(x[0], x[1], x[2])
+                        let id = pts.find(mut w, if from_a { 0 } else { 1 }, at)
+                        w.out.corners.push(id)
+                        if w.uvs || w.colors { if from_a { w.blend_corner(a, fi, at) } else { w.blend_corner(b, fi, at) } }
+                    }
+                    w.finish_face(attrs, start)
+                }
+            }
+        }
+    }
+    for (side, fi) in uncut {
+        if side == 0 {
+            pts.keep_face(mut w, a, 0, fi.to_u64(), a.faces[fi.to_u64()])
+        } else {
+            let f = w.tool_face(b, b.faces[fi.to_u64()])
+            pts.keep_face(mut w, b, 1, fi.to_u64(), f)
+        }
+    }
+    .Some(std.mem.replace(mut w.out, sculta.mesh.PolyMesh.new()))
+}
+
+@inline priv fn fills(op: BoolOp, in_a: bool, in_b: bool) -> bool {
+    match op {
+        .Union => in_a || in_b
+        .Difference => in_a && !in_b
+        .Intersect => in_a && in_b
+    }
+}
+
+/// Cut or intersect with a box of which one side goes through `a` and the others stay clear of it:
+/// a plain clip at that side, which cannot graze anything. `None` when this is not such a pair.
+pub fn cut_at_plane(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, box_a: sculta.math.Aabb, box_b: sculta.math.Aabb, op: BoolOp, b_name: Option<str>, op_id: u32) -> Option<sculta.mesh.PolyMesh> {
+    if op == .Union || a.colors.len() > 0 || b.colors.len() > 0 { return .None }
+    let .Some(sides) = box_sides(b, box_b) else { return .None }
+    let eps = 1e-6 * box_a.size().len().max(1e-6)
+    let axis: u64 = 3
+    let high = false
+    for k: u64 in 0..3 {
+        let lo = box_b.min.at(k)
+        let hi = box_b.max.at(k)
+        let from = box_a.min.at(k)
+        let to = box_a.max.at(k)
+        let lo_clear = lo <= from - eps
+        let hi_clear = hi >= to + eps
+        if lo_clear && hi_clear { continue }
+        let lo_cuts = hi_clear && lo > from + eps && lo < to - eps
+        let hi_cuts = lo_clear && hi > from + eps && hi < to - eps
+        if axis < 3 || (!lo_cuts && !hi_cuts) { return .None }
+        axis = k
+        high = hi_cuts
+    }
+    if axis == 3 { return .None }
+    // Keep what is outside `b`'s side for a cut, inside for an intersection.
+    let s: f64 = if high == (op == .Intersect) { 1.0 } else { -1.0 }
+    let dir = sculta.math.v3(if axis == 0 { s } else { 0.0 }, if axis == 1 { s } else { 0.0 }, if axis == 2 { s } else { 0.0 })
+    let d = s * (if high { box_b.max.at(axis) } else { box_b.min.at(axis) })
+    let .Some(out) = sculta.remesh.bisect_plane_direct(a, dir, d, op_id) else { return .None }
+    if out.faces.len() == 0 { return .Some(out) }
+    let src = b.faces[sides[axis][if high { 1 } else { 0 }].to_u64()]
+    let mat: u64 = 0
+    if b.materials.len() > 0 {
+        if out.materials.len() == 0 { out.materials.push(sculta.mesh.Material.default()) }
+        let want = b.materials[src.mat_id.to_u64()].clone()
+        mat = out.materials.len()
+        for i in 0..out.materials.len() { if mat == out.materials.len() && same_material(out.materials[i], want) { mat = i } }
+        if mat == out.materials.len() { out.materials.push(want) }
+    }
+    let surf = out.surfaces.len().to_u32()
+    out.surfaces.push(sculta.analytic.Surface.plane(dir.mul(d), dir))
+    let names = b.tagsets[src.tags.to_u64()].names.clone()
+    if b_name is .Some(n) { names.push("bool:$n") }
+    let tags = out.intern_tags(names)
+    for fi in 0..out.faces.len() {
+        if out.faces[fi].op_id != op_id || !out.has_tag(fi, "bisect_cap") { continue }
+        out.faces[fi].mat_id = mat.to_u16()
+        out.faces[fi].tags = tags
+        out.faces[fi].lineage = src.lineage
+        out.faces[fi].surf = surf
+        out.faces[fi].same_sense = true
+    }
+    out.nudges.append_copy(a.nudges)
+    out.nudges.append_copy(b.nudges)
+    .Some(out)
+}

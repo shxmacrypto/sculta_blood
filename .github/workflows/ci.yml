@@ -2,24 +2,128 @@ name: CI
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, blood]
   push:
-    branches: [main]
+    branches: [main, blood]
+
+permissions:
+  contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  rust-tests:
-    name: Rust tests
+  blood:
+    name: Blood (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, windows-latest]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: ./.github/actions/setup-blood
+      - name: Check
+        run: blood check
+      - name: Lint
+        shell: bash
+        # Exit 1 means warnings. `unwired_export` is expected (functions that only tests or other
+        # programs call) and some warnings are still open, so they are reported and do not fail the
+        # job. Any other exit status does.
+        run: |
+          set +e
+          blood lint src > lint.txt 2>&1
+          status=$?
+          set -e
+          grep -v 'lint\[unwired_export\]' lint.txt || true
+          [ "$status" -le 1 ]
+      - name: Test
+        run: blood test src --timeout 300
+      - name: Build and install (Linux, macOS)
+        if: runner.os != 'Windows'
+        run: SCULTA_INSTALL_DIR="$PWD/out" sh scripts/install.sh
+      - name: Build and install (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -InstallDir out
+      - name: Documentation commands
+        shell: bash
+        run: python tests/docs_commands.py --bin out
+      - name: Python client
+        shell: bash
+        run: python python/tests/test_sculta_api.py
+      - name: Size report
+        shell: bash
+        run: |
+          {
+            echo "### Sizes on ${{ matrix.os }}"
+            echo
+            echo "| program | bytes | gzip -9 bytes |"
+            echo "|---|---:|---:|"
+            for name in sculta sculta-print sculta-cad sculta-sheet sculta-fem; do
+              file="out/$name"; [ -f "$file" ] || file="out/$name.exe"
+              echo "| $name | $(wc -c < "$file" | tr -d ' ') | $(gzip -9 -c "$file" | wc -c | tr -d ' ') |"
+            done
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  wasm-npm:
+    name: WebAssembly and npm
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: ./.github/actions/setup-blood
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - name: Install Binaryen (wasm-opt)
+        run: sudo apt-get install -y binaryen
+      - name: Build the module and run the npm tests
+        run: npm run build:wasm && npm test
+      - name: Size report
+        run: |
+          {
+            echo "### wasm/sculta.wasm"
+            echo
+            echo "$(wc -c < wasm/sculta.wasm) bytes, gzip -9 $(gzip -9 -c wasm/sculta.wasm | wc -c) bytes"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 scripts/check_budgets.py --wasm wasm/sculta.wasm
+
+  local-path-guard:
+    name: Local path guard
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Check tracked files for hardcoded local paths
+        run: python3 scripts/check_local_paths.py
+
+  occt-step-verify:
+    name: OpenCASCADE STEP B-Rep verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: ./.github/actions/setup-blood
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+      - name: Build sculta
+        run: blood build -o out/sculta --release && cp out/sculta out/sculta-mcp
+      - name: Check binary and MCP schema budgets
+        run: python3 scripts/check_budgets.py --native out/sculta --mcp out/sculta-mcp
+      - name: Verify analytic B-Rep STEP exports with OpenCASCADE
+        run: uv run --python 3.12 --with cadquery-ocp python bench/verify_occt_step.py --suite --sculta out/sculta
+
+  # The original sources are the reference of the port. Remove this job together with `crates/`.
+  rust-reference:
+    name: Rust reference tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Run Clippy lints
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Run Rust workspace test suite
@@ -27,45 +131,3 @@ jobs:
           cargo test --locked --no-fail-fast --profile ci
           -p sculta-core -p sculta-lang -p sculta-cli -p sculta-mcp -p sculta-server -p sculta-print -p sculta-cad -p sculta-sheet -p sculta-fem
           -- --skip test_10000_fuzzed_modeling_operations_zero_crashes_zero_nans
-
-  wasm-npm-smoke:
-    name: WASM & npm smoke
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-      - name: Install Binaryen (wasm-opt)
-        run: sudo apt-get update && sudo apt-get install -y binaryen
-      - name: Build WASM and run npm smoke tests
-        run: npm run build:wasm && npm test
-      - name: Check WASM size budget
-        run: python3 scripts/check_budgets.py --wasm wasm/sculta.wasm
-
-  local-path-guard:
-    name: Local path guard
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Check tracked files for hardcoded local paths
-        run: python3 scripts/check_local_paths.py
-
-  occt-step-verify:
-    name: OpenCASCADE STEP B-Rep verification
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: astral-sh/setup-uv@v5
-      - name: Build release sculta CLI
-        run: cargo build --locked --release -p sculta-cli -p sculta-mcp
-      - name: Check native binary & MCP schema budgets
-        run: python3 scripts/check_budgets.py --native target/release/sculta --mcp target/release/sculta-mcp
-      - name: Verify analytic B-Rep STEP exports with OpenCASCADE
-        run: uv run --python 3.12 --with cadquery-ocp python bench/verify_occt_step.py --suite

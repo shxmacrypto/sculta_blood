@@ -1,0 +1,179 @@
+namespace sculta.boolean
+
+// Ported from crates/sculta-core/tests/boolean_seams.rs and near_contact.rs.
+
+priv fn drilled_board() -> sculta.mesh.PolyMesh {
+    let b = sculta.primitives.make_box(564.0, 560.0, 18.0, 0)
+    b.translate(sculta.math.v3(300.0, 280.0, 109.0))
+    b
+}
+
+/// A 25-sided rod of radius 4, 9.5 long from `at`: up, down, along y or along x.
+priv fn drill(way: u64, at: sculta.math.Vec3) -> sculta.mesh.PolyMesh {
+    let c = sculta.primitives.make_cone(4.0, 4.0, 9.5, 25, 0)
+    for i in 0..c.verts.len() {
+        let p = c.verts[i]
+        let z = p.z + 4.75
+        let q = if way == 0 { sculta.math.v3(p.y, -p.x, z) } else if way == 1 { sculta.math.v3(p.x, -p.y, -z) } else if way == 2 { sculta.math.v3(p.x, z, -p.y) } else { sculta.math.v3(z, p.x, p.y) }
+        c.verts[i] = q.add(at)
+    }
+    c.clear_surfaces()
+    c
+}
+
+priv fn solid(m: sculta.mesh.PolyMesh) -> bool { sculta.invariants.MeshInvariants.compute(m).is_valid_solid() }
+
+test "two holes in a line leave a closed board" {
+    let once = boolean_op(drilled_board(), drill(0, sculta.math.v3(550.0, 50.0, 99.5)), .Difference, .None, 0)?
+    assert solid(once)
+    assert solid(boolean_op(once, drill(0, sculta.math.v3(550.0, 510.0, 99.5)), .Difference, .None, 0)?)
+}
+
+/// xorshift in [0, 1), as in the Rust tests.
+@overflow(wrap) priv fn xorshift(mut s: u64) -> f64 {
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    (s >> 11).to_f64() / 9007199254740992.0
+}
+
+/// Drills holes one by one at seeded places, half of them on a grid. "" when all is well.
+priv fn drill_fault(seed: u64, holes: u64, faces: u64) -> str {
+    let s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1
+    let hole = 0.5 * 25.0 * 16.0 * (2.0 * std.f64.PI / 25.0).sin() * 9.0
+    let part = drilled_board()
+    let full = 564.0 * 560.0 * 18.0
+    let taken: Vec<(u64, f64, f64)> = []
+    let k: u64 = 0
+    while k < holes {
+        let face = (xorshift(mut s) * faces.to_f64()).to_u64()
+        let grid = xorshift(mut s) < 0.5
+        let lo: [f64; 2] = if face <= 1 { [50.0, 30.0] } else { [30.0, 109.0] }
+        let hi: [f64; 2] = if face <= 1 { [550.0, 530.0] } else if face == 2 { [570.0, 109.0] } else { [530.0, 109.0] }
+        let at: [f64; 2] = [0.0, 0.0]
+        for i in 0..2 {
+            let t = xorshift(mut s)
+            at[i] = if grid { lo[i] + (t * (hi[i] - lo[i]) / 32.0).floor() * 32.0 } else { lo[i] + t * (hi[i] - lo[i]) }
+        }
+        let clash = false
+        for t in taken { if (t.0 == face || (t.0 <= 1 && face <= 1)) && (t.1 - at[0]) * (t.1 - at[0]) + (t.2 - at[1]) * (t.2 - at[1]) < 144.0 { clash = true } }
+        if clash { continue }
+        taken.push((face, at[0], at[1]))
+        let from = if face == 0 { sculta.math.v3(at[0], at[1], 99.5) } else if face == 1 { sculta.math.v3(at[0], at[1], 118.5) } else if face == 2 { sculta.math.v3(at[0], -0.5, at[1]) } else { sculta.math.v3(17.5, at[0], at[1]) }
+        let r = (try boolean_op(part, drill(face, from), .Difference, .None, 0)).ok()
+        let .Some(next) = r else { return "\nseed $seed hole $k refused" }
+        part = next
+        k += 1
+        let want = full - k.to_f64() * hole
+        if !solid(part) { return "\nseed $seed hole $k not a solid" }
+        if (part.signed_volume() - want).abs() >= 1e-6 * want { return "\nseed $seed hole $k wrong volume" }
+    }
+    if part.nudges.len() > 0 { "\nseed $seed shifted" } else { "" }
+}
+
+test "many holes in one face leave a closed board" {
+    let out: str = ""
+    for seed in 0..20 { out.push(drill_fault(seed, 24, 1)) }
+    assert out == ""
+}
+
+test "many holes in several faces leave a closed board" {
+    let out: str = ""
+    for seed in 110..120 { out.push(drill_fault(seed, 24, 4)) }
+    assert out == ""
+}
+
+test "round prisms with different facets intersect closed" {
+    let sides: [u64; 3] = [120, 122, 124]
+    let turns: [f64; 2] = [0.0, 0.1]
+    for na in sides {
+        for nb in sides {
+            for turn in turns {
+                let a = sculta.primitives.make_cone(450.0, 450.0, 100.0, na, 0)
+                let b = sculta.primitives.make_cone(450.0, 450.0, 300.0, nb, 0)
+                b.rotate_deg(0.0, 0.0, turn)
+                let both = boolean_op(a, b, .Intersect, .None, 0)?
+                let va = a.signed_volume()
+                let v = both.signed_volume()
+                assert solid(both)
+                assert v <= va * (1.0 + 1e-9) && v > va * (1.0 - 1e-3)
+            }
+        }
+    }
+}
+
+priv fn width(p: f64, half: f64) -> f64 { ((p + half).min(1.0) - (p - half).max(-1.0)).max(0.0) }
+
+/// Boxes at face, edge and corner contacts against the exact volume.
+priv fn contact_faults(scale: f64) -> str {
+    let out: str = ""
+    let a = sculta.primitives.make_box(2.0 * scale, 2.0 * scale, 2.0 * scale, 1)
+    let halves: [f64; 2] = [0.5, 1.0]
+    let steps: [f64; 5] = [0.0, 1e-9, -1e-9, 1e-6, -1e-6]
+    let places: [[f64; 3]; 8] = [[1.5, 1.5, 1.5], [1.5, 1.5, 0.0], [1.5, 0.0, 0.0], [2.0, 0.0, 0.0], [1.0, 1.0, 1.0], [0.0, 0.0, 0.0], [0.5, 0.5, 0.5], [1.0, 0.0, 0.0]]
+    let ops: [BoolOp; 3] = [.Union, .Difference, .Intersect]
+    for half in halves {
+        for at in places {
+            for dx in steps {
+                let size = 2.0 * half * scale
+                let b = sculta.primitives.make_box(size, size, size, 2)
+                b.translate(sculta.math.v3(at[0] + dx, at[1], at[2]).mul(scale))
+                let common = width(at[0] + dx, half) * width(at[1], half) * width(at[2], half)
+                for op in ops {
+                    let want = if op == .Union { 8.0 + 8.0 * half * half * half - common } else if op == .Difference { 8.0 - common } else { common }
+                    let where = "\n$op scale ${sculta.mesh.display(scale)} half ${sculta.mesh.display(half)} at ${sculta.mesh.display(at[0])} ${sculta.mesh.display(at[1])} ${sculta.mesh.display(at[2])} dx ${sculta.mesh.display(dx)}: "
+                    let .Some(m) = (try boolean_op(a, b, op, .None, 3)).ok() else {
+                        out.push("${where}refused")
+                        continue
+                    }
+                    if (m.faces.len() == 0) != (want == 0.0) {
+                        out.push("${where}empty or not")
+                        continue
+                    }
+                    if want == 0.0 { continue }
+                    let k = sculta.invariants.MeshInvariants.compute(m)
+                    let got = k.signed_volume / (scale * scale * scale)
+                    if !((got - want).abs() <= 8e-12) { out.push("${where}volume ${sculta.mesh.display(got)}") }
+                    if !k.watertight || !k.consistent_winding { out.push("${where}open") }
+                    if check_overlapping_components(m) != .Clear { out.push("${where}parts overlap") }
+                    if check_self_intersections(m, SELF_INTERSECTION_BUDGET) != .Clear { out.push("${where}crosses itself") }
+                }
+            }
+        }
+    }
+    out
+}
+
+test "near contact retains box volume and topology, small" { assert contact_faults(0.001) == "" }
+test "near contact retains box volume and topology" { assert contact_faults(1.0) == "" }
+test "near contact retains box volume and topology, large" { assert contact_faults(1000.0) == "" }
+
+test "cutting faces retain material, tags and reversed planes" {
+    let a = sculta.primitives.make_box(2.0, 2.0, 2.0, 1)
+    let b = sculta.primitives.make_box(1.0, 1.0, 1.0, 2)
+    b.translate(sculta.math.v3(0.0, 1.499999, 0.0))
+    let mat = sculta.mesh.Material.default()
+    mat.name = "tool"
+    b.assign_material(mat, .None)
+    let cut = boolean_op(a, b, .Difference, .Some("slot"), 9)?
+    let tool_faces: u64 = 0
+    for f in cut.faces {
+        assert f.surf.to_u64() < cut.surfaces.len()
+        if cut.tagsets[f.tags.to_u64()].names.contains("bool:slot") {
+            tool_faces += 1
+            assert f.op_id == 9 && cut.materials[f.mat_id.to_u64()].name == "tool"
+            assert !f.same_sense && f.surf.to_u64() >= a.surfaces.len()
+        } else {
+            assert f.op_id == 1 && f.same_sense
+        }
+    }
+    assert tool_faces == 5
+}
+
+test "a sheared box keeps its shape" {
+    let skew = sculta.primitives.make_box(2.0, 2.0, 2.0, 1)
+    for i in 0..skew.verts.len() { skew.verts[i].x += 0.25 * skew.verts[i].z }
+    skew.clear_surfaces()
+    let inside = boolean_op(skew, sculta.primitives.make_box(4.0, 4.0, 4.0, 2), .Intersect, .None, 3)?
+    assert (inside.signed_volume() - 8.0).abs() < 1e-9
+}

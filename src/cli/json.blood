@@ -188,19 +188,19 @@ priv fn hex4(src: [u8], mut p: Parser) -> u32 fails { JsonError } {
 
 priv fn push_utf8(mut out: std.bytes.Bytes, c: u32) {
     if c < 0x80 {
-        out.push_byte(c.to_u8())
+        sculta.out.byte(mut out, c.to_u8())
     } else if c < 0x800 {
-        out.push_byte((0xC0 | (c >> 6)).to_u8())
-        out.push_byte((0x80 | (c & 63)).to_u8())
+        sculta.out.byte(mut out, (0xC0 | (c >> 6)).to_u8())
+        sculta.out.byte(mut out, (0x80 | (c & 63)).to_u8())
     } else if c < 0x10000 {
-        out.push_byte((0xE0 | (c >> 12)).to_u8())
-        out.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
-        out.push_byte((0x80 | (c & 63)).to_u8())
+        sculta.out.byte(mut out, (0xE0 | (c >> 12)).to_u8())
+        sculta.out.byte(mut out, (0x80 | ((c >> 6) & 63)).to_u8())
+        sculta.out.byte(mut out, (0x80 | (c & 63)).to_u8())
     } else {
-        out.push_byte((0xF0 | (c >> 18)).to_u8())
-        out.push_byte((0x80 | ((c >> 12) & 63)).to_u8())
-        out.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
-        out.push_byte((0x80 | (c & 63)).to_u8())
+        sculta.out.byte(mut out, (0xF0 | (c >> 18)).to_u8())
+        sculta.out.byte(mut out, (0x80 | ((c >> 12) & 63)).to_u8())
+        sculta.out.byte(mut out, (0x80 | ((c >> 6) & 63)).to_u8())
+        sculta.out.byte(mut out, (0x80 | (c & 63)).to_u8())
     }
 }
 
@@ -222,12 +222,12 @@ priv fn string(src: [u8], mut p: Parser) -> str fails { JsonError } {
         let e = src[p.at]
         p.at += 1
         match e {
-            '"' | '\\' | '/' => out.push_byte(e),
-            'b' => out.push_byte(8),
-            'f' => out.push_byte(12),
-            'n' => out.push_byte(10),
-            'r' => out.push_byte(13),
-            't' => out.push_byte(9),
+            '"' | '\\' | '/' => sculta.out.byte(mut out, e),
+            'b' => sculta.out.byte(mut out, 8),
+            'f' => sculta.out.byte(mut out, 12),
+            'n' => sculta.out.byte(mut out, 10),
+            'r' => sculta.out.byte(mut out, 13),
+            't' => sculta.out.byte(mut out, 9),
             'u' => {
                 let hi = hex4(src, mut p)?
                 if hi >= 0xDC00 && hi < 0xE000 {

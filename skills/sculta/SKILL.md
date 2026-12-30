@@ -1,17 +1,18 @@
 ---
 name: sculta
-description: Create, modify, inspect, convert, render, and export watertight 3D polyhedral models in milliseconds using Sculta (a ~6–9 MB native / ~3 MB WASM pure-Rust headless 3D modeling engine). Use whenever a task involves 3D mesh/CAD generation, mechanical parts, gears, enclosures, brackets, threads, lofts, pipes, booleans, 20-format 3D/2D conversion, .glb/analytic B-Rep .step/.3mf/.stl/.obj/.blend export, 4-view .png studio previews, or dimensioned .svg engineering blueprints.
+description: Create, modify, inspect, convert, render, and export watertight 3D polyhedral models in milliseconds using Sculta (a headless 3D modeling engine). Use whenever a task involves 3D mesh/CAD generation, mechanical parts, gears, enclosures, brackets, threads, lofts, pipes, booleans, 20-format 3D/2D conversion, .glb/analytic B-Rep .step/.3mf/.stl/.obj/.blend export, 4-view .png studio previews, or dimensioned .svg engineering blueprints.
 ---
 
 # Sculta — Headless 3D Modeling Skill
 
-Pure-Rust headless 3D modeling engine (~6–9 MB native / ~3 MB WASM). Evaluates `Sculta-Pipe` into strict, watertight solid geometry in milliseconds with zero GPU. For multi-engine pipelines (rendering, rigging, retopo), route through the goal planner (`achieve`); for standalone CAD, call Sculta directly.
+Headless 3D modeling engine (the Blood port of wrong-nebula/sculta). Evaluates `Sculta-Pipe` into strict, watertight solid geometry with no GPU. For multi-engine pipelines (rendering, rigging, retopo), route through the goal planner (`achieve`); for standalone CAD, call Sculta directly.
 
 ## 1. Interface & On-Demand Reference
 
-- **MCP (preferred):** `sculta-mcp --root <project-dir>` or `npx -y -p sculta-3d sculta-mcp --root <project-dir>` (`eval`, `inspect`, `tx`, `export`; optional `--log <path>` / `SCULTA_MCP_LOG` JSONL journal; `--root` / `SCULTA_MCP_ROOT` confines file I/O). `tools/list` already embeds the compact `Sculta-Pipe` reference. Load advanced topics only when needed: `inspect({ topic: "patterns"|"deform"|"curves"|"uv"|"remesh"|"scene"|"stdlib"|"limits" })` or MCP `resources/read` (`sculta://spec/...`).
+- **MCP (preferred):** `sculta mcp --root <project-dir>` (`eval`, `inspect`, `tx`, `export`; optional `--log <path>` / `SCULTA_MCP_LOG` JSONL journal; `--root` / `SCULTA_MCP_ROOT` confines file I/O). `tools/list` already embeds the compact `Sculta-Pipe` reference. Load advanced topics only when needed: `inspect({ topic: "patterns"|"deform"|"curves"|"uv"|"remesh"|"scene"|"stdlib"|"limits" })` or MCP `resources/read` (`sculta://spec/...`).
 - **CLI:** `sculta spec`, `sculta spec --topic <name>`, `sculta spec --gbnf`, `sculta lint --json <file>`, `sculta ledger <session.jsonl>`, `sculta convert <in> -o <out>`, or single-shot:
   ```bash
+  echo 'part = box(2, 1, 0.5)' > script.sculta
   sculta eval --strict --critique --profile visual --scene --out scene.glb --render preview.png --view quad --size 1024 < script.sculta
   ```
 
@@ -32,7 +33,7 @@ Pure-Rust headless 3D modeling engine (~6–9 MB native / ~3 MB WASM). Evaluates
 
 ## 3. Limits (Know Upfront)
 
-- **Statements / eval:** `4,096` (`1,024` on `sculta-server`)
+- **Statements / eval:** `4,096` (`1,024` on `sculta serve`)
 - **Faces / part or prototype:** `200,000` (`subsurf` levels ≤ 4, `icosphere` subdiv 0..5)
 - **Lists / `range()` / `at=[...]` / boolean batches:** `512` items/call (`tools * placements <= 512`), `8,192` total comprehension steps/eval
 - **Patterns:** `array()` / `radial()` max `256` copies (`64` overlapping CSG unions) — use `inst(proto, at=[...])` for large repeated counts

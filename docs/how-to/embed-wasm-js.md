@@ -1,4 +1,7 @@
+<!-- doc-test: skip-file (JavaScript package: tested by `npm test`, including tests/wasm_trap.mjs; the install line fetches the original project's release) -->
 # How to embed sculta in JavaScript, Edge, and Browsers
+
+> This describes the package in `lib/`, `bin/` and `wasm/`. `npm install sculta-3d` installs the original project's release, not this fork, which has published nothing. To use this checkout, install it from its folder with `npm install /path/to/checkout`.
 
 Use this guide to evaluate `Sculta-Pipe` scripts, manage stateful modeling sessions, and export meshes or renders inside Node.js (`>=18.0.0`), Bun, Deno, Cloudflare Workers, Vercel/Netlify Edge, Fastly Compute, or browsers using the zero-dependency `sculta` npm package.
 
@@ -153,4 +156,4 @@ const deformDocs = await getSpecTopic("deform");
 ## Related references
 
 - [Reference: MCP, JS/TS, and HTTP APIs](../reference/apis.md)
-- [Reference: CLI (sculta and sculta)](../reference/cli.md)
+- [Reference: command line](../reference/cli.md)

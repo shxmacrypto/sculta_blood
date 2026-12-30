@@ -314,12 +314,9 @@ priv fn attr_value(o: Own, key: [u8], mut from: u64) -> Option<u64> {
     let s: [u8] = o.text
     let n = key.len()
     while n > 0 && from + n <= s.len() {
-        if s[from] != key[0] || !same(s[from..from + n], key) {
-            from += 1
-            continue
-        }
-        let pos = from
-        from += n
+        let pos = std.bytes.find(s, from, s.len(), key)
+        if pos + n > s.len() { return .None }
+        from = pos + n
         if pos > 0 && !(is_space(s[pos - 1]) || s[pos - 1] == ':' || s[pos - 1] == ';') { continue }
         let j = pos + n
         while j < s.len() && is_space(s[j]) { j += 1 }
@@ -329,13 +326,6 @@ priv fn attr_value(o: Own, key: [u8], mut from: u64) -> Option<u64> {
         return .Some(j)
     }
     .None
-}
-
-priv fn same(a: [u8], b: [u8]) -> bool {
-    for i in 0..b.len() {
-        if a[i] != b[i] { return false }
-    }
-    true
 }
 
 /// The inside of the first `key = <open> ... <close>`.

@@ -54,27 +54,33 @@ priv fn byte_of(v: f64) -> u8 {
     (std.num.clamp(v, 0.0, 1.0) * 255.0).round().to_u64().to_u8()
 }
 
-/// Face loops for PLY, whose list length is one byte: longer faces are triangulated.
-priv fn ply_faces(m: sculta.mesh.PolyMesh) -> Vec<Vec<u32>> {
-    let out: Vec<Vec<u32>> = Vec.with_capacity(m.faces.len())
+/// Visit the face loops for PLY, whose list length is one byte: longer faces are triangulated.
+priv fn ply_faces(m: sculta.mesh.PolyMesh, visit: ([u32]) -> ()) {
     let scratch: Vec<u32> = []
     for fi in 0..m.faces.len() {
         let fv = m.loop_of(fi)
         if fv.len() <= 255 {
-            let ring: Vec<u32> = Vec.with_capacity(fv.len())
-            for v in fv { ring.push(v) }
-            out.push(move ring)
+            visit(fv)
             continue
         }
         scratch.clear()
         face_triangles(m, fi, mut scratch)
         loop (k: u64 = 0) {
             if k + 2 >= scratch.len() { break }
-            out.push([fv[scratch[k].to_u64()], fv[scratch[k + 1].to_u64()], fv[scratch[k + 2].to_u64()]])
+            let t: [u32; 3] = [fv[scratch[k].to_u64()], fv[scratch[k + 1].to_u64()], fv[scratch[k + 2].to_u64()]]
+            visit(t)
             continue(k + 3)
         }
     }
-    out
+}
+
+priv fn ply_face_count(m: sculta.mesh.PolyMesh) -> u64 {
+    let n: u64 = 0
+    for f in m.faces { if f.n > 255 { n = std.u64.MAX } }
+    if n == 0 { return m.faces.len() }
+    n = 0
+    ply_faces(m, { _ => n += 1 })
+    n
 }
 
 priv fn push_ply_header(mut out: std.bytes.Bytes, format: str, verts: u64, faces: u64, colored: bool) {
@@ -95,9 +101,9 @@ priv fn push_ply_header(mut out: std.bytes.Bytes, format: str, verts: u64, faces
 pub fn write_ply_bytes(m: sculta.mesh.PolyMesh) -> Vec<u8> fails { sculta.Error } {
     if m.verts.len() == 0 || m.faces.len() == 0 { fail sculta.Error { msg: "cannot export empty mesh to PLY" } }
     let colors = vertex_colors(m)
-    let faces = ply_faces(m)
-    let out = std.bytes.Bytes.with_capacity(256 + m.verts.len() * 16 + faces.len() * 17)
-    push_ply_header(mut out, "binary_little_endian", m.verts.len(), faces.len(), colors.is_some())
+    let faces = ply_face_count(m)
+    let out = std.bytes.Bytes.with_capacity(256 + m.verts.len() * 16 + faces * 17)
+    push_ply_header(mut out, "binary_little_endian", m.verts.len(), faces, colors.is_some())
     for v in 0..m.verts.len() {
         let p = m.verts[v]
         out.push_u32_le(p.x.to_f32().to_bits())
@@ -107,19 +113,19 @@ pub fn write_ply_bytes(m: sculta.mesh.PolyMesh) -> Vec<u8> fails { sculta.Error 
             for k in 0..4u64 { out.push_byte(cols[v][k]) }
         }
     }
-    for ring in faces {
+    ply_faces(m, { ring =>
         out.push_byte(ring.len().to_u8())
         for v in ring { out.push_u32_le(v) }
-    }
+    })
     std.bytes.Bytes.into_vec(move out)
 }
 
 priv fn push_vertex_line(mut out: std.bytes.Bytes, p: sculta.math.Vec3, v: u64, colors: Option<Vec<[u8; 4]>>) {
-    sculta.out.text(mut out, fmt_coord(p.x))
+    push_coord(mut out, p.x)
     out.push_byte(' ')
-    sculta.out.text(mut out, fmt_coord(p.y))
+    push_coord(mut out, p.y)
     out.push_byte(' ')
-    sculta.out.text(mut out, fmt_coord(p.z))
+    push_coord(mut out, p.z)
     if colors is .Some(cols) {
         for k in 0..4u64 {
             out.push_byte(' ')
@@ -141,11 +147,11 @@ priv fn push_face_line(mut out: std.bytes.Bytes, ring: [u32]) {
 pub fn write_ply_ascii_bytes(m: sculta.mesh.PolyMesh) -> Vec<u8> fails { sculta.Error } {
     if m.verts.len() == 0 || m.faces.len() == 0 { fail sculta.Error { msg: "cannot export empty mesh to PLY" } }
     let colors = vertex_colors(m)
-    let faces = ply_faces(m)
-    let out = std.bytes.Bytes.with_capacity(256 + m.verts.len() * 40 + faces.len() * 24)
-    push_ply_header(mut out, "ascii", m.verts.len(), faces.len(), colors.is_some())
+    let faces = ply_face_count(m)
+    let out = std.bytes.Bytes.with_capacity(256 + m.verts.len() * 40 + faces * 24)
+    push_ply_header(mut out, "ascii", m.verts.len(), faces, colors.is_some())
     for v in 0..m.verts.len() { push_vertex_line(mut out, m.verts[v], v, colors) }
-    for ring in faces { push_face_line(mut out, ring.view_of()) }
+    ply_faces(m, { ring => push_face_line(mut out, ring) })
     std.bytes.Bytes.into_vec(move out)
 }
 
