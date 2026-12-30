@@ -1,0 +1,1 @@
+p = cq.Workplane("XY").box(4,2,0.4).faces(">Z").hole(1.0)

@@ -1,0 +1,4 @@
+def bucket(n) = 1 if n < 0 else 2 if n < 5 else 3
+a = bucket(-2)
+b = bucket(3)
+c = bucket(9)

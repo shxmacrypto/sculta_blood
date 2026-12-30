@@ -1,0 +1,1 @@
+def rand(i) = i

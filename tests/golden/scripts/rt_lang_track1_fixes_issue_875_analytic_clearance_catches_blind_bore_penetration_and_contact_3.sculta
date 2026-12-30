@@ -1,0 +1,3 @@
+units("mm")
+bore = box(40, 40, 10) | cut(cyl(10, 14, segs=32))
+shaft = cyl(9.9965, 14, segs=32) | rot(0, 0, 5.625)

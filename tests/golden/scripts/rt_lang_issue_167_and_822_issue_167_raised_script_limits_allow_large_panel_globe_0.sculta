@@ -1,0 +1,3 @@
+def val(i) = i * 0.5
+        xs = [val(i) for i in range(600)]
+        b = box(len(xs) * 0.01, 1, 1)

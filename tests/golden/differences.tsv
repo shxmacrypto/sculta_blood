@@ -1,0 +1,30 @@
+bevel_rust_lang_009	Rust shrinks bevel(sharp) to 0.0412 to fit its slivers; Blood applies the asked 0.8 (src/lang/bevel_rim_tests.blood checks the solid)
+bevel_rust_lang_026	volume differs by 0.001 in the last printed digit
+bool_rust_lang_066	sphere of the cylinder's radius cut on its axis: Blood gives genus 1 in 2 components, Rust genus 2 in 1; same volume, both watertight
+bool_rust_lang_067	sphere of the cylinder's radius cut on its axis: Blood gives genus 1 in 2 components, Rust genus 2 in 1; same volume, both watertight
+bool_rust_lang_069	subsurf after a boolean: volume within 2e-5, the boolean triangulates differently
+bool_rust_lang_070	subsurf after a boolean: volume within 2e-5, the boolean triangulates differently
+deform_map_project	map_surface onto a sphere: bbox within 0.004, volume within 0.2 percent; cause not traced
+err_rust_lang_106	Rust refuses or reports a shifted-tool boolean; Blood solves it without shifting
+err_rust_lang_171	Rust refuses or reports a shifted-tool boolean; Blood solves it without shifting
+err_rust_lang_172	Rust refuses or reports a shifted-tool boolean; Blood solves it without shifting
+err_rust_lang_173	Rust refuses or reports a shifted-tool boolean; Blood solves it without shifting
+err_rust_lang_292	Rust refuses or reports a shifted-tool boolean; Blood solves it without shifting
+kw_decimate_target	decimation and UV unwrap follow the triangulation; volume and bbox within 2 percent
+mat_doc_041	sampled wall thickness differs by 0.001
+stress_16_uv_unwrap_qem_decimate	decimation and UV unwrap follow the triangulation; volume and bbox within 2 percent
+uv_decimate_ratio	decimation and UV unwrap follow the triangulation; volume and bbox within 2 percent
+uv_lod_alias	decimation and UV unwrap follow the triangulation; volume and bbox within 2 percent
+uv_rust_lang_008	decimation and UV unwrap follow the triangulation; volume and bbox within 2 percent
+rt_lang_audit_regressions_issue_129_bevel_outer_rim_on_holed_and_stepped_discs_0	Rust shrinks bevel(sharp) to 0.0412 to fit its slivers; Blood applies the asked 0.8 (src/lang/bevel_rim_tests.blood checks the solid)
+rt_lang_lane3_geometry_bugs_test_issue_223_decimate_preserves_watertightness_0	decimation and UV unwrap follow the triangulation; volume and bbox within 2 percent
+rt_lang_lane3_geometry_bugs_test_issue_783_strict_boolean_approximate_reports_operands_and_fix_0	Rust refuses or reports a shifted-tool boolean; Blood solves it without shifting
+rt_lang_phase1_quality_pipeline_test_multi_segment_boolean_seam_convex_and_concave_fillets_0	volume differs by 0.001 in the last printed digit
+rt_lang_tool_nudge_warning_a_shifted_union_is_refused_or_reported_0	Rust refuses or reports a shifted-tool boolean; Blood solves it without shifting
+rt_lang_tool_nudge_warning_every_way_to_write_the_union_is_covered_0	Rust refuses or reports a shifted-tool boolean; Blood solves it without shifting
+rt_lang_validation_issue_764_subsurf_boolean_seam_creases_and_wrinkle_hint_0	subsurf after a boolean: volume within 2e-5, the boolean triangulates differently
+rt_lang_validation_issue_764_subsurf_boolean_seam_creases_and_wrinkle_hint_1	subsurf after a boolean: volume within 2e-5, the boolean triangulates differently
+rt_lang_validation_issue_802_equal_radius_sphere_cut_on_cylinder_axis_passes_strict_1	sphere of the cylinder's radius cut on its axis: Blood gives genus 1 in 2 components, Rust genus 2 in 1; same volume, both watertight
+rt_lang_validation_issue_802_equal_radius_sphere_cut_on_cylinder_axis_passes_strict_2	sphere of the cylinder's radius cut on its axis: Blood gives genus 1 in 2 components, Rust genus 2 in 1; same volume, both watertight
+rt_lang_visual_and_agent_loop_test_actionable_boolean_failure_diagnostics_0	Rust refuses or reports a shifted-tool boolean; Blood solves it without shifting
+rt_mcp_main_shifted_booleans_are_refused_or_reported_0	Rust refuses or reports a shifted-tool boolean; Blood solves it without shifting

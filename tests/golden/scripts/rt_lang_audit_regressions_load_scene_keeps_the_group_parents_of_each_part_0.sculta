@@ -1,0 +1,5 @@
+_p = box(1,2,1)
+a = _p | group("house/floor")
+b = _p | move(3,0,0)
+group("house/roof", ["b"])
+c = box(1,1,1, at=(6,0,0))

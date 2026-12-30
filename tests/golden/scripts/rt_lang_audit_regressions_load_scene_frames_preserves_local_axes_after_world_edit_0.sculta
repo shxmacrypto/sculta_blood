@@ -1,0 +1,2 @@
+load_scene("arm.glb", frames=true)
+hand = hand | move(1,0,0)

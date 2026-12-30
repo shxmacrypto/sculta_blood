@@ -1,0 +1,14 @@
+n1 = noise(0, 0, 0, seed=7)
+n2 = noise(1, 2, 3, seed=7)
+n1_same = noise(0, 0, 0, seed=7)
+assert n1 == n1_same
+assert n1 >= 0
+assert n1 <= 1
+assert n2 >= 0
+assert n2 <= 1
+assert n1 != n2
+rock = icosphere(2, subdiv=3) | deform("noise", amount=0.2, scale=1.2, octaves=4, seed=3) | smooth(60)
+rock2 = icosphere(2, subdiv=3) | deform("noise", amp=0.15, scale=0.8, seed=5) | move(6, 0, 0)
+pts = scatter(rock, 12, seed=42)
+assert len(pts) == 12
+inst(sphere(0.1), at=pts, name="pebble")

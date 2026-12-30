@@ -1,0 +1,3 @@
+panel = box(4, 4, 0.5)
+          | box_uv(scale=1.0)
+          | mat("sign", color=(1, 1, 1), texture="albedo.png", emissive=(1, 0.9, 0.7), emissive_texture="glow.png")

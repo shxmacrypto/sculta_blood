@@ -1,0 +1,6 @@
+units("mm")
+raw = box(120, 40, 10)
+labeled = box(120, 40, 10) | imprint(text("PART 01", height=12), faces=top) | mat("ink", color=(0.1, 0.1, 0.1), faces=imprint)
+sq_raw = box(20, 20, 4)
+sq_imp = box(20, 20, 4) | imprint([(-4, -4), (4, -4), (4, 4), (-4, 4)], faces=top)
+bisected = box(20, 20, 4) | imprint([(-10, 0, 2), (10, 0, 2)])
