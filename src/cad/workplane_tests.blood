@@ -1,0 +1,45 @@
+namespace sculta.cad
+
+priv fn pad(deg: u64, more: str) -> sculta.scene.Scene needs { std.sys.Fs, std.sys.Clock } fails { sculta.Error } {
+    built("units(\"mm\")\npad = box(30, 24, 12) | rot($deg, 0, 0)$more")?
+}
+
+priv fn lean(p: Workplane) -> f64 { std.f64.acos(p.normal.z.min(1.0)) * 180.0 / std.f64.PI }
+
+test "workplane: a face is found again after its slope changed, and reported when split or gone" {
+    provide { std.sys.Host } {
+        let a = 20.0 * std.f64.PI / 180.0
+        let r = FaceReference {
+            id: "sloped_mount_face", part: "pad", face_tag: .Some("top"), normal_tol_deg: 25.0,
+            expected_normal: .Some(sculta.math.v3(0.0, -std.f64.sin(a), std.f64.cos(a))), anchor_hint: .Some(sculta.math.v3(0.0, 0.0, 6.0)),
+            edge_axis_hint: .Some(sculta.math.X), dependent_features: ["cbore_m4", "locating_boss"],
+        }
+        let was = resolve_face_reference(pad(20, "")?, r)
+        assert was.kind == .Resolved && (lean(was.planes[0]) - 20.0).abs() < 0.5
+
+        let steep = pad(35, " | bevel(bottom_rim, 1.0)")?
+        let now = resolve_face_reference(steep, r)
+        assert now.kind == .Resolved && (lean(now.planes[0]) - 35.0).abs() < 0.5
+        let boss = now.planes[0].place_mesh_on_plane(sculta.primitives.make_cylinder(3.0, 8.0, 24, 10))
+        let both = sculta.boolean.boolean_op(steep.get_part("pad")?, boss, .Union, .None, 11)?
+        assert sculta.invariants.MeshInvariants.compute(both).watertight
+
+        let split = resolve_face_reference(pad(20, " | cut(box(4, 50, 40, at=(0, 0, 12)))")?, r)
+        assert split.kind == .Split && split.planes.len() == 2 && split.affected_features == r.dependent_features
+        let gone = resolve_face_reference(sculta.scene.Scene.new(), r)
+        assert gone.kind == .Missing && gone.affected_features == r.dependent_features
+    }
+}
+
+test "workplane: faces come in one order" {
+    provide { std.sys.Host } {
+        let s = built("pad = box(4,4,1) | subsurf(2, crease=true) | rot(17, 8, 0)")?
+        let r = FaceReference { id: "mount", part: "pad", face_tag: .Some("top"), normal_tol_deg: 25.0, dependent_features: [] }
+        let first = resolve_face_reference(s, r)
+        assert first.kind == .Resolved && first.planes[0].face_indices.len() >= 16
+        for _ in 1..24 { assert resolve_face_reference(s, r) == first }
+        let p = first.planes[0].clone()
+        let q = p.world_to_local(p.local_to_world(1.5, -2.25, 3.0))
+        assert q.sub(sculta.math.v3(1.5, -2.25, 3.0)).len() < 1e-12
+    }
+}

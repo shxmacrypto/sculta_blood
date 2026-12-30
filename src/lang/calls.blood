@@ -577,17 +577,12 @@ fn instance_scales(v: Val, n: u64) -> Vec<sculta.math.Vec3> fails { sculta.Error
         .Err(_) => {}
     }
     let .List(xs) = v else { fail bad("invalid scale value") }
-    if xs.len() == 3 && xs[0] is .Num(_) && xs[1] is .Num(_) && xs[2] is .Num(_) {
-        if n != 3 { fail bad("scale list has 3 items for $n instances") }
-        return [splat(num(xs[0])?), splat(num(xs[1])?), splat(num(xs[2])?)]
-    }
+    if xs.len() == 3 && n != 3 && xs[0] is .Num(_) && xs[1] is .Num(_) && xs[2] is .Num(_) { fail bad("scale list has 3 items for $n instances") }
     let out = Vec.with_capacity<sculta.math.Vec3>(xs.len())
     for x in xs { out.push(scale_item(x)?) }
     if out.len() != 1 && out.len() != n { fail bad("scale list length (${out.len()}) must match at length ($n)") }
     out
 }
-
-fn splat(v: f64) -> sculta.math.Vec3 { sculta.math.v3(v, v, v) }
 
 /// One 3D point or a list of them. A lone point that does not parse is reported as a list.
 fn Run.instances(mut r: Run, mut sc: sculta.scene.Scene, a: Args, line: u32) -> Val fails { sculta.Error } {
@@ -600,7 +595,7 @@ fn Run.instances(mut r: Run, mut sc: sculta.scene.Scene, a: Args, line: u32) -> 
         rots = vec3_list(v)?
         if rots.len() != 1 && rots.len() != n { fail bad("rot list length (${rots.len()}) must match at length ($n)") }
     }
-    let scales = if a.at("scale") is .Some(v) { instance_scales(v, n)? } else { [splat(1.0)].to_vec() }
+    let scales = if a.at("scale") is .Some(v) { instance_scales(v, n)? } else { [sculta.math.v3(1.0, 1.0, 1.0)].to_vec() }
     let group = a.some_text("group")?
     let name = "inst"
     if a.pos.len() > 0 || !a.has_kw("mesh") {

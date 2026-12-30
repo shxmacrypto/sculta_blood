@@ -1,0 +1,363 @@
+namespace sculta.cad
+
+/// A STEP file as a scene. `skipped_faces` counts faces without geometry by kind of surface, sorted.
+pub struct StepImportedScene {
+    pub summary: StepDocumentSummary
+    pub scene: sculta.scene.Scene
+    pub skipped_faces: Vec<(str, u64)>
+    /// Solids with missing, empty or non-manifold geometry.
+    pub open_parts: Vec<str>
+}
+
+/// Every face was tessellated and every solid is closed.
+pub fn StepImportedScene.is_watertight(s: StepImportedScene) -> bool { s.skipped_faces.len() == 0 && s.open_parts.len() == 0 }
+
+/// What is missing, in one line.
+pub fn StepImportedScene.defect_summary(s: StepImportedScene) -> Option<str> {
+    if s.is_watertight() { return .None }
+    let out: str = ""
+    if s.skipped_faces.len() > 0 {
+        let total: u64 = 0
+        let kinds: str = ""
+        for k in s.skipped_faces {
+            if total > 0 { kinds.push(", ") }
+            kinds.push("${k.0}=${k.1}")
+            total += k.1
+        }
+        out.push("$total face(s) not tessellated ($kinds)")
+        if s.open_parts.len() > 0 { out.push("; ") }
+    }
+    if s.open_parts.len() > 0 {
+        out.push("open or empty solid(s): ")
+        out.push(std.text.join(s.open_parts, ", "))
+    }
+    .Some(out)
+}
+
+/// Named parts, AP214 colours, the declared unit and exact surfaces from a STEP file.
+pub fn import_step_bytes(bytes: [u8]) -> StepImportedScene fails { Error } {
+    let d = Step.from_bytes(bytes)?
+    let colors = d.colors()
+    let out = StepImportedScene { summary: d.summarize(colors)?, scene: sculta.scene.Scene.new(), skipped_faces: [], open_parts: [] }
+    out.scene.set_unit(d.unit)
+    let b = Builder { seen: [Vec.filled<u32>(d.ents.len(), 0), Vec.filled<u32>(d.ents.len(), 0)] }
+    let added = false
+    for e in d.ents {
+        if !is_solid(e) { continue }
+        let name = d.solid_name(e)
+        if out.scene.has_part(name) { name = "${name}_${e.id}" }
+        let shells = d.solid_shells(e)
+        let mesh = b.solid(d, e.id, shells, colors, mut out.skipped_faces)?
+        if mesh.faces.len() == 0 {
+            out.open_parts.push(name)
+            continue
+        }
+        b.spend(mesh)?
+        if !put_part(mut out.scene, name, move mesh)? { out.open_parts.push(name) }
+        added = true
+    }
+    if !added {
+        for e in d.ents {
+            if e.kind != .SurfaceSpline && !(e.kind == .Complex && d.mentions(e, "B_SPLINE_SURFACE_WITH_KNOTS")) { continue }
+            let .Some(s) = d.spline_surface(e.id) else { continue }
+            let mesh = s.tessellate(NurbsTessOptions {}) catch { sculta.Error { msg } => fail Error { kind: .Nurbs, msg } }
+            b.spend(mesh)?
+            let _ = put_part(mut out.scene, "nurbs_${e.id}", move mesh)?
+            added = true
+        }
+    }
+    if !added { fail step_err("STEP file contained no importable solids or surfaces") }
+    out
+}
+
+/// Adds a part. Returns whether it is a valid solid.
+priv fn put_part(mut scene: sculta.scene.Scene, name: str, move mesh: sculta.mesh.PolyMesh) -> bool fails { Error } {
+    let inv = scene.set_part(name, move mesh) catch { e => fail Error.new(.Scene, e.text()) }
+    inv.is_valid_solid()
+}
+
+/// Output of the solids finished so far.
+struct Builder {
+    faces: u64 = 0
+    verts: u64 = 0
+    solids: u32 = 0
+    /// The last solid that used each entity as a face, kept and turned.
+    seen: [Vec<u32>; 2]
+}
+
+priv fn Builder.check(b: Builder, m: sculta.mesh.PolyMesh) fails { Error } {
+    if b.faces + m.faces.len() > MAX_STEP_OUTPUT_FACES { fail too_many_faces() }
+    if b.verts + m.verts.len() > MAX_STEP_OUTPUT_VERTS { fail too_many_verts() }
+}
+
+priv fn Builder.spend(mut b: Builder, m: sculta.mesh.PolyMesh) fails { Error } {
+    b.check(m)?
+    b.faces += m.faces.len()
+    b.verts += m.verts.len()
+}
+
+priv fn Builder.solid(mut b: Builder, d: Step, id: u64, shells: [(u64, bool)], colors: Colors, mut skipped: Vec<(str, u64)>) -> sculta.mesh.PolyMesh fails { Error } {
+    let m = sculta.mesh.PolyMesh.new()
+    // Material of each colour in this mesh, + 1.
+    let mats: Vec<u32> = Vec.filled<u32>(colors.all.len(), 0)
+    let used: Vec<(str, u16)> = []
+    let own = colors.of(id)
+    let _ = material(mut m, colors, own, mut mats, mut used)
+    let op: u32 = 0
+    b.solids += 1
+    for k in 0..shells.len() {
+        let side: u64 = if shells[k].1 { 0 } else { 1 }
+        for fid in d.shell_faces(shells[k].0) {
+            if d.find(fid) is .Some(i) {
+                if b.seen[side][i] == b.solids { continue }
+                b.seen[side][i] = b.solids
+            }
+            op += 1
+            let .Some(f) = d.face_ref(fid) else {
+                let kind: str = if d.get(fid) is .Some(e) { d.type_name(e) } else { "MISSING_ENTITY" }
+                count_name(mut skipped, kind)
+                continue
+            }
+            let color = colors.of(fid)
+            if color.is_none() { color = own }
+            let paint = Paint { tags: 0, op, mat: material(mut m, colors, color, mut mats, mut used), flip: !shells[k].1 }
+            let faces = m.faces.len()
+            let verts = m.verts.len()
+            let corners = m.corners.len()
+            if d.quadric(f.surface) is .Some(s) {
+                let loops = d.face_loops(f.bounds)?
+                paint.flip = false
+                paint.surf = m.add_surface(s)
+                paint.same_sense = f.same_sense == shells[k].1
+                match s.kind {
+                    .Plane => {
+                        paint.tags = m.intern_tags(["step_plane"])
+                        plane_face(mut m, s, loops, paint)
+                    }
+                    .Cylinder => {
+                        paint.tags = m.intern_tags(["step_cyl"])
+                        cylinder_face(mut m, s, loops, paint)
+                    }
+                    .Cone => {
+                        paint.tags = m.intern_tags(["step_cone"])
+                        cone_face(mut m, s, loops, paint)
+                    }
+                    .Sphere => {
+                        paint.tags = m.intern_tags(["step_sphere"])
+                        sphere_face(mut m, s, loops, paint)
+                    }
+                    .Torus => {
+                        paint.tags = m.intern_tags(["step_torus"])
+                        torus_face(mut m, s, loops, paint)
+                    }
+                }
+            } else if d.spline_surface(f.surface) is .Some(s) {
+                let loops = d.face_loops(f.bounds)?
+                paint.tags = m.intern_tags(["nurbs"])
+                spline_face(mut m, s, loops, f.same_sense == shells[k].1, paint)?
+            } else if d.extrusion_dir(f.surface) is .Some(dir) {
+                let loops = d.face_loops(f.bounds)?
+                paint.tags = m.intern_tags(["step_extrude"])
+                extrusion_face(mut m, dir, loops, paint)
+            }
+            let finite = true
+            for v in m.verts.view_of()[verts..m.verts.len()] { finite = finite && v.is_finite() }
+            if !finite {
+                // Bad numbers in the file: leave the face out.
+                m.faces.truncate(faces)
+                m.corners.truncate(corners)
+                m.verts.truncate(verts)
+            }
+            if m.faces.len() == faces { count_name(mut skipped, d.surface_name(f.surface)) }
+            b.check(m)?
+        }
+    }
+    if m.verts.len() > 0 { m.weld_and_clean(clamp_f(m.aabb().size().len() * 1e-6, 1e-9, 1e-4)) }
+    m
+}
+
+/// Material of a colour, 0 without one. Equal colours to four decimals share a material.
+priv fn material(mut m: sculta.mesh.PolyMesh, colors: Colors, color: Option<u64>, mut mats: Vec<u32>, mut used: Vec<(str, u16)>) -> u16 {
+    let .Some(c) = color else { return 0 }
+    if mats[c] > 0 { return (mats[c] - 1).to_u16() }
+    let rgb = colors.all[c].rgb
+    let key = "${colors.all[c].name}:${std.text.fmt_f64_fixed_ties_even(rgb[0], 4)},${std.text.fmt_f64_fixed_ties_even(rgb[1], 4)},${std.text.fmt_f64_fixed_ties_even(rgb[2], 4)}"
+    for u in used {
+        if u.0 == key {
+            mats[c] = u.1.to_u32() + 1
+            return u.1
+        }
+    }
+    let name = if colors.all[c].name.len() > 0 { colors.all[c].name.clone() } else { "step_mat_${used.len()}" }
+    let id = m.add_material(sculta.mesh.Material { color: [rgb[0].to_f32(), rgb[1].to_f32(), rgb[2].to_f32(), 1.0], name, metallic: 0.25, roughness: 0.45, emissive: [0.0, 0.0, 0.0] })
+    mats[c] = id.to_u32() + 1
+    used.push((key, id))
+    id
+}
+
+/// Plane, cylinder, cone, sphere or torus.
+priv fn Step.quadric(d: Step, id: u64) -> Option<sculta.analytic.Surface> {
+    let .Some(e) = d.get(id) else { return .None }
+    let kind: sculta.analytic.Kind = match e.kind {
+        .Plane => .Plane,
+        .Cylinder => .Cylinder,
+        .Cone => .Cone,
+        .Sphere => .Sphere,
+        .Torus => .Torus,
+        _ => return .None,
+    }
+    let a = d.args(e)
+    let .Some(p) = d.ref_arg(a, 1) else { return .None }
+    let .Some(f) = d.axes(p) else { return .None }
+    let s = sculta.analytic.Surface { kind, origin: f.o, axis: f.z, ref_dir: f.x }
+    if e.kind != .Plane {
+        let .Some(r) = d.f64_arg(a, 2) else { return .None }
+        s.r0 = r
+    }
+    if e.kind == .Cone || e.kind == .Torus {
+        let .Some(r) = d.f64_arg(a, 3) else { return .None }
+        s.r1 = r
+    }
+    .Some(s)
+}
+
+priv fn Step.spline_surface(d: Step, id: u64) -> Option<NurbsSurface> {
+    let .Some(e) = d.get(id) else { return .None }
+    let degree_u: Option<u64> = .None
+    let degree_v: Option<u64> = .None
+    let net = Span { lo: 0, hi: 0 }
+    let knots: [Span; 4] = [net; 4]
+    let weights: Vec<Vec<f64>> = []
+    let rational = false
+    if e.kind == .Complex {
+        let .Some(ss) = d.record(e, "B_SPLINE_SURFACE") else { return .None }
+        let .Some(ks) = d.record(e, "B_SPLINE_SURFACE_WITH_KNOTS") else { return .None }
+        let s = d.args_in(ss)
+        let k = d.args_in(ks)
+        if s.n < 3 || k.n < 4 { return .None }
+        degree_u = d.count_arg(s, 0)
+        degree_v = d.count_arg(s, 1)
+        net = s.at[2]
+        for i in 0..4 { knots[i] = k.at[i] }
+        if d.record(e, "RATIONAL_B_SPLINE_SURFACE") is .Some(ws) {
+            let w = d.args_in(ws)
+            if w.n > 0 {
+                weights = [d.floats(row) for row in d.rows(w.at[0])]
+                rational = true
+            }
+        }
+    } else if e.kind == .SurfaceSpline {
+        let a = d.args(e)
+        if a.n < 12 { return .None }
+        degree_u = d.count_arg(a, 1)
+        degree_v = d.count_arg(a, 2)
+        net = a.at[3]
+        for i in 0..4 { knots[i] = a.at[8 + i] }
+    }
+    let .Some(du) = degree_u else { return .None }
+    let .Some(dv) = degree_v else { return .None }
+    let ctrl: Vec<Vec<sculta.math.Vec3>> = []
+    for row in d.rows(net) {
+        let pts = d.points(row)
+        if pts.len() == 0 { return .None }
+        ctrl.push(pts)
+    }
+    let ws: Option<Vec<Vec<f64>>> = if rational { .Some(weights) } else { .None }
+    let s = NurbsSurface.from_step_knots(du, dv, d.counts(knots[0]), d.floats(knots[2]), d.counts(knots[1]), d.floats(knots[3]), ctrl, ws) catch { sculta.Error { .. } => return .None }
+    .Some(s)
+}
+
+/// Direction of a `SURFACE_OF_LINEAR_EXTRUSION`.
+priv fn Step.extrusion_dir(d: Step, id: u64) -> Option<sculta.math.Vec3> {
+    let .Some(e) = d.get_kind(id, .Extrusion) else { return .None }
+    let .Some(vid) = d.ref_arg(d.args(e), 2) else { return .None }
+    let .Some(v) = d.get(vid) else { return .None }
+    if v.kind == .Direction { return d.direction(vid) }
+    if v.kind != .Vector { return .None }
+    let a = d.args(v)
+    let .Some(dir) = d.direction_arg(a, 1) else { return .None }
+    .Some(if (d.f64_arg(a, 2) ?? 1.0) < 0.0 { dir.neg() } else { dir })
+}
+
+/// Reads a STEP file, refusing one larger than `MAX_STEP_BYTES` before loading it.
+pub fn read_step_file_bounded(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    read_file(path, MAX_STEP_BYTES, "STEP file '$path' exceeds max size ($MAX_STEP_BYTES bytes)")?
+}
+
+fn Js.color(mut j: Js, c: StepColor) {
+    j.open("{")
+    j.put("name", c.name)
+    j.put_nums("rgb", c.rgb)
+    j.close("}")
+}
+
+fn Js.summary(mut j: Js, d: StepDocumentSummary) {
+    j.open("{")
+    j.put("schema", d.schema)
+    j.put("unit", d.unit)
+    j.put_int("entity_count", d.entity_count)
+    j.put_texts("products", d.products)
+    j.key("assembly")
+    j.open("[")
+    for a in d.assembly {
+        j.open("{")
+        j.put("parent", a.parent)
+        j.put("child", a.child)
+        j.put("instance_name", a.instance_name)
+        j.close("}")
+    }
+    j.close("]")
+    j.key("colors")
+    j.open("[")
+    for c in d.colors { j.color(c) }
+    j.close("]")
+    j.key("solids")
+    j.open("[")
+    for s in d.solids {
+        j.open("{")
+        j.put("name", s.name)
+        j.put_int("face_count", s.face_count)
+        j.put_counts("surfaces", s.surfaces)
+        j.put_counts("curves", s.curves)
+        j.key("color")
+        if s.color is .Some(c) { j.color(c) } else { j.raw("null") }
+        j.close("}")
+    }
+    j.close("]")
+    j.put_counts("total_surfaces", d.total_surfaces)
+    j.put_counts("total_curves", d.total_curves)
+    j.close("}")
+}
+
+pub fn StepDocumentSummary.to_json(d: StepDocumentSummary) -> str {
+    let j = Js {}
+    j.summary(d)
+    j.s
+}
+
+/// What was read, what is missing and the file written, if any, with its size.
+pub fn StepImportedScene.report(s: StepImportedScene, exported: Option<(str, u64)>) -> str {
+    let j = Js {}
+    j.open("{")
+    j.exported(exported)
+    j.put_texts("open_parts", s.open_parts)
+    j.put_texts("parts", s.scene.part_names())
+    j.put_counts("skipped_faces", s.skipped_faces)
+    j.key("summary")
+    j.summary(s.summary)
+    j.put_flag("watertight", s.is_watertight())
+    j.close("}")
+    sculta.cli.sorted_json(j.s)
+}
+
+fn Js.exported(mut j: Js, e: Option<(str, u64)>) {
+    j.key("exported")
+    let .Some(x) = e else {
+        j.raw("null")
+        return
+    }
+    j.open("{")
+    j.put_int("bytes", x.1)
+    j.put("out", x.0)
+    j.close("}")
+}

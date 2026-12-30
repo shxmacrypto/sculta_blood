@@ -254,13 +254,69 @@ pub fn Pivot.label(p: Pivot) -> str {
         .Origin => "origin",
         .Center => "center",
         .Base => "base",
-        .Point { p } => "(${display(p.x)}, ${display(p.y)}, ${display(p.z)})",
+        .Point { p } => display_point(p),
     }
 }
 
-/// A float the way the Rust `{}` prints it: shortest form that reads back, no trailing `.0`.
+/// A number as scripts and messages write it, the way Rust's `{}` does: the shortest digits that
+/// read back the same value, without a trailing `.0` and never with an exponent.
 pub fn display(x: f64) -> str {
-    let s = ""
-    std.text.push_f64_shortest_compact(mut s, x)
-    s
+    if x != x { return "NaN" }
+    if x - x != 0.0 { return if x > 0.0 { "inf" } else { "-inf" } }
+    plain_digits("$x")
+}
+
+/// `display` with the digits that identify a value at 32-bit precision.
+pub fn display32(x: f32) -> str {
+    if x.to_f64().is_finite() { plain_digits("$x") } else { display(x.to_f64()) }
+}
+
+/// A point as `(x, y, z)`.
+pub fn display_point(p: sculta.math.Vec3) -> str { "(${display(p.x)}, ${display(p.y)}, ${display(p.z)})" }
+
+/// Rewrites `1.5e-7`, `3.0` and the like as plain decimal text.
+priv fn plain_digits(s: str) -> str {
+    let digits = std.bytes.Bytes.new()
+    let exp: i64 = 0
+    let point: i64 = -1
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= '0' && c <= '9' {
+            digits.push_byte(c)
+        } else if c == '.' {
+            point = digits.len().to_i64()
+        } else if c == 'e' || c == 'E' {
+            exp = std.num.parse_i64(if s.byte(i + 1) == '+' { s[i + 2..] } else { s[i + 1..] }) ?? 0
+            break
+        }
+        i += 1
+    }
+    let n = digits.len().to_i64()
+    if point < 0 { point = n }
+    point += exp
+    let d: [u8] = digits.view_of()
+    let hi = n
+    while hi > 0 && hi > point && d[(hi - 1).to_u64()] == '0' { hi -= 1 }
+    let lo: i64 = 0
+    while lo < hi && lo < point && d[lo.to_u64()] == '0' { lo += 1 }
+    let out = std.bytes.Bytes.new()
+    if s.starts_with("-") { out.push_byte('-') }
+    if point <= 0 { out.push_byte('0') } else {
+        if lo == point { out.push_byte('0') }
+        for k in lo..point { out.push_byte(if k < n { d[k.to_u64()] } else { '0' }) }
+    }
+    if hi > point && hi > 0 {
+        out.push_byte('.')
+        let k = point
+        while k < 0 {
+            out.push_byte('0')
+            k += 1
+        }
+        while k < hi {
+            out.push_byte(d[k.to_u64()])
+            k += 1
+        }
+    }
+    out.to_str() ?? ""
 }

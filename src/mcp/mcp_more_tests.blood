@@ -1,0 +1,312 @@
+namespace sculta.mcp
+
+priv fn lint_empty() needs { std.sys.Host } {
+    let s = session()
+    let empty = tool(mut s, "inspect", "{\"lint\":true}")
+    assert !empty.is_error && !empty.text.contains("OK lint") && empty.text.contains("EMPTY_SCENE")
+    let scalar = run_code(mut s, "w = 5", "")
+    assert !scalar.is_error && !scalar.text.contains("lint")
+    assert !run_code(mut s, "b = box(w, 1, 1)", "").is_error
+    assert tool(mut s, "inspect", "{\"lint\":true}").text == "OK lint: 0 findings"
+}
+
+const STACKED: str = "base = box(3, 3, 1, z0=0) | bevel(vertical, 0.2)\ntop = cyl(0.6, 1.5, segs=24) | on(base)"
+const CLASHING: str = "clash = box(2, 2, 2, at=(0.5, 0, 0.5))\nfloat = box(1, 1, 1, z0=2.5004)"
+
+priv fn lint_contacts() needs { std.sys.Host } {
+    let s = session()
+    assert !run_code(mut s, STACKED, "").is_error
+    let clean = tool(mut s, "inspect", "{\"lint\":true}")
+    assert !clean.is_error && clean.text.contains("OK lint: 0 findings") && clean.text.contains("base<->top=CONTACT")
+    assert !run_code(mut s, CLASHING, "").is_error
+    let bad = tool(mut s, "inspect", "{\"lint\":true}")
+    assert !bad.is_error && bad.text.contains("PART_INTERSECTION") && bad.text.contains("GRAZING_GAP")
+}
+
+priv fn auto_lint(dir: str) needs { std.sys.Host } {
+    let s = session()
+    let clean = run_code(mut s, STACKED, "")
+    assert !clean.is_error && !clean.text.contains("lint[")
+    let nested = "$dir/nested/dir/preview.png"
+    let single = tool(mut s, "export", "{\"path\":${q(nested)},\"size\":64,\"view\":\"iso\"}")
+    assert !single.is_error && there(nested)
+    assert single.text.contains("NOTE: exported last part 'top' only (parts=2); pass scene=true for all parts")
+    let base = tool(mut s, "export", "{\"path\":${q("$dir/nested/dir/base.png")},\"part\":\"base\",\"size\":64}")
+    assert !base.is_error && !base.text.contains("NOTE: exported last part")
+    let dirty = run_code(mut s, CLASHING, "")
+    assert !dirty.is_error
+    assert dirty.text.contains("lint[WARN|PART_INTERSECTION]") && dirty.text.contains("lint[WARN|GRAZING_GAP]")
+    let ok = "$dir/partial/ok.png"
+    let partial = run_code(mut s, "extra = box(1, 1, 1, at=(10, 0, 0))", ",\"out\":[${q(ok)},${q("$dir/partial/bad.xyz")}],\"scene\":true,\"size\":64")
+    assert partial.is_error && there(ok)
+    assert partial.text.contains("- extra:")
+    assert partial.text.contains("failed after eval succeeded (scene at r${s.scene.revision()})")
+}
+
+priv fn conflicting_targets() needs { std.sys.Host } {
+    let s = session()
+    let rev = s.scene.revision()
+    let eval = tool(mut s, "eval", "{\"part\":\"a\",\"scene\":true,\"code\":\"a = box(1,1,1)\",\"out\":[\"ignored.glb\"]}")
+    let export = tool(mut s, "export", "{\"part\":\"a\",\"scene\":true,\"path\":\"ignored.glb\"}")
+    assert eval.is_error && eval.text.contains("Choose 'part' or 'scene=true'")
+    assert export.is_error && export.text.contains("Choose 'part' or 'scene=true'")
+    assert s.scene.revision() == rev
+}
+
+priv fn rollback_latest() needs { std.sys.Host } {
+    let s = session()
+    let empty = tool(mut s, "tx", "{\"action\":\"rollback\"}")
+    assert empty.is_error && empty.text.contains("no checkpoints saved")
+    assert !run_code(mut s, "p = box(1,1,1)", "").is_error
+    assert !tool(mut s, "tx", "{\"action\":\"checkpoint\",\"tag\":\"before\"}").is_error
+    assert !run_code(mut s, "q = sphere(3)", "").is_error
+    assert s.scene.part_names().len() == 2
+    let back = tool(mut s, "tx", "{\"action\":\"rollback\"}")
+    assert !back.is_error && back.text.contains("OK rolled back to 'before'") && back.text.contains("parts=1")
+    assert s.scene.part_names().len() == 1 && s.scene.has_part("p")
+}
+
+priv fn size_of_png(path: str) -> Option<(u32, u32)> needs { std.sys.Fs } {
+    let bytes: Vec<u8> = std.sys.Fs.read(path) ?? []
+    png_dimensions(bytes.view_of())
+}
+
+priv fn clamped_sizes(dir: str) needs { std.sys.Host } {
+    let s = session()
+    let fused = "$dir/fused.png"
+    let r1 = run_code(mut s, "units(\"mm\")\nplate = box(26, 9, 4, z0=0)", ",\"strict\":true,\"out\":[${q(fused)}],\"scene\":true,\"view\":\"top\",\"size\":96")
+    assert !r1.is_error
+    assert size_of_png(fused) == .Some((128, 128))
+    assert r1.text.contains("OK rendered 128x128 scene top preview")
+    let batch = "$dir/batch.png"
+    let r2 = tool(mut s, "export", "{\"paths\":[${q(batch)}],\"scene\":true,\"view\":\"top\",\"size\":96}")
+    assert !r2.is_error && size_of_png(batch) == .Some((128, 128))
+    assert r2.text.contains("OK rendered 128x128 scene top preview")
+    let high = "$dir/single_hi.png"
+    let r3 = tool(mut s, "export", "{\"path\":${q(high)},\"view\":\"iso\",\"size\":4096}")
+    assert !r3.is_error && size_of_png(high) == .Some((2048, 2048))
+    assert r3.text.contains("OK rendered 2048x2048 iso preview")
+    let control = "$dir/control.png"
+    let r4 = tool(mut s, "export", "{\"paths\":[${q(control)}],\"scene\":true,\"view\":\"top\",\"size\":192}")
+    assert !r4.is_error && size_of_png(control) == .Some((192, 192))
+}
+
+priv fn omitted_parts(dir: str) needs { std.sys.Host } {
+    let s = session()
+    assert !run_code(mut s, "a = box(1, 1, 1)\n_s = box(0.5, 0.5, 0.5)\ninst(_s, at=[(2, 0, 0), (4, 0, 0)])", "").is_error
+    let implicit = tool(mut s, "export", "{\"path\":${q("$dir/one.glb")}}")
+    assert !implicit.is_error
+    assert implicit.text.contains("NOTE: exported last part 'a' only") && implicit.text.contains("omitted: s_0, s_1") && implicit.text.contains("pass scene=true")
+    let explicit = tool(mut s, "export", "{\"part\":\"a\",\"path\":${q("$dir/two.glb")}}")
+    assert !explicit.is_error && !explicit.text.contains("NOTE:")
+    let whole = tool(mut s, "export", "{\"scene\":true,\"path\":${q("$dir/three.glb")}}")
+    assert !whole.is_error && !whole.text.contains("NOTE:")
+}
+
+priv fn instance_names(dir: str) needs { std.sys.Host } fails { sculta.Error, std.sys.IoError } {
+    let s = session()
+    assert !run_code(mut s, "_plank = box(2.5, 1, 0.5)\ninst(_plank, at=[(0.25, 0, 1), (2.75, 0, 1)])", "").is_error
+    let lint = tool(mut s, "inspect", "{\"lint\":true}")
+    assert !lint.is_error && lint.text.contains("plank_0<->plank_1=CONTACT")
+    let part = tool(mut s, "inspect", "{\"part\":\"plank_0\"}")
+    assert !part.is_error
+    assert part.text.contains("bbox=[-1.00,-0.50,0.75]..[1.50,0.50,1.25]") && part.text.contains("features(plank_0):")
+    let out = "$dir/plank_1.glb"
+    assert !tool(mut s, "export", "{\"part\":\"plank_1\",\"path\":${q(out)}}").is_error
+    let loaded = sculta.import.read_glb_bytes(std.sys.Fs.read(out)?.view_of())?
+    let box = loaded.aabb()
+    assert std.f64.abs(box.min.x - 1.5) < 1.0e-4 && std.f64.abs(box.max.x - 4.0) < 1.0e-4
+}
+
+// ---- frames over stdin ----
+
+priv layer std.sys.Stdio.Feed(input: std.sync.Channel<Vec<u8>>, sink: std.sync.Channel<Vec<u8>>): std.sys.Stdio {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        match input.try_recv() {
+            .Ok(piece) => {
+                into.push_bytes(piece.view_of())
+                piece.len()
+            },
+            .Err(_) => 0,
+        }
+    }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } { let _ = sink.try_send(bytes.to_vec()) }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(s: str) {}
+    fn is_tty(fd: i32) -> bool { false }
+}
+
+/// What the server writes when stdin delivers `pieces` one read at a time.
+priv fn serve(pieces: Vec<Vec<u8>>) -> str needs { std.sys.Host } {
+    let input: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(64)
+    let sink: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(64)
+    for p in pieces { let _ = input.try_send(p.clone()) }
+    provide { std.sys.Stdio.Feed(input, sink) } {
+        try { run(mut session(), .None)? } catch { sculta.cli.Exit { .. } => { assert false } }
+    }
+    std.sync.Channel.release(move input)
+    let out = std.bytes.Bytes.new()
+    for c in std.sync.Channel.into_vec(move sink) { out.push_bytes(c.view_of()) }
+    out.to_str() ?? ""
+}
+
+const PING: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+
+test "frames split across reads, and a last frame with no newline" {
+    provide { std.sys.Host } {
+        let line = "$PING\n"
+        let whole = serve([std.bytes.of_str(line)])
+        assert whole.contains("\"id\":1") && whole.ends_with("\n")
+        assert serve([std.bytes.of_str(line[0..7]), std.bytes.of_str(line[7..])]) == whole
+        assert serve([std.bytes.of_str(PING)]) == whole
+        assert serve([std.bytes.of_str("$line$line")]) == "$whole$whole"
+    }
+}
+
+test "an oversized frame is dropped and the session recovers" {
+    provide { std.sys.Host } {
+        let big = Vec.filled<u8>(16777217, 120)
+        let out = serve([move big, std.bytes.of_str("\n$PING\n")])
+        assert out.contains("request exceeds 16777216-byte frame limit")
+        assert out.contains("\"id\":1")
+    }
+}
+
+test "inspect lint on an empty scene is not a pass" {
+    provide { std.sys.Host } { lint_empty() }
+}
+
+test "inspect lint reports contacts and defects" {
+    provide { std.sys.Host } { lint_contacts() }
+}
+
+test "eval lints on its own and exports make folders" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sculta-mcp")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let d: str = dir.path().clone()
+        auto_lint(d)
+    }
+}
+
+test "conflicting export targets change nothing" {
+    provide { std.sys.Host } { conflicting_targets() }
+}
+
+test "rollback without a tag restores the latest checkpoint" {
+    provide { std.sys.Host } { rollback_latest() }
+}
+
+test "preview sizes are reported as clamped" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sculta-mcp")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let d: str = dir.path().clone()
+        clamped_sizes(d)
+    }
+}
+
+test "a single export lists the omitted parts" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sculta-mcp")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let d: str = dir.path().clone()
+        omitted_parts(d)
+    }
+}
+
+test "lint instance names work in inspect and export" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sculta-mcp")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let d: str = dir.path().clone()
+        try { instance_names(d)? } catch {
+                sculta.Error { msg } => { assert msg == "" },
+                std.sys.IoError { kind, .. } => { assert "${kind}" == "" },
+            }
+    }
+}
+
+// ---- the engine's side of the pipe; `parity --commands` covers the two processes together ----
+
+priv fn drive(lines: str) -> Vec<str> needs { std.sys.Host } {
+    let input: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(64)
+    let sink: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(64)
+    let _ = input.try_send(std.bytes.of_str(lines))
+    provide { std.sys.Stdio.Feed(input, sink) } {
+        try { engine(mut session(), .None)? } catch { sculta.cli.Exit { .. } => { assert false } }
+    }
+    std.sync.Channel.release(move input)
+    let out = std.bytes.Bytes.new()
+    for c in std.sync.Channel.into_vec(move sink) { out.push_bytes(c.view_of()) }
+    (out.to_str() ?? "").lines()
+}
+
+test "the engine answers every line with exactly one line" {
+    provide { std.sys.Host } {
+        let notification = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+        let ping = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+        let out = drive(" $ping\n $notification\n junk\nN7\n \n")
+        assert out.len() == 5
+        assert out[0].contains("\"id\":1")
+        assert out[1].is_empty()
+        assert out[2].contains("parse error")
+        assert out[3].is_empty() && out[4].is_empty()
+    }
+}
+
+test "a redone call changes the session, answers nothing and writes no file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sculta_redo")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let file = "${dir.path()}/again.stl".replace("\\", "/")
+        let eval = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"part_one = box(1,1,1)\",\"out\":\"$file\"}}}"
+        let look = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect\",\"arguments\":{}}}"
+        let out = drive("R$eval\n $look\n")
+        assert out.len() == 2
+        assert out[0].is_empty()
+        assert out[1].contains("part_one")
+        assert !std.sys.Fs.exists(file)?
+    }
+}
+
+priv fn call_of(name: str) -> Kind {
+    kind_of("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\"}}")
+}
+
+test "only eval and tx calls are redone" {
+    assert call_of("eval").changes && call_of("tx").changes
+    assert !call_of("inspect").changes && !call_of("export").changes
+    assert call_of("inspect").is_call
+    let note = kind_of("{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"eval\"}}")
+    assert note.id.is_none() && !note.changes
+}
+
+/// A reader that went away: every write fails.
+priv layer std.sys.Stdio.Gone(input: std.sync.Channel<Vec<u8>>): std.sys.Stdio {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        match input.try_recv() {
+            .Ok(piece) => {
+                into.push_bytes(piece.view_of())
+                piece.len()
+            },
+            .Err(_) => 0,
+        }
+    }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } { fail std.sys.IoError { kind: .BrokenPipe, path: "stdout" } }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(s: str) {}
+    fn is_tty(fd: i32) -> bool { false }
+}
+
+test "a closed output pipe ends the session quietly" {
+    provide { std.sys.Host } {
+        let input: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(4)
+        let ping = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n"
+        let _ = input.try_send(std.bytes.of_str("$ping$ping"))
+        provide { std.sys.Stdio.Gone(input) } {
+            try { run(mut session(), .None)? } catch { sculta.cli.Exit { .. } => { assert false } }
+        }
+        std.sync.Channel.release(move input)
+    }
+}

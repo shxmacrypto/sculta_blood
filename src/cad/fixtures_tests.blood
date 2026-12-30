@@ -1,0 +1,32 @@
+namespace sculta.cad
+
+// Shared by the tests of this namespace.
+
+/// A STEP file of `cases/` with its `@name@` marks replaced.
+fn case_file(name: str, marks: [(str, str)]) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("src/cad/cases/$name.step")?.replace("\r\n", "\n")
+    for (mark, value) in marks { text = text.replace("@$mark@", value) }
+    text
+}
+
+/// The parts that a Sculta-Pipe script makes.
+fn built(src: str) -> sculta.scene.Scene needs { std.sys.Fs, std.sys.Clock } fails { sculta.Error } {
+    let s = sculta.scene.Scene.new()
+    let _ = sculta.lang.eval_script(mut s, .Pipe, src)?
+    s
+}
+
+fn why<T>(r: Result<T, Error>) -> str { match r { .Ok(_) => "", .Err(e) => "$e" } }
+fn count_of(xs: [(str, u64)], name: str) -> u64 {
+    for x in xs { if x.0 == name { return x.1 } }
+    0
+}
+/// Nothing missing, nothing open, and the first part is a closed solid.
+fn sound(s: StepImportedScene) -> bool fails { sculta.scene.SceneError } {
+    s.is_watertight() && s.defect_summary().is_none() && solid(s.scene.get_part(s.scene.part_names()[0])?)
+}
+fn solid(m: sculta.mesh.PolyMesh) -> bool { sculta.invariants.MeshInvariants.compute(m).is_valid_solid() }
+fn cylinder_of(m: sculta.mesh.PolyMesh, r: f64) -> bool {
+    for s in m.surfaces { if s.kind == .Cylinder && (s.r0 - r).abs() < 1e-9 { return true } }
+    false
+}

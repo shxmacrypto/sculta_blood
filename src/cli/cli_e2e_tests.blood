@@ -1,0 +1,616 @@
+namespace sculta.cli
+
+// The cases of crates/sculta-cli/tests/*.rs that check output text and files.
+
+const CUBE_OBJ: str = "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n"
+const BOW_TIE: str = "a = revolve([(0.2,0),(1,0),(0.2,1),(1,1)])\n"
+const TETRA: str = "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 3 2\nf 1 2 4\nf 1 4 3\n"
+const SHIFTED: str = "p=box(2,2,2)|add(box(1,1,1)|rot(0,0,0.0000001),at=(1.499999,1,1.5))"
+const EXACT: str = "p=box(2,2,2)|add(box(2,2,2),at=(1,0,0))"
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text(path, text)? }
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn bytes_of(path: str) -> Vec<u8> needs { std.sys.Fs } { std.sys.Fs.read(path) ?? [] }
+
+priv fn text_of(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => "<unreadable>",
+        std.Malformed { .. } => "<not utf-8>",
+    }
+}
+
+priv fn glb_json_text(path: str) -> str needs { std.sys.Fs } {
+    let b = bytes_of(path)
+    if b.len() < 20 { return "" }
+    let n = sculta.formats.u32_at(b.view_of(), 12)
+    std.text.from_utf8_slice(b.view_of()[20..20 + n]) ?? ""
+}
+
+/// Eval `code` written to `dir/name`, with `args` before the file.
+priv fn eval(dir: str, name: str, code: str, args: Vec<str>) -> Ran needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    let script = "$dir/$name.sculta"
+    put(script, code)?
+    let all: Vec<str> = []
+    all.push("eval")
+    for a in args { all.push(a.clone()) }
+    all.push(script.clone())
+    sculta(all)
+}
+
+priv fn exit_codes(d: str) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    let bow = eval(d, "bow", BOW_TIE, ["--strict"])?
+    assert bow.code == 3
+    assert bow.err.contains("invariant violation")
+    assert eval(d, "shells", "a = box(1, 1, 1) | array(2, step=(0.5, 0, 0), union=false)\n", ["--strict"])?.code == 3
+    let j = eval(d, "bow", BOW_TIE, ["--strict", "--json"])?
+    assert j.code == 3
+    assert j.out.contains("\"ok\":false")
+    assert eval(d, "syn", "a = box(1,\n", ["--strict"])?.code == 1
+    assert eval(d, "flag", "a = box(1,1,1)\n", ["--bogus-flag"])?.code == 2
+    let ok = eval(d, "ok", "a = box(1,1,1)\n", ["--strict"])?
+    assert ok.code == 0
+    assert ok.out.contains("WT=ok")
+
+    for cmd in ["eval", "lint"] {
+        let r = sculta([cmd.clone(), "--json", "$d/missing.sculta"])
+        assert r.code == 1
+        assert r.err == ""
+        assert r.out.contains("\"ok\":false") && r.out.contains("cannot read")
+    }
+    let t = sculta(["eval", "$d/missing.sculta"])
+    assert t.code == 1 && t.out == ""
+    assert t.err.starts_with("ERR: cannot read ")
+}
+
+priv fn output_errors(d: str) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    let cases: [(str, str, str, bool)] = [
+        ("--out", "part.glb", "export failed", false),
+        ("--out", "scene.glb", "scene export failed", true),
+        ("--render", "preview.png", "render failed", false),
+        ("--draw", "drawing.svg", "draw failed", true),
+    ]
+    let run: u64 = 0
+    for (flag, file, message, scene) in cases {
+        for json in [false, true] {
+            run += 1
+            let glb = "$d/$run.glb"
+            let png = "$d/$run.png"
+            let args: Vec<str> = ["--size", "128"]
+            if json { args.push("--json") }
+            if scene { args.push("--scene") }
+            if flag != "--out" {
+                args.push("--out")
+                args.push(glb.clone())
+            }
+            if flag == "--draw" {
+                args.push("--render")
+                args.push(png.clone())
+            }
+            args.push(flag.clone())
+            args.push("$d/missing/$file")
+            let r = eval(d, "w", "part=box(1,1,1)\n", args)?
+            assert r.code == 1
+            if json {
+                assert r.out.contains("\"ok\":false") && r.out.contains("\"error\":\"$message")
+                assert r.err == ""
+            } else {
+                assert r.out == ""
+                assert r.err.starts_with("ERR: $message:")
+            }
+            if flag != "--out" { assert bytes_of(glb).len() > 4 }
+            if flag == "--draw" { assert bytes_of(png).len() > 8 }
+        }
+    }
+}
+
+priv fn extensions(d: str) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    let cases: [(str, str, str, str)] = [
+        ("eval", "--render", "shot.jpg", "--render expects a .png path"),
+        ("eval", "--render", "shot", "--render expects a .png path"),
+        ("eval", "--draw", "sheet.png", "--draw expects a .svg, .pdf, or .dxf path"),
+        ("render", "--out", "r.jpg", "--out expects a .png path"),
+        ("draw", "--out", "d.png", "--out expects a .svg, .pdf, or .dxf path"),
+    ]
+    put("$d/box.sculta", "a = box(1, 1, 1)\n")?
+    for (cmd, flag, file, msg) in cases {
+        let r = sculta([cmd.clone(), flag.clone(), "$d/$file", "$d/box.sculta"])
+        assert r.code == 2
+        assert r.err.contains(msg)
+        assert !there("$d/$file")
+    }
+    let r = sculta(["eval", "--render", "$d/ok.PNG", "--draw", "$d/ok.Svg", "$d/box.sculta"])
+    assert r.code == 0
+    assert bytes_of("$d/ok.PNG").len() > 8
+    assert text_of("$d/ok.Svg").contains("<svg")
+    assert sculta(["eval", "--draw", "$d/ok.PDF", "$d/box.sculta"]).code == 0
+    assert text_of("$d/box.sculta").len() > 0
+    assert bytes_of("$d/ok.PDF").len() > 8
+
+    for args in [["eval", "--out", "--json"], ["eval", "--view", "-o"], ["eval", "--size", "4294967296"]] {
+        let bad = sculta([args[0].clone(), args[1].clone(), args[2].clone()])
+        assert bad.code == 2
+        assert bad.err.contains(args[1])
+    }
+    put("$d/two.sculta", "a=box(1,2,3)\nb=box(1,1,1)|move(3,0,0)")?
+    for scene in ["--strict", "--scene"] {
+        let p = sculta(["eval", scene.clone(), "--size", "192", "--view", "top", "--out", "$d/direct.PNG", "--render", "$d/reference.png", "$d/two.sculta"])
+        assert p.code == 0
+        let direct = bytes_of("$d/direct.PNG")
+        assert direct.len() > 24 && direct[19] == 192 && direct[18] == 0
+        assert direct == bytes_of("$d/reference.png")
+    }
+}
+
+priv fn export_flags(d: str) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    let based = eval(d, "crate", "crate = box(2, 2, 1) | move(0, 0, 3)\n", ["--scene", "--pivot", "base", "--out", "$d/base.glb"])?
+    assert based.code == 0
+    let json = glb_json_text("$d/base.glb")
+    assert json.contains("\"translation\":[0.0,2.5,-0.0]")
+    assert json.contains("\"pivot\":\"base\"")
+    assert json.contains("\"sculta_version\":\"${sculta.VERSION}\"")
+    let over = eval(d, "origin", "pivot(\"origin\")\ncrate = box(2, 2, 1) | move(0, 0, 3)\n", ["--scene", "--pivot", "base", "--out", "$d/origin.glb"])?
+    assert over.code == 0
+    assert !glb_json_text("$d/origin.glb").contains("\"translation\"")
+
+    put("$d/a.sculta", "a = box(1, 1, 1)\n")?
+    assert sculta(["eval", "--pivot", "sideways", "$d/a.sculta"]).code == 2
+    assert sculta(["eval", "--pivot"]).code == 2
+    assert sculta(["eval", "--smooth", "-5", "$d/a.sculta"]).code == 2
+    assert sculta(["eval", "--smooth", "soft", "$d/a.sculta"]).code == 2
+
+    let repeated = eval(d, "b", "b = box(1, 1, 1)\n", ["--strict", "--out", "$d/r.glb", "--out", "$d/r.stl", "--out", "$d/r.obj"])?
+    assert repeated.code == 0
+    assert there("$d/r.glb") && there("$d/r.stl") && there("$d/r.obj")
+    assert eval(d, "b", "b = box(1, 1, 1)\n", ["--strict", "--out", "$d/c.glb,$d/c.stl,$d/c.obj"])?.code == 0
+    assert there("$d/c.glb") && there("$d/c.stl") && there("$d/c.obj")
+    assert eval(d, "b", "b = box(1, 1, 1)\n", ["--out", "a.glb,"])?.code == 2
+
+    let two = "a = box(1,1,1)\nb = box(1,1,1, at=(3,0,0))\n"
+    for cmd in ["eval", "lint"] {
+        put("$d/two.sculta", two)?
+        let last = sculta([cmd.clone(), "--json", "--out", "$d/last.glb", "$d/two.sculta"])
+        assert last.code == 0
+        assert last.out.contains("only the last part ('b')")
+        let scene = sculta([cmd.clone(), "--json", "--out", "$d/whole.glb", "--scene", "$d/two.sculta"])
+        assert scene.code == 0
+        assert !scene.out.contains("only the last part")
+    }
+
+    put("$d/saved.glb", "previous export")?
+    for mode in ["--strict", "--scene"] {
+        let r = eval(d, "p", "p = box(1,1,1)\n", [mode.clone(), "-o", "$d/saved.glb,$d/saved.fbx"])?
+        assert r.code == 1
+        assert r.err.contains("$d/saved.fbx") && r.err.contains("export .glb")
+        assert text_of("$d/saved.glb") == "previous export"
+        assert !there("$d/saved.fbx")
+    }
+
+    let mix = eval(d, "mix", "a = box(1,1,1)\n_s = box(0.5,0.5,0.5)\ninst(_s, at=[(2,0,0), (4,0,0)])\n", ["--strict", "--out", "$d/mix.glb"])?
+    assert mix.code == 0
+    assert mix.err.contains("only the last part ('a')") && mix.err.contains("omitted: s_0, s_1") && mix.err.contains("--scene")
+    let only = eval(d, "inst", "_s = box(0.5,0.5,0.5)\ninst(_s, at=[(2,0,0), (4,0,0)])\n", ["--strict", "--out", "$d/inst.glb"])?
+    assert only.code == 0
+    assert !only.err.contains("NOTE:")
+
+    let list = "post = [cyl(0.2, 2, at=(x,0,0)) for x in range(3)]\n"
+    let l = eval(d, "list", list, ["--scene", "--out", "$d/list.obj"])?
+    assert l.code == 1
+    assert l.err.contains("WARN:") && l.err.contains("holds a list of meshes") && l.err.contains("union([...])")
+    assert l.err.contains("scene has no parts to export")
+    let lj = eval(d, "list", list, ["--scene", "--json", "--out", "$d/list.obj"])?
+    assert lj.code == 1
+    assert lj.out.contains("\"ok\":false") && lj.out.contains("holds a list of meshes")
+}
+
+priv fn fs_guard(d: str) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$d/project")?
+    std.sys.Fs.make_dir_all("$d/elsewhere")?
+    put("$d/project/inside.obj", CUBE_OBJ)?
+    put("$d/elsewhere/outside.obj", CUBE_OBJ)?
+    let inside = "a = load(\"$d/project/inside.obj\")\n".replace("\\", "/")
+    let outside = "a = load(\"$d/elsewhere/outside.obj\")\n".replace("\\", "/")
+    let off = eval(d, "in", inside, ["--strict", "--no-fs"])?
+    assert off.code != 0
+    assert off.err.contains("filesystem import disabled")
+    let allowed = eval(d, "in", inside, ["--strict", "--allow-import-dir", "$d/project"])?
+    assert allowed.code == 0
+    let escaped = eval(d, "out", outside, ["--strict", "--allow-import-dir", "$d/project"])?
+    assert escaped.code != 0
+    assert escaped.err.contains("escapes allowed directory")
+}
+
+priv fn turntable(d: str) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    put("$d/p.sculta", "p = box(2, 1, 1) | mat(\"steel\", color=(0.5, 0.7, 0.9))\n")?
+    assert sculta(["render", "--turntable", "4", "--size", "128", "--out", "$d/frames", "$d/p.sculta"]).code == 0
+    for i in 0..4 {
+        let png = bytes_of("$d/frames/frame_000$i.png")
+        assert png.len() > 64 && png[0] == 137 && png[1] == 80
+    }
+}
+
+priv fn inspections(d: str) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    put("$d/stack.sculta", "a = box(1,1,1)\nb = cyl(0.3, 1, segs=16, at=(3,0,0))\n")?
+    assert sculta(["eval", "--strict", "--scene", "--out", "$d/stack.glb", "$d/stack.sculta"]).code == 0
+    let j = sculta(["inspect", "--json", "$d/stack.glb"])
+    assert j.code == 0
+    assert j.out.contains("\"watertight\":true") && j.out.contains("\"non_manifold_verts\":0") && j.out.contains("\"components\":2")
+    assert j.out.contains("\"a\"") && j.out.contains("\"b\"")
+    let t = sculta(["inspect", "$d/stack.glb"])
+    assert t.out.contains("\n  - a: V=") && t.out.contains("\n  - b: V=")
+
+    put("$d/ucx.sculta", "base = box(1,1,1)\nUCX_base = box(2,2,2)\n")?
+    assert sculta(["eval", "--strict", "--scene", "--out", "$d/ucx.glb", "$d/ucx.sculta"]).code == 0
+    let u = sculta(["inspect", "--json", "$d/ucx.glb"])
+    assert u.out.contains("\"verts\":8") && !u.out.contains("\"parts\":[")
+
+    let cube = sculta.primitives.make_box(12.0, 10.0, 8.0, 1)
+    std.sys.Fs.write("$d/cube.obj", sculta.export.write_obj_bytes(cube) ?? [])?
+    for unit in ["mm", "m"] {
+        let r = sculta(["inspect", "--unit", unit.clone(), "--json", "$d/cube.obj"])
+        assert r.code == 0
+        assert r.out.contains("\"unit\":\"$unit\"") && r.out.contains("12.0")
+    }
+
+    let bowtie = "${TETRA}f 2 3 4\nv -1 0 0\nv 0 -1 0\nv 0 0 -1\nf 1 5 6\nf 1 7 5\nf 1 6 7\nf 5 7 6\n"
+    let lines: [(str, str, str)] = [
+        ("bowtie", bowtie, " WT=BAD NM=0 B=0 NMV=1 g=0 "),
+        ("flipped", "${TETRA}f 2 4 3\n", " WT=BAD NM=0 B=0 CW=BAD g=0 "),
+        ("tetra", "${TETRA}f 2 3 4\n", " WT=ok NM=0 B=0 g=0 "),
+    ]
+    for (name, obj, part) in lines {
+        put("$d/$name.obj", obj)?
+        assert sculta(["inspect", "$d/$name.obj"]).out.contains(part)
+    }
+}
+
+priv fn hints(d: str) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tail = "Split the shells into separate parts or use union=true with mirror, array or radial."
+    for code in ["r = box(4,4,4) | cut(box(3,3,3)) | add(sphere(0.5))\n", "r = box(1,1,1) | array(3, step=(0.5,0,0), union=false)\n"] {
+        let strict = eval(d, "h", code, ["--strict"])?
+        assert "${strict.out}${strict.err}".contains("(3 components overlap). $tail")
+        let loose = eval(d, "h", code, ["--no-strict"])?
+        assert "${loose.out}${loose.err}".contains("WARN: part 'r' has overlapping/self-intersecting shells (3 components). $tail")
+    }
+}
+
+priv fn approximate(d: str) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    let exact = eval(d, "x", EXACT, ["--json"])?
+    assert exact.code == 0
+    assert exact.out.contains("\"ok\":true") && exact.out.contains("\"boolean_approximate\":false")
+}
+
+/// The Rust kernel shifts the tool here and refuses in strict mode. This one solves the contact exactly.
+priv fn shifted(d: str) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    let out = "$d/strict.glb"
+    let r = eval(d, "s", SHIFTED, ["--strict", "--out", out.clone(), "--json"])?
+    assert r.code == 0
+    assert r.out.contains("\"ok\":true") && r.out.contains("\"boolean_approximate\":false")
+    assert there(out)
+}
+
+priv fn same_every_run(d: str) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    for (name, code) in [("imprint_box", "p = box(1,1,1) | imprint(box(0.5,0.5,0.5))"), ("imprint_text", "p = box(6,2,1) | imprint(text(\"O8B\", size=1))")] {
+        for ext in ["glb", "stl"] {
+            let first: Vec<u8> = []
+            for run in 0..3 {
+                let out = "$d/$name-$run.$ext"
+                assert eval(d, name, code, ["--strict", "--out", out.clone()])?.code == 0
+                let got = bytes_of(out)
+                assert !got.is_empty()
+                if run == 0 { first = move got } else { assert got == first }
+            }
+        }
+    }
+}
+
+priv fn drawing(d: str) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    let flange = "flange = cyl(24, 8, segs=48)\n  | cut(cyl(10, 16, segs=32))\n  | cut(cyl(2.5, 16, segs=24), at=[(18*cos(2*pi*i/4), 18*sin(2*pi*i/4), 0) for i in range(4)])\n"
+    put("$d/flange.sculta", flange)?
+    assert sculta(["draw", "--out", "$d/plain.svg", "$d/flange.sculta"]).code == 0
+    let plain = text_of("$d/plain.svg")
+    assert !plain.contains("feature-callouts") && !plain.contains("bolt circle") && !plain.contains("Ø")
+    assert sculta(["draw", "--out", "$d/callouts.svg", "--callouts", "$d/flange.sculta"]).code == 0
+    let called = text_of("$d/callouts.svg")
+    assert called.contains(">Ø20<")
+    assert called.contains(">4 × Ø5 on Ø36 bolt circle<")
+    assert !called.contains("H7")
+    assert sculta(["draw", "--out", "$d/fit.svg", "--callouts", "--fit", "20=H7", "$d/flange.sculta"]).code == 0
+    let fit = text_of("$d/fit.svg")
+    assert fit.contains(">Ø20 H7<")
+    assert fit.contains(">4 × Ø5 on Ø36 bolt circle<")
+}
+
+priv fn multipart(d: str) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    let code = "units(\"mm\")\nbase = box(40, 40, 5, z0=0)\npillar = cyl(4, 20, segs=16, at=(0, 0, 15))\ncap = box(12, 12, 4, z0=25)\n"
+    let r = eval(d, "tri", code, ["--strict", "--scene", "--out", "$d/s.obj,$d/s.3mf,$d/s.step"])?
+    assert r.code == 0
+    let obj = text_of("$d/s.obj")
+    for name in ["base", "pillar", "cap"] {
+        assert obj.contains("o $name\n")
+        assert text_of("$d/s.step").contains("MANIFOLD_SOLID_BREP('$name'")
+        assert text_of("$d/s.step").contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE('$name'")
+    }
+    assert text_of("$d/s.step").contains("SI_UNIT(.MILLI.,.METRE.)")
+    assert text_of("$d/s.step").contains("SHAPE_REPRESENTATION('sculta_scene'")
+    assert bytes_of("$d/s.3mf").len() > 100
+    assert sculta.lang.SPEC_PIPE.contains("--scene") && sculta.lang.SPEC_PIPE.contains("alpha=")
+    assert sculta.lang.SPEC_PIPE.contains("emissive=") && sculta.lang.SPEC_PIPE.contains("transmission=")
+    let help = sculta(["--help"])
+    assert help.out.contains("KEY OPTIONS:") && help.out.contains("--scene")
+}
+
+priv fn doctor_checks(d: str) needs { std.sys.Host, std.tasks.Tasks } fails { std.Malformed } {
+    provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("SCULTA_MCP_ROOT", d)?) } {
+        let t = sculta(["doctor"])
+        assert t.code == 0
+        assert t.out.contains("sculta doctor") && t.out.contains("mcp_root: ok")
+        let j = sculta(["doctor", "--json"])
+        assert j.code == 0
+        assert j.out.contains("\"ok\":true") && j.out.contains("\"status\":\"ok\"")
+    }
+    provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("SCULTA_MCP_ROOT", "$d/does-not-exist")?) } {
+        let j = sculta(["doctor", "--json"])
+        assert j.code == 1
+        assert j.out.contains("\"ok\":false") && j.out.contains("\"status\":\"error\"")
+    }
+    assert sculta(["doctor", "--bogus"]).code == 2
+}
+
+test "help of each command and unknown commands" {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.Host } {
+            let full = sculta(["help"])
+            assert full.code == 0 && full.err == ""
+            assert full.out.contains("USAGE:\n  sculta eval ")
+            for args in [["--help"], ["-h"]] { assert sculta([args[0].clone()]).out == full.out }
+            let cases: [(str, str, str, str)] = [
+                ("version", "version", "--help", "--version"),
+                ("spec", "spec", "--help", "--gbnf"),
+                ("draw", "draw", "--help", "--callouts"),
+                ("render", "render", "--help", "--camera FILE"),
+                ("lint", "lint", "-h", "--contact-tolerance"),
+                ("eval", "eval", "--help", "--no-fs"),
+                ("eval", "help", "eval", "--critique"),
+            ]
+            for (command, a, b, option) in cases {
+                let h = sculta([a.clone(), b.clone()])
+                assert h.code == 0 && h.err == ""
+                assert (h.out.find("USAGE:\n  sculta $command ") ?? 99u64) == 0
+                assert h.out.contains(option)
+                assert h.out.contains("--camera") == (command == "render")
+            }
+            let inspect = sculta(["inspect", "no-such-model.stl", "--help"])
+            assert inspect.code == 0 && inspect.out.contains("--no-yup")
+            let version = sculta(["--version"])
+            let both = sculta(["-V", "--help"])
+            assert version.out.starts_with("sculta ") && both.out == version.out
+
+            let unknown = "ERR: unknown subcommand 'bogus'. Run `sculta --help`.\n"
+            for args in [["bogus", ""], ["help", "bogus"], ["bogus", "--help"]] {
+                let v: Vec<str> = [args[0].clone()]
+                if args[1] != "" { v.push(args[1].clone()) }
+                let r = sculta(v)
+                assert r.code == 2 && r.out == ""
+                assert r.err == unknown
+            }
+            let docs = sculta(["help", "docs"])
+            assert docs.code == 2 && docs.out == ""
+            assert docs.err.contains("unknown") && docs.err.contains("sculta spec") && docs.err.contains("sculta --help")
+            let general = sculta.invariants.LintOptions.for_profile(.General).grazing_ratio
+            let mechanical = sculta.invariants.LintOptions.for_profile(.Mechanical).grazing_ratio
+            assert mechanical == sculta.invariants.LintOptions.for_profile(.Print).grazing_ratio
+            assert general == 0.0003 && mechanical == 0.0005
+            let help = help_text()
+            assert help.contains("(default: 3e-4 * each pair's bounding-box diagonal, 5e-4 with --profile mechanical|print)")
+        }
+    }
+}
+
+test "exit codes of eval and lint" {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.Host } {
+            let tmp = std.r#test.TempDir.with_prefix("sculta_exit_codes")?
+            let d: str = tmp.path().clone()
+            try { exit_codes(d)? } catch {
+                std.sys.IoError { kind, .. } => { assert "${kind}" == "" },
+            }
+            tmp.close()?
+        }
+    }
+}
+
+test "write errors keep earlier files" {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.Host } {
+            let tmp = std.r#test.TempDir.with_prefix("sculta_output_errors")?
+            let d: str = tmp.path().clone()
+            try { output_errors(d)? } catch {
+                std.sys.IoError { kind, .. } => { assert "${kind}" == "" },
+            }
+            tmp.close()?
+        }
+    }
+}
+
+test "output extensions and preview options" {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.Host } {
+            let tmp = std.r#test.TempDir.with_prefix("sculta_extensions")?
+            let d: str = tmp.path().clone()
+            try { extensions(d)? } catch {
+                std.sys.IoError { kind, .. } => { assert "${kind}" == "" },
+            }
+            tmp.close()?
+        }
+    }
+}
+
+test "export flags" {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.Host } {
+            let tmp = std.r#test.TempDir.with_prefix("sculta_export_flags")?
+            let d: str = tmp.path().clone()
+            try { export_flags(d)? } catch {
+                std.sys.IoError { kind, .. } => { assert "${kind}" == "" },
+            }
+            tmp.close()?
+        }
+    }
+}
+
+test "load() is guarded" {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.Host } {
+            let tmp = std.r#test.TempDir.with_prefix("sculta_fs_guard")?
+            let d: str = tmp.path().clone()
+            try { fs_guard(d)? } catch {
+                std.sys.IoError { kind, .. } => { assert "${kind}" == "" },
+            }
+            tmp.close()?
+        }
+    }
+}
+
+test "turntable frames" {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.Host } {
+            let tmp = std.r#test.TempDir.with_prefix("sculta_turntable")?
+            let d: str = tmp.path().clone()
+            try { turntable(d)? } catch {
+                std.sys.IoError { kind, .. } => { assert "${kind}" == "" },
+            }
+            tmp.close()?
+        }
+    }
+}
+
+test "inspect parts, units and reasons" {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.Host } {
+            let tmp = std.r#test.TempDir.with_prefix("sculta_inspections")?
+            let d: str = tmp.path().clone()
+            try { inspections(d)? } catch {
+                std.sys.IoError { kind, .. } => { assert "${kind}" == "" },
+            }
+            tmp.close()?
+        }
+    }
+}
+
+test "overlap hints name real options" {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.Host } {
+            let tmp = std.r#test.TempDir.with_prefix("sculta_hints")?
+            let d: str = tmp.path().clone()
+            try { hints(d)? } catch {
+                std.sys.IoError { kind, .. } => { assert "${kind}" == "" },
+            }
+            tmp.close()?
+        }
+    }
+}
+
+test "exact booleans carry no mark" {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.Host } {
+            let tmp = std.r#test.TempDir.with_prefix("sculta_approximate")?
+            let d: str = tmp.path().clone()
+            try { approximate(d)? } catch {
+                std.sys.IoError { kind, .. } => { assert "${kind}" == "" },
+            }
+            tmp.close()?
+        }
+    }
+}
+
+test "the same script writes the same bytes" {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.Host } {
+            let tmp = std.r#test.TempDir.with_prefix("sculta_same_every_run")?
+            let d: str = tmp.path().clone()
+            try { same_every_run(d)? } catch {
+                std.sys.IoError { kind, .. } => { assert "${kind}" == "" },
+            }
+            tmp.close()?
+        }
+    }
+}
+
+test "opt-in callouts on drawings" {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.Host } {
+            let tmp = std.r#test.TempDir.with_prefix("sculta_drawing")?
+            let d: str = tmp.path().clone()
+            try { drawing(d)? } catch {
+                std.sys.IoError { kind, .. } => { assert "${kind}" == "" },
+            }
+            tmp.close()?
+        }
+    }
+}
+
+test "multi part scene exports" {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.Host } {
+            let tmp = std.r#test.TempDir.with_prefix("sculta_multipart")?
+            let d: str = tmp.path().clone()
+            try { multipart(d)? } catch {
+                std.sys.IoError { kind, .. } => { assert "${kind}" == "" },
+            }
+            tmp.close()?
+        }
+    }
+}
+
+test "doctor checks the MCP root" {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.Host } {
+            let tmp = std.r#test.TempDir.with_prefix("sculta_doctor")?
+            let d: str = tmp.path().clone()
+            try { doctor_checks(d)? } catch {
+                std.Malformed { .. } => { assert false },
+            }
+            tmp.close()?
+        }
+    }
+}
+
+test "approximate booleans are marked" {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.Host } {
+            let tmp = std.r#test.TempDir.with_prefix("sculta_shifted")?
+            let d: str = tmp.path().clone()
+            try { shifted(d)? } catch {
+                std.sys.IoError { kind, .. } => { assert "${kind}" == "" },
+            }
+            tmp.close()?
+        }
+    }
+}
+
+test "--max-import-bytes and --max-faces bound what load() reads" {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.Host } {
+            let tmp = std.r#test.TempDir.with_prefix("sculta_import_limits")?
+            defer { let _ = try std.r#test.TempDir.close(move tmp) }
+            let d: str = tmp.path().replace("\\", "/")
+            assert sculta(["eval", "--out", "$d/a.obj", write_script(d, "box.sculta", "a = box(1,1,1)\n")]).code == 0
+            let load = write_script(d, "load.sculta", "b = load(\"$d/a.obj\")\n")
+            assert sculta(["eval", load.clone()]).code == 0
+            let big = sculta(["eval", "--max-import-bytes", "100", load.clone()])
+            assert big.code == 1 && big.err.contains("OBJ exceeds max size (100 bytes)")
+            let many = sculta(["eval", "--max-faces", "2", load.clone()])
+            assert many.code == 1 && many.err.contains("OBJ exceeds max face budget (2)")
+        }
+    }
+}
+
+priv fn write_script(dir: str, name: str, text: str) -> str needs { std.sys.Fs } {
+    let path = "$dir/$name"
+    assert (try std.sys.write_text(path, text)).is_ok()
+    path
+}

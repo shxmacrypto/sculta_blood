@@ -1,0 +1,154 @@
+/// Assembly joints between named frames, and sweeps that look for collisions along the travel.
+namespace sculta.cad
+
+@derive(Eq, Show)
+pub struct JointFrame {
+    pub name: str
+    pub part: str
+    pub origin: sculta.math.Vec3
+    pub axis: sculta.math.Vec3
+    pub ref_dir: sculta.math.Vec3 = sculta.math.X
+}
+
+@derive(Copy, Eq, Show)
+pub enum JointKind { Rigid, Revolute { min_deg: f64, max_deg: f64 }, Slider { min_dist: f64, max_dist: f64 } }
+
+@derive(Eq, Show)
+pub struct JointSpec { pub name: str, pub host: JointFrame, pub child: JointFrame, pub kind: JointKind }
+
+@derive(Eq, Show)
+pub struct JointMotionReport {
+    pub joint: str
+    pub clear: bool
+    pub limit_exceeded: bool
+    pub limit_violation: Option<str>
+    pub steps_evaluated: u64
+    pub min_clearance: f64
+    pub worst_value: f64
+    pub first_failing_value: Option<f64>
+    pub colliding_obstacle: Option<str>
+    pub bearing_contacts_ignored: Vec<str>
+    pub summary: str
+}
+
+/// Unit x, y and z of the frame.
+priv fn JointFrame.basis(f: JointFrame) -> [sculta.math.Vec3; 3] fails { Error } {
+    if f.axis.len_sq() < 1e-18 { fail Error.new(.InvalidOption, "joint frame '${f.name}' has zero axis") }
+    let z = f.axis.normalized()
+    let x = sculta.analytic.ortho_ref_dir(z, .Some(f.ref_dir))
+    [x, z.cross(x).normalized(), z]
+}
+
+/// A copy of `m` where the frame `from` at `a` has become the frame `to` at `b`. Exact surfaces follow.
+fn moved_between(m: sculta.mesh.PolyMesh, a: sculta.math.Vec3, from: [sculta.math.Vec3; 3], b: sculta.math.Vec3, to: [sculta.math.Vec3; 3]) -> sculta.mesh.PolyMesh {
+    let turn: [[f64; 3]; 3] = [[0.0; 3]; 3]
+    for r in 0..3 {
+        for c in 0..3 { for k in 0..3 { turn[r][c] += to[k].at(r) * from[k].at(c) } }
+    }
+    let out = m.clone()
+    for p in mut out.verts { p = p.sub(a).mul_mat3(turn).add(b) }
+    for s in mut out.surfaces { s = s.translated(a.neg()).rotated_mat3(turn).translated(b) }
+    out
+}
+
+/// `moving` with its `child` frame laid on `host`, then turned by `dof_value` degrees or moved by
+/// `dof_value` along the axis.
+pub fn place_by_joint(moving: sculta.mesh.PolyMesh, host: JointFrame, child: JointFrame, kind: JointKind, dof_value: f64) -> sculta.mesh.PolyMesh fails { Error } {
+    if !dof_value.is_finite() { fail Error.new(.InvalidOption, "joint DOF value must be finite") }
+    let h = host.basis()?
+    let c = child.basis()?
+    let to = h
+    let at = host.origin
+    match kind {
+        .Rigid => {}
+        .Revolute { .. } => {
+            let (sn, cs) = std.f64.sin_cos(sculta.math.to_radians(dof_value))
+            to = [h[0].mul(cs).add_scaled(h[1], sn), h[1].mul(cs).add_scaled(h[0], -sn), h[2]]
+        }
+        .Slider { .. } => { at = at.add_scaled(h[2], dof_value) }
+    }
+    moved_between(moving, child.origin, c, at, to)
+}
+
+/// Move `joint` from `start` to `end` in `steps` steps and measure the gap to each obstacle.
+/// Parts named in `bearing_parts` touch by design and are left out.
+pub fn evaluate_joint_motion(
+    moving: sculta.mesh.PolyMesh,
+    joint: JointSpec,
+    obstacles: [(str, sculta.mesh.PolyMesh)],
+    start: f64,
+    end: f64,
+    steps: u64,
+    clearance_tol: f64,
+    bearing_parts: [str],
+) -> JointMotionReport fails { Error } {
+    if !start.is_finite() || !end.is_finite() || !clearance_tol.is_finite() {
+        fail Error.new(.InvalidOption, "joint sweep start, end, and clearance_tol must be finite")
+    }
+    let count = std.num.clamp(steps, 1, 360)
+    let name = joint.name.clone()
+    let lo = start.min(end)
+    let hi = start.max(end)
+    let violation: Option<str> = .None
+    match joint.kind {
+        .Rigid => { if lo.abs() > 1e-9 || hi.abs() > 1e-9 { violation = .Some("rigid joint '$name' cannot travel across [${fixed(lo, 2)}, ${fixed(hi, 2)}]") } }
+        .Revolute { min_deg, max_deg } => {
+            if lo < min_deg - 1e-9 || hi > max_deg + 1e-9 {
+                violation = .Some("revolute joint '$name' sweep [${fixed(lo, 1)}°, ${fixed(hi, 1)}°] exceeds limits [${fixed(min_deg, 1)}°, ${fixed(max_deg, 1)}°]")
+            }
+        }
+        .Slider { min_dist, max_dist } => {
+            if lo < min_dist - 1e-9 || hi > max_dist + 1e-9 {
+                violation = .Some("slider joint '$name' sweep [${fixed(lo, 3)}, ${fixed(hi, 3)}] exceeds limits [${fixed(min_dist, 3)}, ${fixed(max_dist, 3)}]")
+            }
+        }
+    }
+    let ignored: Vec<str> = []
+    let active: Vec<u64> = []
+    for i in 0..obstacles.len() {
+        let bearing = false
+        for b in bearing_parts { bearing = bearing || b == obstacles[i].0 }
+        if bearing { ignored.push(obstacles[i].0.clone()) } else { active.push(i) }
+    }
+    let least = std.f64.INFINITY
+    let worst = start
+    let failing: Option<f64> = .None
+    let colliding: Option<str> = .None
+    for i in 0..=count {
+        let val = start + (end - start) * (i.to_f64() / count.to_f64())
+        let posed = place_by_joint(moving, joint.host, joint.child, joint.kind, val)?
+        for o in active {
+            let rep = sculta.spatial.clearance(posed, obstacles[o].1)
+            let gap = if rep.intersecting { -1e-3 } else if rep.flush_contact { 0.0 } else { rep.min_distance }
+            if gap < least {
+                least = gap
+                worst = val
+            }
+            if gap < clearance_tol && failing.is_none() {
+                failing = .Some(val)
+                colliding = .Some(obstacles[o].0.clone())
+            }
+        }
+    }
+    if !least.is_finite() { least = 0.0 }
+    let summary = if violation is .Some(v) {
+        v.clone()
+    } else if failing is .Some(at) {
+        "joint '$name' interferes with '${colliding ?? ""}' at pose ${fixed(at, 2)} (min clearance ${fixed(least, 4)} < tol ${fixed(clearance_tol, 4)})"
+    } else {
+        "joint '$name' clear across [${fixed(start, 2)}, ${fixed(end, 2)}] (min clearance ${fixed(least, 4)}, ${ignored.len()} bearing contacts ignored)"
+    }
+    JointMotionReport {
+        joint: name,
+        clear: violation.is_none() && failing.is_none(),
+        limit_exceeded: violation.is_some(),
+        limit_violation: violation,
+        steps_evaluated: count + 1,
+        min_clearance: least,
+        worst_value: worst,
+        first_failing_value: failing,
+        colliding_obstacle: colliding,
+        bearing_contacts_ignored: ignored,
+        summary,
+    }
+}

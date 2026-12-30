@@ -1,0 +1,23 @@
+namespace sculta.server
+
+test "a response crosses the pipe unchanged, and only once all of it is there" {
+    let sent = Response { status: 201, reason: "Made Up", content_type: "model/stl", headers: "X-A: 1\r\nX-B: 2\r\n", body: [0, 10, 255, 10] }
+    let frame = response_frame(sent)
+    let bytes = frame.view_of()
+    for short in [0u64, 5, bytes.len() - 1] { assert response_of(bytes[0..short]).is_none() }
+    let .Some(got) = response_of(bytes) else { assert false }
+    assert got.status == 201 && got.reason == "Made Up" && got.content_type == "model/stl"
+    assert got.headers == "X-A: 1\r\nX-B: 2\r\n"
+    assert got.body == [0, 10, 255, 10]
+}
+
+test "a request's length is known from its first line" {
+    let head = std.bytes.of_str("POST /v1/eval 4\nab")
+    assert request_length(head.view_of()) == .Some(20)
+    assert request_length(std.bytes.of_str("POST /v1/ev").view_of()).is_none()
+}
+
+test "only the routes that run a script use the engine" {
+    assert runs_script("POST", "/v1/eval") && runs_script("POST", "/v1/process?x=1")
+    assert !runs_script("GET", "/health") && !runs_script("GET", "/v1/eval")
+}

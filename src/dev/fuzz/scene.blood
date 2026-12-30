@@ -1,0 +1,569 @@
+/// Random modelling on `sculta.scene`, and damaged files for the importers. Ported from
+/// `crates/sculta-core/tests/fuzz_invariants.rs`.
+namespace sculta.fuzz
+
+/// A scalar from `lo..hi`, or in a wild case one time in six a hostile one.
+priv fn val(mut c: Case, lo: f64, hi: f64) -> f64 {
+    let x = c.between(lo, hi)
+    if c.sane || c.below(6) != 0 { return x }
+    let hostile: [f64; 13] = [0.0f64 / 0.0, -std.f64.INFINITY, std.f64.INFINITY, -0.0, 0.0, -2.5,
+        2.2250738585072014e-308, 4e-299, 7e299, 3e-9, -3e-9, 2e9, -2e9]
+    hostile[c.below(13)]
+}
+
+/// One of `usual`, or in a wild case one time in eight a hostile count.
+priv fn amount(mut c: Case, usual: [u64]) -> u64 {
+    let x = usual[c.below(usual.len())]
+    if c.sane || c.below(8) != 0 { return x }
+    let hostile: [u64; 5] = [0, 1, 2, 100000, std.u64.MAX]
+    hostile[c.below(5)]
+}
+
+priv fn axis(mut c: Case) -> u8 {
+    let all: [u8; 10] = ['x', 'y', 'z', 'x', 'y', 'z', 'x', 'y', 'z', '?']
+    all[c.below(if c.sane { 9 } else { 10 })]
+}
+
+priv fn point(mut c: Case, reach: f64) -> sculta.math.Vec3 {
+    sculta.math.v3(val(mut c, -reach, reach), val(mut c, -reach, reach), val(mut c, -reach, reach))
+}
+
+/// Corners of an `n`-gon around the origin with a radius drawn per corner.
+priv fn ring(mut c: Case, n: u64, lo: f64, hi: f64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    for i in 0..n {
+        let a = i.to_f64() / n.to_f64() * std.f64.TAU
+        let r = val(mut c, lo, hi)
+        out.push((r * std.f64.cos(a), r * std.f64.sin(a)))
+    }
+    out
+}
+
+priv fn said(r: Result<sculta.invariants.MeshInvariants, sculta.scene.SceneError>) -> Option<str> {
+    match r {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e.text()),
+    }
+}
+
+priv fn store(mut c: Case, mut s: sculta.scene.Scene, name: str, at: sculta.math.Vec3, made: Result<sculta.mesh.PolyMesh, sculta.Error>) -> Option<str> {
+    match made {
+        .Err(e) => .Some(e.msg.clone()),
+        .Ok(m) => {
+            let placed = m.clone()
+            placed.translate(at)
+            said(try s.set_part(name, placed))
+        }
+    }
+}
+
+/// Store a random primitive as part `name`. The answer is the refusal, if it was refused.
+priv fn chain_primitive(mut c: Case, mut s: sculta.scene.Scene, name: str) -> Option<str> {
+    let op = s.next_op()
+    let at = if name == "p" { sculta.math.ZERO } else { point(mut c, 0.6) }
+    let kind = c.below(14)
+    c.note("$name = primitive $kind")
+    if kind == 0 {
+        let x = val(mut c, 0.3, 2.0)
+        let y = val(mut c, 0.3, 2.0)
+        let z = val(mut c, 0.3, 2.0)
+        return said(try s.add_box(name, x, y, z, at))
+    }
+    if kind == 1 {
+        let r = val(mut c, 0.2, 1.0)
+        let h = val(mut c, 0.3, 2.0)
+        let segs = amount(mut c, [3, 8, 16, 32])
+        let ax = axis(mut c)
+        c.note("cyl r=$r h=$h segs=$segs")
+        return said(try s.add_cyl(name, r, h, segs, at, ax))
+    }
+    if kind == 2 {
+        let u = amount(mut c, [8, 12, 24])
+        let v = amount(mut c, [6, 8, 12])
+        let r = val(mut c, 0.3, 1.2)
+        c.note("sphere r=$r u=$u v=$v")
+        return said(try s.add_sphere(name, r, u, v, at))
+    }
+    if kind == 3 {
+        let bottom = val(mut c, 0.2, 1.0)
+        let top = val(mut c, 0.0, 1.0)
+        let h = val(mut c, 0.3, 2.0)
+        let segs = amount(mut c, [3, 8, 16])
+        let ax = axis(mut c)
+        c.note("cone $bottom $top $h segs=$segs")
+        return said(try s.add_cone(name, bottom, top, h, segs, at, ax))
+    }
+    if kind == 4 {
+        let major = val(mut c, 0.5, 1.2)
+        let minor = val(mut c, 0.1, 0.4)
+        let around = amount(mut c, [12, 24])
+        let across = amount(mut c, [6, 12])
+        c.note("torus $major $minor $around x $across")
+        return said(try s.add_torus(name, major, minor, around, across, at))
+    }
+    if kind == 5 {
+        let sides = 3 + c.below(5)
+        let z: f64 = 0.0
+        let sections: Vec<(f64, Vec<(f64, f64)>)> = []
+        for _ in 0..2 + c.below(3) {
+            sections.push((z, ring(mut c, sides, 0.4, 0.9)))
+            z += val(mut c, 0.3, 0.9)
+        }
+        let segs = amount(mut c, [8, 16])
+        return store(mut c, mut s, name, at, try sculta.primitives.make_loft(sections, segs, op))
+    }
+    if kind == 6 {
+        let z: f64 = 0.0
+        let profile: Vec<(f64, f64)> = []
+        for _ in 0..4u64 {
+            profile.push((val(mut c, 0.2, 1.0), z))
+            z += val(mut c, 0.2, 0.6)
+        }
+        let segs = amount(mut c, [8, 16, 24])
+        return store(mut c, mut s, name, at, try sculta.primitives.make_revolve(profile, segs, op))
+    }
+    if kind == 7 {
+        let sides = 3 + c.below(5)
+        let pts = ring(mut c, sides, 0.3, 1.0)
+        let z0 = val(mut c, -0.5, 0.0)
+        let z1 = val(mut c, 0.2, 1.0)
+        return store(mut c, mut s, name, at, try sculta.primitives.make_extrude_2d(pts, z0, z1, op))
+    }
+    if kind == 8 {
+        let inner = val(mut c, 0.2, 0.6)
+        let outer = inner + val(mut c, 0.05, 0.4)
+        let h = val(mut c, 0.3, 2.0)
+        let segs = amount(mut c, [8, 24])
+        c.note("pipe $outer $inner $h segs=$segs")
+        return store(mut c, mut s, name, at, try sculta.primitives.make_pipe(outer, inner, h, segs, op))
+    }
+    if kind == 9 {
+        let r_min = val(mut c, 0.2, 0.6)
+        let r_maj = r_min + val(mut c, 0.04, 0.2)
+        let pitch = val(mut c, 0.1, 0.4)
+        let turns = val(mut c, 0.5, 4.0)
+        let segs = amount(mut c, [12, 24])
+        c.note("thread $r_min $r_maj pitch=$pitch turns=$turns segs=$segs")
+        return store(mut c, mut s, name, at, try sculta.primitives.make_thread(r_min, r_maj, pitch, turns, segs, op))
+    }
+    if kind == 10 {
+        let np = 3 + c.below(4)
+        let rad = val(mut c, 0.05, 0.25)
+        let profile: Vec<(f64, f64)> = []
+        for i in 0..np {
+            let a = i.to_f64() / np.to_f64() * std.f64.TAU
+            profile.push((rad * std.f64.cos(a), rad * std.f64.sin(a)))
+        }
+        let path: Vec<sculta.math.Vec3> = []
+        for i in 0..2 + c.below(4) {
+            path.push(sculta.math.v3(i.to_f64() * 0.6, val(mut c, -0.3, 0.3), val(mut c, -0.3, 0.3)))
+        }
+        let closed = c.below(5) == 0
+        c.note("sweep np=$np r=$rad closed=$closed")
+        return store(mut c, mut s, name, at, try sculta.primitives.make_sweep(profile, path, closed, op))
+    }
+    if kind == 11 {
+        let rx = val(mut c, 0.4, 1.2)
+        let rz = val(mut c, 0.4, 1.2)
+        let from_deg = val(mut c, -45.0, 45.0)
+        let to_deg = val(mut c, 90.0, 270.0)
+        let tube = val(mut c, 0.05, 0.2)
+        let arcs = amount(mut c, [8, 16])
+        let rings = amount(mut c, [6, 12])
+        c.note("arc_tube $rx $rz $from_deg..$to_deg r=$tube $arcs x $rings")
+        // The arc is already placed.
+        return store(mut c, mut s, name, sculta.math.ZERO, try sculta.primitives.make_arc_tube(at, rx, rz, from_deg, to_deg, tube, arcs, rings, op))
+    }
+    if kind == 12 {
+        let rows = 2 + c.below(3)
+        let cols = 3 + c.below(4)
+        let wrap_u = c.below(2) == 0
+        let grid: Vec<Vec<sculta.math.Vec3>> = []
+        for r in 0..rows {
+            let z = r.to_f64() * 0.4
+            let rad = 0.5 + 0.1 * r.to_f64()
+            let row: Vec<sculta.math.Vec3> = []
+            for k in 0..cols {
+                if wrap_u {
+                    let a = k.to_f64() / cols.to_f64() * std.f64.TAU
+                    row.push(sculta.math.v3(rad * std.f64.cos(a), rad * std.f64.sin(a), z + val(mut c, -0.05, 0.05)))
+                } else {
+                    row.push(sculta.math.v3(k.to_f64() * 0.4, val(mut c, -0.1, 0.1), z))
+                }
+            }
+            grid.push(row)
+        }
+        let thick = val(mut c, 0.05, 0.25)
+        c.note("sheet $rows x $cols wrap=$wrap_u t=$thick")
+        return store(mut c, mut s, name, at, try sculta.primitives.make_sheet(grid, thick, wrap_u, op))
+    }
+    if c.below(2) == 0 {
+        let texts = ["", "   ", "A", "OK 42", "café", "A\tB", "SCULTA SCULTA SCULTA SCULTA SCULTA SCULTA SCULTA SCULTA SCULTA SCULTA "]
+        let which = c.below(7)
+        let h = val(mut c, 0.3, 1.0)
+        let d = val(mut c, 0.05, 0.3)
+        c.note("text $which h=$h d=$d")
+        return store(mut c, mut s, name, at, try sculta.primitives.make_text_3d(texts[which], h, d, op))
+    }
+    let path: Vec<sculta.math.Vec3> = []
+    for i in 0..2 + c.below(5) {
+        let next = if path.len() > 0 && c.below(5) == 0 { path[path.len() - 1] }
+            else { sculta.math.v3(i.to_f64() * 0.5, val(mut c, -0.5, 0.5), val(mut c, -0.5, 0.5)) }
+        path.push(next)
+    }
+    let r = val(mut c, 0.05, 0.2)
+    let segs = amount(mut c, [6, 12])
+    let closed = c.below(4) == 0
+    c.note("tube points=${path.len()} r=$r segs=$segs closed=$closed")
+    store(mut c, mut s, name, at, try sculta.primitives.make_tube(path, r, segs, closed, op))
+}
+
+priv fn face_choice(mut c: Case) -> sculta.selector.FaceSelector {
+    let k = c.below(7)
+    if k == 0 { .Top } else if k == 1 { .Bottom } else if k == 2 { .Left } else if k == 3 { .Right }
+    else if k == 4 { .Front } else if k == 5 { .Back } else { .All }
+}
+
+/// Apply a random operation to part "p".
+priv fn chain_op(mut c: Case, mut s: sculta.scene.Scene) -> Option<str> {
+    let kind = c.below(14)
+    if kind < 3 {
+        match chain_primitive(mut c, mut s, "tool") {
+            .Some(msg) => return .Some(msg),
+            .None => {}
+        }
+    }
+    c.note("op $kind")
+    if kind < 3 {
+        let op: sculta.boolean.BoolOp = if kind == 0 { .Union } else if kind == 1 { .Difference } else { .Intersect }
+        return said(try s.boolean_parts("p", "tool", op, false))
+    }
+    if kind == 3 || kind == 4 {
+        let e = c.below(4)
+        let edges: sculta.selector.EdgeSelector = if e == 0 { .Vertical } else if e == 1 { .TopRim } else if e == 2 { .OuterRim } else { .All }
+        let width = val(mut c, 0.01, 0.2)
+        let segments = amount(mut c, [1, 2, 4])
+        c.note("bevel $e w=$width s=$segments")
+        return said(try s.bevel("p", edges, width, segments))
+    }
+    if kind == 5 {
+        let wall = val(mut c, 0.02, 0.2)
+        let open_top = c.below(2) == 0
+        return said(try s.shell("p", wall, open_top))
+    }
+    if kind == 6 {
+        let face = face_choice(mut c)
+        let border = val(mut c, 0.02, 0.2)
+        let depth = val(mut c, -0.2, 0.2)
+        return said(try s.inset("p", face, border, depth))
+    }
+    if kind == 7 {
+        let along: Option<sculta.math.Vec3> = if c.below(3) == 0 { .Some(point(mut c, 1.0)) } else { .None }
+        let face = face_choice(mut c)
+        let distance = val(mut c, -0.4, 0.6)
+        return said(try s.extrude("p", face, distance, along))
+    }
+    if kind == 8 {
+        let ax = axis(mut c)
+        let joined = c.below(2) == 0
+        return said(try s.mirror("p", ax, joined))
+    }
+    if kind == 9 {
+        let copies = amount(mut c, [2, 3, 5])
+        let pitch = point(mut c, 2.0)
+        let joined = c.below(2) == 0
+        c.note("row $copies joined=$joined")
+        return said(try s.array_linear("p", copies, pitch, joined))
+    }
+    if kind == 10 {
+        let copies = amount(mut c, [2, 3, 6])
+        let joined = c.below(2) == 0
+        c.note("ring $copies joined=$joined")
+        return said(try s.array_radial("p", copies, joined))
+    }
+    if kind == 11 {
+        let target: Option<u64> = if c.below(3) == 0 { .Some(amount(mut c, [20, 100, 400])) } else { .None }
+        let ratio = val(mut c, 0.2, 0.9)
+        let op = s.next_op()
+        let made = match try s.get_part("p") {
+            .Ok(fine) => try sculta.ops.decimate_mesh(fine, ratio, target, op),
+            .Err(e) => return .Some(e.text()),
+        }
+        return store(mut c, mut s, "p", sculta.math.ZERO, made)
+    }
+    if kind == 12 {
+        let levels = amount(mut c, [1, 2])
+        c.note("subsurf $levels")
+        return said(try s.subsurf("p", levels))
+    }
+    let scale = sculta.math.v3(val(mut c, 0.5, 2.0), val(mut c, 0.5, 2.0), val(mut c, 0.5, 2.0))
+    let at = point(mut c, 2.0)
+    let turn = point(mut c, 180.0)
+    said(try s.transform("p", at, turn, scale))
+}
+
+/// Check every part of a strict scene again: an accepted part must be a sound solid.
+priv fn audit(mut c: Case, s: sculta.scene.Scene) {
+    for name in s.part_names() {
+        let mesh = match try s.get_part(name) {
+            .Ok(m) => m.clone(),
+            .Err(e) => {
+                c.bug("$name: ${e.text()}")
+                continue
+            }
+        }
+        c.feed_mesh(mesh)
+        let fault = valid_fault(mesh)
+        if fault.len() > 0 {
+            c.bug("$name: $fault")
+            continue
+        }
+        let inv = sculta.invariants.MeshInvariants.compute(mesh)
+        if !inv.is_valid_solid() || !inv.signed_volume.is_finite() || !(inv.signed_volume > 0.0) {
+            c.bug("$name: accepted but not a valid solid (faces=${inv.faces} volume=${inv.signed_volume})")
+            continue
+        }
+        if mesh.faces.len() > 20000 { continue }
+        if sculta.boolean.has_self_intersections(mesh) { c.bug("$name: accepted but intersects itself") }
+        else if inv.components > 1 && sculta.boolean.has_overlapping_components(mesh) { c.bug("$name: accepted but its components overlap") }
+    }
+}
+
+/// A refusal must be one non-empty line.
+priv fn clean(mut c: Case, refusal: Option<str>) -> bool {
+    match refusal {
+        .None => true,
+        .Some(msg) => {
+            let one_line = msg.trim().len() > 0 && !msg.contains("\n") && !msg.contains("\r")
+            if !one_line { c.bug("malformed error '$msg'") }
+            c.feed_str(msg)
+            false
+        }
+    }
+}
+
+/// A random strict modelling chain.
+pub fn fuzz_chain(mut c: Case) {
+    let s = sculta.scene.Scene.new()
+    s.strict_manifold = true
+    s.max_faces_per_part = 20000
+    if !clean(mut c, chain_primitive(mut c, mut s, "p")) {
+        audit(mut c, s)
+        return
+    }
+    audit(mut c, s)
+    for _ in 0..1 + c.below(5) {
+        let _ = clean(mut c, chain_op(mut c, mut s))
+        if !s.has_part("p") {
+            c.bug("the working part is gone")
+            return
+        }
+        if s.has_part("tool") {
+            match try s.remove_part("tool") {
+                .Ok(_) => {},
+                .Err(e) => c.bug("remove tool: ${e.text()}"),
+            }
+        }
+        audit(mut c, s)
+    }
+}
+
+/// What the unrestricted episodes produced, for the watertight share.
+pub struct Tally {
+    pub ops: u64 = 0
+    pub checks: u64 = 0
+    pub closed: u64 = 0
+    pub booleans: u64 = 0
+    pub closed_booleans: u64 = 0
+}
+
+priv fn add_random_tool(mut c: Case, mut s: sculta.scene.Scene, name: str) -> Option<str> {
+    let at = sculta.math.v3(c.between(-0.5, 0.5), c.between(-0.5, 0.5), c.between(-0.5, 0.5))
+    let kind = c.below(6)
+    let axes: [u8; 3] = ['x', 'y', 'z']
+    let segments: [u64; 4] = [8, 12, 16, 20]
+    if kind == 0 { return said(try s.add_box(name, c.between(0.3, 1.2), c.between(0.3, 1.2), c.between(0.3, 1.2), at)) }
+    if kind == 1 { return said(try s.add_cyl(name, c.between(0.2, 0.7), c.between(0.4, 1.6), segments[c.below(4)], at, axes[c.below(3)])) }
+    if kind == 2 { return said(try s.add_cone(name, c.between(0.25, 0.7), c.between(0.0, 0.5), c.between(0.4, 1.5), 12, at, axes[c.below(3)])) }
+    if kind == 3 { return said(try s.add_sphere(name, c.between(0.25, 0.75), 12, 8, at)) }
+    if kind == 4 {
+        let major = c.between(0.35, 0.7)
+        return said(try s.add_torus(name, major, c.between(0.1, major * 0.45), 14, 8, at))
+    }
+    let profile: Vec<(f64, f64)> = []
+    profile.push((c.between(0.25, 0.6), 0.0))
+    profile.push((c.between(0.15, 0.55), c.between(0.2, 0.5)))
+    profile.push((c.between(0.15, 0.5), c.between(0.6, 1.1)))
+    said(try s.add_revolve(name, profile, 12, at))
+}
+
+priv fn seed_part(mut c: Case, mut s: sculta.scene.Scene) -> Option<str> {
+    let kind = c.below(5)
+    let axes: [u8; 3] = ['x', 'y', 'z']
+    let segments: [u64; 4] = [6, 8, 12, 16]
+    let o = sculta.math.ZERO
+    if kind == 0 { return said(try s.add_box("p0", c.between(0.5, 3.0), c.between(0.5, 3.0), c.between(0.5, 3.0), o)) }
+    if kind == 1 { return said(try s.add_cyl("p0", c.between(0.3, 1.5), c.between(0.4, 2.5), segments[c.below(4)], o, axes[c.below(3)])) }
+    if kind == 2 { return said(try s.add_cone("p0", c.between(0.3, 1.2), c.between(0.0, 1.0), c.between(0.5, 2.0), 12, o, 'z')) }
+    if kind == 3 { return said(try s.add_sphere("p0", c.between(0.4, 1.5), 12, 8, o)) }
+    let profile: Vec<(f64, f64)> = []
+    profile.push((c.between(0.4, 1.0), 0.0))
+    profile.push((c.between(0.2, 0.9), c.between(0.2, 0.8)))
+    profile.push((c.between(0.2, 0.8), c.between(0.9, 1.6)))
+    said(try s.add_revolve("p0", profile, 12, o))
+}
+
+priv fn faces_of(s: sculta.scene.Scene) -> u64 {
+    match s.try_get_part("p0") {
+        .Some(m) => m.faces.len(),
+        .None => 9999,
+    }
+}
+
+/// One seed part and ten operations, not strict: no NaN, and count what stays watertight.
+pub fn episode(mut c: Case, mut t: Tally) {
+    let s = sculta.scene.Scene.new()
+    match seed_part(mut c, mut s) {
+        .Some(msg) => {
+            c.bug("seed part refused: $msg")
+            return
+        }
+        .None => {}
+    }
+    s.checkpoint("start")
+    t.ops += 1
+    let axes: [u8; 3] = ['x', 'y', 'z']
+    for step in 0..10u64 {
+        t.ops += 1
+        let pick = c.below(13)
+        c.note("step $step op $pick")
+        let boolean = false
+        let mutating = true
+        let refusal: Option<str> = .None
+        if pick == 0 {
+            let by = sculta.math.v3(c.between(-1.0, 1.0), c.between(-1.0, 1.0), c.between(-1.0, 1.0))
+            let turn = sculta.math.v3(c.between(-45.0, 45.0), c.between(-45.0, 45.0), c.between(-45.0, 45.0))
+            let scale = sculta.math.v3(c.between(0.7, 1.4), c.between(0.7, 1.4), c.between(0.7, 1.4))
+            refusal = said(try s.transform("p0", by, turn, scale))
+        } else if pick == 1 {
+            let face = face_choice(mut c)
+            refusal = said(try s.extrude("p0", face, c.between(0.05, 0.5), .None))
+        } else if pick == 2 {
+            let face: sculta.selector.FaceSelector = if c.below(2) == 0 { .Top } else { .Bottom }
+            refusal = said(try s.inset("p0", face, c.between(0.03, 0.2), c.between(-0.1, 0.1)))
+        } else if pick == 3 {
+            let e = c.below(3)
+            let edges: sculta.selector.EdgeSelector = if e == 0 { .Vertical } else if e == 1 { .TopRim } else { .OuterRim }
+            refusal = said(try s.bevel("p0", edges, c.between(0.02, 0.12), 1 + c.below(2)))
+        } else if pick == 4 {
+            if faces_of(s) < 160 { refusal = said(try s.subsurf("p0", 1)) } else { mutating = false }
+        } else if pick == 5 {
+            if faces_of(s) < 400 { refusal = said(try s.shell("p0", c.between(0.05, 0.15), c.below(2) == 0)) } else { mutating = false }
+        } else if pick == 6 {
+            if faces_of(s) < 1500 {
+                boolean = true
+                let _ = add_random_tool(mut c, mut s, "tool")
+                let k = c.below(3)
+                let op: sculta.boolean.BoolOp = if k == 0 { .Union } else if k == 1 { .Difference } else { .Intersect }
+                refusal = said(try s.boolean_parts("p0", "tool", op, false))
+            } else { mutating = false }
+        } else if pick == 7 {
+            refusal = said(try s.align_bottom_z("p0", c.between(-1.0, 1.0)))
+        } else if pick == 8 {
+            mutating = false
+            s.checkpoint("mid")
+        } else if pick == 9 {
+            mutating = false
+            let _ = try s.rollback("start")
+        } else if pick == 10 {
+            mutating = false
+            let _ = try s.undo()
+        } else if pick == 11 {
+            if faces_of(s) < 400 { refusal = said(try s.mirror("p0", axes[c.below(3)], false)) } else { mutating = false }
+        } else {
+            mutating = false
+            if s.observe(0.1, .None).text.len() == 0 { c.bug("empty observation") }
+        }
+        if !clean(mut c, refusal) { continue }
+        match try s.get_part("p0") {
+            .Err(e) => c.bug(e.text()),
+            .Ok(m) => {
+                c.feed_mesh(m)
+                let inv = sculta.invariants.MeshInvariants.compute(m)
+                if inv.nan_verts != 0 { c.bug("NaN vertex at step $step") }
+                if mutating && inv.faces > 0 {
+                    let ok = inv.watertight && inv.consistent_winding && inv.non_manifold_edges == 0
+                    t.checks += 1
+                    if ok { t.closed += 1 }
+                    if boolean {
+                        t.booleans += 1
+                        if ok { t.closed_booleans += 1 }
+                    }
+                }
+            }
+        }
+    }
+    let _ = axes
+}
+
+priv fn mutate(mut c: Case, base: [u8]) -> Vec<u8> {
+    let buf: Vec<u8> = []
+    for b in base { buf.push(b) }
+    let how = c.below(5)
+    c.note("mutation $how")
+    if how == 0 {
+        let cut = c.below(if buf.len() > 0 { buf.len() } else { 1 })
+        let short: Vec<u8> = []
+        for i in 0..cut { short.push(buf[i]) }
+        return short
+    }
+    if how == 1 {
+        for _ in 0..1 + c.below(8) {
+            if buf.len() > 0 {
+                let i = c.below(buf.len())
+                buf[i] = buf[i] ^ (1u8 << c.below(8).to_u8())
+            }
+        }
+    } else if how == 2 {
+        if buf.len() >= 4 {
+            let off = c.below(buf.len() - 3)
+            let patterns: [u32; 6] = [0, 1, 4294967295, 2143289344, 2139095040, 1073741824]
+            let p = patterns[c.below(6)]
+            for k in 0..4u64 { buf[off + k] = (p >> (8 * k).to_u32() & 255).to_u8() }
+        }
+    } else if how == 3 {
+        if buf.len() > 0 {
+            let a = c.below(buf.len())
+            let b = std.num.min(a + 1 + c.below(32), buf.len())
+            for i in a..b { buf.push(buf[i]) }
+        }
+    } else {
+        let noise: Vec<u8> = []
+        for _ in 0..c.below(512) { noise.push((c.next() & 255).to_u8()) }
+        return noise
+    }
+    buf
+}
+
+/// Damaged and random files: a clean error or a mesh with finite vertices and valid indices.
+pub fn fuzz_import(mut c: Case) {
+    let formats = ["obj", "stl", "glb", "gltf", "3mf", "ply", "off"]
+    let which = c.below(7)
+    let ext = formats[which]
+    let source = sculta.primitives.make_box(2.0, 1.5, 1.0, 1)
+    match try sculta.export.export_mesh_bytes(source, ext) {
+        .Err(e) => c.bug("export $ext: ${e.msg}"),
+        .Ok(valid) => {
+            c.note("format $ext")
+            let bytes = mutate(mut c, valid.view_of())
+            match try sculta.import.import_mesh_bytes(bytes.view_of(), ext) {
+                .Err(e) => c.feed_str(e.msg),
+                .Ok(m) => {
+                    c.feed_mesh(m)
+                    let fault = valid_fault(m)
+                    if fault.len() > 0 { c.bug("$ext: $fault") }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,340 @@
+/// The command line. Files go to a folder the test runner removes.
+namespace sculta.print
+
+priv const TABLE: str = "p = box(0.012, 0.030, 0.030, z0=0) | add(box(0.060, 0.060, 0.008, z0=0.028))"
+
+priv fn temp_dir() -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } { std.r#test.TempDir.with_prefix("sculta-print")?.keep().replace("\\", "/") }
+priv fn put(dir: str, name: str, text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$dir/$name"
+    std.sys.write_text(path, text)?
+    path
+}
+/// Exit status of a script on standard input, checked with `--json`, and the report.
+priv fn check_text(src: str, more: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let args: Vec<str> = ["check", "-", "--json"]
+    for a in more { args.push(a.clone()) }
+    cli_on(args, std.bytes.of_str(src))
+}
+
+test "cli: help, version and wrong requests" {
+    provide { std.sys.Host } {
+        let (a, help) = cli(["--help"])
+        assert a == 0 && help.contains("check") && help.contains("orient") && help.contains("export")
+        let (b, version) = cli(["--version"])
+        assert b == 0 && version.contains("sculta-print")
+        assert cli(["bogus_cmd"]).0 == 2 && cli(["check", "--unknown-flag", "foo.sculta"]).0 == 2
+    }
+}
+
+test "cli: profiles" {
+    provide { std.sys.Host } {
+        let (s, all) = cli(["profiles", "--json"])
+        assert s == 0 && jlen(all, "printers") == 20 && jlen(all, "materials") == 9 && jlen(all, "heat_inserts") == 6
+        for c in [("fdm", 16u64), ("sla", 3), ("msla", 3), ("sls", 1)] {
+            let (ok, some) = cli(["profiles", "--tech", c.0.clone(), "--json"])
+            assert ok == 0 && jlen(some, "printers") == c.1
+        }
+        assert cli(["profiles", "--tech=invalid"]).0 == 2
+    }
+}
+
+test "cli: check reads every format, scales, draws and exits as told" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let box = put(dir, "box.sculta", "p = box(0.04, 0.03, 0.02, z0=0)")?
+        let (ok, report) = cli(["check", box.clone(), "--printer", "bambu_x1c", "--material", "PLA", "--json"])
+        assert ok == 0 && jat(report, "printable") == "true"
+        let (two, scaled) = cli(["check", box.clone(), "--unit", "m", "--scale", "2.0", "--json"])
+        assert two == 0 && close_to(jnum(scaled, "stats.size_mm.0"), 80.0, 0.1) && close_to(jnum(scaled, "stats.size_mm.1"), 60.0, 0.1) && close_to(jnum(scaled, "stats.size_mm.2"), 40.0, 0.1)
+        let (st, colours) = check_text("combo = (box(0.03, 0.03, 0.01, z0=0) | mat(\"r\", color=(0.9,0.1,0.1))) | add(box(0.02, 0.02, 0.01, z0=0.009) | mat(\"b\", color=(0.1,0.2,0.9)))", ["--printer=bambu_x1c"])
+        assert st == 0 && jnum(colours, "ams_swaps") > 0.0 && jnum(colours, "purge_grams") > 0.0
+        for ext in ["stl", "obj", "glb"] {
+            std.sys.Fs.write("$dir/part.$ext", sculta.export.export_mesh_bytes_with_unit(block(40.0, 30.0, 20.0, 0.0, 0.0, 10.0), ext, .Millimeter)?)?
+            assert cli(["check", "$dir/part.$ext", "--unit", "auto", "--json"]).0 == 0
+        }
+        let table = put(dir, "t.sculta", TABLE)?
+        let (bad, failed) = cli(["check", table, "--heatmap", "$dir/h.png", "--json"])
+        assert bad == 3 && jat(failed, "printable") == "false" && png_size(std.sys.Fs.read("$dir/h.png")?).0 > 0
+        for wrong in [["--printer", "no_such_printer"], ["--material", "no_such_mat"], ["--unit", "km"], ["--scale", "-1.0"], ["--scale", "0"], ["--scale", "abc"]] {
+            assert cli(["check", box.clone(), wrong[0].clone(), wrong[1].clone()]).0 == 2
+        }
+        assert cli(["check"]).0 == 2 && cli(["check", "$dir/missing.stl"]).0 == 1
+        assert cli(["check", put(dir, "empty.stl", "")?]).0 == 1
+        assert cli(["check", box.clone(), "--heatmap", "$dir/no_folder/h.png"]).0 == 1
+    }
+}
+
+test "cli: orient and export write every format" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let table = put(dir, "t.sculta", TABLE)?
+        for ext in ["stl", "glb", "3mf", "step"] {
+            let (s, out) = cli(["orient", table.clone(), "--out", "$dir/o.$ext", "--json"])
+            assert s == 0 && jat(out, "rotated_from_input") == "true" && jat(out, "report.printable") == "true" && std.sys.Fs.exists("$dir/o.$ext")?
+        }
+        assert cli(["check", "$dir/o.stl", "--unit", "mm", "--json"]).0 == 0
+        let multi = put(dir, "multi.sculta", "base = box(0.060, 0.040, 0.015, at=(-0.04, 0, 0), z0=0) | mat(\"a\", color=(0.2,0.3,0.8))\nmodbox = box(0.020, 0.020, 0.010, at=(0.04, 0, 0), z0=0) | mat(\"b\", color=(0.9,0.2,0.2))")?
+        let (a, whole) = cli(["export", multi.clone(), "--orient", "--modifier", "modbox", "--out", "$dir/m.3mf", "--json"])
+        assert a == 0 && jnum(whole, "parts") == 2.0 && jat(whole, "oriented") == "true" && zip_list(std.sys.Fs.read("$dir/m.3mf")?).len() == 8
+        assert cli(["export", multi.clone(), "--no-thumbnail", "--out", "$dir/n.3mf", "--json"]).0 == 0
+        let names = zip_list(std.sys.Fs.read("$dir/n.3mf")?)
+        assert names.len() == 7 && !names.contains("8 Metadata/plate_1.png")
+        assert cli(["export", multi.clone(), "--out", "$dir/m.step", "--json"]).0 == 0
+        assert std.sys.Fs.read_text("$dir/m.step")?.contains("SI_UNIT(.MILLI.,.METRE.)")
+        assert cli(["export", multi.clone()]).0 == 2 && cli(["export", multi, "--out", "$dir/bad.xyz"]).0 == 1
+        let (n, why) = cli(["export", table, "--out", "$dir/noext"])
+        assert n == 1 && why.contains("unsupported output format '<none>'")
+    }
+}
+
+priv fn ascii_box() -> str {
+    let o = "solid\n"
+    for t in [
+        "0 0 0 20 20 0 20 0 0", "0 0 0 0 20 0 20 20 0", "0 0 20 20 0 20 20 20 20", "0 0 20 20 20 20 0 20 20", "0 0 0 20 0 0 20 0 20", "0 0 0 20 0 20 0 0 20",
+        "0 20 0 20 20 20 20 20 0", "0 20 0 0 20 20 20 20 20", "0 0 0 0 0 20 0 20 20", "0 0 0 0 20 20 0 20 0", "20 0 0 20 20 0 20 20 20", "20 0 0 20 20 20 20 0 20",
+    ] {
+        let n = t.split(" ")
+        o.push("facet normal 0 0 0\nouter loop\nvertex ${n[0]} ${n[1]} ${n[2]}\nvertex ${n[3]} ${n[4]} ${n[5]}\nvertex ${n[6]} ${n[7]} ${n[8]}\nendloop\nendfacet\n")
+    }
+    o.push("endsolid\n")
+    o
+}
+
+test "cli: what comes on standard input is recognised" {
+    provide { std.sys.Host } {
+        let obj = std.text.from_utf8_slice(sculta.export.export_mesh_bytes(block(20.0, 20.0, 20.0, 0.0, 0.0, 10.0), "obj")?)?
+        let (a, r) = check_text(obj, ["--unit", "mm"])
+        assert a == 0 && jat(r, "printable") == "true"
+        assert check_text(ascii_box(), ["--unit", "mm"]).0 == 0
+        let (b, s) = check_text("# Created by Blender (3.6.0)\n# units = mm | export (v2)\no box(1)\ng part=1\n$obj", ["--unit", "mm"])
+        assert b == 0 && jat(s, "printable") == "true"
+        let cut: Vec<u8> = Vec.filled(80, 0)
+        push_le32(mut cut, 10)
+        let (c, why) = cli_on(["check", "-", "--json"], cut)
+        assert c == 1 && why.contains("invalid or empty mesh")
+        let open = [
+            "# Created by Blender (3.6.0)\n# units = mm\no box(1)\nv 0 0 0\nv 10 0 0\nv 0 10 0\nf 1 2 3\n",
+            "SOLID cube\n  FACET normal 0 0 -1\n    outer loop\n      vertex 0 0 0\n      vertex 20 20 0\n      vertex 20 0 0\n    endloop\n  endfacet\nENDSOLID cube\n",
+            "v 0 0 0 # pt (0,0,0)\nv 20 0 0 # x=20\nv 0 20 0 # y=20\nf 1 2 3\n",
+        ]
+        for o in open {
+            let (code, t) = check_text(o, ["--unit", "mm"])
+            assert code == 3 && jstr(t, "checks.watertight") == "fail"
+        }
+        for src in ["v = box(0.02, 0.02, 0.02, z0=0)\nv", "o = box(0.02, 0.02, 0.02, z0=0)\no", "# v 0 0 0\nbox(0.02, 0.02, 0.02, z0=0)", "solid = box(0.02, 0.02, 0.02, z0=0)\nfacet = box(0.02, 0.02, 0.02, at=(0.03,0,0), z0=0)"] { assert check_text(src, []).0 == 0 }
+        let (d, no) = check_text("solid facet = box(0.02, 0.02, 0.02, z0=0)", [])
+        assert d == 1 && no.contains("sculta-lang evaluation error")
+    }
+}
+
+test "cli: limits of layer height and nozzle" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let box = put(dir, "box.sculta", "b = box(0.02, 0.02, 0.02, z0=0)")?
+        let table = put(dir, "t.sculta", TABLE)?
+        for h in ["0.005", "1.2"] {
+            assert cli(["check", box.clone(), "--layer-height", h.clone(), "--json"]).0 == 0
+            assert cli(["check", table.clone(), "--layer-height", h.clone(), "--json"]).0 == 3
+            let (s, o) = cli(["orient", table.clone(), "--layer-height", h.clone(), "--json"])
+            assert s == 0 && jat(o, "rotated_from_input") == "true"
+            assert cli(["export", table.clone(), "--orient", "--layer-height", h.clone(), "--out", "$dir/$h.3mf", "--json"]).0 == 0
+            assert zip_list(std.sys.Fs.read("$dir/$h.3mf")?).len() == 8
+        }
+        for h in ["0.0049", "0.0001", "1.21", "1.26", "1.5", "2.0", "1000"] {
+            assert cli(["check", box.clone(), "--layer-height", h.clone()]).0 == 2 && cli(["orient", table.clone(), "--layer-height", h.clone()]).0 == 2
+        }
+        for n in ["0.05", "5.0"] { assert cli(["check", box.clone(), "--nozzle", n.clone(), "--json"]).0 == 0 && cli(["orient", table.clone(), "--nozzle", n.clone(), "--json"]).0 == 0 }
+        for n in ["0.049", "5.01", "100", "1e-12"] { assert cli(["check", box.clone(), "--nozzle", n.clone()]).0 == 2 }
+    }
+}
+
+test "cli: an oriented cone passes when it is read again" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let (a, o) = cli(["orient", put(dir, "c.sculta", "part = cone(0.010, 0.040, 0.020, z0=0)\n")?, "--out", "$dir/c.stl", "--json"])
+        assert a == 0 && jat(o, "rotated_from_input") == "true"
+        let (b, r) = cli(["check", "$dir/c.stl", "--unit", "mm", "--printer", "bambu_x1c", "--json"])
+        assert b == 0 && jat(r, "printable") == "true" && jstr(r, "checks.wall_thickness") == "pass" && jat(r, "issues") == "[]"
+    }
+}
+
+test "cli: hostile files and shapes" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let x1c = ["--printer", "bambu_x1c", "--material", "PLA"]
+        let (a, r) = check_text("p = box(0.010, 0.020, 0.020, at=(0.005, 0.010, 0.010))\n  | add(box(0.010, 0.010, 0.020, at=(0.025, 0.010, 0.010)))\n  | add(box(0.040, 0.020, 0.005, at=(0.020, 0.010, 0.0225)))\n", x1c)
+        assert a == 3 && jat(r, "printable") == "false" && jstr(r, "checks.bridges") == "fail" && jnum(r, "stats.unsupported_ceiling_count") > 0.0
+        let zero: Vec<u8> = Vec.filled(36, 0)
+        for text in [FAR_OFFSET_GLB, HUGE_COUNT_GLB] {
+            std.sys.Fs.write("$dir/x.glb", glb_of(text, zero))?
+            assert cli(["check", "$dir/x.glb", "--json"]).0 == 1
+            assert jat(rpc_call("print_check", "{\"input\":${quoted("$dir/x.glb")}}", []), "result.isError") == "true"
+        }
+        let far = put(dir, "far.obj", "v 0 0 0\nv 1e308 0 0\nv 0 1e308 0\nf 1 2 3\n")?
+        assert cli(["check", far.clone(), "--unit", "m", "--json"]).0 == 1 && cli(["export", far, "--out", "$dir/far.3mf", "--json"]).0 == 1
+        assert cli(["export", put(dir, "line.obj", "v 0 0 0\nv 10 0 0\nv 20 0 0\nf 1 2 3\n")?, "--out", "$dir/line.3mf", "--json"]).0 == 1
+        let (n, needle) = check_text("p = cone(0.005, 0.0001, 0.040, segs=3, z0=0)\n", x1c)
+        assert n == 3 && jstr(needle, "checks.wall_thickness") == "fail"
+        let (b, broad) = check_text("p = cone(0.020, 0.005, 0.020, segs=3, z0=0)\n", x1c)
+        assert b == 0 && jstr(broad, "checks.wall_thickness") == "pass"
+    }
+}
+
+/// Export a script from standard input. The summary and the file.
+priv fn export_text(src: str, ext: str, more: [str]) -> (str, Vec<u8>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let path = "${temp_dir()?}/model.$ext"
+    let args: Vec<str> = ["export", "-", "--json", "--out", path.clone()]
+    for a in more { args.push(a.clone()) }
+    let (_, out) = cli_on(args, std.bytes.of_str(src))
+    (out, std.sys.Fs.read(path)?)
+}
+
+test "cli: placed copies survive check, orientation and export" {
+    provide { std.sys.Host } {
+        let pins = "_pin=box(2,2,2)\ninst(_pin,at=[(20,0,0),(40,0,0)],name=\"pin\")"
+        let whole = "body=box(10,10,10)\n$pins"
+        assert jat(check_text(whole, ["--unit", "mm"]).1, "stats.size_mm") == "[46.0,10.0,10.0]"
+        for c in [(whole.clone(), 3.0f64, 92.0f64), (pins.clone(), 2.0, 44.0)] {
+            let (sum, b) = export_text(c.0, "obj", ["--unit", "mm", "--scale", "2", "--orient"])?
+            let s = sculta.import.import_mesh_bytes(b, "obj")?.aabb().size()
+            assert jnum(sum, "parts") == c.1 && close_to(s.x.max(s.y).max(s.z), c.2, 1e-5)
+        }
+    }
+}
+
+test "cli: units of scripts and of GLB" {
+    provide { std.sys.Host } {
+        for c in [("mm", 10.0f64), ("cm", 100.0), ("in", 254.0), ("ft", 3048.0), ("um", 0.01)] {
+            let (sum, b) = export_text("units(\"${c.0}\")\np=box(10,1,1)", "stl", [])?
+            assert jstr(sum, "unit.source_unit") == c.0 && close_to(sculta.import.import_mesh_bytes(b, "stl")?.aabb().size().x, c.1, 1e-5)
+        }
+        let (own, _) = export_text("units(\"cm\")\np=box(10,1,1)", "stl", ["--unit", "mm", "--scale", "2"])?
+        assert jat(own, "size_mm") == "[20.0,2.0,2.0]"
+        let (_, r) = cli_on(["check", "-", "--json"], sculta.export.export_mesh_bytes(sculta.primitives.make_box(3.0, 0.1, 0.1, 1), "glb")?)
+        assert jnum(r, "stats.size_mm.0") == 3000.0 && jstr(r, "checks.build_volume") == "fail"
+        for c in [("p=box(0.01,0.01,0.01)", 0.01f64), ("a=box(0.01,0.01,0.01)\nb=box(0.01,0.01,0.01,at=(0.03,0,0))", 0.04)] {
+            let (_, b) = export_text(c.0, "glb", [])?
+            assert close_to(sculta.import.read_glb_bytes(b)?.aabb().size().x, c.1, 1e-7)
+        }
+    }
+}
+
+test "cli: STEP keeps cavities and separate solids" {
+    provide { std.sys.Host } {
+        for c in [("p=box(4,4,4) | cut(box(2,2,2))", 0u64, 1u64), ("p=box(1,1,1) | array(2,(3,0,0))", 2, 0)] {
+            let (_, b) = export_text(c.0, "step", ["--unit", "mm"])?
+            let s = std.text.from_utf8_slice(b)?
+            assert s.contains("SI_UNIT(.MILLI.,.METRE.)") && count_of(s, "=CLOSED_SHELL(") == c.1 + 2 * c.2
+            assert count_of(s, "=MANIFOLD_SOLID_BREP(") == c.1 && count_of(s, "=BREP_WITH_VOIDS(") == c.2 && count_of(s, "=ORIENTED_CLOSED_SHELL(") == c.2
+        }
+    }
+}
+
+test "cli: how much a report tells" {
+    provide { std.sys.Host } {
+        let ball = "units(\"mm\")\ns = sphere(20, segs=64, z0=0)\n"
+        let (a, brief) = check_text(ball, [])
+        assert a == 3 && jat(brief, "face_severities") == "" && jlen(brief, "issues") > 0 && !brief.contains("affected_faces")
+        let (b, full) = check_text(ball, ["--include-faces"])
+        assert b == 3 && jlen(full, "face_severities") > 100 && brief.len() * 4 < full.len()
+        let (c, short) = check_text(ball, ["--detail", "summary"])
+        assert c == 3 && jat(short, "printable") == "false" && jnum(short, "issue_count") >= 1.0 && jat(short, "issues") == "" && short.len() < brief.len()
+        assert check_text(ball, ["--detail", "verbose"]).0 == 2
+        assert jstr(export_text("units(\"mm\")\np = box(40, 20, 10, z0=0)\n", "glb", [])?.0, "output_unit") == "m"
+        assert jstr(export_text("units(\"mm\")\np = box(40, 20, 10, z0=0)\n", "3mf", [])?.0, "output_unit") == "mm"
+    }
+}
+
+test "cli: a clean box on every printer, and pairs that do not fit" {
+    provide { std.sys.Host } {
+        let m = load_script("part = box(0.04, 0.03, 0.02, z0=0)", "box", [])?.scaled_to_mm(1000.0)?
+        for p in list_printers(.None) { assert m.audit(p, default_material_for_printer(p), DfmOptions {}).printable }
+        for c in [("bambu_x1c", "PLA"), ("bambu_x1c", "PETG"), ("bambu_x1c", "ABS"), ("bambu_x1c", "ASA"), ("bambu_x1c", "TPU"), ("bambu_x1c", "PA_CF"), ("elegoo_saturn_4_ultra", "RESIN_STD"), ("elegoo_saturn_4_ultra", "RESIN_TOUGH"), ("formlabs_fuse_1p", "SLS_PA12")] { assert look_input(m, c.0, c.1)?.printable }
+        for c in [("bambu_a1_mini", "ABS"), ("bambu_a1_mini", "PA_CF")] { assert look_input(m, c.0, c.1)?.status(.MaterialAndSwaps) == .Warn }
+        for c in [("elegoo_mars_5_ultra", "PLA"), ("bambu_p1s", "SLS_PA12")] {
+            let r = look_input(m, c.0, c.1)?
+            assert !r.printable && r.status(.MaterialAndSwaps) == .Fail
+        }
+        let left = load_script("units(\"mm\")\npart = box(20, 20, 5, at=(12, 50, 2.5))", "left", [])?
+        let (one, pla) = resolve_profiles("bambu_x2d", .None)?
+        let (dual, _) = resolve_profiles("bambu_x2d_dual", .None)?
+        assert left.audit(one, pla, DfmOptions { plate_center_xy: false }).printable
+        let r = left.audit(dual, pla, DfmOptions { plate_center_xy: false })
+        assert !r.printable && mentions(r, .BuildVolume, "left_nozzle_only_zone")
+        for src in ["box(245, 40, 10, z0=0)", "box(30, 30, 259, z0=0)"] {
+            let l = load_script("units(\"mm\")\npart = $src", "x", [])?
+            assert l.audit(one, pla, DfmOptions {}).printable && !l.audit(dual, pla, DfmOptions {}).printable
+        }
+        let (o, res) = load_script("units(\"mm\")\npart = box(20, 20, 5)", "small", [])?.auto_orient(dual, pla, DfmOptions {})?
+        assert close_to(o.aabb().center().x, 138.25, 1e-3) && res.report.printable
+    }
+}
+
+test "cli: bosses for every heat-set insert" {
+    provide { std.sys.Host } {
+        for h in list_heat_inserts() {
+            let tall = h.blind_depth_mm + 2.0
+            let src = "units(\"mm\")\nboss = cyl(${h.min_boss_od_mm * 0.5}, $tall, segs=48, z0=0) | cut(cyl(${h.pilot_hole_mm * 0.5}, ${h.blind_depth_mm}, segs=48, at=(0, 0, 2.0)))"
+            let r = look_input(load_script(src, h.id, [])?, "voron_24_300", "ABS")?
+            assert r.printable && r.status(.Watertight) == .Pass && r.status(.WallThickness) == .Pass && close_to(r.stats.size_mm[2], tall, 0.1)
+        }
+    }
+}
+
+priv fn status_of(src: str, printer: str, material: str, c: Check) -> CheckStatus needs { std.sys.Fs, std.sys.Clock } fails { PrintError } { look_input(load_script(src, "p", [])?.scaled_to_mm(1000.0)?, printer, material)?.status(c) }
+
+test "cli: every check passes and fails on scripts" {
+    provide { std.sys.Host } {
+        let open = block(30.0, 30.0, 20.0, 0.0, 0.0, 10.0)
+        let _ = open.faces.pop()?
+        assert look(via_stl(open)?, "bambu_x1c", "PLA")?.status(.Watertight) == .Fail
+        assert status_of("p = box(0.254, 0.254, 0.010, z0=0)", "bambu_p1s", "PLA", .BuildVolume)? == .Fail
+        assert status_of("p = box(0.320, 0.040, 0.020, z0=0)", "bambu_h2d_single", "PLA", .BuildVolume)? == .Pass
+        assert status_of("p = box(0.320, 0.040, 0.020, z0=0)", "bambu_h2d_dual", "PLA", .BuildVolume)? == .Fail
+        let steep = via_stl(cone(5.0, 30.0, 10.0, 32))?
+        assert look(steep, "bambu_a1_mini", "PLA")?.status(.Overhangs) == .Fail && look(steep, "formlabs_fuse_1p", "SLS_PA12")?.status(.Overhangs) == .Pass
+        let mild = via_stl(cone(10.0, 21.1, 10.0, 32))?
+        assert look(mild, "bambu_a1", "PLA")?.status(.Overhangs) != .Pass
+        assert look_with(mild, "prusa_mk4s", "PLA", DfmOptions { overhang_deg: .Some(55.0) })?.status(.Overhangs) == .Pass
+        assert status_of("p = box(0.04, 0.04, 0.01, z0=0) | add(box(0.01, 0.01, 0.01, at=(0, 0, 0.03)))", "bambu_x1c", "PLA", .FloatingIslands)? == .Fail
+        assert status_of("p = box(0.010, 0.020, 0.020, at=(-0.011, 0, 0), z0=0) | add(box(0.010, 0.020, 0.020, at=(0.011, 0, 0), z0=0)) | add(box(0.032, 0.020, 0.005, z0=0.019))", "bambu_x1c", "PLA", .Bridges)? == .Pass
+        assert status_of("p = box(0.010, 0.020, 0.022, at=(-0.013, 0, 0), z0=0) | add(box(0.010, 0.020, 0.022, at=(0.013, 0, 0), z0=0)) | add(box(0.062, 0.020, 0.004, at=(0.013, 0, 0), z0=0.021))", "bambu_a1_mini", "PLA", .Bridges)? == .Fail
+        assert status_of("p = box(0.03, 0.03, 0.02, z0=0) | shell(0.0003, open_top=true)", "bambu_x1c", "PLA", .WallThickness)? == .Fail
+        assert status_of("p = box(0.03, 0.03, 0.02, z0=0) | shell(0.002, open_top=true)", "bambu_x1c", "PLA", .WallThickness)? == .Pass
+        let tip = "p = box(0.010, 0.010, 0.040, at=(0, 0, 0), z0=0) | add(box(0.060, 0.010, 0.010, at=(0.025, 0, 0), z0=0.035))"
+        assert status_of(tip, "bambu_a1_mini", "PLA", .BedAdhesion)? == .Fail && status_of(tip, "formlabs_fuse_1p", "SLS_PA12", .BedAdhesion)? == .Pass
+        let two = "a = box(0.03, 0.03, 0.02, z0=0)\nb = box(0.03, 0.03, 0.02, at=("
+        assert status_of("${two}0.01, 0, 0), z0=0)", "bambu_x1c", "PLA", .Clearance)? == .Fail
+        assert status_of("${two}0.0303, 0, 0), z0=0)", "formlabs_fuse_1p", "SLS_PA12", .Clearance)? != .Pass
+        assert status_of("${two}0.0308, 0, 0), z0=0)", "formlabs_fuse_1p", "SLS_PA12", .Clearance)? == .Pass
+        let c = load_script("combo = (box(0.03, 0.03, 0.01, z0=0) | mat(\"red\", color=(0.9,0.1,0.1))) | add(box(0.02, 0.02, 0.01, z0=0.009) | mat(\"blue\", color=(0.1,0.2,0.9))) | add(box(0.01, 0.01, 0.01, z0=0.018) | mat(\"white\", color=(0.95,0.95,0.95)))", "ams", [])?.scaled_to_mm(1000.0)?
+        let x = look_input(c, "bambu_x1c", "PLA")?
+        assert x.stats.unique_materials == 3 && x.stats.ams_swap_count > 0 && look_input(c, "prusa_xl", "PLA")?.stats.purge_mass_g < x.stats.purge_mass_g
+    }
+}
+
+test "cli: heatmap, orientation and files of two parts" {
+    provide { std.sys.Host } {
+        let (p, f) = resolve_profiles("bambu_x1c", .None)?
+        let clean = load_script("b = box(0.04, 0.03, 0.02, z0=0)", "clean", [])?.scaled_to_mm(1000.0)?
+        let bad = load_script(TABLE, "t", [])?.scaled_to_mm(1000.0)?
+        let r = bad.audit(p, f, DfmOptions {})
+        assert !r.printable
+        let a = render_heatmap_png(clean.merged(), clean.audit(p, f, DfmOptions {}).face_severities, 256)?
+        let b = render_heatmap_png(bad.merged(), r.face_severities, 256)?
+        assert png_size(a).0 == 256 && png_size(b).1 == 256 && a != b
+        let (o, res) = bad.auto_orient(p, f, DfmOptions {})?
+        assert res.rotated && res.report.printable && o.aabb().min.z.abs() < 1e-6
+        let two = load_script("base = box(0.012, 0.030, 0.030, at=(-0.05, 0, 0), z0=0) | add(box(0.060, 0.060, 0.008, at=(-0.05, 0, 0.028))) | mat(\"dark\", color=(0.2,0.2,0.25))\nlid = box(0.060, 0.050, 0.006, at=(0.05, 0, 0), z0=0) | mat(\"orange\", color=(0.95,0.4,0.1))", "enclosure", [])?.scaled_to_mm(1000.0)?
+        let before = look_input(two, "bambu_p1s", "PLA")?
+        let (p1s, pla) = resolve_profiles("bambu_p1s", .None)?
+        let (t, tr) = two.auto_orient(p1s, pla, DfmOptions {})?
+        assert two.part_count() == 2 && t.part_count() == 2 && t.aabb().min.z.abs() < 1e-6
+        assert close_to(before.stats.min_part_clearance_mm ?? -1.0, tr.report.stats.min_part_clearance_mm ?? -1.0, 0.05)
+        let names = zip_list(t.export_3mf(p1s, pla, Export3mfOptions { part_name: "enclosure", modifier_parts: ["lid"] })?)
+        assert names.len() == 8
+        for n in ALL_FILES { assert names.contains("8 $n") }
+        let s = step_text(t.merged(), 1.0)?
+        for w in ["SI_UNIT(.MILLI.,.METRE.)", "CLOSED_SHELL", "MANIFOLD_SOLID_BREP"] { assert s.contains(w) }
+    }
+}

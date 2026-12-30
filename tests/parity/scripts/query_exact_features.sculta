@@ -1,0 +1,4 @@
+soft = box(3,2,1) | subsurf(2)
+left = soft | decimate(target_faces=120)
+features(left)
+facts(left)

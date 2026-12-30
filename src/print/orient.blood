@@ -1,0 +1,486 @@
+/// Search for the best side to print on: the current one, the axes, the largest flat regions, and
+/// the facets of the convex hull.
+namespace sculta.print
+
+pub struct OrientCandidate {
+    pub index: u64
+    pub source: str
+    /// Which way of the input ends up on the bed.
+    pub down: sculta.math.Vec3
+    pub yaw_deg: f64
+    pub rotation_deg: [f64; 3]
+    pub rot: [[f64; 3]; 3]
+    pub score: f64
+    pub printable_fast: bool
+    pub build_volume_ok: bool
+    pub bed_adhesion_ok: bool
+    pub critical_count: u64
+    pub warning_count: u64
+    pub support_volume: f64
+    pub stats: PrintStats
+}
+
+pub struct OrientResult {
+    pub mesh: sculta.mesh.PolyMesh
+    /// Applied after the rotation.
+    pub shift: sculta.math.Vec3
+    pub report: DfmReport
+    pub best: u64
+    pub rotated: bool
+    pub candidates: Vec<OrientCandidate>
+}
+
+pub fn OrientCandidate.json(c: OrientCandidate, mut j: J) {
+    j.obj()
+    j.kint("index", c.index)
+    j.kstr("source", c.source)
+    j.knums("down_direction", c.down.to_array())
+    j.knum("z_yaw_deg", c.yaw_deg)
+    j.knums("rotation_deg", c.rotation_deg)
+    j.key("rotation_matrix")
+    j.arr()
+    for row in c.rot {
+        j.arr()
+        for x in row { j.num(x) }
+        j.end_arr()
+    }
+    j.end_arr()
+    j.knum("score", c.score)
+    j.kbool("printable_fast", c.printable_fast)
+    j.kbool("build_volume_ok", c.build_volume_ok)
+    j.kbool("bed_adhesion_ok", c.bed_adhesion_ok)
+    j.kint("critical_count", c.critical_count)
+    j.kint("warning_count", c.warning_count)
+    j.kint("floating_island_count", c.stats.floating_island_count)
+    j.kint("unsupported_ceiling_count", c.stats.unsupported_ceiling_count)
+    j.knum("overhang_area_mm2", c.stats.overhang_area_mm2)
+    j.knum("support_volume_proxy_mm3", c.support_volume)
+    j.knum("bed_contact_area_mm2", c.stats.bed_contact_area_mm2)
+    j.knum("height_to_width_ratio", c.stats.height_to_width_ratio)
+    j.knum("z_height_mm", c.stats.size_mm[2])
+    j.kint("ams_swap_count", c.stats.ams_swap_count)
+    j.knum("purge_mass_g", c.stats.purge_mass_g)
+    j.end()
+}
+
+pub fn apply_rot(r: [[f64; 3]; 3], v: sculta.math.Vec3) -> sculta.math.Vec3 {
+    sculta.math.v3(r[0][0] * v.x + r[0][1] * v.y + r[0][2] * v.z, r[1][0] * v.x + r[1][1] * v.y + r[1][2] * v.z, r[2][0] * v.x + r[2][1] * v.y + r[2][2] * v.z)
+}
+
+priv fn from_columns(x: sculta.math.Vec3, y: sculta.math.Vec3, z: sculta.math.Vec3) -> [[f64; 3]; 3] {
+    [[x.x, y.x, z.x], [x.y, y.y, z.y], [x.z, y.z, z.z]]
+}
+
+/// Rotation that points unit `down` to -Z.
+priv fn rotation_down(down: sculta.math.Vec3) -> [[f64; 3]; 3] {
+    let c = -down.z
+    if c > 1.0 - 1e-12 { return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] }
+    if c < -1.0 + 1e-12 { return [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]] }
+    let v = down.cross(sculta.math.v3(0.0, 0.0, -1.0))
+    let k = (1.0 - c) / v.len_sq()
+    from_columns(turned(v, k, sculta.math.X), turned(v, k, sculta.math.Y), turned(v, k, sculta.math.v3(0.0, 0.0, 1.0)))
+}
+priv fn turned(v: sculta.math.Vec3, k: f64, e: sculta.math.Vec3) -> sculta.math.Vec3 {
+    let c = v.cross(e)
+    e.add(c).add_scaled(v.cross(c), k)
+}
+
+priv fn yawed(r: [[f64; 3]; 3], deg: f64) -> [[f64; 3]; 3] {
+    if deg.abs() <= 1e-12 { return r }
+    let a = sculta.math.to_radians(deg)
+    from_columns(
+        sculta.math.v3(r[0][0], r[1][0], r[2][0]).rotate_z(a), sculta.math.v3(r[0][1], r[1][1], r[2][1]).rotate_z(a),
+        sculta.math.v3(r[0][2], r[1][2], r[2][2]).rotate_z(a),
+    )
+}
+
+priv fn clean_deg(rad: f64) -> f64 {
+    let d = sculta.math.to_degrees(rad)
+    if d.abs() < 1e-9 { 0.0 } else { d }
+}
+
+/// Angles for `rotate_euler_xyz_deg`.
+priv fn euler_deg(r: [[f64; 3]; 3]) -> [f64; 3] {
+    let b = (-r[2][0]).max(-1.0).min(1.0).asin()
+    if b.cos().abs() > 1e-8 { return [clean_deg(std.f64.atan2(r[2][1], r[2][2])), clean_deg(b), clean_deg(std.f64.atan2(r[1][0], r[0][0]))] }
+    let a = std.f64.atan2(if r[2][0] < 0.0 { r[0][1] } else { -r[0][1] }, r[1][1])
+    [clean_deg(a), clean_deg(b), 0.0]
+}
+
+/// Put the rotated points on the bed. Returns the shift.
+priv fn place(mut m: sculta.mesh.PolyMesh, from: [sculta.math.Vec3], rot: [[f64; 3]; 3], old: sculta.math.Aabb, printer: PrinterProfile, o: DfmOptions) -> sculta.math.Vec3 {
+    let bb = sculta.math.Aabb.empty()
+    for i in 0..from.len() {
+        let p = apply_rot(rot, from[i])
+        m.verts[i] = p
+        bb.include(p)
+    }
+    let c = bb.center()
+    let by = sculta.math.v3(0.0, 0.0, -bb.min.z)
+    if o.plate_center_xy {
+        by.x = printer.usable_origin_offset_mm[0] + 0.5 * printer.build_volume_mm[0] - c.x
+        by.y = printer.usable_origin_offset_mm[1] + 0.5 * printer.build_volume_mm[1] - c.y
+    } else {
+        by.x = old.center().x - c.x
+        by.y = old.center().y - c.y
+        if old.min.x >= 0.0 && bb.min.x + by.x < 0.0 { by.x = -bb.min.x }
+        if old.min.y >= 0.0 && bb.min.y + by.y < 0.0 { by.y = -bb.min.y }
+    }
+    for i in 0..from.len() { m.verts[i] = m.verts[i].add(by) }
+    by
+}
+
+priv fn norm_deg(d: f64) -> f64 {
+    let r = std.f64.rem_euclid(d, 360.0)
+    if 360.0 - r < 1e-9 || r < 1e-9 { 0.0 } else { r }
+}
+
+/// Yaw that lays an edge of the smallest rectangle around the footprint along X.
+priv fn best_yaw(m: sculta.mesh.PolyMesh) -> Option<f64> {
+    let b = m.aabb()
+    let diag = v2(b.max.x - b.min.x, b.max.y - b.min.y).len()
+    if !diag.is_finite() || diag <= 1e-12 { return .None }
+    let hull = convex_hull_tol([xy(p) for p in m.verts], 1e-8 * diag.max(1.0), 1e-12 * diag * diag)
+    if hull.len() < 2 { return .None }
+    let least = std.f64.INFINITY
+    let yaw: Option<f64> = .None
+    for i in 0..(if hull.len() == 2 { 1 } else { hull.len() }) {
+        let p = hull[i]
+        let q = hull[if i + 1 == hull.len() { 0 } else { i + 1 }]
+        let len = p.dist(q)
+        if len <= 1e-12 * diag { continue }
+        let u = v2((q.x - p.x) / len, (q.y - p.y) / len)
+        let lo = v2(std.f64.INFINITY, std.f64.INFINITY)
+        let hi = v2(std.f64.NEG_INFINITY, std.f64.NEG_INFINITY)
+        for h in hull {
+            let a = h.x * u.x + h.y * u.y
+            let c = h.y * u.x - h.x * u.y
+            lo = v2(lo.x.min(a), lo.y.min(c))
+            hi = v2(hi.x.max(a), hi.y.max(c))
+        }
+        let area = (hi.x - lo.x) * (hi.y - lo.y)
+        if area < least {
+            least = area
+            yaw = .Some(norm_deg(-sculta.math.to_degrees(std.f64.atan2(q.y - p.y, q.x - p.x))))
+        }
+    }
+    yaw
+}
+
+/// Directions summed by area; the largest first, ties by z, y, x.
+@derive(Copy)
+priv struct Weighted { area: f64, sum: sculta.math.Vec3 }
+
+priv fn sort_by_area(mut v: Vec<Weighted>) {
+    v.sort_by({ a, b =>
+        if a.area != b.area { return sculta.invariants.total_cmp(b.area, a.area) }
+        let p = a.sum.normalized()
+        let q = b.sum.normalized()
+        if p.z != q.z { return sculta.invariants.total_cmp(p.z, q.z) }
+        if p.y != q.y { return sculta.invariants.total_cmp(p.y, q.y) }
+        sculta.invariants.total_cmp(p.x, q.x)
+    })
+}
+
+/// Add to the first group within the angle, or start one.
+priv fn gather(mut groups: Vec<Weighted>, area: f64, dir: sculta.math.Vec3, cos: f64) {
+    for i in 0..groups.len() {
+        let g = groups[i]
+        if g.sum.normalized().dot(dir) >= cos {
+            groups[i] = Weighted { area: g.area + area, sum: g.sum.add_scaled(dir, area) }
+            return
+        }
+    }
+    groups.push(Weighted { area, sum: dir.mul(area) })
+}
+
+/// Normals of the largest flat regions, those within 8 degrees together.
+priv fn flat_directions(pose: Pose) -> Vec<Weighted> {
+    // Cells of rounded normals, in the order of their coordinates.
+    let keys: Vec<u64> = []
+    for f in 0..pose.areas.len() {
+        let n = pose.normals[f]
+        let a = pose.areas[f]
+        if !a.is_finite() || a < 1e-8 || !is_unit(n) { continue }
+        let x = ((n.x * 24.0).round() + 24.0).to_u64()
+        let y = ((n.y * 24.0).round() + 24.0).to_u64()
+        let z = ((n.z * 24.0).round() + 24.0).to_u64()
+        keys.push((((x << 6 | y) << 6 | z) << 32) | f)
+    }
+    keys.sort()
+    let cells: Vec<Weighted> = []
+    for i in 0..keys.len() {
+        if i == 0 || keys[i] >> 32 != keys[i - 1] >> 32 { cells.push(Weighted { area: 0.0, sum: sculta.math.ZERO }) }
+        let f = keys[i] & 0xFFFF_FFFF
+        let c = cells[cells.len() - 1]
+        cells[cells.len() - 1] = Weighted { area: c.area + pose.areas[f], sum: c.sum.add_scaled(pose.normals[f], pose.areas[f]) }
+    }
+    sort_by_area(mut cells)
+    let groups: Vec<Weighted> = []
+    for c in cells {
+        let d = c.sum.normalized()
+        if d.len_sq() > 0.5 { gather(mut groups, c.area, d, 0.9902680687415704) }
+    }
+    sort_by_area(mut groups)
+    groups
+}
+
+@derive(Copy)
+priv struct Facet { a: u32, b: u32, c: u32, n: sculta.math.Vec3, area: f64 }
+
+priv fn make_facet(pts: [sculta.math.Vec3], a: u32, b: u32, c: u32, inside: sculta.math.Vec3) -> Option<Facet> {
+    let pa = pts[a.to_u64()]
+    let cr = pts[b.to_u64()].sub(pa).cross(pts[c.to_u64()].sub(pa))
+    let len = cr.len()
+    if !len.is_finite() || len <= 1e-12 { return .None }
+    let n = cr.div(len)
+    if inside.sub(pa).dot(n) > 0.0 { .Some(Facet { a, b: c, c: b, n: n.neg(), area: 0.5 * len }) } else { .Some(Facet { a, b, c, n, area: 0.5 * len }) }
+}
+
+/// Distinct points for the hull: every vertex of a small mesh, else the extremes in 262 directions.
+priv fn hull_points(m: sculta.mesh.PolyMesh, diag: f64) -> Vec<sculta.math.Vec3> {
+    let raw: Vec<sculta.math.Vec3> = []
+    if m.verts.len() <= 512 {
+        raw = m.verts.clone()
+    } else {
+        let z = sculta.math.v3(0.0, 0.0, 1.0)
+        let dirs: Vec<sculta.math.Vec3> = [sculta.math.X, sculta.math.X.neg(), sculta.math.Y, sculta.math.Y.neg(), z, z.neg()]
+        let golden = std.f64.PI * (3.0 - 5.0f64.sqrt())
+        for i in 0..256 {
+            let y = 1.0 - i.to_f64() / 255.0 * 2.0
+            let r = (1.0 - y * y).max(0.0).sqrt()
+            let t = golden * i.to_f64()
+            dirs.push(sculta.math.v3(t.cos() * r, y, t.sin() * r))
+        }
+        let vs: [sculta.math.Vec3] = m.verts
+        for d in dirs {
+            let far = std.f64.NEG_INFINITY
+            let at: u64 = 0
+            for i in 0..vs.len() {
+                let p = vs[i].dot(d)
+                if p > far {
+                    far = p
+                    at = i
+                }
+            }
+            raw.push(vs[at])
+        }
+    }
+    raw.sort_by({ a, b =>
+        if a.x != b.x { return sculta.invariants.total_cmp(a.x, b.x) }
+        if a.y != b.y { return sculta.invariants.total_cmp(a.y, b.y) }
+        sculta.invariants.total_cmp(a.z, b.z)
+    })
+    let tol = 1e-6 * diag.max(1.0)
+    let out: Vec<sculta.math.Vec3> = Vec.with_capacity(raw.len())
+    for p in raw {
+        let twin = false
+        let i = out.len()
+        while i > 0 && p.x - out[i - 1].x <= tol {
+            i -= 1
+            if p.sub(out[i]).len_sq() <= tol * tol {
+                twin = true
+                break
+            }
+        }
+        if !twin { out.push(p) }
+    }
+    out
+}
+
+/// Index of the point with the largest `by` above zero, and that value.
+priv fn furthest(pts: [sculta.math.Vec3], by: sculta.math.Vec3 -> f64) -> (u32, f64) {
+    let best: f64 = 0.0
+    let at: u32 = 0
+    for i in 0..pts.len() {
+        let d = by(pts[i])
+        if d > best {
+            best = d
+            at = i.to_u32()
+        }
+    }
+    (at, best)
+}
+
+/// Normals of the largest hull facets. A flat model gives its two sides, named otherwise.
+priv fn hull_directions(m: sculta.mesh.PolyMesh, mut flat: bool) -> Vec<Weighted> {
+    let diag = m.aabb().size().len().max(1e-6)
+    let pts = hull_points(m, diag)
+    if pts.len() < 3 { return [] }
+    let o = pts[0]
+    let (i1, d1) = furthest(pts, { p => p.sub(o).len_sq() })
+    if d1 <= (1e-6 * diag) * (1e-6 * diag) { return [] }
+    let e = pts[i1.to_u64()].sub(o)
+    let (i2, d2) = furthest(pts, { p => e.cross(p.sub(o)).len_sq() })
+    if d2.sqrt() <= 1e-9 * diag * diag { return [] }
+    let n = e.cross(pts[i2.to_u64()].sub(o)).normalized()
+    let (i3, d3) = furthest(pts, { p => p.sub(o).dot(n).abs() })
+    if d3 <= 1e-6 * diag {
+        flat = true
+        return [Weighted { area: 1.0, sum: n }, Weighted { area: 1.0, sum: n.neg() }]
+    }
+    let inside = o.add(pts[i1.to_u64()]).add(pts[i2.to_u64()]).add(pts[i3.to_u64()]).mul(0.25)
+    let faces: Vec<Facet> = []
+    for t in [(0u32, i1, i2), (0u32, i1, i3), (0u32, i2, i3), (i1, i2, i3)] {
+        if make_facet(pts, t.0, t.1, t.2, inside) is .Some(f) { faces.push(f) } else { return [] }
+    }
+    let kept: Vec<Facet> = []
+    let edges: Vec<u64> = []
+    for i in 0..pts.len() {
+        let pi = i.to_u32()
+        if pi == 0 || pi == i1 || pi == i2 || pi == i3 { continue }
+        kept.clear()
+        edges.clear()
+        for f in faces {
+            if pts[i].sub(pts[f.a.to_u64()]).dot(f.n) > 1e-6 * diag {
+                edges.push(f.a.to_u64() << 32 | f.b.to_u64())
+                edges.push(f.b.to_u64() << 32 | f.c.to_u64())
+                edges.push(f.c.to_u64() << 32 | f.a.to_u64())
+            } else {
+                kept.push(f)
+            }
+        }
+        if edges.len() == 0 || kept.len() == 0 { continue }
+        edges.sort()
+        // The rim of the faces the point sees must be one simple loop.
+        let seen = kept.len()
+        let rim: Vec<(u32, u32)> = []
+        let clean = true
+        for k in 0..edges.len() {
+            if k > 0 && edges[k] == edges[k - 1] { continue }
+            let u = edges[k] >> 32
+            let v = edges[k] & 0xFFFF_FFFF
+            let back = v << 32 | u
+            let at = std.slice.partition_point(edges, { x => x < back })
+            if at < edges.len() && edges[at] == back { continue }
+            for r in rim { if r.0.to_u64() == u || r.1.to_u64() == v { clean = false } }
+            rim.push((u.to_u32(), v.to_u32()))
+        }
+        if !clean || rim.len() < 3 { continue }
+        for r in rim { if make_facet(pts, r.0, r.1, pi, inside) is .Some(f) { kept.push(f) } }
+        if kept.len() - seen == rim.len() { std.mem.swap(mut faces, mut kept) }
+    }
+    let groups: Vec<Weighted> = []
+    for f in faces { if f.area > 1e-9 && f.n.is_finite() { gather(mut groups, f.area, f.n, 0.9998476951563913) } }
+    sort_by_area(mut groups)
+    groups
+}
+
+/// Up to 24 sides to try, none within 3 degrees of an earlier one.
+priv fn directions(m: sculta.mesh.PolyMesh, pose: Pose) -> Vec<(str, sculta.math.Vec3)> {
+    let out: Vec<(str, sculta.math.Vec3)> = []
+    let names = ["current", "canon_pos_z", "canon_neg_x", "canon_pos_x", "canon_neg_y", "canon_pos_y"]
+    let axes = [
+        sculta.math.v3(0.0, 0.0, -1.0), sculta.math.v3(0.0, 0.0, 1.0), sculta.math.X.neg(), sculta.math.X, sculta.math.Y.neg(), sculta.math.Y,
+    ]
+    for i in 0..6 { out.push((names[i].clone(), axes[i])) }
+    let clusters = flat_directions(pose)
+    for i in 0..std.num.min(clusters.len(), 16) { try_direction(mut out, "face_cluster_$i", clusters[i].sum) }
+    let flat = false
+    let hull = hull_directions(m, mut flat)
+    let name = if flat { "hull_coplanar" } else { "hull_facet" }
+    for i in 0..std.num.min(hull.len(), 12) { try_direction(mut out, "${name}_$i", hull[i].sum) }
+    out
+}
+
+priv fn try_direction(mut out: Vec<(str, sculta.math.Vec3)>, name: str, dir: sculta.math.Vec3) {
+    let u = dir.normalized()
+    if !is_unit(u) || out.len() >= 24 { return }
+    for i in 0..out.len() { if out[i].1.dot(u) >= 0.9986295347545738 { return } }
+    out.push((name.clone(), u))
+}
+
+/// Overhanging area times its height above the bed.
+priv fn support_volume(m: sculta.mesh.PolyMesh, pose: Pose, r: DfmReport, limit_deg: f64, layer_h: f64) -> f64 {
+    let steep = -sculta.math.to_radians(limit_deg).sin()
+    let z_min = pose.bbox.min.z
+    let top = z_min + (layer_h * 0.5).max(0.05)
+    let sum: f64 = 0.0
+    for f in 0..pose.areas.len() {
+        let nz = pose.normals[f].z
+        if nz >= steep || r.face_severities[f] == SEV_BRIDGE || pose.z1[f] <= top { continue }
+        sum += pose.areas[f] * (-nz) * (m.face_centroid(f).z - z_min).max(0.0)
+    }
+    finite_or_zero(sum)
+}
+
+/// A search in progress.
+priv struct Search {
+    from: Vec<sculta.math.Vec3>
+    old: sculta.math.Aabb
+    topo: Topo
+    mesh: sculta.mesh.PolyMesh
+    fast: DfmOptions
+    list: Vec<OrientCandidate> = []
+    best: u64 = 0
+}
+
+/// Score one placement. Lower is better. Returns whether it fits the printer.
+priv fn Search.try_side(mut s: Search, source: str, down: sculta.math.Vec3, base: [[f64; 3]; 3], yaw: f64, printer: PrinterProfile, material: MaterialProfile) -> bool {
+    let rot = yawed(base, yaw)
+    let _ = place(mut s.mesh, s.from, rot, s.old, printer, s.fast)
+    let pose = Pose.new(s.mesh)
+    let r = audit_prepared(s.mesh, s.topo, pose, printer, material, s.fast)
+    let fits = r.status(.BuildVolume) != .Fail
+    let sticks = r.status(.BedAdhesion) != .Fail
+    let other: u64 = 0
+    for i in r.issues { if i.severity == SEV_CRITICAL && i.check != .BuildVolume && i.check != .BedAdhesion { other += 1 } }
+    let limit = s.fast.overhang_deg ?? printer.default_overhang_deg.min(material.max_overhang_deg)
+    let support = if printer.tech == .Sls || limit >= 89.9 { 0.0 } else { support_volume(s.mesh, pose, r, limit, layer_height(printer, s.fast)) }
+    let st: view PrintStats = r.stats
+    let slender: f64 = 0.0
+    let weak: f64 = 0.0
+    if printer.tech == .Fdm {
+        slender = (st.height_to_width_ratio - (if printer.kinematics == 0 { 3.0 } else { 4.0 })).max(0.0)
+        weak = ((100.0 - st.bed_contact_area_mm2) / 100.0).max(0.0)
+    }
+    let score = (if fits { 0.0 } else { 1_000_000.0 }) + (if sticks { 0.0 } else { 500_000.0 })
+        + 100_000.0 * other.to_f64() + 50_000.0 * st.floating_island_count.to_f64() + 20_000.0 * st.unsupported_ceiling_count.to_f64()
+        + 10.0 * st.overhang_area_mm2 + 0.2 * support + 500.0 * slender + 200.0 * weak - 0.05 * st.bed_contact_area_mm2.min(10_000.0)
+        + 0.5 * st.size_mm[2] + 2.0 * st.ams_swap_count.to_f64() + 5.0 * st.purge_mass_g
+    let index = s.list.len()
+    if index > 0 && score + 1e-9 < s.list[s.best].score { s.best = index }
+    s.list.push(OrientCandidate {
+        index, source: source.clone(), down, yaw_deg: yaw, rotation_deg: euler_deg(rot), rot, score, printable_fast: r.printable,
+        build_volume_ok: fits, bed_adhesion_ok: sticks, critical_count: r.count_issues(SEV_CRITICAL), warning_count: r.count_issues(SEV_WARNING),
+        support_volume: support, stats: r.stats.clone(),
+    })
+    fits
+}
+
+/// Turn the mesh to the side with the best score and lay it on the bed. Walls do not depend on the
+/// side, so only the winner gets that check.
+pub fn auto_orient(m: sculta.mesh.PolyMesh, printer: PrinterProfile, material: MaterialProfile, o: DfmOptions) -> OrientResult fails { PrintError } {
+    if m.verts.len() == 0 || m.faces.len() == 0 { fail invalid_mesh("cannot auto-orient empty mesh") }
+    if !all_finite(m) { fail invalid_mesh("mesh contains non-finite vertex coordinates") }
+    if has_bad_index(m) { fail invalid_mesh("mesh contains out-of-bounds vertex index") }
+    let s = Search { from: m.verts.clone(), old: m.aabb(), topo: Topo.new(m), mesh: m.clone(), fast: o.clone() }
+    s.fast.skip_wall_thickness = true
+    let sides = directions(m, Pose.new(m))
+    for k in 0..sides.len() {
+        let name = sides[k].0.clone()
+        let down = sides[k].1
+        let base = rotation_down(down)
+        if s.try_side(name, down, base, 0.0, printer, material) { continue }
+        let yaw = best_yaw(s.mesh)
+        let tried: Vec<f64> = [0.0, 90.0, 180.0, 270.0]
+        for y in [90.0f64, 180.0, 270.0] { let _ = s.try_side("${name}_yaw", down, base, y, printer, material) }
+        let .Some(first) = yaw else { continue }
+        for turn in [0.0f64, 90.0, 180.0, 270.0] {
+            let y = norm_deg(first + turn)
+            let fresh = true
+            for t in tried {
+                let d = std.f64.rem_euclid((y - t).abs(), 360.0)
+                if d.min(360.0 - d) < 0.05 { fresh = false }
+            }
+            if fresh {
+                tried.push(y)
+                let _ = s.try_side("${name}_mbr", down, base, y, printer, material)
+            }
+        }
+    }
+    let shift = place(mut s.mesh, s.from, s.list[s.best].rot, s.old, printer, o)
+    let report = audit_prepared(s.mesh, s.topo, Pose.new(s.mesh), printer, material, o)
+    let rotated = s.best != 0
+    OrientResult { mesh: move s.mesh, shift, report, best: s.best, rotated, candidates: move s.list }
+}

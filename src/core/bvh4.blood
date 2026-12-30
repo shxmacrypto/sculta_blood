@@ -27,9 +27,6 @@ pub struct Bvh4 {
     pub root_aabb: sculta.math.Aabb
 }
 
-@derive(Copy)
-priv struct Item { c: sculta.math.Vec3, idx: u32 }
-
 /// Round toward negative infinity.
 @inline pub fn f64_to_f32_down(v: f64) -> f32 { -f64_to_f32_up(-v) }
 
@@ -51,36 +48,56 @@ pub fn Bvh4.empty() -> Bvh4 { Bvh4 { nodes: [], indices: [], root_aabb: sculta.m
 /// Build over `n` primitives. `center_key_of` may be any positive multiple of the centroid.
 pub fn Bvh4.build(n: u64, aabb_of: (u64) -> sculta.math.Aabb, center_key_of: (u64) -> sculta.math.Vec3) -> Bvh4 {
     let boxes = Vec.with_capacity<sculta.math.Aabb>(n)
-    let items = Vec.with_capacity<Item>(n)
+    let centers = Vec.with_capacity<sculta.math.Vec3>(n)
     for i in 0..n {
         boxes.push(aabb_of(i))
-        let c = center_key_of(i)
-        items.push(Item { c: if c.is_finite() { c } else { sculta.math.ZERO }, idx: i.to_u32() })
+        centers.push(center_key_of(i))
     }
-    from_items(boxes, move items)
+    from_centers(boxes, move centers)
 }
 
-/// Build over the given boxes, split at their centres.
+/// Build over the given boxes, by their centres.
 pub fn Bvh4.from_boxes(boxes: [sculta.math.Aabb]) -> Bvh4 {
-    let items = Vec.with_capacity<Item>(boxes.len())
-    for i in 0..boxes.len() {
-        let c = boxes[i].min.add(boxes[i].max)
-        items.push(Item { c: if c.is_finite() { c } else { sculta.math.ZERO }, idx: i.to_u32() })
-    }
-    from_items(boxes, move items)
+    let centers = Vec.with_capacity<sculta.math.Vec3>(boxes.len())
+    for b in boxes { centers.push(b.min.add(b.max)) }
+    from_centers(boxes, move centers)
 }
 
-priv fn from_items(boxes: [sculta.math.Aabb], move items: Vec<Item>) -> Bvh4 {
-    let n = items.len()
+/// Every third bit of the result is one of the 10 bits of `x`.
+@inline priv fn spread(x: u64) -> u64 {
+    let v = (x | (x << 16)) & 0x0300_00FF
+    v = (v | (v << 8)) & 0x0300_F00F
+    v = (v | (v << 4)) & 0x030C_30C3
+    (v | (v << 2)) & 0x0924_9249
+}
+
+/// Put the primitives in order along a curve through a grid of cubes, then halve that order.
+priv fn from_centers(boxes: [sculta.math.Aabb], move centers: Vec<sculta.math.Vec3>) -> Bvh4 {
+    let n = centers.len()
     if n == 0 { return Bvh4.empty() }
-    let nodes = Vec.with_capacity<BvhNode4>(n / 8 + 2)
-    let root = build_node(mut nodes, mut items, 0, n, boxes)
+    let around = sculta.math.Aabb.empty()
+    for i in 0..n {
+        if !centers[i].is_finite() { centers[i] = sculta.math.ZERO }
+        around.include(centers[i])
+    }
+    let e = around.max.sub(around.min)
+    let longest = e.x.max(e.y).max(e.z)
+    let scale = if longest > 0.0 && longest.is_finite() { 1023.0 / longest } else { 0.0 }
+    let keys = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        let c = centers[i].sub(around.min).mul(scale)
+        let cell = spread(c.x.to_u64()) | (spread(c.y.to_u64()) << 1) | (spread(c.z.to_u64()) << 2)
+        keys.push((cell << 32) | i)
+    }
+    keys.sort_unstable()
     let indices = Vec.with_capacity<u32>(n)
-    for it in items { indices.push(it.idx) }
+    for k in keys { indices.push((k & 0xFFFF_FFFF).to_u32()) }
+    let nodes = Vec.with_capacity<BvhNode4>(n / 4 + 2)
+    let root = build_node(mut nodes, indices, 0, n, boxes)
     Bvh4 { nodes, indices, root_aabb: root }
 }
 
-priv fn build_node(mut nodes: Vec<BvhNode4>, mut items: Vec<Item>, lo: u64, hi: u64, boxes: [sculta.math.Aabb]) -> sculta.math.Aabb {
+priv fn build_node(mut nodes: Vec<BvhNode4>, items: [u32], lo: u64, hi: u64, boxes: [sculta.math.Aabb]) -> sculta.math.Aabb {
     let at = nodes.len()
     let inf = std.f32.INFINITY
     let node = BvhNode4 {
@@ -89,8 +106,8 @@ priv fn build_node(mut nodes: Vec<BvhNode4>, mut items: Vec<Item>, lo: u64, hi: 
     }
     nodes.push(node)
     let total = sculta.math.Aabb.empty()
-    let mid = split(mut items, lo, hi)
-    let ends: [u64; 5] = [lo, split(mut items, lo, mid), mid, split(mut items, mid, hi), hi]
+    let mid = lo + (hi - lo) / 2
+    let ends: [u64; 5] = [lo, lo + (mid - lo) / 2, mid, mid + (hi - mid) / 2, hi]
     for lane in 0..4 {
         let a = ends[lane]
         let b = ends[lane + 1]
@@ -98,7 +115,7 @@ priv fn build_node(mut nodes: Vec<BvhNode4>, mut items: Vec<Item>, lo: u64, hi: 
             let bb = sculta.math.Aabb.empty()
             if b - a <= MAX_LEAF {
                 for k in a..b {
-                    let t = boxes[items[k].idx.to_u64()]
+                    let t = boxes[items[k].to_u64()]
                     bb.min = bb.min.min(t.min)
                     bb.max = bb.max.max(t.max)
                 }
@@ -106,7 +123,7 @@ priv fn build_node(mut nodes: Vec<BvhNode4>, mut items: Vec<Item>, lo: u64, hi: 
                 node.count[lane] = (b - a).to_u32()
             } else {
                 node.child[lane] = nodes.len().to_u32()
-                bb = build_node(mut nodes, mut items, a, b, boxes)
+                bb = build_node(mut nodes, items, a, b, boxes)
             }
             node.min_x[lane] = f64_to_f32_down(bb.min.x)
             node.max_x[lane] = f64_to_f32_up(bb.max.x)
@@ -120,48 +137,6 @@ priv fn build_node(mut nodes: Vec<BvhNode4>, mut items: Vec<Item>, lo: u64, hi: 
     }
     nodes[at] = node
     total
-}
-
-/// Order `items[lo..hi]` around its median on the longest axis. Returns the middle.
-priv fn split(mut items: Vec<Item>, lo: u64, hi: u64) -> u64 {
-    let mid = lo + (hi - lo) / 2
-    if hi - lo < 2 { return mid }
-    let b = sculta.math.Aabb.empty()
-    for k in lo..hi { b.include(items[k].c) }
-    let e = b.max.sub(b.min)
-    let axis: u64 = if e.x >= e.y && e.x >= e.z { 0 } else if e.y >= e.z { 1 } else { 2 }
-    let a = lo
-    let z = hi - 1
-    while a < z {
-        let p = items[a + (z - a) / 2]
-        let key = p.c.at(axis)
-        let i = a
-        let j = z
-        loop {
-            while before(items[i], axis, key, p.idx) { i += 1 }
-            while after(items[j], axis, key, p.idx) { j -= 1 }
-            if i >= j { break }
-            let t = items[i]
-            items[i] = items[j]
-            items[j] = t
-            i += 1
-            if j == 0 { break }
-            j -= 1
-            if i > j { break }
-        }
-        // Items up to `j` are not after the pivot, items from `i` on are not before it.
-        if mid <= j && j < z { z = j } else if mid >= i && i > a { a = i } else { break }
-    }
-    mid
-}
-
-@inline priv fn before(it: Item, axis: u64, key: f64, idx: u32) -> bool {
-    let k = it.c.at(axis)
-    k < key || (k == key && it.idx < idx)
-}
-@inline priv fn after(it: Item, axis: u64, key: f64, idx: u32) -> bool {
-    let k = it.c.at(axis)
-    k > key || (k == key && it.idx > idx)
 }
 
 /// Visit the leaves touching the box `lo..hi`, whose sides may be infinite. `visit` returns `false`
@@ -384,27 +359,51 @@ pub fn Bvh4.traverse_ray_ordered(b: Bvh4, origin: sculta.math.Vec3, dir: sculta.
     if first == std.f64.INFINITY { return }
     let nodes = b.nodes.view_of()
     let indices = b.indices.view_of()
+    // A ray along an axis plane takes the careful test, any other three products per side.
+    let flat = dir.x.abs() < 1e-15 || dir.y.abs() < 1e-15 || dir.z.abs() < 1e-15
+    let ix = 1.0 / dir.x
+    let iy = 1.0 / dir.y
+    let iz = 1.0 / dir.z
+    // Entry and exit planes move out by `pad`.
+    let ox0 = origin.x + if ix < 0.0 { -pad } else { pad }
+    let oy0 = origin.y + if iy < 0.0 { -pad } else { pad }
+    let oz0 = origin.z + if iz < 0.0 { -pad } else { pad }
+    let ox1 = origin.x - if ix < 0.0 { -pad } else { pad }
+    let oy1 = origin.y - if iy < 0.0 { -pad } else { pad }
+    let oz1 = origin.z - if iz < 0.0 { -pad } else { pad }
     let stack: [(f64, u32); 64] = [(first, 0); 64]
     let top: u64 = 1
     while top > 0 {
         top -= 1
         let (d, ni) = stack[top]
         if d > best_t { continue }
-        let n = nodes[ni.to_u64()]
+        let n: view BvhNode4 = nodes[ni.to_u64()]
         let base = top
         for lane in 0..4 {
             let c = n.child[lane]
-            if c != EMPTY_CHILD {
-                let t = ray_enter(origin, dir, lane_box(n, lane), best_t, pad)
-                if t != std.f64.INFINITY && t <= best_t {
-                    let count = n.count[lane].to_u64()
-                    if count > 0 {
-                        visit(indices[c.to_u64()..c.to_u64() + count], mut best_t)
-                    } else {
-                        push_far_first(mut stack, base, top, (t, c))
-                        top += 1
-                    }
-                }
+            if c == EMPTY_CHILD { continue }
+            let t: f64 = 0.0
+            if flat {
+                t = ray_enter(origin, dir, lane_box(n, lane), best_t, pad)
+                if t == std.f64.INFINITY { continue }
+            } else {
+                let x0 = (if ix < 0.0 { n.max_x[lane] } else { n.min_x[lane] }).to_f64()
+                let x1 = (if ix < 0.0 { n.min_x[lane] } else { n.max_x[lane] }).to_f64()
+                let y0 = (if iy < 0.0 { n.max_y[lane] } else { n.min_y[lane] }).to_f64()
+                let y1 = (if iy < 0.0 { n.min_y[lane] } else { n.max_y[lane] }).to_f64()
+                let z0 = (if iz < 0.0 { n.max_z[lane] } else { n.min_z[lane] }).to_f64()
+                let z1 = (if iz < 0.0 { n.min_z[lane] } else { n.max_z[lane] }).to_f64()
+                let near = ((x0 - ox0) * ix).max((y0 - oy0) * iy).max((z0 - oz0) * iz).max(0.0)
+                let far = ((x1 - ox1) * ix).min((y1 - oy1) * iy).min((z1 - oz1) * iz)
+                t = near * (1.0 - 1e-14)
+                if !(t <= far * (1.0 + 1e-14)) || !(t <= best_t) { continue }
+            }
+            let count = n.count[lane].to_u64()
+            if count > 0 {
+                visit(indices[c.to_u64()..c.to_u64() + count], mut best_t)
+            } else {
+                push_far_first(mut stack, base, top, (t, c))
+                top += 1
             }
         }
     }

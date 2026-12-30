@@ -1,0 +1,332 @@
+/// `sculta mcp`: newline-delimited JSON-RPC 2.0 on standard input and output.
+namespace sculta.mcp
+
+const MAX_FRAME_BYTES: u64 = 16777216
+/// Memory that finished operations may occupy, so that an edited script only redoes what changed.
+const OP_CACHE_BYTES: u64 = 33554432
+
+const PARSE_ERROR: i64 = -32700
+const INVALID_REQUEST: i64 = -32600
+const METHOD_NOT_FOUND: i64 = -32601
+const INVALID_PARAMS: i64 = -32602
+
+priv struct Setup {
+    log: Option<str> = .None
+    max_faces: Option<u64> = .None
+    max_bytes: Option<u64> = .None
+    no_fs: bool = false
+}
+
+priv fn limit(flag: str, raw: str) -> u64 needs { std.sys.Stdio } fails { sculta.cli.Exit } {
+    let n = (try std.num.parse_u64(raw)).ok() ?? 0
+    if n == 0 { sculta.cli.die<u8>(2, "$flag must be a positive integer (got '$raw')")? }
+    n
+}
+
+/// `--log`, `--no-fs` and the import limits. `--root` is read by `parse_roots_from`.
+priv fn parse_setup(args: [str]) -> Setup needs { std.sys.Stdio, std.sys.Env } fails { sculta.cli.Exit } {
+    let o = Setup {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        let step: u64 = 1
+        if arg == "--max-faces" || arg == "--max-import-bytes" {
+            if i + 1 >= args.len() { sculta.cli.die<u8>(2, "$arg requires a positive integer")? }
+            let n = limit(arg, args[i + 1])?
+            if arg == "--max-faces" { o.max_faces = .Some(n) } else { o.max_bytes = .Some(n) }
+            step = 2
+        } else if arg.starts_with("--max-faces=") {
+            o.max_faces = .Some(limit("--max-faces", arg[12..arg.len()])?)
+        } else if arg.starts_with("--max-import-bytes=") {
+            o.max_bytes = .Some(limit("--max-import-bytes", arg[19..arg.len()])?)
+        } else if arg == "--no-fs" {
+            o.no_fs = true
+        }
+        i += step
+    }
+    o.log = log_path(args, std.sys.Env.var("SCULTA_MCP_LOG"))
+    o
+}
+
+/// The first `--log FILE` or `--log=FILE`, else the environment's value.
+pub fn log_path(args: [str], env: Option<str>) -> Option<str> {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--log" {
+            i += 1
+            if i < args.len() {
+                let t = args[i].trim()
+                if !t.is_empty() { return .Some(t.clone()) }
+            }
+        } else if args[i].starts_with("--log=") {
+            let t = args[i][6..args[i].len()].trim()
+            if !t.is_empty() { return .Some(t.clone()) }
+        }
+        i += 1
+    }
+    if env is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() { return .Some(t.clone()) }
+    }
+    .None
+}
+
+/// The launch folder may be outside the project: relative paths then start in the first root.
+priv fn start_inside_roots(mut s: Session, mut o: Setup) needs { std.sys.Host } fails { sculta.cli.Exit } {
+    if s.roots.is_empty() { return }
+    let cwd = try { sculta.fs_roots.canonical_path(".")? } catch {
+        sculta.Error { msg } => sculta.cli.die<str>(2, "cannot resolve launch directory: $msg")?,
+    }
+    if (try sculta.fs_roots.check_inside_roots(s.roots, cwd, "launch directory")) is .Ok(_) { return }
+    // Keep operator-specified logs relative to the launch folder.
+    if o.log is .Some(path) && !sculta.cli.is_absolute(path) { o.log = .Some("$cwd/$path") }
+    s.base_dir = .Some(s.roots[0].clone())
+}
+
+/// The session the arguments and environment ask for, and the journal path. Bad ones exit 2.
+priv fn prepare(args: Vec<str>) -> (Session, Option<str>) needs { std.sys.Host } fails { sculta.cli.Exit } {
+    let o = parse_setup(args)?
+    // A blank, bare or missing --root stops the server: dropping it would start with no limit.
+    let roots = try { sculta.fs_roots.parse_roots_from(args, std.sys.Env.var("SCULTA_MCP_ROOT"))? } catch {
+        sculta.Error { msg } => sculta.cli.die<Vec<str>>(2, msg)?
+    }
+    let s = Session { scene: sculta.scene.Scene.new(), roots: roots }
+    start_inside_roots(mut s, mut o)?
+    let cache = std.sys.Env.var("SCULTA_OP_CACHE") ?? ""
+    if cache != "0" { s.scene.enable_op_cache(OP_CACHE_BYTES) }
+    s.scene.set_fs_import_roots(s.roots)
+    s.scene.set_script_dir(s.base_dir)
+    if o.no_fs { s.scene.allow_fs_import = false }
+    sculta.cli.apply_import_limits(mut s.scene, o.max_bytes, o.max_faces)
+    let log = o.log.clone()
+    (s, log)
+}
+
+/// `sculta mcp`. The requests run in an engine process (`serve_engine`); without one, here.
+pub fn serve_stdio(args: Vec<str>) -> u8 needs { std.sys.Host } fails { sculta.cli.Exit } {
+    let (s, log) = prepare(args)?
+    if !supervise(args)? { run(mut s, log)? }
+    0
+}
+
+/// The engine process of `serve_stdio`.
+pub fn serve_engine(args: Vec<str>) -> u8 needs { std.sys.Host } fails { sculta.cli.Exit } {
+    let (s, log) = prepare(args)?
+    engine(mut s, log)?
+    0
+}
+
+priv struct Journal {
+    path: Option<str>
+    rec_seq: u64 = 0
+    warned: bool = false
+    previous_failed: bool = false
+}
+
+/// The input cut into lines, none longer than a frame may be.
+priv struct Frames {
+    /// The line being collected.
+    pending: std.bytes.Bytes
+    /// The last read, and how much of it is used.
+    chunk: std.bytes.Bytes
+    at: u64 = 0
+    /// The current line is longer than a frame may be: its bytes are dropped as they arrive.
+    too_long: bool = false
+    eof: bool = false
+}
+
+priv enum Frame {
+    Line { text: str },
+    TooLong,
+    End,
+}
+
+priv fn frames() -> Frames { Frames { pending: std.bytes.Bytes.new(), chunk: std.bytes.Bytes.with_capacity(65536) } }
+
+/// The next line, trimmed and possibly empty. `End` also for input that is not UTF-8.
+priv fn next_frame(mut f: Frames) -> Frame needs { std.sys.Stdio } {
+    loop {
+        let data = f.chunk.view_of()
+        let start = f.at
+        if start >= data.len() {
+            if f.eof {
+                if !f.too_long && f.pending.is_empty() { return .End }
+                return take_frame(mut f)
+            }
+            f.chunk.clear()
+            let got = (try std.sys.Stdio.read_in(mut f.chunk)).ok() ?? 0
+            f.eof = got == 0
+            f.at = 0
+            continue
+        }
+        let end = start
+        while end < data.len() && data[end] != '\n' { end += 1 }
+        let found = end < data.len()
+        let take = if found { end + 1 - start } else { end - start }
+        if !f.too_long {
+            if f.pending.len() + take > MAX_FRAME_BYTES {
+                f.too_long = true
+                f.pending = std.bytes.Bytes.new()
+            } else {
+                f.pending.push_bytes(data[start..start + take])
+            }
+        }
+        f.at = start + take
+        if found { return take_frame(mut f) }
+    }
+}
+
+priv fn take_frame(mut f: Frames) -> Frame {
+    if f.too_long {
+        f.too_long = false
+        return .TooLong
+    }
+    let text = try { f.pending.to_str()? } catch { std.Malformed { .. } => return .End }
+    let line: str = text.trim().clone()
+    f.pending.clear()
+    .Line { text: line }
+}
+
+priv fn too_long_reply() -> str { error_reply("null", INVALID_REQUEST, "request exceeds $MAX_FRAME_BYTES-byte frame limit") }
+
+/// Serve requests in this process until the input ends or the reader goes away.
+priv fn run(mut s: Session, log: Option<str>) needs { std.sys.Host } fails { sculta.cli.Exit } {
+    let journal = Journal { path: log.clone() }
+    let input = frames()
+    loop {
+        match next_frame(mut input) {
+            .Line { text } => { if !handle_line(mut s, mut journal, text)? { return } },
+            .TooLong => { if !sculta.cli.out_line(too_long_reply())? { return } },
+            .End => return,
+        }
+    }
+}
+
+priv fn error_reply(id: str, code: i64, message: str) -> str {
+    "{\"error\":{\"code\":$code,\"message\":${sculta.cli.quoted(message)}},\"id\":$id,\"jsonrpc\":\"2.0\"}"
+}
+
+priv fn result_reply(id: str, result: str) -> str {
+    "{\"id\":$id,\"jsonrpc\":\"2.0\",\"result\":$result}"
+}
+
+/// Answer one line. `false` when the reply could not be written.
+priv fn handle_line(mut s: Session, mut journal: Journal, line: str) -> bool needs { std.sys.Host } fails { sculta.cli.Exit } {
+    if line.is_empty() { return true }
+    let request = try sculta.cli.parse_json(std.bytes.of_str(line))
+    match move request {
+        .Err(e) => sculta.cli.out_line(error_reply("null", PARSE_ERROR, "parse error: ${e.msg}"))?,
+        .Ok(req) => match respond(mut s, mut journal, req) {
+            .Some(reply) => sculta.cli.out_line(reply)?,
+            .None => true,
+        },
+    }
+}
+
+/// The reply to one request, or nothing for a notification.
+pub fn respond_to(mut s: Session, req: sculta.cli.Json) -> Option<str> needs { std.sys.Host } {
+    let journal = Journal { path: .None }
+    respond(mut s, mut journal, req)
+}
+
+priv fn respond(mut s: Session, mut journal: Journal, req: sculta.cli.Json) -> Option<str> needs { std.sys.Host } {
+    let .Some(id_value) = req.member("id") else { return .None }
+    let id = sculta.cli.json_text(id_value.to_owned())
+    let method = sculta.cli.str_at(req, "method") ?? ""
+    let params = sculta.cli.Json.Null
+    if req.member("params") is .Some(p) { params = p.to_owned() }
+    let reply = match method {
+        "initialize" => result_reply(id, "{\"capabilities\":{\"prompts\":{},\"resources\":{},\"tools\":{}},\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"sculta-mcp\",\"version\":\"${sculta.VERSION}\"}}"),
+        "ping" => result_reply(id, "{}"),
+        "tools/list" => result_reply(id, tools_list()),
+        "prompts/list" | "prompts/get" | "resources/list" | "resources/read" => {
+            try { result_reply(id, guidance(method, params)?) } catch {
+                sculta.Error { msg } => error_reply(id, INVALID_PARAMS, msg),
+            }
+        },
+        "tools/call" => result_reply(id, call(mut s, mut journal, params)),
+        _ => error_reply(id, METHOD_NOT_FOUND, "method not found: $method"),
+    }
+    .Some(reply)
+}
+
+priv fn call(mut s: Session, mut journal: Journal, params: sculta.cli.Json) -> str needs { std.sys.Host } {
+    let name = sculta.cli.str_at(params, "name") ?? ""
+    let args = sculta.cli.Json.Obj { keys: [], vals: [] }
+    if params.member("arguments") is .Some(a) { args = a.to_owned() }
+    journal.rec_seq += 1
+    let t0 = std.sys.Clock.now()
+    let res = handle_tool_call(mut s, name, args)
+    let is_retry = journal.previous_failed && !res.is_error
+    journal.previous_failed = res.is_error
+    if journal.path is .Some(path) {
+        let record = journal_record(s.scene, journal.rec_seq, name, args, res, sculta.cli.ms_since(t0), is_retry)
+        try { append(path, record)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if !journal.warned {
+                    journal.warned = true
+                    sculta.cli.err_line("WARN: Sculta could not write the MCP journal '$path': ${sculta.cli.os_reason(kind)}")
+                }
+            },
+        }
+    }
+    content_json(res)
+}
+
+/// `{"content":[...],"isError":b}`.
+pub fn content_json(res: ToolResult) -> str {
+    let out = "{\"content\":[{\"text\":${sculta.cli.quoted(res.text)},\"type\":\"text\"}"
+    if !res.is_error {
+        for image in res.images {
+            if image.1.is_empty() { continue }
+            out.push(",{\"data\":\"")
+            out.push(sculta.codecs.base64_encode(image.1.view_of()))
+            out.push("\",\"mimeType\":\"${image.0.mime_type()}\",\"type\":\"image\"}")
+        }
+    }
+    out.push("],\"isError\":${res.is_error}}")
+    out
+}
+
+/// Width and height from a PNG header.
+pub fn png_dimensions(b: [u8]) -> Option<(u32, u32)> {
+    if b.len() < 24 || b[0] != 0x89 || b[1] != 'P' || b[2] != 'N' || b[3] != 'G' || b[12] != 'I' || b[13] != 'H' || b[14] != 'D' || b[15] != 'R' {
+        return .None
+    }
+    .Some((big_endian(b, 16), big_endian(b, 20)))
+}
+
+priv fn big_endian(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24) | (b[at + 1].to_u32() << 16) | (b[at + 2].to_u32() << 8) | b[at + 3].to_u32()
+}
+
+pub fn journal_record(scene: sculta.scene.Scene, rec_seq: u64, tool: str, args: sculta.cli.Json, res: ToolResult, elapsed_ms: f64, is_retry: bool) -> str {
+    let args_text = sculta.cli.json_text(args)
+    let code_bytes = (sculta.cli.str_at(args, "code") ?? "").len()
+    let newline = res.text.find("\n") ?? res.text.len()
+    let end = if newline > 0 && res.text.byte(newline - 1) == '\r' { newline - 1 } else { newline }
+    let summary = res.text[0..end].clone()
+    let image_bytes: u64 = 0
+    let dims = ""
+    let images: u64 = 0
+    if !res.is_error {
+        images = res.images.len()
+        for image in res.images {
+            image_bytes += image.1.len()
+            let size = png_dimensions(image.1.view_of()) ?? (512, 512)
+            if !dims.is_empty() { dims.push(",") }
+            dims.push("[${size.0},${size.1}]")
+        }
+    }
+    let ms = ""
+    sculta.cli.push_num(mut ms, std.f64.round(elapsed_ms * 100.0) / 100.0)
+    "{\"args\":$args_text,\"images\":$images,\"ms\":$ms,\"ok\":${!res.is_error},\"rec\":\"r$rec_seq\",\"rev\":${scene.revision()},\"stale_export\":${scene.is_stale_since_export()},\"stale_render\":${scene.is_stale_since_render()},\"summary\":${sculta.cli.quoted(summary)},\"telemetry\":{\"args_bytes\":${args_text.len()},\"code_bytes\":$code_bytes,\"image_bytes\":$image_bytes,\"image_dims\":[$dims],\"is_retry\":$is_retry,\"resp_text_bytes\":${res.text.len()}},\"text\":${sculta.cli.quoted(res.text)},\"tool\":${sculta.cli.quoted(tool)}}\n"
+}
+
+priv fn append(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = sculta.cli.parent_dir(path)
+    if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(line).view_of())?
+}

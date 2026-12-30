@@ -1,0 +1,291 @@
+/// Parameters of a script: every top-level `name = number` can be shown as a slider and changed
+/// without touching the rest. A comment may give its range, unit and meaning:
+/// `bore_d = 12.0  # [4..30, step=0.5] mm: Center bore diameter`.
+namespace sculta.cad
+
+@derive(Eq, Show)
+pub struct ParamSpec {
+    pub name: str
+    pub label: str
+    pub default: f64
+    pub value: f64
+    pub min: Option<f64>
+    pub max: Option<f64>
+    pub step: Option<f64>
+    pub unit: Option<str>
+    pub description: Option<str>
+    pub line: u64
+    pub drifted: bool = false
+}
+
+@derive(Eq, Show)
+pub struct ParamSchema { pub params: Vec<ParamSpec> }
+
+pub struct ParamEvalResult { pub schema: ParamSchema, pub rewritten_script: str, pub scene: sculta.scene.Scene }
+
+/// A parameter whose value differs from the script.
+@derive(Eq, Show)
+pub struct ParamDelta { pub name: str, pub baseline: f64, pub current: f64, pub delta: f64 }
+
+/// Offset and length of the comment mark of a line; at the end of the line when it has none.
+priv fn comment_at(line: str) -> (u64, u64) {
+    let hash = line.find("#") ?? line.len()
+    if hash < line.len() { return (hash, 1) }
+    let slashes = line.find("//") ?? line.len()
+    (slashes, if slashes < line.len() { 2 } else { 0 })
+}
+
+priv fn number(s: str) -> Option<f64> { (try std.num.parse_f64(s.trim())).ok() }
+
+priv struct Note {
+    min: Option<f64> = .None
+    max: Option<f64> = .None
+    step: Option<f64> = .None
+    unit: Option<str> = .None
+    text: Option<str> = .None
+}
+
+const UNITS: [str; 10] = ["mm", "cm", "m", "in", "deg", "rad", "%", "count", "kg", "N"]
+
+/// `[lo..hi, step=s] unit: description`, each piece optional.
+priv fn read_note(comment: str) -> Note {
+    let note = Note {}
+    let rest: str = comment.trim().clone()
+    let end = rest.find("]") ?? 0
+    if rest.starts_with("[") && end > 0 {
+        for piece in rest[1..end].clone().split(",") {
+            let p = piece.trim()
+            let dots = p.find("..") ?? p.len()
+            if dots < p.len() {
+                note.min = number(p[..dots])
+                note.max = number(p[dots + 2..])
+            } else if p.starts_with("step=") { note.step = number(p[5..]) }
+        }
+        rest = rest[end + 1..].trim().clone()
+    }
+    if rest.is_empty() { return note }
+    let colon = rest.find(":") ?? rest.len()
+    let unit = rest[..colon].trim()
+    if colon < rest.len() {
+        for u in UNITS {
+            if u != unit { continue }
+            note.unit = .Some(unit.clone())
+            let text = rest[colon + 1..].trim()
+            if !text.is_empty() { note.text = .Some(text.clone()) }
+            return note
+        }
+    }
+    note.text = .Some(rest)
+    note
+}
+
+/// A plain name that does not start with `_`.
+priv fn is_public_name(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !letter && (i == 0 || !(c == '_' || (c >= '0' && c <= '9'))) { return false }
+    }
+    !s.is_empty()
+}
+
+/// `bore_d` becomes `Bore D`.
+priv fn humanize(name: str) -> str {
+    let out: str = ""
+    let start = true
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '_' {
+            start = true
+            continue
+        }
+        if start {
+            if !out.is_empty() { out.push(" ") }
+            if c >= 'a' && c <= 'z' { c -= 32 }
+        }
+        start = false
+        std.text.push_char(mut out, std.text.Char(c.to_u32()))
+    }
+    out
+}
+
+/// Range and step of a slider for a number without a note.
+priv fn default_range(v: f64) -> (f64, f64, f64) {
+    let whole = (v - v.round()).abs() < 1e-9
+    if v > 0.0 {
+        if whole { return ((v * 0.25).floor().max(1.0), (v * 3.0).ceil().max(v + 2.0), 1.0) }
+        return (((v * 0.25) * 10.0).round() / 10.0, ((v * 3.0) * 10.0).round() / 10.0, if v >= 10.0 { 0.5 } else { 0.1 })
+    }
+    if v < 0.0 {
+        let span = v.abs().max(1.0)
+        return (-span * 3.0, span * 3.0, if whole { 1.0 } else { 0.5 })
+    }
+    (-10.0, 10.0, 0.5)
+}
+
+/// Name and value of a line `name = number`.
+priv fn assignment(line: str) -> Option<(str, f64)> {
+    let eq = line.find("=") ?? line.len()
+    if eq == 0 || eq == line.len() { return .None }
+    let before = line.byte(eq - 1)
+    if before == '!' || before == '<' || before == '>' || line[eq + 1..].starts_with("=") { return .None }
+    let name = line[..eq].trim()
+    if !is_public_name(name) { return .None }
+    let rhs = line[eq + 1..].trim().clone()
+    while rhs.ends_with(";") { rhs = rhs[..rhs.len() - 1].clone() }
+    let .Some(v) = number(rhs) else { return .None }
+    if v.is_finite() { .Some((name.clone(), v)) } else { .None }
+}
+
+/// Every `name = number` at the left margin, except names that start with `_`.
+pub fn extract_params(script: str) -> ParamSchema {
+    let out = ParamSchema { params: [] }
+    let line_no: u64 = 0
+    for raw in script.lines() {
+        line_no += 1
+        if raw.starts_with(" ") || raw.starts_with("\t") { continue }
+        let line = raw.trim()
+        let (code, mark) = comment_at(line)
+        let .Some((name, v)) = assignment(line[..code]) else { continue }
+        let note = if mark > 0 { read_note(line[code + mark..]) } else { Note {} }
+        if note.min.is_none() || note.max.is_none() {
+            let (lo, hi, step) = default_range(v)
+            note.min = .Some(note.min ?? lo)
+            note.max = .Some(note.max ?? hi)
+            note.step = .Some(note.step ?? step)
+        }
+        let label = humanize(name)
+        if note.text is .Some(t) && t.len() <= 40 { label = t.clone() }
+        out.params.push(ParamSpec { name, label, default: v, value: v, min: note.min, max: note.max, step: note.step, unit: note.unit, description: note.text, line: line_no })
+    }
+    out
+}
+
+/// Whole numbers without a point, the others with up to six decimals.
+priv fn scalar_text(v: f64) -> str {
+    if (v - v.round()).abs() < 1e-9 && v.abs() < 1e12 { return "${v.round().to_i64()}" }
+    let s = fixed(v, 6)
+    let n = s.len()
+    while n > 0 && s.byte(n - 1) == '0' { n -= 1 }
+    if n > 0 && s.byte(n - 1) == '.' { n -= 1 }
+    s[..n].clone()
+}
+
+/// The overrides sorted by name; the last one of a name counts.
+priv fn by_name(overrides: [(str, f64)]) -> Vec<(str, f64)> {
+    let out: Vec<(str, f64)> = []
+    for o in overrides {
+        let at: u64 = 0
+        while at < out.len() && std.text.cmp(out[at].0, o.0) == .Less { at += 1 }
+        if at < out.len() && out[at].0 == o.0 { out[at].1 = o.1 } else { out.insert(at, (o.0.clone(), o.1)) ?? () }
+    }
+    out
+}
+
+/// The script with new values, and its schema. Refuses unknown names, and values outside their
+/// range when `enforce_bounds` is set.
+pub fn apply_param_overrides(script: str, overrides: [(str, f64)], enforce_bounds: bool) -> (ParamSchema, str) fails { Error } {
+    let schema = extract_params(script)
+    // Parameter + 1 set on each line.
+    let changed: Vec<u64> = Vec.filled(script.lines().len() + 1, 0)
+    for o in by_name(overrides) {
+        let (name, val) = (o.0.clone(), o.1)
+        let shown = sculta.ops.fmt_num(val)
+        if !val.is_finite() { fail Error.new(.InvalidOption, "parameter '$name' must be finite, got $shown") }
+        let at: u64 = 0
+        while at < schema.params.len() && schema.params[at].name != name { at += 1 }
+        if at == schema.params.len() {
+            let known: Vec<str> = [p.name.clone() for p in schema.params]
+            fail Error.new(.InvalidOption, "unknown parameter '$name' (available: ${if known.is_empty() { "none" } else { std.text.join(known, ", ") }})")
+        }
+        if enforce_bounds {
+            if schema.params[at].min is .Some(lo) && val < lo - 1e-9 {
+                fail Error.new(.InvalidOption, "parameter '$name' value $shown is below min ${sculta.ops.fmt_num(lo)}")
+            }
+            if schema.params[at].max is .Some(hi) && val > hi + 1e-9 {
+                fail Error.new(.InvalidOption, "parameter '$name' value $shown exceeds max ${sculta.ops.fmt_num(hi)}")
+            }
+        }
+        schema.params[at].value = val
+        schema.params[at].drifted = (val - schema.params[at].default).abs() > 1e-9
+        changed[schema.params[at].line] = at + 1
+    }
+    let out: str = ""
+    let line_no: u64 = 0
+    for raw in script.lines() {
+        line_no += 1
+        if line_no > 1 { out.push("\n") }
+        if changed[line_no] == 0 {
+            out.push(raw)
+            continue
+        }
+        let p = changed[line_no] - 1
+        out.push("${schema.params[p].name} = ${scalar_text(schema.params[p].value)}")
+        let (code, mark) = comment_at(raw)
+        if mark > 0 { out.push("  # ${raw[code + mark..].trim()}") }
+    }
+    if script.ends_with("\n") { out.push("\n") }
+    (schema, out)
+}
+
+/// Build the script with new values.
+pub fn eval_with_params(script: str, overrides: [(str, f64)], enforce_bounds: bool, strict_manifold: bool) -> ParamEvalResult needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    eval_with_params_with_roots(script, overrides, enforce_bounds, strict_manifold, [])?
+}
+
+/// The same, where `load()` in the script only reads below `roots` (empty: anywhere).
+pub fn eval_with_params_with_roots(script: str, overrides: [(str, f64)], enforce_bounds: bool, strict_manifold: bool, roots: [str]) -> ParamEvalResult needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let (schema, rewritten) = apply_param_overrides(script, overrides, enforce_bounds)?
+    let scene = eval_sculta_scene(rewritten, roots, strict_manifold)?
+    ParamEvalResult { schema, rewritten_script: rewritten, scene }
+}
+
+/// The overrides that change something, in the order of the script.
+pub fn diff_params(baseline: ParamSchema, overrides: [(str, f64)]) -> Vec<ParamDelta> {
+    let set = by_name(overrides)
+    let out: Vec<ParamDelta> = []
+    for p in baseline.params {
+        for o in set {
+            if o.0 == p.name && (o.1 - p.default).abs() > 1e-9 {
+                out.push(ParamDelta { name: p.name.clone(), baseline: p.default, current: o.1, delta: o.1 - p.default })
+            }
+        }
+    }
+    out
+}
+
+fn Js.schema(mut j: Js, s: ParamSchema) {
+    j.open("{")
+    j.key("params")
+    j.open("[")
+    for p in s.params {
+        j.open("{")
+        j.put("name", p.name)
+        j.put("label", p.label)
+        j.put_num("default", p.default)
+        j.put_num("value", p.value)
+        j.put_opt_num("min", p.min)
+        j.put_opt_num("max", p.max)
+        j.put_opt_num("step", p.step)
+        if p.unit is .Some(u) { j.put("unit", u) }
+        if p.description is .Some(d) { j.put("description", d) }
+        j.put_int("line", p.line)
+        j.put_flag("drifted", p.drifted)
+        j.close("}")
+    }
+    j.close("]")
+    j.close("}")
+}
+
+fn Js.deltas(mut j: Js, ds: [ParamDelta]) {
+    j.open("[")
+    for d in ds {
+        j.open("{")
+        j.put("name", d.name)
+        j.put_num("baseline", d.baseline)
+        j.put_num("current", d.current)
+        j.put_num("delta", d.delta)
+        j.close("}")
+    }
+    j.close("]")
+}

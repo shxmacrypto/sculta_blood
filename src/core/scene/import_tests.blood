@@ -184,7 +184,7 @@ test "scene import: what a script may read" {
         for path in ["$base/out.stl", "$base/in/../out.stl", "$base/in/sub/../../more/b.stl"] {
             assert why(try s.load_asset_mesh(path)) == "filesystem import path '$path' escapes allowed directory '$base/in'"
         }
-        assert why(try s.load_asset_mesh("$base/in/none.stl")).ends_with("file not found")
+        assert why(try s.load_asset_mesh("$base/in/none.stl")) == "cannot resolve import path '$base/in/none.stl': ${sculta.fs_roots.io_text("$base/in/none.stl", .NotFound)}"
         s.set_fs_import_roots(["$base/more"])
         assert s.fs_import_roots() == ["$base/more"]
         assert near(s.load_asset_mesh("$base/more/b.stl")?.aabb().size().x, 100.0)
@@ -205,8 +205,8 @@ test "scene import: includes start from the folder of the script that names them
         let (text, key, dir) = s.load_include_text("lib/a.sculta", .None)?
         assert text == "a = 1" && key.ends_with("a.sculta") && dir.is_some()
         assert s.load_include_text("b.sculta", dir)?.0 == "b = 2"
-        assert why(try s.load_include_text("b.sculta", .None)).starts_with("cannot read include 'b.sculta': ")
-        assert why(try s.load_include_text("bad.sculta", .None)) == "cannot read include 'bad.sculta': not valid UTF-8"
+        assert why(try s.load_include_text("b.sculta", .None))== "cannot read include 'b.sculta': ${sculta.fs_roots.io_text("b.sculta", .NotFound)}"
+        assert why(try s.load_include_text("bad.sculta", .None)) == "cannot read include 'bad.sculta': stream did not contain valid UTF-8"
 
         // Attached files come first and need no disk.
         s.allow_fs_import = false

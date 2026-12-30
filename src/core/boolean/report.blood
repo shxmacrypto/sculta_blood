@@ -200,8 +200,8 @@ priv fn decisive_sample(container: sculta.mesh.PolyMesh, probe: sculta.mesh.Poly
     let thin = reach
     for k in 0..3 { if ps.at(k) > 1e-12 * reach { thin = thin.min(ps.at(k)) } }
     let clear = 1e-3 * thin
-    let solid = Solid.new(container)
-    solid.grow_tree()
+    let solid = Solid.new()
+    solid.grow_tree(container)
     let buf: Vec<[u32; 3]> = []
     let nv = probe.verts.len()
     let n = nv + probe.faces.len()

@@ -1,0 +1,155 @@
+namespace sculta.print
+
+/// Wide plate on top of a narrow stem.
+priv fn table() -> sculta.mesh.PolyMesh fails { sculta.Error } { join(block(40.0, 40.0, 5.0, 0.0, 0.0, 27.5), block(12.0, 12.0, 25.5, 0.0, 0.0, 12.5))? }
+
+priv fn footed_arch(span: f64) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let x = span * 0.5 + 5.0
+    let left = join(block(16.0, 28.0, 4.0, -x, 0.0, 2.0), block(10.0, 14.0, 13.0, -x, 0.0, 9.5))?
+    let right = join(block(16.0, 28.0, 4.0, x, 0.0, 2.0), block(10.0, 14.0, 13.0, x, 0.0, 9.5))?
+    join(join(left, right)?, block(span + 20.0, 14.0, 6.5, 0.0, 0.0, 18.75))?
+}
+
+/// One solid block, red on the left and blue on the right.
+priv fn two_colours() -> sculta.mesh.PolyMesh {
+    let m = sculta.mesh.PolyMesh.new()
+    for c in [("left_red", [0.9f32, 0.2, 0.2, 1.0]), ("right_blue", [0.2f32, 0.4, 0.9, 1.0])] {
+        let mat = sculta.mesh.Material.default()
+        mat.name = c.0.clone()
+        mat.color = c.1
+        let _ = m.add_material(move mat)
+    }
+    for x in [-20.0f64, 0.0, 20.0] { add_points(mut m, [(x, -20.0, 0.0), (x, 20.0, 0.0), (x, 20.0, 20.0), (x, -20.0, 20.0)]) }
+    let _ = m.add_face([0, 3, 2, 1], 1)
+    for half in [0u32, 4] {
+        for k in 0u32..4 {
+            let n = (k + 1) % 4
+            let f = m.add_face([half + k, half + n, half + 4 + n, half + 4 + k], 1)
+            m.faces[f].mat_id = if half == 0 { 0 } else { 1 }
+        }
+    }
+    let f = m.add_face([8, 9, 10, 11], 2)
+    m.faces[f].mat_id = 1
+    let _ = m.ensure_outward_winding()
+    m
+}
+
+test "orient: the angles give the same turn as the matrix" {
+    for d in [(1.0f64, 0.0f64, 0.0f64), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (0.0, 0.0, -1.0), (1.0, -2.0, -3.0)] {
+        for yaw in [0.0f64, 90.0, 180.0] {
+            let r = yawed(rotation_down(sculta.math.v3(d.0, d.1, d.2).normalized()), yaw)
+            let e = euler_deg(r)
+            let p = sculta.math.v3(1.3, -2.7, 4.1)
+            assert apply_rot(r, p).sub(p.rotate_euler_xyz_deg(e[0], e[1], e[2])).len() < 1e-9
+        }
+    }
+}
+
+test "orient: a table is turned upside down" {
+    let m = table()?
+    let before = look(m, "bambu_p1s", "PLA")?
+    assert before.stats.unsupported_ceiling_count > 0 && !before.printable
+    let r = turn(m, "bambu_p1s")?
+    assert r.rotated && r.report.printable && r.report.stats.bbox_min_mm[2].abs() < 1e-6
+    assert r.report.stats.unsupported_ceiling_count == 0
+}
+
+test "orient: a tower is laid down" {
+    let r = turn(block(10.0, 10.0, 100.0, 0.0, 0.0, 50.0), "bambu_a1_mini")?
+    assert r.rotated && r.report.printable && close_to(r.report.stats.size_mm[2], 10.0, 1e-4)
+    assert r.report.stats.height_to_width_ratio <= 1.1 && r.report.status(.BedAdhesion) == .Pass
+}
+
+test "orient: a good bridge stays as it is" {
+    let r = turn(footed_arch(12.0)?, "bambu_p1s")?
+    assert !r.rotated && r.report.printable && r.report.status(.Bridges) == .Pass
+}
+
+test "orient: colours are stacked to save swaps" {
+    let m = two_colours()
+    assert look(m, "bambu_p1s", "PLA")?.stats.ams_swap_count >= 50
+    let r = turn(m, "bambu_p1s")?
+    assert r.rotated && r.report.stats.ams_swap_count <= 2
+}
+
+test "orient: a long bar is turned to fit the bed" {
+    let m = block(30.0, 220.0, 10.0, 0.0, 0.0, 5.0)
+    assert look(m, "prusa_mk4s", "PLA")?.status(.BuildVolume) == .Fail
+    let r = turn(m, "prusa_mk4s")?
+    assert r.rotated && r.report.printable && r.report.status(.BuildVolume) == .Pass
+}
+
+test "orient: a tetrahedron finds a face and a tripod its three feet" {
+    let t = sculta.mesh.PolyMesh.new()
+    add_points(mut t, [(0.0, 0.0, 0.0), (30.0, 0.0, 25.0), (-15.0, 26.0, 25.0), (-15.0, -26.0, 25.0)])
+    add_faces(mut t, [[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]])
+    let _ = t.ensure_outward_winding()
+    t.rotate_deg(17.0, 11.0, 0.0)
+    let r = turn(t, "bambu_p1s")?
+    assert r.rotated && r.report.printable && r.report.stats.bbox_min_mm[2].abs() < 1e-6 && r.report.stats.bed_contact_area_mm2 > 200.0
+    let legs = block(6.0, 6.0, 20.0, 20.0, 0.0, 10.0)
+    legs.append_mesh(block(6.0, 6.0, 20.0, -10.0, 18.0, 10.0))
+    legs.append_mesh(block(6.0, 6.0, 20.0, -10.0, -18.0, 10.0))
+    legs.rotate_deg(25.0, -15.0, 0.0)
+    let flat = false
+    assert hull_directions(legs, mut flat).len() > 0
+    let l = turn(legs, "bambu_p1s")?
+    assert l.rotated && l.report.status(.BedAdhesion) == .Pass
+}
+
+test "orient: the final report checks the walls" {
+    let r = turn(block(0.3, 30.0, 20.0, 0.0, 0.0, 10.0), "bambu_p1s")?
+    assert r.report.status(.WallThickness) == .Fail && !r.report.printable
+}
+
+test "orient: empty and broken meshes are refused" {
+    let nan = sculta.primitives.make_box(10.0, 10.0, 10.0, 1)
+    nan.verts[0].y = std.f64.NAN
+    let oob = sculta.primitives.make_box(10.0, 10.0, 10.0, 1)
+    let _ = oob.add_face([0, 1, 999], 2)
+    for m in [sculta.mesh.PolyMesh.new(), nan, oob] { assert (try turn(m, "bambu_p1s")) is .Err(e) && e.msg.starts_with("invalid or empty mesh") }
+}
+
+test "orient: a fine cone on its tip is put on its base" {
+    let cone = sculta.primitives.make_cone(18.0, 2.0, 30.0, 128, 2)
+    cone.rotate_deg(180.0, 0.0, 0.0)
+    cone.rotate_deg(13.0, -9.0, 0.0)
+    assert cone.verts.len() > 250
+    let r = turn(cone, "bambu_p1s")?
+    assert r.rotated && r.report.printable && r.report.stats.bed_contact_area_mm2 > 900.0
+    let fine = sculta.primitives.make_cylinder(15.0, 40.0, 128, 1)
+    let cap = sculta.primitives.make_sphere(15.0, 32, 16, 2)
+    cap.translate(sculta.math.v3(0.0, 0.0, 20.0))
+    fine.append_mesh(cap)
+    assert fine.verts.len() > 512 && hull_points(fine, fine.aabb().size().len()).len() <= 262
+}
+
+test "orient: a twisted plate lies flat and square on the bed" {
+    let m = sculta.primitives.make_box(235.0, 195.0, 10.0, 1)
+    m.rotate_deg(37.0, 23.0, 35.0)
+    let r = turn(m, "prusa_mk4s")?
+    assert r.report.stats.size_mm[2] <= 10.1 && r.report.printable
+    assert r.report.status(.BuildVolume) == .Pass && r.report.status(.BedAdhesion) == .Pass
+    let p = sculta.math.v3(1.5, -2.5, 3.5)
+    let d = r.candidates[r.best].rotation_deg
+    let rot = r.candidates[r.best].rot
+    assert apply_rot(rot, p).sub(p.rotate_euler_xyz_deg(d[0], d[1], d[2])).len() < 1e-8
+}
+
+test "orient: a part that keeps its place stays on the positive side" {
+    let (p, f) = resolve_profiles("bambu_p1s", .Some("PLA"))?
+    let r = auto_orient(block(40.0, 20.0, 10.0, 20.0, 10.0, 5.0), p, f, DfmOptions { plate_center_xy: false })?
+    let lo = r.mesh.aabb().min
+    assert lo.x >= -1e-9 && lo.y >= -1e-9 && lo.z.abs() <= 1e-9
+}
+
+test "orient: the yaw of a fine ellipse" {
+    let m = sculta.primitives.make_cylinder(50.0, 10.0, 600, 1)
+    for i in 0..m.verts.len() { m.verts[i].y *= 0.4 }
+    m.rotate_deg(0.0, 0.0, 33.0)
+    let .Some(yaw) = best_yaw(m) else { assert false
+        return }
+    m.rotate_deg(0.0, 0.0, yaw)
+    let s = m.aabb().size()
+    assert close_to(s.x.max(s.y), 100.0, 0.2) && close_to(s.x.min(s.y), 40.0, 0.2)
+}

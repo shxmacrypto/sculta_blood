@@ -217,6 +217,8 @@ pub struct Scene {
     priv import_roots: Vec<str>
     priv base_dir: Option<str> = .None
     pub max_faces_per_part: u64
+    /// Byte and face budgets of the files a script loads.
+    pub import_limits: sculta.import.Limits = sculta.import.Limits {}
     pub max_statements: u64 = 4096
     pub assets: Vec<(str, Vec<u8>)>
     pub query_notes: Vec<str>

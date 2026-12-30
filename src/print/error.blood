@@ -1,0 +1,18 @@
+/// 3D printing: printability checks, orientation, and slicer-ready export.
+namespace sculta.print
+
+/// `usage` marks a mistake in the request (exit status 2), as opposed to a failure while running.
+@derive(Eq, Show)
+pub struct PrintError {
+    pub usage: bool
+    pub msg: str
+}
+
+@cold pub fn usage(msg: str) -> PrintError { PrintError { usage: true, msg: msg.clone() } }
+@cold pub fn runtime(msg: str) -> PrintError { PrintError { usage: false, msg: msg.clone() } }
+@cold pub fn unknown_printer(id: str) -> PrintError { usage("unknown printer profile '$id'") }
+@cold pub fn unknown_material(id: str) -> PrintError { usage("unknown material profile '$id'") }
+@cold pub fn invalid_unit(m: str) -> PrintError { usage("invalid unit or scale: $m") }
+@cold pub fn invalid_mesh(m: str) -> PrintError { runtime("invalid or empty mesh: $m") }
+@cold pub fn export_error(m: str) -> PrintError { runtime("export error: $m") }
+@cold pub fn err(msg: str) -> sculta.Error { sculta.Error { msg: msg.clone() } }

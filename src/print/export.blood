@@ -1,0 +1,126 @@
+/// Writing models: orientation of whole inputs, and one entry for every output format.
+namespace sculta.print
+
+/// Turn the input to its best side. A scene turns as one block; its report then covers the parts.
+pub fn LoadedInput.auto_orient(l: LoadedInput, printer: PrinterProfile, material: MaterialProfile, o: DfmOptions) -> (LoadedInput, OrientResult) fails { PrintError } {
+    let out = LoadedInput { label: l.label.clone(), is_script: l.is_script, unit: .Some(.Millimeter), mesh: sculta.mesh.PolyMesh.new() }
+    if l.scene is .Some(s) {
+        let r = auto_orient(merge_scene(s), printer, material, o)?
+        let rot = r.candidates[r.best].rot
+        let shift = r.shift
+        let turned = s.map_world_vertices({ p => apply_rot(rot, p).add(shift) })
+        if turned.part_names().len() >= 2 { r.report = audit_scene(turned, printer, material, o) }
+        out.scene = .Some(move turned)
+        return (move out, move r)
+    }
+    let r = auto_orient(l.mesh, printer, material, o)?
+    out.mesh = r.mesh.clone()
+    (move out, move r)
+}
+
+/// STEP in millimetres. Corners that repeat the previous point cannot bound an edge and go.
+pub fn export_step_bytes(mesh: sculta.mesh.PolyMesh, scale_to_mm: f64) -> Vec<u8> fails { PrintError } {
+    check_scale(scale_to_mm)?
+    check_exportable(mesh, "step_part")?
+    let m = scale_mesh_to_mm(mesh, scale_to_mm)
+    check_exportable(m, "step_part")?
+    for f in 0..m.faces.len() {
+        let s = m.faces[f].start.to_u64()
+        let n: u64 = 0
+        for k in s..s + m.faces[f].n.to_u64() {
+            if n > 0 && same_point(m, m.corners[k], m.corners[s + n - 1]) { continue }
+            m.corners[s + n] = m.corners[k]
+            n += 1
+        }
+        if n > 1 && same_point(m, m.corners[s], m.corners[s + n - 1]) { n -= 1 }
+        m.faces[f].n = n.to_u32()
+    }
+    sculta.step_brep.write_step_bytes_with_unit(m, .Millimeter) catch { sculta.Error { msg } => fail export_error(msg) }
+}
+priv fn same_point(m: sculta.mesh.PolyMesh, a: u32, b: u32) -> bool { m.verts[a.to_u64()].sub(m.verts[b.to_u64()]).len_sq() <= 1e-18 }
+
+pub fn LoadedInput.export_3mf(l: LoadedInput, printer: PrinterProfile, material: MaterialProfile, o: Export3mfOptions) -> Vec<u8> fails { PrintError } {
+    check_scale(o.scale_to_mm)?
+    let parts: Vec<Part3mf> = []
+    if l.scene is .Some(s) {
+        for n in s.placed_nodes() {
+            if n.mesh.verts.len() == 0 || n.mesh.faces.len() == 0 { continue }
+            parts.push(Part3mf { name: n.name.clone(), mesh: scale_mesh_to_mm(n.world_mesh(), o.scale_to_mm) })
+        }
+    } else {
+        check_exportable(l.mesh, o.part_name)?
+        let name: str = if o.part_name.trim().is_empty() { "sculta_part" } else { o.part_name.clone() }
+        parts.push(Part3mf { name, mesh: scale_mesh_to_mm(l.mesh, o.scale_to_mm) })
+    }
+    export_3mf_parts(parts, printer, material, o)?
+}
+
+/// Bytes of a file of type `ext` (lower case) from an input in millimetres.
+pub fn LoadedInput.export_bytes(l: LoadedInput, ext: str, printer: PrinterProfile, material: MaterialProfile, o: Export3mfOptions) -> Vec<u8> fails { PrintError } {
+    match ext {
+        "3mf" => { return l.export_3mf(printer, material, o)? }
+        "step" | "stp" => { return export_step_bytes(l.merged(), 1.0)? }
+        "stl" | "obj" => { return sculta.export.export_mesh_bytes(l.merged(), ext) catch { sculta.Error { msg } => fail export_error(msg) } }
+        "glb" => {
+            if l.scene is .Some(s) {
+                let nodes = s.placed_nodes()
+                if nodes.len() >= 2 {
+                    return sculta.export.write_scene_glb_bytes_with_options(nodes, .Millimeter, sculta.instancing.GlbSceneOptions.default()) catch { sculta.Error { msg } => fail export_error(msg) }
+                }
+            }
+            return sculta.export.write_glb_bytes_with_unit(l.merged(), true, .Millimeter) catch { sculta.Error { msg } => fail export_error(msg) }
+        }
+        _ => {}
+    }
+    fail export_error("unsupported output format '${if ext.is_empty() { "<none>" } else { ".$ext" }}' (supported: .3mf, .step, .stl, .obj, .glb)")
+}
+
+pub fn extension_of(path: str) -> str { sculta.export.path_extension(path).lower() }
+
+/// What an export wrote: the command and the tool report the same facts.
+pub struct Exported {
+    pub input: LoadedInput
+    pub bytes: Vec<u8>
+    pub ext: str
+    pub oriented: bool
+    pub pose: CheckedPose
+}
+
+/// Turn `l` when asked, find its place on the plate, and build the file for `path`.
+pub fn build_export(move l: LoadedInput, path: str, orient: bool, printer: PrinterProfile, material: MaterialProfile, move o: DfmOptions, move x: Export3mfOptions) -> Exported fails { PrintError } {
+    let input = if orient {
+        let (turned, _) = l.auto_orient(printer, material, o)?
+        o.placement = .Fixed
+        turned
+    } else {
+        l
+    }
+    let pose = compute_checked_pose(input.aabb(), printer, o)
+    if pose.transform_3mf.is_some() { x.build_transform_mm = .Some(pose.translation_mm) }
+    x.part_name = input.label.clone()
+    let ext = extension_of(path)
+    let bytes = input.export_bytes(ext, printer, material, x)?
+    Exported { input: move input, bytes, ext, oriented: orient, pose }
+}
+
+pub fn Exported.json(e: Exported, mut j: J, out: str, printer: PrinterProfile, material: MaterialProfile, unit_key: str, unit: UnitScale) {
+    let bb = e.input.aabb()
+    j.obj()
+    j.kbool("ok", true)
+    j.kstr("out", out)
+    j.kstr("format", e.ext)
+    j.kstr("output_unit", export_format_output_unit(e.ext))
+    j.kint("bytes", e.bytes.len())
+    j.kstr("printer_id", printer.id)
+    j.kstr("material_id", material.id)
+    j.kbool("oriented", e.oriented)
+    j.key("checked_pose")
+    e.pose.json(mut j)
+    j.key(unit_key)
+    unit.json(mut j)
+    j.kint("parts", e.input.part_count())
+    j.knums("bbox_min_mm", bb.min.to_array())
+    j.knums("bbox_max_mm", bb.max.to_array())
+    j.knums("size_mm", bb.size().to_array())
+    j.end()
+}

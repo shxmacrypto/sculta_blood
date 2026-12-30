@@ -15,8 +15,8 @@ priv fn certified_as_is(a: sculta.mesh.PolyMesh, known: Option<(bool, bool)>, b:
     let certs: (bool, bool) = (false, false)
     if nf > 0 && r.clean {
         if r.copied == nf { certs = (a_si, a_closed) }
-        if !certs.0 && nf <= SMALL_FACES { certs.0 = crossing_pass(r.mesh, .None, PROBE_BUDGET).0 == .Clear }
-        else if !certs.0 && a_si { certs.0 = new_faces_cross(r.mesh, r.copied) == .Clear }
+        if !certs.0 && a_si { certs.0 = new_faces_cross(r.mesh, r.copied, r.regions) == .Clear }
+        else if !certs.0 && nf <= SMALL_FACES { certs.0 = crossing_pass(r.mesh, .None, PROBE_BUDGET).0 == .Clear }
         // The operation closed the edges it made. The copied faces count on their operands.
         if !certs.1 {
             let sound = (r.copied == 0 || a_closed) && (!r.foreign || b.certificates().1 || closed(b))

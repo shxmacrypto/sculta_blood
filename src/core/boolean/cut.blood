@@ -218,7 +218,7 @@ priv fn Region.points_between(r: Region, a: u32, b: u32, depth: u64, mut out: Ve
 }
 
 /// Find seams that run along an edge past one of its points, looking a few points ahead.
-priv fn Arr.seams_past_points(k: Arr, mut r: Region) {
+pub fn Arr.seams_past_points(k: Arr, mut r: Region) {
     for e in k.edges {
         let n = e.p1 - e.p0 + 2
         if n < 3 { continue }
@@ -319,6 +319,106 @@ pub fn Arr.cut_all(mut k: Arr, mut r: Region) -> bool {
     false
 }
 
+/// Most outline points and seams `cut_convex` takes.
+const CONVEX_POINTS: u64 = 12
+const CONVEX_SEAMS: u64 = 6
+
+/// Cut a convex facet whose seams all go from outline to outline, the usual side of a tool. Returns
+/// `false`, without pieces, when it is anything else.
+priv fn Arr.cut_convex(mut k: Arr, r: Region, f: Facet, fi: u32) -> bool {
+    let n = r.outline.len()
+    if !f.convex || !f.solid || n < 3 || n > CONVEX_POINTS || r.inner.len() > CONVEX_SEAMS { return false }
+    let loops: [[u32; 12]; 7] = [[0; 12]; 7]
+    let lens: [u64; 7] = [0; 7]
+    let count: u64 = 1
+    lens[0] = n
+    for i in 0..n {
+        let p = r.outline[i].0
+        if r.outline[i].1 != r.outline[if i + 1 == n { 0 } else { i + 1 }].0 { return false }
+        for j in 0..i { if loops[0][j] == p { return false } }
+        loops[0][i] = p
+    }
+    for (a, b) in r.inner {
+        let found = false
+        for l in 0..count {
+            let m = lens[l]
+            let ia = m
+            let ib = m
+            for i in 0..m {
+                if loops[l][i] == a { ia = i }
+                if loops[l][i] == b { ib = i }
+            }
+            if ia == m || ib == m { continue }
+            found = true
+            let lo = if ia < ib { ia } else { ib }
+            let hi = if ia < ib { ib } else { ia }
+            if hi - lo == 1 || hi - lo == m - 1 { break }
+            for i in lo..hi + 1 { loops[count][i - lo] = loops[l][i] }
+            lens[count] = hi - lo + 1
+            for i in hi..m { loops[l][lo + 1 + i - hi] = loops[l][i] }
+            lens[l] = m - (hi - lo) + 1
+            count += 1
+            break
+        }
+        if !found { return false }
+    }
+    // Clip ears that the Delaunay triangulation has off each loop until it is used up.
+    let first = k.pieces.len()
+    for l in 0..count {
+        let m = lens[l]
+        let q: [[f64; 2]; 12] = [[0.0; 2]; 12]
+        for i in 0..m { q[i] = k.flat_of(f, loops[l][i]) }
+        while m >= 3 {
+            let ear: u64 = 0
+            while ear < m && !is_ear(q, m, ear) { ear += 1 }
+            if ear == m {
+                k.pieces.truncate(first)
+                return false
+            }
+            let v: [u32; 3] = [loops[l][if ear == 0 { m - 1 } else { ear - 1 }], loops[l][ear], loops[l][if ear + 1 == m { 0 } else { ear + 1 }]]
+            k.pieces.push(Piece { v, adj: [NONE; 3], cut: [false; 3], facet: fi })
+            for i in ear..m - 1 {
+                q[i] = q[i + 1]
+                loops[l][i] = loops[l][i + 1]
+            }
+            m -= 1
+        }
+    }
+    for i in first..k.pieces.len() {
+        for s in 0..3 {
+            let a = k.pieces[i].v[s]
+            let b = k.pieces[i].v[if s == 2 { 0 } else { s + 1 }]
+            for j in first..i {
+                for t in 0..3 {
+                    if k.pieces[j].v[t] != b || k.pieces[j].v[if t == 2 { 0 } else { t + 1 }] != a { continue }
+                    let cut = false
+                    for (x, y) in r.inner { if (x == a && y == b) || (x == b && y == a) { cut = true } }
+                    k.pieces[i].adj[s] = j.to_u32()
+                    k.pieces[i].cut[s] = cut
+                    k.pieces[j].adj[t] = i.to_u32()
+                    k.pieces[j].cut[t] = cut
+                }
+            }
+        }
+    }
+    true
+}
+
+/// The triangle at corner `i` of the loop `q[..m]` turns left, and no other corner lies in it, on its
+/// new side or in its circle.
+priv fn is_ear(q: [[f64; 2]; 12], m: u64, i: u64) -> bool {
+    let ia = if i == 0 { m - 1 } else { i - 1 }
+    let ic = if i + 1 == m { 0 } else { i + 1 }
+    if !(sculta.cdt.orient2d(q[ia], q[i], q[ic]) > 0.0) { return false }
+    for j in 0..m {
+        if j == i || j == ia || j == ic { continue }
+        if sculta.cdt.in_circle(q[ia], q[i], q[ic], q[j]) { return false }
+        if sculta.cdt.orient2d(q[ia], q[i], q[j]) >= 0.0 && sculta.cdt.orient2d(q[i], q[ic], q[j]) >= 0.0
+            && sculta.cdt.orient2d(q[ic], q[ia], q[j]) >= 0.0 { return false }
+    }
+    true
+}
+
 /// Cut every touched facet into pieces. Returns `false` when one cannot be cut, unless `r` tells how
 /// to go on.
 pub fn Arr.cut_facets(mut k: Arr, mut r: Region) -> bool {
@@ -348,6 +448,11 @@ pub fn Arr.cut_facets(mut k: Arr, mut r: Region) -> bool {
                 }
             }
             r.again = false
+            if k.cut_convex(r, f, fi.to_u32()) {
+                k.facets[fi].s0 = first.to_u32()
+                k.facets[fi].s1 = k.pieces.len().to_u32()
+                continue
+            }
             if !r.fill(k, f) {
                 if !r.again && !r.find_near_misses(mut k) { return false }
                 continue
@@ -405,29 +510,45 @@ priv fn ray_crossing(p: sculta.math.Vec3, axis: u64, a: sculta.math.Vec3, b: scu
     if (h > 0.0) == (na > 0.0) { turns } else { 0 }
 }
 
-/// Closed mesh to test points against.
+/// Search structure over a closed mesh to test many points against. Empty until it pays.
 pub struct Solid { boxes: Vec<sculta.math.Aabb>, tree: sculta.bvh4.Bvh4 }
 
-pub fn Solid.new(m: sculta.mesh.PolyMesh) -> Solid {
-    let boxes = Vec.with_capacity<sculta.math.Aabb>(m.faces.len())
+pub fn Solid.new() -> Solid { Solid { boxes: [], tree: sculta.bvh4.Bvh4.empty() } }
+
+pub fn Solid.grow_tree(mut s: Solid, m: sculta.mesh.PolyMesh) {
+    if !s.tree.is_empty() { return }
     for fi in 0..m.faces.len() {
         let b = sculta.math.Aabb.empty()
         for v in m.loop_of(fi) { b.include(m.verts[v.to_u64()]) }
-        boxes.push(b)
+        s.boxes.push(b)
     }
-    Solid { boxes, tree: sculta.bvh4.Bvh4.empty() }
+    s.tree = sculta.bvh4.Bvh4.from_boxes(s.boxes)
 }
 
-pub fn Solid.grow_tree(mut s: Solid) { if s.tree.is_empty() { s.tree = sculta.bvh4.Bvh4.from_boxes(s.boxes) } }
+@inline priv fn bit(b: bool) -> u8 { if b { 1 } else { 0 } }
+
+/// For each point, one bit for each side of `box` it lies beyond. A face misses the box when all its
+/// corners have a bit in common.
+priv fn beyond_sides(points: [sculta.math.Vec3], box: sculta.math.Aabb) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(points.len())
+    let (lo, hi) = (box.min, box.max)
+    for p in points {
+        out.push(bit(p.x < lo.x) | (bit(p.x > hi.x) << 1) | (bit(p.y < lo.y) << 2) | (bit(p.y > hi.y) << 3)
+            | (bit(p.z < lo.z) << 4) | (bit(p.z > hi.z) << 5))
+    }
+    out
+}
+
+@inline priv fn misses(sides: [u8], l: [u32]) -> bool {
+    let all: u8 = 63
+    for v in l { all = all & sides[v.to_u64()] }
+    all != 0
+}
 
 /// Add the crossings of the ray with face `fi` to `sum`.
-@inline priv fn cross_face(b: sculta.math.Aabb, m: sculta.mesh.PolyMesh, fi: u64, p: sculta.math.Vec3, axis: u64, tiny: f64, mut sum: i64, mut sure: bool) {
-    let u = if axis == 2 { 0 } else { axis + 1 }
-    let v = if axis == 0 { 2 } else { axis - 1 }
-    if b.min.at(u) <= p.at(u) && b.max.at(u) >= p.at(u) && b.min.at(v) <= p.at(v) && b.max.at(v) >= p.at(v) && b.max.at(axis) >= p.at(axis) {
-        let l = m.loop_of(fi)
-        for i in 2..l.len() { sum += ray_crossing(p, axis, m.verts[l[0].to_u64()], m.verts[l[i - 1].to_u64()], m.verts[l[i].to_u64()], tiny, mut sure) }
-    }
+@inline priv fn cross_face(m: sculta.mesh.PolyMesh, fi: u64, p: sculta.math.Vec3, axis: u64, tiny: f64, mut sum: i64, mut sure: bool) {
+    let l = m.loop_of(fi)
+    for i in 2..l.len() { sum += ray_crossing(p, axis, m.verts[l[0].to_u64()], m.verts[l[i - 1].to_u64()], m.verts[l[i].to_u64()], tiny, mut sure) }
 }
 
 /// `p` is inside the closed mesh `m`.
@@ -438,10 +559,13 @@ pub fn Solid.contains(s: Solid, m: sculta.mesh.PolyMesh, p: sculta.math.Vec3, ti
         let sure = true
         let sum: i64 = 0
         if s.tree.is_empty() {
-            for fi in 0..s.boxes.len() { cross_face(s.boxes[fi], m, fi, p, axis, tiny, mut sum, mut sure) }
+            let ray = sculta.math.Aabb { min: p, max: p }
+            if axis == 0 { ray.max.x = std.f64.INFINITY } else if axis == 1 { ray.max.y = std.f64.INFINITY } else { ray.max.z = std.f64.INFINITY }
+            let sides = beyond_sides(m.verts, ray)
+            for fi in 0..m.faces.len() { if !misses(sides, m.loop_of(fi)) { cross_face(m, fi, p, axis, tiny, mut sum, mut sure) } }
         } else {
             let _ = s.tree.traverse_axis_ray(p, axis, true, 0.0, { leaf =>
-                for fi in leaf { cross_face(s.boxes[fi.to_u64()], m, fi.to_u64(), p, axis, tiny, mut sum, mut sure) }
+                for fi in leaf { cross_face(m, fi.to_u64(), p, axis, tiny, mut sum, mut sure) }
                 true
             })
         }
@@ -542,8 +666,8 @@ pub fn Arr.place_parts(mut k: Arr, a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyM
         }
     }
     if open > 8 {
-        if solid_a.boxes.len() > 200 { solid_a.grow_tree() }
-        if solid_b.boxes.len() > 200 { solid_b.grow_tree() }
+        if a.faces.len() > 200 { solid_a.grow_tree(a) }
+        if b.faces.len() > 200 { solid_b.grow_tree(b) }
     }
     for r in 0..total {
         if pick[r] == NONE { continue }

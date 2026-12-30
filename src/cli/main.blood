@@ -1,5 +1,133 @@
+/// One program for the command line, the MCP server (`sculta mcp`) and the HTTP server
+/// (`sculta serve`). Named `sculta-mcp` or `sculta-server`, it is that server directly.
 namespace sculta.cli
 
-pub fn main() -> u8 needs { std.sys.Stdio } {
-    try { std.sys.Stdio.write_out("sculta ${sculta.VERSION}\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
+pub fn main() -> u8 needs { std.sys.Host } {
+    // Nothing is read or built before the command is known.
+    let args = std.os.args()
+    let name = program_name()
+    // The pool's threads start with the first task, so this costs a command nothing.
+    provide { std.tasks.PoolTasks } {
+        try { run(name, args)? } catch { Exit { code } => code }
+    }
+}
+
+/// The program's file name without folder or `.exe`, lower-cased.
+priv fn program_name() -> str needs { std.sys.Env } {
+    if std.sys.Env.arg0_bytes() is .Some(raw) {
+        let path = std.text.from_utf8_lossy(raw.view_of())
+        let name = sculta.formats.lower_str(path)
+        let base = base_name(name)
+        return if base.ends_with(".exe") { base[..base.len() - 4].clone() } else { base }
+    }
+    "sculta"
+}
+
+priv fn base_name(path: str) -> str {
+    let from: u64 = 0
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == '/' || c == '\\' { from = i + 1 }
+    }
+    path[from..].clone()
+}
+
+priv fn rest(args: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 1..args.len() { out.push(args[i].clone()) }
+    out
+}
+
+priv fn run(name: str, args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { Exit } {
+    if args.len() > 1 && args[0] == WORKER_FLAG {
+        let kind: str = args[1].clone()
+        let tail = rest(rest(args))
+        if kind == "mcp" { return sculta.mcp.serve_engine(tail)? }
+        return sculta.server.serve_engine(tail)
+    }
+    if name == "sculta-mcp" { return sculta.mcp.serve_stdio(args)? }
+    if name == "sculta-server" { return sculta.server.serve_http(args)? }
+    if args.len() > 0 && args[0] == "mcp" && !asks_help(args) { return sculta.mcp.serve_stdio(rest(args))? }
+    if args.len() > 0 && args[0] == "serve" && !asks_help(args) { return sculta.server.serve_http(rest(args))? }
+    command(args)?
+}
+
+priv fn is_help_flag(a: str) -> bool { a == "-h" || a == "--help" }
+
+/// A `-h` or `--help` before any `--`.
+priv fn asks_help(args: [str]) -> bool {
+    for i in 1..args.len() {
+        if args[i] == "--" { return false }
+        if is_help_flag(args[i]) { return true }
+    }
+    false
+}
+
+priv fn command(args: Vec<str>) -> u8 needs { std.sys.Host } fails { Exit } {
+    let cmd: str = if args.is_empty() { "--help" } else { args[0].clone() }
+    let topic: str = if args.len() > 1 && cmd == "help" && !is_help_flag(args[1]) { args[1].clone() } else { cmd.clone() }
+    if topic == "help" || is_help_flag(topic) {
+        let _ = out_line(help_text())?
+        return 0
+    }
+    if cmd == "help" || (cmd != "--version" && cmd != "-V" && asks_help(args)) {
+        let .Some(usage) = command_usage(topic) else { return unknown_command(topic)? }
+        let _ = out_line("USAGE:\n  $usage\n\n  -h, --help  Print this help")?
+        return 0
+    }
+    match cmd.clone() {
+        "version" | "--version" | "-V" => {
+            let _ = out_line("sculta ${sculta.VERSION}")?
+            0
+        },
+        "doctor" => doctor(args)?,
+        "spec" => spec(args)?,
+        "convert" => convert(args)?,
+        "ledger" => ledger_command(args)?,
+        "inspect" => inspect(args)?,
+        "eval" | "lint" | "render" | "draw" => script(args)?,
+        _ => unknown_command(cmd)?,
+    }
+}
+
+priv fn unknown_command(name: str) -> u8 needs { std.sys.Stdio } fails { Exit } {
+    let advice = if name == "docs" {
+        "Run `sculta spec` for the language reference or `sculta --help` for usage."
+    } else {
+        "Run `sculta --help`."
+    }
+    die(2, "unknown subcommand '$name'. $advice")?
+}
+
+// A following flag cannot be an option value. Leave negative numbers and "-" alone.
+pub fn option_value(args: [str], i: u64) -> Option<str> {
+    if i + 1 >= args.len() { return .None }
+    let value: str = args[i + 1].clone()
+    if value.starts_with("--") { return .None }
+    if value.len() == 2 && value.byte(0) == '-' && is_alpha(value.byte(1)) { return .None }
+    .Some(value)
+}
+
+@inline priv fn is_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// The value of the option at `args[i]`; a usage error with `missing` when there is none.
+pub fn value_of(args: [str], i: u64, missing: str) -> str needs { std.sys.Stdio } fails { Exit } {
+    if option_value(args, i) is .Some(v) { v } else { die(2, missing)? }
+}
+
+/// The unit named after the `--unit` flag at `args[i]`. A missing or unknown one is a usage error.
+pub fn unit_argument(args: [str], i: u64) -> sculta.units.Unit needs { std.sys.Stdio } fails { Exit } {
+    let name = value_of(args, i, "--unit requires value (m|cm|mm|um|in|ft)")?
+    unit_named(name)?
+}
+
+pub fn unit_named(name: str) -> sculta.units.Unit needs { std.sys.Stdio } fails { Exit } {
+    try { sculta.units.Unit.parse(name)? } catch { sculta.Error { msg } => die(2, msg)? }
+}
+
+pub fn set_input_file(mut input: Option<str>, arg: str) needs { std.sys.Stdio } fails { Exit } {
+    if input.is_some() {
+        die<u8>(2, "unexpected extra input file '$arg' (only one script file is accepted)")?
+    }
+    input = .Some(arg.clone())
 }

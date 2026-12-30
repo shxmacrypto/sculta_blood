@@ -1,0 +1,278 @@
+namespace sculta.fuzz
+
+/// A closed solid with sane sizes.
+priv fn solid(mut c: Case) -> sculta.mesh.PolyMesh {
+    let which = c.below(6)
+    let a = c.between(1.0, 6.0)
+    let b = c.between(1.0, 6.0)
+    let segs = 3 + c.below(14)
+    c.note("solid kind=$which a=$a b=$b segs=$segs")
+    if which == 0 { return sculta.primitives.make_box(a, b, a, 1) }
+    if which == 1 { return sculta.primitives.make_cylinder(a, b, segs, 1) }
+    if which == 2 { return sculta.primitives.make_cone(a, 0.0, b, segs, 1) }
+    if which == 3 { return sculta.primitives.make_sphere(a, segs, 3 + segs % 6, 1) }
+    if which == 4 { return sculta.primitives.make_torus(a + 3.0, 1.0, segs, 6, 1) }
+    sculta.primitives.make_icosphere(a, 1, 1)
+}
+
+/// Rebuild the faces of `m`, letting `edit` drop, flip, double or keep each one.
+priv fn damage(mut c: Case, m: sculta.mesh.PolyMesh) -> sculta.mesh.PolyMesh {
+    let out = m.clone()
+    let faces: Vec<sculta.mesh.Face> = []
+    let corners: Vec<u32> = []
+    let drop = c.below(12)
+    let flip = c.below(12)
+    let twice = c.below(8)
+    let split = c.chance(30)
+    c.note("damage drop=$drop% flip=$flip% twice=$twice% unweld=$split")
+    for f in m.faces {
+        if c.chance(drop) { continue }
+        let ring: Vec<u32> = []
+        for k in 0..f.n.to_u64() { ring.push(m.corners[f.start.to_u64() + k]) }
+        if c.chance(flip) { ring.reverse() }
+        if split {
+            // Every face gets its own copies of its vertices, slightly moved.
+            for k in 0..ring.len() {
+                let p = m.verts[ring[k].to_u64()]
+                ring[k] = out.add_vert(p.add(sculta.math.v3(c.between(-1e-9, 1e-9), c.between(-1e-9, 1e-9), c.between(-1e-9, 1e-9))))
+            }
+        }
+        let copies: u64 = if c.chance(twice) { 2 } else { 1 }
+        for _ in 0..copies {
+            let g = f
+            g.start = corners.len().to_u32()
+            for v in ring { corners.push(v) }
+            faces.push(g)
+        }
+    }
+    // Fins and slivers.
+    for _ in 0..c.below(4) {
+        if out.verts.len() < 3 { break }
+        let g = sculta.mesh.Face { start: corners.len().to_u32(), n: 3 }
+        for _ in 0..3u64 { corners.push(c.below(out.verts.len()).to_u32()) }
+        faces.push(g)
+    }
+    if !c.sane && out.verts.len() > 0 && c.chance(40) {
+        let at = c.below(out.verts.len())
+        out.verts[at] = c.point(5.0)
+        c.note("vertex $at moved")
+    }
+    out.corners = corners
+    out.faces = faces
+    out.clear_certs()
+    out
+}
+
+/// Random triangles and quads over a handful of points.
+priv fn junk(mut c: Case) -> sculta.mesh.PolyMesh {
+    let m = sculta.mesh.PolyMesh.new()
+    let n = c.below(9)
+    for _ in 0..n {
+        let _ = m.add_vert(sculta.math.v3(c.below(3).to_f64(), c.below(3).to_f64(), c.below(3).to_f64()))
+    }
+    if n == 0 { return m }
+    let faces = c.below(14)
+    for _ in 0..faces {
+        let ring: Vec<u32> = []
+        for _ in 0..3 + c.below(3) { ring.push(c.below(n).to_u32()) }
+        let _ = m.add_face(ring, 1)
+    }
+    c.note("junk mesh $n verts $faces faces")
+    m
+}
+
+pub fn fuzz_repair(mut c: Case) {
+    let damaged = if c.chance(75) {
+        let base = solid(mut c)
+        damage(mut c, base)
+    } else {
+        junk(mut c)
+    }
+    let opts = sculta.repair.RepairOptions {
+        weld_tol: if c.chance(80) { 0.0 } else { c.size(1e-6, 0.5) },
+        fill_holes: c.chance(85),
+        fix_winding: c.chance(85),
+    }
+    c.note("weld_tol=${opts.weld_tol} fill=${opts.fill_holes} wind=${opts.fix_winding}")
+    let (out, report) = sculta.repair.repair_mesh(damaged, opts)
+    c.feed_mesh(out)
+    c.feed_str(report.summary("m"))
+    let bad = valid_fault(out)
+    if bad.len() > 0 {
+        // Hostile coordinates may stay; indices must not break.
+        if c.sane || bad != "non-finite vertex" { c.bug("repair_mesh: $bad") }
+        return
+    }
+    let open = closed_fault(out)
+    if report.watertight_after && out.faces.len() > 0 && open.len() > 0 { c.bug("repair_mesh: reports watertight but $open") }
+    if !report.watertight_after && out.faces.len() > 0 && open.len() == 0 && report.non_manifold_after == 0 && report.boundary_after == 0 && sculta.invariants.MeshInvariants.compute(out).non_manifold_verts == 0 {
+        c.bug("repair_mesh: closed with no open or non-manifold edge but reports not watertight")
+    }
+    // A second pass on a repaired solid keeps it closed.
+    if report.watertight_after && out.faces.len() > 0 {
+        let (again, second) = sculta.repair.repair_mesh(out, opts)
+        c.feed_mesh(again)
+        if !second.watertight_after { c.bug("repair_mesh: a second pass opens a repaired mesh") }
+    }
+}
+
+priv fn Case.same_shape(mut c: Case, what: str, m: sculta.mesh.PolyMesh, volume: f64) {
+    c.feed_mesh(m)
+    let open = closed_fault(m)
+    if open.len() > 0 {
+        c.bug("$what: $open")
+        return
+    }
+    let got = m.signed_volume()
+    if (got - volume).abs() > 1e-6 * volume.abs() + 1e-9 { c.bug("$what: volume $volume became $got") }
+}
+
+pub fn fuzz_mesh(mut c: Case) {
+    let m = solid(mut c)
+    if m.faces.len() == 0 { return }
+    let volume = m.signed_volume()
+    let which = c.below(11)
+    c.note("mesh op $which")
+    if which == 0 {
+        c.same_shape("triangulated", m.triangulated(), volume)
+    } else if which == 1 {
+        let t = m.clone()
+        let d = c.point(5.0)
+        let rx = c.size(-180.0, 180.0)
+        let ry = c.size(-180.0, 180.0)
+        t.translate(d)
+        t.rotate_deg(rx, ry, 30.0)
+        c.note("translate then rotate $rx $ry")
+        if c.sane { c.same_shape("translate+rotate", t, volume) } else { c.feed_mesh(t) }
+    } else if which == 2 {
+        let t = m.clone()
+        let s = sculta.math.v3(c.size(0.2, 3.0), c.size(0.2, 3.0), c.size(0.2, 3.0))
+        if c.chance(30) { s.x = -s.x }
+        c.note("scale ${s.x} ${s.y} ${s.z}")
+        t.scale(s)
+        if c.sane { c.same_shape("scale", t, volume * (s.x * s.y * s.z).abs()) } else { c.feed_mesh(t) }
+    } else if which == 3 {
+        let t = m.clone()
+        let o = m.clone()
+        o.translate(sculta.math.v3(100.0, 0.0, 0.0))
+        t.append_mesh(o)
+        c.same_shape("append_mesh", t, volume * 2.0)
+    } else if which == 4 {
+        let t = m.clone()
+        let tol = if c.sane { c.between(1e-9, 1e-6) } else { c.size(0.0, 3.0) }
+        c.note("weld_and_clean($tol)")
+        t.weld_and_clean(tol)
+        c.feed_mesh(t)
+        let bad = valid_fault(t)
+        if bad.len() > 0 { c.bug("weld_and_clean: $bad") }
+        if c.sane { c.same_shape("weld_and_clean", t, volume) }
+    } else if which == 5 {
+        let edge: [u64; 2] = [m.corners[0].to_u64(), m.corners[1].to_u64()]
+        let fractions: Vec<f64> = []
+        for _ in 0..c.below(3) + 1 { fractions.push(if c.sane { c.between(0.05, 0.95) } else { c.size(-0.5, 1.5) }) }
+        if c.sane { fractions.sort_by({ a, b => if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal } }) }
+        c.note("cut_quad_ring(edge ${edge[0]}-${edge[1]}, ${fractions.len()} cuts, first ${fractions[0]})")
+        match try sculta.quad_ring.cut_quad_ring(m, edge, fractions, 2) {
+            .Ok(cut) => {
+                if cut.source_faces.len() != cut.mesh.faces.len() { c.bug("cut_quad_ring: source_faces length") }
+                c.same_shape("cut_quad_ring", cut.mesh, volume)
+            }
+            .Err(e) => c.feed_str(e.msg),
+        }
+    } else if which == 6 {
+        let edges: Vec<[u64; 2]> = []
+        for _ in 0..c.below(4) + 1 {
+            let f = m.faces[c.below(m.faces.len())]
+            let k = c.below(f.n.to_u64())
+            let a = m.corners[f.start.to_u64() + k].to_u64()
+            let b = m.corners[f.start.to_u64() + (k + 1) % f.n.to_u64()].to_u64()
+            edges.push([a, b])
+        }
+        if !c.sane && c.chance(40) { edges.push([c.below(m.verts.len() + 3), c.below(m.verts.len() + 3)]) }
+        match try m.bisect_edges(edges) {
+            .Ok(t) => c.same_shape("bisect_edges", t, volume),
+            .Err(e) => c.feed_str(e.msg),
+        }
+    } else if which == 7 {
+        let f = m.faces[c.below(m.faces.len())]
+        let edge: [u64; 2] = [m.corners[f.start.to_u64()].to_u64(), m.corners[f.start.to_u64() + 1].to_u64()]
+        let threshold = c.size(0.0, 10.0)
+        c.note("dissolve_short_edge(${edge[0]}-${edge[1]}, $threshold)")
+        match try m.dissolve_short_edge(edge, threshold) {
+            .Ok(pair) => {
+                c.feed_mesh(pair.0)
+                let open = closed_fault(pair.0)
+                if open.len() > 0 { c.bug("dissolve_short_edge: $open") }
+            }
+            .Err(e) => c.feed_str(e.msg),
+        }
+    } else if which == 8 {
+        let t = m.triangulated()
+        let faces: Vec<u64> = []
+        for i in 0..t.faces.len() {
+            if c.chance(80) { faces.push(i) }
+        }
+        let angle = c.size(0.0, 0.2)
+        c.note("planar_triangle_joins(${faces.len()} faces, $angle)")
+        match try t.planar_triangle_joins(faces, angle) {
+            .Ok(joins) => c.feed(joins.len()),
+            .Err(e) => c.feed_str(e.msg),
+        }
+        let keep = c.below(m.verts.len() + 1)
+        let n = c.count(1, 3)
+        match try m.unsubdivide_plan(keep, n) {
+            .Ok(_) => c.feed(1),
+            .Err(e) => c.feed_str(e.msg),
+        }
+    } else if which == 9 {
+        let picked: Vec<(u64, u64)> = []
+        for _ in 0..c.below(5) {
+            let f = m.faces[c.below(m.faces.len())]
+            let k = c.below(f.n.to_u64())
+            picked.push((m.corners[f.start.to_u64() + k].to_u64(), m.corners[f.start.to_u64() + (k + 1) % f.n.to_u64()].to_u64()))
+        }
+        match try sculta.edge_split.split_edge_fans(m, picked) {
+            .Ok(split) => {
+                c.feed_mesh(split.mesh)
+                for v in split.source_vertices { c.feed(v) }
+                if split.mesh.faces.len() != m.faces.len() { c.bug("split_edge_fans: face count changed") }
+                if split.source_vertices.len() != split.mesh.verts.len() { c.bug("split_edge_fans: source_vertices length") }
+                let bad = valid_fault(split.mesh)
+                if bad.len() > 0 { c.bug("split_edge_fans: $bad") }
+            }
+            .Err(e) => c.feed_str(e.msg),
+        }
+    } else {
+        let loops: Vec<Vec<u32>> = []
+        for f in m.faces {
+            let ring: Vec<u32> = []
+            for k in 0..f.n.to_u64() { ring.push(m.corners[f.start.to_u64() + k]) }
+            if c.chance(20) { ring.reverse() }
+            loops.push(ring)
+        }
+        if !c.sane && c.chance(30) { loops.push([0, 0, 1]) }
+        match try sculta.boundary.winding_plan(loops) {
+            .Ok(plan) => {
+                if plan.flip.len() != loops.len() {
+                    c.bug("winding_plan: flip length")
+                } else {
+                    let t = m.clone()
+                    let corners: Vec<u32> = []
+                    for i in 0..loops.len() {
+                        let ring = loops[i].clone()
+                        if plan.flip[i] { ring.reverse() }
+                        for v in ring { corners.push(v) }
+                        c.feed(if plan.flip[i] { 1 } else { 0 })
+                    }
+                    t.corners = corners
+                    let open = closed_fault(t)
+                    if open.len() > 0 { c.bug("winding_plan: applying the flips leaves it $open") }
+                }
+            }
+            .Err(e) => {
+                c.feed_str(e.msg)
+                if c.sane { c.bug("winding_plan refused a closed solid: ${e.msg}") }
+            }
+        }
+    }
+}

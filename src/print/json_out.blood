@@ -1,0 +1,126 @@
+namespace sculta.print
+
+/// A compact JSON writer. Commas come from the last byte written, so it holds no state.
+pub struct J { pub o: std.bytes.Bytes }
+
+pub fn J.new() -> J { J { o: std.bytes.Bytes.with_capacity(4096) } }
+
+priv fn J.sep(mut j: J) {
+    let n = j.o.len()
+    if n == 0 { return }
+    let c = j.o.view_of()[n - 1]
+    if c != '{' && c != '[' && c != ':' && c != '\n' { j.o.push_byte(',') }
+}
+
+pub fn J.raw(mut j: J, text: str) {
+    j.sep()
+    j.o.push_str(text)
+}
+
+pub fn J.obj(mut j: J) { j.raw("{") }
+pub fn J.end(mut j: J) { j.o.push_byte('}') }
+pub fn J.arr(mut j: J) { j.raw("[") }
+pub fn J.end_arr(mut j: J) { j.o.push_byte(']') }
+
+pub fn J.key(mut j: J, k: str) {
+    j.str(k)
+    j.o.push_byte(':')
+}
+
+pub fn J.str(mut j: J, s: str) {
+    j.sep()
+    std.json.push_str(mut j.o, s)
+}
+
+pub fn J.num(mut j: J, v: f64) {
+    j.sep()
+    if !v.is_finite() {
+        j.o.push_str("null")
+        return
+    }
+    let a = v.abs()
+    if a >= 1e16 || (a < 1e-5 && a > 0.0) {
+        sculta.sheet.json.push_f64(mut j.o, v)
+        return
+    }
+    let s = ""
+    std.text.push_f64_shortest(mut s, v)
+    j.o.push_str(s)
+}
+
+/// A parsed value on one line, its keys sorted.
+pub fn J.node(mut j: J, n: sculta.sheet.json.Node) {
+    j.sep()
+    sculta.sheet.json.push_node(mut j.o, n, false, true, 0)
+}
+
+pub fn J.int(mut j: J, v: u64) {
+    j.sep()
+    j.o.push_u64(v)
+}
+
+pub fn J.bool(mut j: J, v: bool) { j.raw(if v { "true" } else { "false" }) }
+
+pub fn J.kstr(mut j: J, k: str, v: str) {
+    j.key(k)
+    j.str(v)
+}
+pub fn J.kbool(mut j: J, k: str, v: bool) {
+    j.key(k)
+    j.bool(v)
+}
+pub fn J.kint(mut j: J, k: str, v: u64) {
+    j.key(k)
+    j.int(v)
+}
+pub fn J.knum(mut j: J, k: str, v: f64) {
+    j.key(k)
+    j.num(v)
+}
+pub fn J.knums(mut j: J, k: str, v: [f64]) {
+    j.key(k)
+    j.arr()
+    for x in v { j.num(x) }
+    j.end_arr()
+}
+pub fn J.kstrs(mut j: J, k: str, v: [str]) {
+    j.key(k)
+    j.arr()
+    for x in v { j.str(x) }
+    j.end_arr()
+}
+
+/// `null` when absent.
+pub fn J.kopt(mut j: J, k: str, v: Option<f64>) {
+    j.key(k)
+    if v is .Some(x) { j.num(x) } else { j.raw("null") }
+}
+pub fn J.kopt_int(mut j: J, k: str, v: Option<u64>) {
+    j.key(k)
+    if v is .Some(x) { j.int(x) } else { j.raw("null") }
+}
+/// Left out when absent.
+pub fn J.kstr_some(mut j: J, k: str, v: Option<str>) {
+    if v is .Some(x) { j.kstr(k, x) }
+}
+
+pub fn J.text(j: J) -> str { std.text.from_utf8_slice(j.o.view_of()) catch { std.Malformed => "" } }
+
+/// Two-space indentation, as `serde_json::to_string_pretty` prints it.
+pub fn J.pretty(j: J) -> str { std.json.format_pretty(j.text()) catch { std.json.Bad { .. } => j.text() } }
+
+/// `v` with `d` decimals, as Rust's `{:.d}`.
+@inline pub fn fx(v: f64, d: u64) -> str { std.text.fmt_f64_fixed_ties_even(v, d) }
+
+/// `v` with `d` decimals and always a sign, as Rust's `{:+.d}`.
+pub fn signed(v: f64, d: u64) -> str { if v.to_bits() >> 63 == 0 { "+${fx(v, d)}" } else { fx(v, d) } }
+
+/// `v` as Rust's `{}` prints it.
+@inline pub fn show_num(v: f64) -> str { sculta.mesh.display(v) }
+
+/// `s` padded with spaces to `width` bytes.
+pub fn pad(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}

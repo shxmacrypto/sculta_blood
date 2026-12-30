@@ -1,0 +1,16 @@
+namespace sculta.primitives
+
+test "primitives: whole numbers in messages print without a decimal point" {
+    let why: Vec<str> = [
+        (try validate_torus_radii(1.0, 2.0)).err().map() { move e => e.msg } ?? "",
+        (try make_gear(12, 1.0, -2.0, 20.0, 0.0, 1)).err().map() { move e => e.msg } ?? "",
+        (try make_gear(12, 1.0, 2.0, 90.0, 0.0, 1)).err().map() { move e => e.msg } ?? "",
+        (try make_worm(-1.0, 1, 5.0, 3.0, 1)).err().map() { move e => e.msg } ?? "",
+        (try make_revolve([(-3.0, 0.0), (1.0, 0.0), (1.0, 1.0)], 16, 1)).err().map() { move e => e.msg } ?? "",
+    ]
+    assert why[0] == "torus minor radius (r=2) must be less than the major radius (R=1)"
+    assert why[1] == "gear: height must be finite and > 0 (got -2)"
+    assert why[2] == "gear: pressure_angle must be in 5..=45 degrees (got 90)"
+    assert why[3] == "worm: module must be finite and > 0 (got -1)"
+    assert why[4] == "revolve: profile point 0 has a negative radius (-3); keep the outline at r >= 0"
+}

@@ -117,7 +117,7 @@ pub fn make_nurbs_surface(ctrl: [Vec<sculta.math.Vec3>], weights: Option<[Vec<f6
             ws.push(r.clone())
         }
     }
-    if !tol.is_finite() || tol <= 0.0 { fail sculta.Error { msg: "nurbs_surface tol must be finite and > 0 (got $tol)" } }
+    if !tol.is_finite() || tol <= 0.0 { fail sculta.Error { msg: "nurbs_surface tol must be finite and > 0 (got ${sculta.mesh.display(tol)})" } }
     let pv = clamp_count(degree_v, 1, if nv - 1 < 5 { nv - 1 } else { 5 })
     let pu = clamp_count(degree_u, 1, if nu - 1 < 5 { nu - 1 } else { 5 })
     // A periodic direction repeats `pu` columns.
