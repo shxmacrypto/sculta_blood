@@ -10,7 +10,7 @@ priv fn put(dir: str, name: str, text: str) -> str needs { std.sys.Fs } fails { 
     path
 }
 /// Exit status of a script on standard input, checked with `--json`, and the report.
-priv fn check_text(src: str, more: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+priv fn check_text(src: str, more: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let args: Vec<str> = ["check", "-", "--json"]
     for a in more { args.push(a.clone()) }
     cli_on(args, std.bytes.of_str(src))
@@ -181,7 +181,7 @@ test "cli: hostile files and shapes" {
 }
 
 /// Export a script from standard input. The summary and the file.
-priv fn export_text(src: str, ext: str, more: [str]) -> (str, Vec<u8>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+priv fn export_text(src: str, ext: str, more: [str]) -> (str, Vec<u8>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
     let path = "${temp_dir()?}/model.$ext"
     let args: Vec<str> = ["export", "-", "--json", "--out", path.clone()]
     for a in more { args.push(a.clone()) }

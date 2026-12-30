@@ -334,12 +334,17 @@ priv fn append(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoErro
     std.sys.Fs.write_all(fd, std.bytes.of_str(line).view_of())?
 }
 
+priv fn is_blank(line: [u8]) -> bool {
+    for c in line { if c != ' ' && c != '\t' && c != '\r' && c != '\n' { return false } }
+    true
+}
+
+priv fn not_text() -> str { error_reply("null", -32700, "Parse error: stream did not contain valid UTF-8") }
+
 /// The reply to one line of input, if it wants one.
 pub fn Server.answer(mut s: Server, line: [u8]) -> Option<str> needs { std.sys.Host } {
-    let blank = true
-    for c in line { if c != ' ' && c != '\t' && c != '\r' && c != '\n' { blank = false } }
-    if blank { return .None }
-    if !is_utf8(line) { return .Some(error_reply("null", -32700, "Parse error: stream did not contain valid UTF-8")) }
+    if is_blank(line) { return .None }
+    if !is_utf8(line) { return .Some(not_text()) }
     let req = try sculta.cli.parse_json(line)
     match move req {
         .Err(e) => .Some(error_reply("null", -32700, "Parse error: ${e.msg}"))
@@ -347,8 +352,38 @@ pub fn Server.answer(mut s: Server, line: [u8]) -> Option<str> needs { std.sys.H
     }
 }
 
-/// Answer requests until the input ends or nobody reads the replies.
-pub fn Server.run(mut s: Server) needs { std.sys.Host } fails { std.sys.IoError } {
+/// Answer requests until the input ends or nobody reads the replies. They run in an engine
+/// process, started with the options `args`; without one, here.
+pub fn Server.run(mut s: Server, args: [str]) needs { std.sys.Host } fails { std.sys.IoError } {
+    let guarded = sculta.mcp.supervised<std.sys.IoError>("cad", args, sculta.mcp.TOOL_STOPPED) { mut sup =>
+        each_line(MAX_LINE_BYTES) { line =>
+            match try std.text.from_utf8_slice(line) {
+                .Ok(text) => sup.ask(text.trim()),
+                .Err(_) => .Some(not_text()),
+            }
+        }?
+    }?
+    if !guarded { each_line(MAX_LINE_BYTES) { line => s.answer(line) }? }
+}
+
+/// The engine process: one line for each line of the parent.
+pub fn Server.run_engine(mut s: Server) needs { std.sys.Host } fails { std.sys.IoError } {
+    // One byte more for the parent's mark.
+    each_line(MAX_LINE_BYTES + 1) { line =>
+        let text = (try std.text.from_utf8_slice(line)).ok() ?? ""
+        .Some(match sculta.mcp.order_of(text) {
+            .Request { text: request } => s.answer(std.bytes.of_str(request)) ?? "",
+            .Count { calls } => {
+                s.calls = calls
+                ""
+            },
+            .Redo { .. } => "",
+        })
+    }?
+}
+
+/// Give each line of the input to `answer` and write what it returns.
+priv fn each_line(most: u64, answer: ([u8]) -> Option<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let line = std.bytes.Bytes.new()
     let chunk = std.bytes.Bytes.with_capacity(65536)
     let too_long = false
@@ -362,9 +397,9 @@ pub fn Server.run(mut s: Server) needs { std.sys.Host } fails { std.sys.IoError 
             let end = from
             while end < data.len() && data[end] != '\n' { end += 1 }
             let found = end < data.len()
-            if line.len() + (end - from) > MAX_LINE_BYTES { too_long = true } else if !too_long { line.push_bytes(data[from..end]) }
+            if line.len() + (end - from) > most { too_long = true } else if !too_long { line.push_bytes(data[from..end]) }
             if !found && !eof { break }
-            let reply: Option<str> = if too_long { .Some(error_reply("null", -32700, "Parse error: request exceeds $MAX_LINE_BYTES bytes")) } else { s.answer(line.view_of()) }
+            let reply: Option<str> = if too_long { .Some(error_reply("null", -32700, "Parse error: request exceeds $MAX_LINE_BYTES bytes")) } else { answer(line.view_of()) }
             line.clear()
             too_long = false
             if reply is .Some(text) {

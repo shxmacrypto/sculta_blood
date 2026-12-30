@@ -86,7 +86,7 @@ priv fn quoted(s: str) -> str {
 priv fn count_of(text: str, word: str) -> u64 { text.split(word).len() - 1 }
 
 /// Run a command line. Standard output, or the message of the failure, and the exit status.
-priv fn cli(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+priv fn cli(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let out = ""
     let status = run(args, mut out) catch { PrintError { usage: wrong, msg } => {
         out = msg
@@ -95,7 +95,7 @@ priv fn cli(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Stdio, std.sys
     (status, out)
 }
 /// The same with `input` on standard input.
-priv fn cli_on(args: [str], input: [u8]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+priv fn cli_on(args: [str], input: [u8]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     provide { std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.feed(input)
         cli(args)

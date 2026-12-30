@@ -104,7 +104,7 @@ pub fn J.kstr_some(mut j: J, k: str, v: Option<str>) {
     if v is .Some(x) { j.kstr(k, x) }
 }
 
-pub fn J.text(j: J) -> str { std.text.from_utf8_slice(j.o.view_of()) catch { std.Malformed => "" } }
+pub fn J.text(j: J) -> str { std.text.from_utf8_lossy(j.o.view_of()) }
 
 /// Two-space indentation, as `serde_json::to_string_pretty` prints it.
 pub fn J.pretty(j: J) -> str { std.json.format_pretty(j.text()) catch { std.json.Bad { .. } => j.text() } }

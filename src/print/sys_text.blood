@@ -4,8 +4,9 @@ namespace sculta.print
 pub fn io_text(e: std.sys.IoError) -> str needs { std.sys.Fs } {
     let folder_missing = false
     if e.kind == .NotFound {
-        let dir = std.path.parent(e.path) catch { std.NotFound => "" }
-        folder_missing = !dir.is_empty() && !(std.sys.Fs.exists(dir) catch { std.sys.IoError => false })
+        if (try std.path.parent(e.path)) is .Ok(dir) {
+            folder_missing = !dir.is_empty() && !(std.sys.Fs.exists(dir) catch { std.sys.IoError => false })
+        }
     }
     match e.kind {
         .NotFound if folder_missing => "The system cannot find the path specified. (os error 3)",

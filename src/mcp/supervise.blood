@@ -1,60 +1,82 @@
-/// `sculta mcp` around its engine process. The parent reads the client's lines and sends each to
+/// A tool server around its engine process. The parent reads the client's lines and sends each to
 /// the engine, which answers with exactly one line (empty when there is no reply). When the engine
 /// traps, the client gets an error for that request, and a new engine redoes the session's `eval`
-/// and `tx` calls, so the parts and variables are back.
+/// and `tx` calls, so the parts and variables are back. The print, CAD, sheet and FEM servers use
+/// the same `Supervisor`; their tools keep no state but the number of the next journal record.
 namespace sculta.mcp
 
 const INTERNAL_ERROR: i64 = -32603
 
-/// What the first byte of a line to the engine means.
-const REQUEST: u8 = ' '
+/// What the first byte of a line to the engine means. A line without a mark is a request: the
+/// client's text could start with a letter, so the parent always sends one.
+const REQUEST: u8 = 'Q'
 const REDO: u8 = 'R'
 const CALL_COUNT: u8 = 'N'
+
+const ENGINE_STOPPED: str = "internal error: the engine stopped while handling this request; the request was not applied and the session was restored"
+/// The same for tools that keep no session, but may have written a file.
+pub const TOOL_STOPPED: str = "internal error: the engine stopped while handling this request; the server is ready for the next one"
+
+/// What the parent asks of its engine.
+pub enum Order {
+    Request { text: str },
+    Redo { text: str },
+    /// Tool calls so far.
+    Count { calls: u64 },
+}
+
+/// Read one line from the parent. Traps when it holds the text of `SCULTA_FAULT_INJECT`.
+pub fn order_of(line: str) -> Order needs { std.sys.Env } {
+    let mark = if line.is_empty() { 0 } else { line.byte(0) }
+    let marked = mark == REQUEST || mark == REDO || mark == CALL_COUNT
+    let text: str = if marked { line[1..line.len()].clone() } else { line.clone() }
+    let fault = std.sys.Env.var(sculta.cli.FAULT_VAR) ?? ""
+    if !fault.is_empty() && text.contains(fault) { assert false }
+    if mark == REDO { return .Redo { text } }
+    if mark == CALL_COUNT { return .Count { calls: (try std.num.parse_u64(text)).ok() ?? 0 } }
+    .Request { text }
+}
 
 /// Answer the parent's lines until it closes the pipe.
 priv fn engine(mut s: Session, log: Option<str>) needs { std.sys.Host } fails { sculta.cli.Exit } {
     let journal = Journal { path: log.clone() }
     let input = frames()
-    let fault = std.sys.Env.var(sculta.cli.FAULT_VAR) ?? ""
     loop {
-        let text = match next_frame(mut input) {
+        let line = match next_frame(mut input) {
             .Line { text } => text,
             // The parent sends no frame longer than a client may send.
             .TooLong | .End => return,
         }
-        if text.is_empty() {
-            // `trim` removed the mark of an empty request.
-            if !sculta.cli.out_line("")? { return }
-            continue
+        let reply = ""
+        match order_of(line) {
+            .Count { calls } => { journal.rec_seq = calls },
+            .Redo { text } => {
+                s.replaying = true
+                if (try sculta.cli.parse_json(std.bytes.of_str(text))) is .Ok(req) { let _ = respond_to(mut s, req) }
+                s.replaying = false
+            },
+            .Request { text } => {
+                if !text.is_empty() {
+                    let request = try sculta.cli.parse_json(std.bytes.of_str(text))
+                    reply = match move request {
+                        .Err(e) => error_reply("null", PARSE_ERROR, "parse error: ${e.msg}"),
+                        .Ok(req) => respond(mut s, mut journal, req) ?? "",
+                    }
+                }
+            },
         }
-        let mark = text.byte(0)
-        let body: str = if mark == REDO || mark == CALL_COUNT { text[1..text.len()].clone() } else { text.clone() }
-        if !fault.is_empty() && body.contains(fault) { assert false }
-        if mark == CALL_COUNT {
-            journal.rec_seq = (try std.num.parse_u64(body)).ok() ?? 0
-            if !sculta.cli.out_line("")? { return }
-        } else if mark == REDO {
-            s.replaying = true
-            if (try sculta.cli.parse_json(std.bytes.of_str(body))) is .Ok(req) { let _ = respond_to(mut s, req) }
-            s.replaying = false
-            if !sculta.cli.out_line("")? { return }
-        } else {
-            let request = try sculta.cli.parse_json(std.bytes.of_str(body))
-            let reply = match move request {
-                .Err(e) => error_reply("null", PARSE_ERROR, "parse error: ${e.msg}"),
-                .Ok(req) => match respond(mut s, mut journal, req) {
-                    .Some(text) => text,
-                    .None => "",
-                },
-            }
-            if !sculta.cli.out_line(reply)? { return }
-        }
+        if !sculta.cli.out_line(reply)? { return }
     }
 }
 
-priv struct Supervisor {
+/// The parent's side of the pipe.
+pub struct Supervisor {
     program: str
+    /// The engine's second argument and its options.
+    kind: str
     args: Vec<str>
+    /// What the client reads when the engine stops.
+    stopped: str
     /// The running engine, if any.
     child: Vec<std.sys.PipeChild>
     /// The lines that change the session.
@@ -104,11 +126,15 @@ priv fn drop_engine(mut sup: Supervisor) needs { std.sys.Process } {
     if (try sup.child.pop_linear()) is .Ok(child) { std.sys.PipeChild.abort(move child) }
 }
 
+priv fn dismiss(move sup: Supervisor) needs { std.sys.Process } {
+    sup.child.drain_with({ move child => std.sys.PipeChild.abort(move child) })
+}
+
 /// Start an engine and bring it to the state of the session. A call that traps again is forgotten.
 priv fn restore(mut sup: Supervisor) -> bool needs { std.sys.Process, std.sys.Stdio } {
     loop {
         drop_engine(mut sup)
-        let spawned = try { sculta.cli.spawn_worker(sup.program, "mcp", sup.args)? } catch {
+        let spawned = try { sculta.cli.spawn_worker(sup.program, sup.kind, sup.args)? } catch {
             std.sys.IoError { kind, .. } => {
                 sculta.cli.err_line("WARN: Sculta could not start its engine process: ${sculta.cli.os_reason(kind)}")
                 return false
@@ -141,20 +167,17 @@ priv fn send(mut sup: Supervisor, mark: u8, line: str) -> Option<str> needs { st
     reply
 }
 
-/// Serve the client through an engine process. `false` when none can be started at all.
-priv fn supervise(args: Vec<str>) -> bool needs { std.sys.Host } fails { sculta.cli.Exit } {
+/// Run `listen`, whose requests go to an engine process: this program again, with `WORKER_FLAG`,
+/// `kind` and `args`. `false`, without a call of `listen`, when none can be started at all. No
+/// engine is left when this returns.
+pub fn supervised<E>(kind: str, args: [str], stopped: str, listen: (mut Supervisor) -> () fails E) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails E {
     let .Some(program) = sculta.cli.own_program() else { return false }
-    let sup = Supervisor { program: program, args: args.clone(), child: Vec.new_linear(), history: [] }
-    defer sup.child.drain_with({ move child => std.sys.PipeChild.abort(move child) })
+    let own: Vec<str> = [a.clone() for a in args]
+    let sup = Supervisor { program, kind: kind.clone(), args: own, stopped: stopped.clone(), child: Vec.new_linear(), history: [] }
+    defer dismiss(move sup)
     if !restore(mut sup) { return false }
-    let input = frames()
-    loop {
-        match next_frame(mut input) {
-            .End => break,
-            .TooLong => { if !sculta.cli.out_line(too_long_reply())? { break } },
-            .Line { text } => { if !forward(mut sup, text)? { break } },
-        }
-    }
+    listen(mut sup)?
     // The engine ends by itself once its input is closed.
     if (try sup.child.pop_linear()) is .Ok(child) {
         let _ = try std.sys.PipeChild.close_exit(move child)
@@ -162,24 +185,36 @@ priv fn supervise(args: Vec<str>) -> bool needs { std.sys.Host } fails { sculta.
     true
 }
 
-/// Answer one client line. `false` when the reply could not be written.
-priv fn forward(mut sup: Supervisor, line: str) -> bool needs { std.sys.Host } fails { sculta.cli.Exit } {
-    if line.is_empty() { return true }
+/// The reply to one client line, if it wants one.
+pub fn Supervisor.ask(mut sup: Supervisor, line: str) -> Option<str> needs { std.sys.Process, std.sys.Stdio } {
+    if line.is_empty() { return .None }
     let kind = kind_of(line)
-    // An engine that could not be started before gets another try.
+    // The engine stopped at an earlier request, or could not be started then.
     if sup.child.is_empty() { let _ = restore(mut sup) }
     let reply = send(mut sup, REQUEST, line)
     if kind.is_call { sup.calls += 1 }
     if reply is .Some(text) {
         if kind.changes { sup.history.push(line.clone()) }
-        return if text.is_empty() { true } else { sculta.cli.out_line(text)? }
+        return if text.is_empty() { .None } else { .Some(text) }
     }
     drop_engine(mut sup)
-    let open = if kind.id is .Some(id) {
-        sculta.cli.out_line(error_reply(id, INTERNAL_ERROR, "internal error: the engine stopped while handling this request; the request was not applied and the session was restored"))?
-    } else {
-        true
-    }
-    let _ = restore(mut sup)
-    open
+    let .Some(id) = kind.id else { return .None }
+    .Some(error_reply(id, INTERNAL_ERROR, sup.stopped))
+}
+
+/// Serve the client through an engine process. `false` when none can be started at all.
+priv fn supervise(args: Vec<str>) -> bool needs { std.sys.Host } fails { sculta.cli.Exit } {
+    supervised<sculta.cli.Exit>("mcp", args, ENGINE_STOPPED) { mut sup =>
+        let input = frames()
+        loop {
+            let reply: Option<str> = match next_frame(mut input) {
+                .End => break,
+                .TooLong => .Some(too_long_reply()),
+                .Line { text } => sup.ask(text),
+            }
+            if reply is .Some(text) { if !sculta.cli.out_line(text)? { break } }
+            // Redo the session now, while the client reads the error.
+            if sup.child.is_empty() { let _ = restore(mut sup) }
+        }
+    }?
 }

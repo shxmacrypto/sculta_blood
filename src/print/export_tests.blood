@@ -118,9 +118,9 @@ test "3mf: both placed copies of a part are built" {
     }
 }
 
-priv fn step_text(m: sculta.mesh.PolyMesh, k: f64) -> str fails { PrintError } {
+priv fn step_text(m: sculta.mesh.PolyMesh, k: f64) -> str fails { PrintError, std.Malformed } {
     let b = export_step_bytes(m, k)?
-    std.text.from_utf8_slice(b) catch { std.Malformed => "" }
+    std.text.from_utf8_slice(b)?
 }
 priv fn no_solid(m: sculta.mesh.PolyMesh, k: f64) -> bool { (try export_step_bytes(m, k)) is .Err(e) && e.msg.starts_with("invalid or empty mesh") }
 

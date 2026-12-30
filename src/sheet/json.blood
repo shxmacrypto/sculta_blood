@@ -558,10 +558,12 @@ pub fn serve(handle: str -> Option<str>) needs { std.sys.Fs, std.sys.Stdio } fai
     let pending = std.bytes.Bytes.new()
     let done = false
     while !done {
+        // What is left from the last read holds no line end.
+        let seen = pending.len()
         done = std.sys.Stdio.read_in(mut pending)? == 0
         let all = pending.view_of()
         let from: u64 = 0
-        for i in 0..all.len() {
+        for i in (if done { 0 } else { seen })..all.len() {
             let last = done && i + 1 == all.len()
             if all[i] != '\n' && !last { continue }
             let line = (try std.text.from_utf8_slice(all[from..i + 1])).ok()
@@ -581,6 +583,27 @@ pub fn serve(handle: str -> Option<str>) needs { std.sys.Fs, std.sys.Stdio } fai
             pending.push_bytes(rest)
         }
     }
+}
+
+/// Serve a tool without state. The engine process answers its parent with `handle`; any other
+/// call listens to the client and keeps such a process, started with the options `args`.
+/// `handle` also gets the number of tool calls that engines before this one answered.
+pub fn serve_guarded(kind: str, args: [str], is_engine: bool, handle: (str, u64) -> Option<str>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if is_engine {
+        let earlier: u64 = 0
+        serve() { line => .Some(match sculta.mcp.order_of(line) {
+            .Request { text } => handle(text.trim(), earlier) ?? "",
+            .Count { calls } => {
+                earlier = calls
+                ""
+            },
+            .Redo { .. } => "",
+        }) }?
+        return
+    }
+    let guarded = sculta.mcp.supervised<std.sys.IoError>(kind, args, sculta.mcp.TOOL_STOPPED) { mut sup => serve() { line => sup.ask(line) }? }?
+    if !guarded { serve() { line => handle(line, 0) }? }
 }
 
 /// The envelope both programs share. `tools` is the JSON of their tool list and `call` runs one.
