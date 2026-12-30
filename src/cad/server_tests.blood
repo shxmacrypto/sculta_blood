@@ -212,3 +212,18 @@ test "server: the journal option" {
     assert extract_log_arg(["--log=c"], .Some("env"))?.0 == .Some("c") && extract_log_arg([], .Some("env"))?.0 == .Some("env")
     for bad in [["--log"], ["--log="], ["--log= "]] { assert (try extract_log_arg(bad, .None)).is_err() }
 }
+
+// `order_of` traps on `SCULTA_FAULT_INJECT`; both processes together are tested with the program.
+test "server: the engine process answers every line with exactly one line" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text("N7\nQ{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_iso_fit\",\"arguments\":{\"nominal_mm\":20,\"hole\":\"H7\",\"shaft\":\"g6\"}}}\nQ{\"jsonrpc\":\"2.0\",\"method\":\"notifications/x\"}\nQ\n{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_iso_fit\",\"arguments\":{\"nominal_mm\":20,\"hole\":\"H7\",\"shaft\":\"g6\"}}}\n")
+            assert stop_of([sculta.cli.WORKER_FLAG, "cad"]) == 0
+            let out = std.sys.Stdio.Capture.stdout_text()?.lines()
+            assert out.len() == 5
+            assert out[0].is_empty() && out[2].is_empty() && out[3].is_empty()
+            assert out[1].contains("\"id\":4") && out[1].contains("\"isError\":false")
+            assert out[4].contains("\"id\":5") && out[4].contains("\"isError\":false")
+        }
+    }
+}
