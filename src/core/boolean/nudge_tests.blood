@@ -1,0 +1,151 @@
+namespace sculta.boolean
+
+// Ported from crates/sculta-core/tests/boolean_nudge_branches.rs and boolean_nudge_policy.rs. The Rust
+// kernel must shift the tool for the first cases; this one solves them exactly, so they are checked
+// against their exact volumes instead. The reports are checked with a tool that touches itself.
+
+priv fn moved_box(size: f64, at: sculta.math.Vec3, turn: f64) -> sculta.mesh.PolyMesh {
+    let m = sculta.primitives.make_box(size, size, size, 2)
+    m.rotate_deg(0.0, 0.0, turn)
+    m.translate(at)
+    m
+}
+
+/// A block with one corner folded back onto its own bottom.
+priv fn folded_block() -> sculta.mesh.PolyMesh {
+    let m = box_mesh(sculta.math.v3(-1.0, -1.0, -1.0), sculta.math.v3(1.0, 1.0, 1.0))
+    m.verts[7] = sculta.math.v3(0.0, 1.6, -1.0)
+    m
+}
+
+test "grazing cubes, twins and a cube in a ball need no shift" {
+    let hosts: [[f64; 3]; 4] = [[3.0, 1.5, 2.25], [1.0, 0.5, 0.75], [4.0, 2.0, 3.0], [1.0, 0.5, 0.5]]
+    for h in hosts {
+        let reach = 0.5 * (h[0] + h[1])
+        let r = boolean_op(sculta.primitives.make_box(h[0], h[0], h[0], 1), moved_box(h[1], sculta.math.v3(reach - 1e-6, h[2], reach), 1e-7), .Union, .None, 3)?
+        assert r.nudges.len() == 0 && is_closed(r)
+        let want = h[0] * h[0] * h[0] + h[1] * h[1] * h[1]
+        assert (r.signed_volume() - want).abs() < 1e-5
+    }
+    let ball = sculta.primitives.make_sphere(2e-3, 24, 12, 1)
+    let cube_in = moved_box(2e-3, sculta.math.v3(0.49999, 0.5, 0.5).mul(2e-3), 0.0)
+    let big = sculta.primitives.make_sphere(1.0, 24, 12, 1)
+    let twin = big.clone()
+    twin.translate(sculta.math.v3(1e-6, 0.0, 1e-6))
+    for case in 0..2 {
+        let a = if case == 0 { ball.clone() } else { big.clone() }
+        let b = if case == 0 { cube_in.clone() } else { twin.clone() }
+        let u = boolean_op(a, b, .Union, .None, 3)?
+        let d = boolean_op(a, b, .Difference, .None, 3)?
+        let i = boolean_op(a, b, .Intersect, .None, 3)?
+        assert is_closed(u) && is_closed(d) && is_closed(i)
+        assert u.nudges.len() + d.nudges.len() + i.nudges.len() == 0
+        let va = a.signed_volume()
+        assert (d.signed_volume() + i.signed_volume() - va).abs() < 1e-11 * va
+        assert (u.signed_volume() + i.signed_volume() - va - b.signed_volume()).abs() < 1e-11 * va
+    }
+}
+
+test "exact controls report nothing" {
+    let one = sculta.primitives.make_box(1.5, 1.5, 1.5, 1)
+    let next = moved_box(1.5, sculta.math.v3(0.375, -1.5, 0.5), 0.0)
+    let ops: [BoolOp; 3] = [.Union, .Difference, .Intersect]
+    for op in ops { assert boolean_op(one, next, op, .None, 3)?.nudges.len() == 0 }
+    let drum = sculta.primitives.make_cylinder(1.5, 2.5, 40, 1)
+    assert boolean_op(drum, moved_box(1.25, sculta.math.v3(0.0, 1.75, 0.25), 0.0), .Union, .None, 3)?.nudges.len() == 0
+}
+
+test "every entry point reports a shifted tool" {
+    let a = sculta.primitives.make_box(2.0, 2.0, 2.0, 1)
+    let b = folded_block()
+    let plain = boolean_op(a, b, .Union, .None, 3)?
+    assert plain.nudges.len() == 1
+    let n = plain.nudges[0]
+    assert n.kind.perturbs_result()
+    let far = n.displacement ?? 0.0
+    assert far / 2.0 >= 1e-7 && far / 2.0 < 1e-3
+    let (m, r) = with_tool_nudge_report<sculta.mesh.PolyMesh, sculta.Error>({ => boolean_op(a, b, .Union, .None, 3)? })?
+    assert r.len() == 1 && m.nudges.len() == 0 && m.geometry_fingerprint() == plain.geometry_fingerprint()
+    assert boolean_op_certified(a, .None, b, .Union, .None, 3)?.0.nudges.len() == 1
+    assert boolean_op_owned_certified(a.clone(), .None, b, .Union, .None, 3)?.0.nudges.len() == 1
+    let tools: Vec<sculta.mesh.PolyMesh> = [b.clone()]
+    assert boolean_batch(a, tools, .Union, .None, 3)?.nudges.len() == 1
+    let text = tool_nudge_warning(plain.nudges) ?? ""
+    assert text.starts_with(BOOLEAN_APPROXIMATE_CODE)
+}
+
+priv fn scene_with_plug() -> sculta.scene.Scene fails { sculta.scene.SceneError } {
+    let s = sculta.scene.Scene.new()
+    let _ = s.set_part("host", sculta.primitives.make_box(2.0, 2.0, 2.0, 1))?
+    let _ = s.set_part("plug", folded_block())?
+    s
+}
+
+test "only a permissive scene takes a shifted result" {
+    let loose = scene_with_plug()?
+    let strict = scene_with_plug()?
+    strict.strict_manifold = true
+    let rev = strict.revision()
+    for keep in [true, false] {
+        match try strict.boolean_parts("host", "plug", .Union, keep) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.text().contains(BOOLEAN_APPROXIMATE_CODE) }
+        }
+        assert strict.revision() == rev && strict.part_names().len() == 2
+        assert !strict.observe(0.1, .None).boolean_approximate
+    }
+    let _ = loose.boolean_parts("host", "plug", .Union, false)?
+    assert loose.part_names().len() == 1
+    let seen = loose.observe(0.1, .None)
+    let flagged = false
+    for w in seen.warnings { if w.contains(BOOLEAN_APPROXIMATE_CODE) { flagged = true } }
+    assert seen.boolean_approximate && flagged
+}
+
+/// A tool that crosses itself, is inside out, open, or full of bad numbers may be refused but never traps.
+test "unsound operands never trap" {
+    let ops: [BoolOp; 3] = [.Union, .Difference, .Intersect]
+    let a = sculta.primitives.make_sphere(1.0, 12, 8, 1)
+    for shape: u64 in 0..9 {
+        let b = a.clone()
+        if shape == 0 {
+            let c = b.clone()
+            c.translate(sculta.math.v3(0.5, 0.0, 0.0))
+            b.append_mesh(c)
+        }
+        if shape == 1 { b.flip_winding() }
+        if shape == 2 {
+            b.corners.truncate(b.faces[b.faces.len() - 1].start.to_u64())
+            b.faces.truncate(b.faces.len() - 1)
+            b.translate(sculta.math.v3(0.3, 0.2, 0.1))
+        }
+        if shape == 3 { b.verts[5] = b.verts[5].mul(-3.0) }
+        if shape == 4 { b.verts[5].x = 0.0f64 / 0.0 }
+        if shape == 5 { b.verts[5].y = std.f64.INFINITY }
+        if shape == 6 { for i in 0..b.verts.len() { b.verts[i].z = 0.0 } }
+        if shape == 7 { for i in 0..b.verts.len() { b.verts[i] = b.verts[i].mul(1e-300) } }
+        if shape == 8 { b = sculta.mesh.PolyMesh.new() }
+        for op in ops {
+            let _ = (try boolean_op(a, b, op, .None, 2)).ok()
+            let _ = (try boolean_op(b, a, op, .None, 2)).ok()
+        }
+    }
+}
+
+test "scale does not change the result" {
+    let scales: [f64; 6] = [1e-9, 1e-6, 1e-3, 1e3, 1e6, 1e9]
+    let ops: [BoolOp; 3] = [.Union, .Difference, .Intersect]
+    for k in scales {
+        // Scaled by hand: primitives refuse the smallest sizes.
+        let a = sculta.primitives.make_cylinder(1.0, 2.0, 24, 1)
+        let b = placed(sculta.primitives.make_box(1.0, 1.0, 3.0, 2), sculta.math.ZERO, sculta.math.v3(0.7, 0.1, 0.0))
+        for i in 0..a.verts.len() { a.verts[i] = a.verts[i].mul(k) }
+        for i in 0..b.verts.len() { b.verts[i] = b.verts[i].mul(k) }
+        for op in ops {
+            let r = boolean_op(a, b, op, .None, 3)?
+            let one = boolean_op(sculta.primitives.make_cylinder(1.0, 2.0, 24, 1), placed(sculta.primitives.make_box(1.0, 1.0, 3.0, 2), sculta.math.ZERO, sculta.math.v3(0.7, 0.1, 0.0)), op, .None, 3)?
+            assert is_closed(r) && r.nudges.len() == 0
+            assert (r.signed_volume() / (k * k * k) - one.signed_volume()).abs() < 1e-9
+        }
+    }
+}

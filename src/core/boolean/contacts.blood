@@ -374,7 +374,7 @@ pub fn Arr.build_seams(mut k: Arr) -> bool {
                     u = d
                 }
             }
-            u = u.normalized()
+            u = direction(u)
             sine = 0.0
         }
         let off: f64 = 0.0

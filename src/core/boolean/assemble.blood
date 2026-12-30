@@ -275,13 +275,13 @@ pub fn Arr.collect(k: Arr, a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, op:
 
 /// Newell normal of an output face.
 priv fn out_normal(k: Arr, o: Built, f: OutFace) -> sculta.math.Vec3 {
-    loop_normal(k.pos, o.corners[f.c0.to_u64()..(f.c0 + f.n).to_u64()]).0.normalized()
+    direction(loop_normal(k.pos, o.corners[f.c0.to_u64()..(f.c0 + f.n).to_u64()]).0)
 }
 
 /// Around an edge used by several solids: the faces by angle, starting with one that has solid
 /// behind it, so that neighbours bound solid and empty wedges in turn. Empty when they do not.
 priv fn wedge_order(k: Arr, o: Built, face_of: [u32], uses: [u32], lo: u32, hi: u32) -> Vec<u32> {
-    let d = k.point(hi).sub(k.point(lo)).normalized()
+    let d = direction(k.point(hi).sub(k.point(lo)))
     let r = sculta.math.ZERO
     let fan: Vec<(f64, bool, u32)> = []
     for h in uses {

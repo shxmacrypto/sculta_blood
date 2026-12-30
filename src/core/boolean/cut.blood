@@ -555,7 +555,7 @@ priv fn beyond_sides(points: [sculta.math.Vec3], box: sculta.math.Aabb) -> Vec<u
 /// The corners are not on one plane.
 priv fn is_bent(m: sculta.mesh.PolyMesh, l: [u32]) -> bool {
     let (raw, longest) = loop_normal(m.verts, l)
-    let n = raw.normalized()
+    let n = direction(raw)
     let o = m.verts[l[0].to_u64()]
     for v in l { if m.verts[v.to_u64()].sub(o).dot(n).abs() > 1e-11 * longest { return true } }
     false
