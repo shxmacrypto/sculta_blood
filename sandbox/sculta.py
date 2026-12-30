@@ -2,12 +2,12 @@
 
 Works out of the box in ChatGPT Code Interpreter (Advanced Data Analysis),
 AWS Lambda (Python runtime / Lambda Layers), Google Colab, Modal, E2B, boat.dev,
-and any offline Linux/macOS container where a static `sculta` binary is bundled.
+and any offline Linux/macOS container that has a `sculta` program built for it
+(see README.md: build with `blood build`; this fork publishes no archives).
 
-Example (ChatGPT VM after uploading `sculta-sandbox-linux-x86_64.zip`):
-    import sys, zipfile
-    zipfile.ZipFile("/mnt/data/sculta-sandbox-linux-x86_64.zip").extractall("/tmp/sculta_kit")
-    sys.path.insert(0, "/tmp/sculta_kit")
+Example (ChatGPT VM after uploading `sculta.py` and the `sculta` program):
+    import sys
+    sys.path.insert(0, "/mnt/data")
     import sculta
 
     obs = sculta.eval_pipe(

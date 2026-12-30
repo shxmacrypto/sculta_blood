@@ -77,12 +77,13 @@ def _find_sculta_bin(explicit: str | os.PathLike[str] | None = None) -> str:
     if found := shutil.which("sculta"):
         return found
     repo_root = Path(__file__).resolve().parents[2]
-    for rel in ("target/release/sculta", "target/debug/sculta"):
-        cand = repo_root / rel
-        if cand.is_file():
-            return str(cand)
+    # `blood build -o out/sculta --release` from the checkout.
+    cand = repo_root / "out" / ("sculta.exe" if os.name == "nt" else "sculta")
+    if cand.is_file():
+        return str(cand)
     raise FileNotFoundError(
-        "Could not locate `sculta` binary. Build with `cargo build -p sculta-cli` or set SCULTA_BIN."
+        "Could not locate `sculta` binary. Install it (scripts/install.sh or scripts\\install.ps1), build it with "
+        "`blood build -o out/sculta --release`, or set SCULTA_BIN."
     )
 
 
