@@ -2,10 +2,10 @@
 
 Use two white spheres and two opaque marker bars to compare alpha blending with light transmission. The spheres have the same geometry and roughness. The bars sit behind them in Sculta's front view, so their colors and the gap between them show where the background contributes to the image.
 
-From the repository root, run the bundled WASM CLI with Node.js.
+Run this with `sculta`.
 
 ```sh
-node bin/sculta.mjs eval --strict --scene --out transparency.glb \
+sculta eval --strict --scene --out transparency.glb \
   --render transparency-front.png --view front --size 720 <<'SCULTA'
 alpha_only = sphere(1, at=(-1.35, 0, 0))
   | mat("alpha_only", color=(1, 1, 1), alpha=0.25, transmission=0, roughness=0.2)

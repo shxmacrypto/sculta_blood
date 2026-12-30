@@ -1,11 +1,11 @@
 # Language, units, and formats reference
 
-Authoritative specification for Sculta's two modeling dialects, semantic selectors, progressive topic extensions, unit system, and import/export formats (`v0.6.0`). For the exact live compiled prompt text, run `sculta spec` or `npx sculta-3d spec`.
+Authoritative specification for Sculta's two modeling dialects, semantic selectors, progressive topic extensions, unit system, and import/export formats. For the exact live prompt text, run `sculta spec`.
 
 ## Coordinate system and evaluation rules
 
 - **Axes**: Right-handed Z-up internally. `glTF` (`.glb`) export automatically converts to Y-up (`[x, z, -y]`).
-- **Default unit**: `1.0` equals one meter (`Unit::Meter`) unless overridden by `units("...")`, `--unit`, JS `{ unit }`, or HTTP `unit`.
+- **Default unit**: `1.0` equals one meter (`Unit::Meter`) unless overridden by `units("...")`, `--unit`, or HTTP `unit`.
 - **Export target**: The last assigned or modified part exports by default unless a specific `part` or multi-part `scene` export/render (`scene: true` / `--scene` for `.glb`, `.blend`, `.obj`, `.3mf`, `.stl`, `.step`, `.png`, or `.svg`) is requested.
 - **Variables & scope**: Scalar variables persist across stateful `eval` calls (such as MCP sessions) and roll back with `tx`. Mesh variables prefixed with `_` (for example `_tmp = ...`) stay local to the script and do not pollute `scene.parts` or `scene: true` exports. Use `del("name")` to delete a named part from `scene.parts`.
 - **Comments** start with `#` and run to the end of the line in both dialects. Put one on its own line or after a statement such as `base = box(4, 2, 0.4)  # plate`. Sculta-Pipe keeps a quoted `#` as text, uses `//` for floor division and rejects `/* */` comments.
@@ -40,12 +40,12 @@ Every expression in `Sculta-Pipe` can use these, inside `at=[...]` comprehension
 A zero result is always `0`, never `-0`, and a result that is not finite is an error.
 `len` and `sum` take exactly one input, given by position, as `xs=` or as `list=`. With `gaps = [0.2, 0.3, 0.5]`, `box(sum(gaps) + len(gaps), len("ABCD"), 1)` is a 4 x 4 x 1 box: the gaps add up to 1, there are 3 of them, and the string has 4 characters.
 
-`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, and `pow` come from the platform maths library and can differ in the last bit (1 ULP) between native and WASM builds.
-`floor`, `ceil`, `round` and `%` of such a value can therefore differ between the two when it sits exactly on a boundary, as in any language that uses the platform library.
-`rand` takes whole numbers so that passing such a value straight in fails with an error on at least one of the two instead of moving a part; a whole number computed from it, for example with `round` or a subtraction, can still differ.
+`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, and `pow` can differ in the last bit (1 ULP) between builds and from the Rust version.
+`floor`, `ceil`, `round` and `%` of such a value can therefore differ between builds when it sits exactly on a boundary, as in any language that uses the platform library.
+`rand` takes whole numbers so that passing such a value straight in fails with an error on at least one of them instead of moving a part; a whole number computed from it, for example with `round` or a subtraction, can still differ.
 `rand` is SplitMix64 over the IEEE-754 bits of both arguments, with `-0` taken as `0`: `(mix(bits(i) ^ mix(bits(seed))) >> 11) / 2^53`.
 
-```text
+```sculta
 tiles  = box(0.9, 0.9, 0.1, at=[(i % 3, floor(i / 3), 0) for i in range(12)])
 apples = sphere(0.04, at=[(0.3 * rand(i, 1), 0.2 * rand(i, 2), 0.04) for i in range(21)])
 ```
@@ -95,7 +95,7 @@ apples = sphere(0.04, at=[(0.3 * rand(i, 1), 0.2 * rand(i, 2), 0.04) for i in ra
 
 ## Group origins in scene GLBs
 
-```text
+```sculta
 stand = box(0.3,0.2,0.4, at=(2,0,0.2)) | group("desk/monitor", pivot="base")
 screen = box(0.8,0.05,0.5, at=(2,0,0.65)) | group("desk/monitor")
 ```
@@ -137,7 +137,7 @@ Mesh origins and animation are not preserved.
 
 ## Progressive `spec_topic` domains
 
-Query via `sculta spec --topic <name>`, `npx sculta-3d spec --topic <name>`, `GET /spec?topic=<name>`, `getSpecTopic(name)`, or MCP `inspect({ topic })`.
+Query via `sculta spec --topic <name>`, `GET /spec?topic=<name>`, or MCP `inspect({ topic })`.
 
 | Topic | Aliases | Exposed operators / behavior |
 | --- | --- | --- |
@@ -145,7 +145,7 @@ Query via `sculta spec --topic <name>`, `npx sculta-3d spec --topic <name>`, `GE
 | `curves` | `curves` | `rect2d`/`circle2d`/`ellipse2d`/`slot2d`/`regpoly2d`, `fillet2d`/`chamfer2d`/`offset2d`, `union2d`/`cut2d`/`intersect2d`, `bezier([(x,y,z), ...], segs=24)`, `nurbs([(x,y,z), ...], degree=3, segs=32, weights=)`, `extrude2d(profile_or_region, z0, z1, holes=...)`, `sweep(profile2d, path3d, scale_end=1.0, twist=0.0, closed=false)` |
 | `uv` | `uv`, `normals` | `smooth(angle=35, weighted=true)`, `flat()`, `unwrap(angle=45, margin=0.01)`, `decimate(ratio=0.5, faces=)` |
 | `remesh` | `remesh` | `repair(weld_tol=0.0, fill_holes=true, fix_winding=true)`, `remesh(voxel_size=0.0)` (`0` = auto `diag/28`), `bisect(normal=(0,0,1), offset=0.0, clear_inner=false)`, `load("path.glb\|obj\|stl", yup=)` |
-| `scene` | `scene` | Declarative `assert` contracts (`grounded`, `connected`, `swing_clear`, `slide_clear`), multi-object scene graph export & rendering (`--scene` in CLI, `scene: true` in MCP `export` for `.glb`, `.blend`, `.obj`, `.3mf`, `.stl`, `.step`, `.png`, and `.svg`, `exportSceneBytes(format)` in JS/TS); `_`-prefixed locals and `del("name")`. |
+| `scene` | `scene` | Declarative `assert` contracts (`grounded`, `connected`, `swing_clear`, `slide_clear`), multi-object scene graph export & rendering (`--scene` in CLI, `scene: true` in MCP `export` for `.glb`, `.blend`, `.obj`, `.3mf`, `.stl`, `.step`, `.png`, and `.svg`, `exportSceneBytes(format)` in JavaScript); `_`-prefixed locals and `del("name")`. |
 | `stdlib` | `stdlib`, `lib`, `library`, `hardware`, `macros`, `idioms` | Lazy catalog of 8 verified strict-watertight industrial-design `def` macros (`cbore_hole`, `heatset_boss`, `snap_hook`, `gusset`, `pip_hinge_leaf`, `living_hinge_cuts`, `d_shaft`, `oring_groove`) at zero base-schema tokens. |
 
 ## Invariant metrics (`MeshInvariants`)
@@ -161,7 +161,7 @@ Query via `sculta spec --topic <name>`, `npx sculta-3d spec --topic <name>`, `GE
 | `volume`, `surface_area` | `vol=...` | Positive volume; compactness `volume / surface_area^1.5 >= 1e-9` (`MIN_COMPACTNESS`). |
 | `verts`, `faces`, `genus` | `V=`, `F=`, `g=` | Reported for every named part along with `bbox`, `size`, and `tags`. |
 
-## Unit conversion table (`crates/sculta-core/src/units.rs`)
+## Unit conversion table (`src/core/units.blood`)
 
 | Symbol | Accepted aliases (case-insensitive) | Meters per unit | 3MF `model/@unit` |
 | --- | --- | --- | --- |
@@ -174,7 +174,7 @@ Query via `sculta spec --topic <name>`, `npx sculta-3d spec --topic <name>`, `GE
 
 ## Export and import formats
 
-Import and export support are tracked separately below for core Sculta (`sculta`, `sculta-mcp`, `sculta-3d`, `sculta-server`):
+Import and export support are tracked separately below for `sculta` (command line, `mcp` and `serve`):
 
 | Format | Extension | Import (core) | Export (core) | Unit handling | Axis / notes |
 | --- | --- | --- | --- | --- | --- |
@@ -182,21 +182,21 @@ Import and export support are tracked separately below for core Sculta (`sculta`
 | JSON glTF 2.0 | `.gltf` | Yes (`load()`, `inspect`, `convert`) | Yes (`--out`, `--scene`, `convert`) | Scaled to meters (`meters_per_unit()`) on export; converted back to scene unit on import | Self-contained base64 data-URI export; imports embedded `data:` URIs and relative external `.bin`/image files with full multi-node hierarchy & PBR parity with `.glb`. |
 | Wavefront OBJ | `.obj` | Yes (`load()`, `inspect`, `convert`) | Yes (`--out`, `--scene`, `convert`) | Raw model units (format has no unit field) | Z-up by default (`# up: Z` written on export; auto-detects `# up: Y` / `# up: Z`; pass `load("f.obj", yup=true)`, `inspect --yup`, or `convert --from-up y --to-up y` for Y-up OBJs from Blender/Maya/three.js). Polygons/triangles (`v`, `vt`, `vn`, `f`, `o`/`g` multi-part; writes corner normals `vn` honoring `smooth()`/`flat()` and optional `vt` UVs); supports multi-object `o <name>` `--scene` / `scene: true`. |
 | Binary / ASCII STL | `.stl` | Yes (`load()`, `inspect`, `convert`) | Yes (binary default; `--ascii` supported) | Raw model units (format has no unit field) | Triangulated mesh; supports combined `--scene` / `scene: true`. |
-| 3D Manufacturing Format | `.3mf` | Yes (`load()`, `inspect`, `convert`) | Yes (`--out`, `--scene`, `convert`) | Reads and declares `model/@unit` (defaults to mm on import per 3MF spec) | Pure-Rust OPC ZIP (Store + DEFLATE) reader/writer supporting multi-object builds, component transforms, and `<basematerials>`/`<colorgroup>` colors. |
+| 3D Manufacturing Format | `.3mf` | Yes (`load()`, `inspect`, `convert`) | Yes (`--out`, `--scene`, `convert`) | Reads and declares `model/@unit` (defaults to mm on import per 3MF spec) | OPC ZIP (Store + DEFLATE) reader/writer supporting multi-object builds, component transforms, and `<basematerials>`/`<colorgroup>` colors. |
 | Stanford PLY | `.ply` | Yes (`load()`, `inspect`, `convert`) | Yes (binary LE default; `--ascii` supported) | Raw model units (format has no unit field) | Imports ASCII, binary little-endian, and binary big-endian PLY with polygon faces and optional vertex/face colors; exports compact binary LE or ASCII PLY. |
 | Geomview OFF | `.off` | Yes (`load()`, `inspect`, `convert`) | Yes (`OFF` / `COFF`) | Raw model units (format has no unit field) | Imports `OFF`, `COFF`, `NOFF`, `CNOFF`, and `4OFF` with polygon faces and optional vertex/face colors; exports `OFF` or `COFF`. |
-| OpenUSD ASCII | `.usda` | Yes (`load()`, `inspect`, `convert`) | Yes (`--out`, `--scene`, `convert`) | Reads and writes `metersPerUnit` | Pure-Rust parser & writer supporting `upAxis`, nested `Xform` transforms (`xformOp:transform`, translate/rotate/scale), multi-mesh scenes, and `UsdPreviewSurface` PBR materials. |
-| Apple USDZ (AR / Quick Look) | `.usdz` | Yes (`load()`, `inspect`, `convert`) | Yes (`--out`, `--scene`, `convert`) | Reads and writes `metersPerUnit` via embedded `.usda` | Pure-Rust uncompressed Stored ZIP with Apple's 64-byte payload alignment (`0x1986` extra field); ready for iOS/macOS Quick Look & RealityKit. |
-| Collada | `.dae` | Yes (`load()`, `inspect`, `convert`) | Yes (`--out`, `--scene`, `convert`) | Reads and writes `<asset><unit meter="..."/>` | Collada 1.4/1.5 pure-Rust XML reader/writer with `up_axis`, `<visual_scene>` node transforms, `<triangles>`/`<polylist>`/`<polygons>`, and material diffuse colors. |
+| OpenUSD ASCII | `.usda` | Yes (`load()`, `inspect`, `convert`) | Yes (`--out`, `--scene`, `convert`) | Reads and writes `metersPerUnit` | Parser and writer supporting `upAxis`, nested `Xform` transforms (`xformOp:transform`, translate/rotate/scale), multi-mesh scenes, and `UsdPreviewSurface` PBR materials. |
+| Apple USDZ (AR / Quick Look) | `.usdz` | Yes (`load()`, `inspect`, `convert`) | Yes (`--out`, `--scene`, `convert`) | Reads and writes `metersPerUnit` via embedded `.usda` | Uncompressed Stored ZIP with Apple's 64-byte payload alignment (`0x1986` extra field); ready for iOS/macOS Quick Look & RealityKit. |
+| Collada | `.dae` | Yes (`load()`, `inspect`, `convert`) | Yes (`--out`, `--scene`, `convert`) | Reads and writes `<asset><unit meter="..."/>` | Collada 1.4/1.5 XML reader/writer with `up_axis`, `<visual_scene>` node transforms, `<triangles>`/`<polylist>`/`<polygons>`, and material diffuse colors. |
 | Additive Manufacturing Format | `.amf` | Yes (`load()`, `inspect`, `convert`) | Yes (`--out`, `--scene`, `convert`) | Reads and writes `unit="..."` | Imports both plain XML and ZIP-compressed `.amf` with multi-object volumes and `<material>`/`<color>` metadata. |
-| X3D | `.x3d` | Yes (`load()`, `inspect`, `convert`) | Yes (`--out`, `--scene`, `convert`) | Raw model units (Y-up) | Pure-Rust XML reader/writer supporting nested `<Transform>`, `<IndexedFaceSet>`, and `<Material diffuseColor>`. |
-| VRML 2.0 / VRML97 | `.wrl` | Yes (`load()`, `inspect`, `convert`) | Yes (`--out`, `--scene`, `convert`) | Raw model units (Y-up) | Pure-Rust tokenizer/parser and writer supporting `Transform`, `Shape`, `IndexedFaceSet`, and `Appearance`/`Material`. |
-| Autodesk FBX | `.fbx` | Yes (pure-Rust Binary v7100–v7700+ & ASCII) | Optional (via local Blender bridge) | Reads `UnitScaleFactor` (defaults to `cm`) | Pure-Rust binary (32-bit/64-bit offsets, zlib-compressed arrays) and ASCII FBX mesh importer with `Objects`/`Connections`/Model TRS hierarchy; `.fbx` export uses local Blender (`BLENDER_BIN` or `blender` on `PATH`). |
-| MagicaVoxel | `.vox` | Yes (`load()`, `inspect`, `convert`) | Yes (`convert` / `--voxel-res 4..=128`) | Voxel units (Z-up) | Pure-Rust RIFF `.vox` v150 importer (exposed-face watertight mesh + palette colors) and solid voxelizer exporter. |
+| X3D | `.x3d` | Yes (`load()`, `inspect`, `convert`) | Yes (`--out`, `--scene`, `convert`) | Raw model units (Y-up) | XML reader/writer supporting nested `<Transform>`, `<IndexedFaceSet>`, and `<Material diffuseColor>`. |
+| VRML 2.0 / VRML97 | `.wrl` | Yes (`load()`, `inspect`, `convert`) | Yes (`--out`, `--scene`, `convert`) | Raw model units (Y-up) | Tokenizer/parser and writer supporting `Transform`, `Shape`, `IndexedFaceSet`, and `Appearance`/`Material`. |
+| Autodesk FBX | `.fbx` | Yes (binary v7100–v7700+ & ASCII) | Optional (via local Blender bridge) | Reads `UnitScaleFactor` (defaults to `cm`) | Binary (32-bit/64-bit offsets, zlib-compressed arrays) and ASCII FBX mesh importer with `Objects`/`Connections`/Model TRS hierarchy; `.fbx` export uses local Blender (`BLENDER_BIN` or `blender` on `PATH`). |
+| MagicaVoxel | `.vox` | Yes (`load()`, `inspect`, `convert`) | Yes (`convert` / `--voxel-res 4..=128`) | Voxel units (Z-up) | RIFF `.vox` v150 importer (exposed-face watertight mesh + palette colors) and solid voxelizer exporter. |
 | AutoCAD DXF (2D ↔ 3D) | `.dxf` | Yes (2D profiles via `--extrude`) | Yes (3D `3DFACE` or 2D `--section <z>`) | Raw model units | Imports 2D `LINE`, `LWPOLYLINE` (with bulge arcs), `POLYLINE`, `CIRCLE`, and `ARC` entities into watertight extruded solids with automatic hole nesting; exports 3D `3DFACE` meshes or 2D `LWPOLYLINE` laser/CNC cross-sections. |
 | STEP AP214 | `.step`, `.stp` | Yes via `sculta-cad` (`sculta-cad convert` / `import`) | Yes (`--out`, `--scene`, `convert`) | Declares model unit in header | Lifts analytic B-Rep surfaces (`PLANE`, `CYLINDRICAL_SURFACE`, `CONICAL_SURFACE`, `SPHERICAL_SURFACE`, `TOROIDAL_SURFACE`) with exact analytic edges on tagged primitives/booleans, and falls back to watertight planar facets (`PLANE` faces) on untagged, imported, or deformed meshes; supports multi-solid `--scene` / `scene: true`. |
 | SVG blueprint & 2D profiles | `.svg` | Yes (2D profiles via `--extrude`) | Yes (`--draw`, `sculta draw`, or 2D `--section <z>`) | Dimensioned in model units | Imports 2D `<path>` (M/L/H/V/C/S/Q/T/A/Z), `<rect>`, `<circle>`, `<ellipse>`, `<polygon>` with automatic hole nesting; exports 3-view orthographic blueprints or 2D `--section` cut paths. |
-| PNG preview | `.png` | No | Yes (`--render`, `sculta render`, `convert`) | Scale-invariant framed view | Pure-Rust software rasterizer (4-view `quad` default; single views `front\|back\|right\|left\|top\|iso`); supports `--scene` / `scene: true`. |
+| PNG preview | `.png` | No | Yes (`--render`, `sculta render`, `convert`) | Scale-invariant framed view | Software rasterizer (4-view `quad` default; single views `front\|back\|right\|left\|top\|iso`); supports `--scene` / `scene: true`. |
 | Blender scene | `.blend` | Optional (`sculta convert` via local Blender bridge) | Yes (CLI & MCP via local Blender bridge) | Scaled to meters via `.glb` bridge | Invokes a local Blender executable (`BLENDER_BIN` or `blender` on `PATH`) to convert `.blend` ↔ `.glb` cleanly. |
 
 ### What survives a `.glb` import → export round trip
@@ -218,9 +218,9 @@ Sculta exports `.3mf` for slicers. To load the geometry back into Sculta at the 
 | Vertex colors (`COLOR_0`) | Yes | Yes, for parts that have them | `\| vcolor(...)` paints per-corner colors. Moving, rotating, scaling, `smooth()`, `mirror()`, `decimate()` and booleans (`add`, `cut`, `intersect`) preserve them. Booleans interpolate colors on split faces. Faces from an unpainted part keep their material color. |
 | Skeletons, skin weights (`JOINTS_0`/`WEIGHTS_0`), morph targets, animations, cameras & lights | Dropped | Not exported | Handled downstream in Blender or dedicated companion tools. |
 
-Import safety budgets (`crates/sculta-core/src/import.rs`): 32 MB max file size, 200,000 faces per import, 4,096 mesh instances, and 16,384 node visits.
+Import safety budgets (`src/core/scene/import.blood`): 32 MB max file size, 200,000 faces per import, 4,096 mesh instances, and 16,384 node visits.
 
-Sculta-Pipe allows 512 items per `range()`, 8,192 comprehension steps and 2,048 macro calls per evaluation. The default statement limit is 4,096 (1,024 on the server). Macro calls can nest 16 deep. The parser allows 128 levels, or about 63 nested brackets or calls.
+Sculta-Pipe allows 512 items per `range()`, 8,192 comprehension steps and 2,048 macro calls per evaluation. The default statement limit is 4,096 (1,024 on `sculta serve`). Macro calls can nest 16 deep. The parser allows 128 levels, or about 63 nested brackets or calls.
 
 A primitive accepts up to 512 placements in `at=[...]`. Boolean batches allow 512 placed tools per call. For example, split a two-tool cut into calls with at most 256 placements each.
 

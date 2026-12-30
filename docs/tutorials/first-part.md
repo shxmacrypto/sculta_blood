@@ -1,25 +1,17 @@
 # Build your first watertight 3D part
 
-In this tutorial you will create a strictly watertight mounting bracket from scratch using the `sculta` WASM CLI, verify its manifold geometry, render a 4-view preview PNG and a 3-view SVG engineering blueprint, and export both a web-ready `.glb` and a millimeter-accurate `.3mf` file for 3D printing.
+In this tutorial you will create a strictly watertight mounting bracket from scratch using `sculta`, verify its manifold geometry, render a 4-view preview PNG and a 3-view SVG engineering blueprint, and export both a web-ready `.glb` and a millimeter-accurate `.3mf` file for 3D printing.
 
 ## Prerequisites
 
-- Node.js `18.0.0` or newer (`node --version`).
-- A terminal with an empty working directory. No Rust toolchain, GPU, or Blender installation is required.
-
-Create a clean folder for this walkthrough:
+- `sculta`, built and on your `PATH` (see [README.md](../../README.md#install)).
+- A terminal in an empty folder. No GPU and no Blender.
 
 ```bash
-mkdir sculta-first-part && cd sculta-first-part
+sculta --version
 ```
 
-Check that `npx sculta-3d` runs cleanly:
-
-```bash
-npx -y sculta-3d --version
-```
-
-You should see `sculta 0.6.0`.
+You should see `sculta 0.7.0`.
 
 ## Step 1: Create and verify a base plate
 
@@ -34,13 +26,13 @@ EOF
 Evaluate the script with `sculta eval`:
 
 ```bash
-npx sculta-3d eval bracket.sculta
+sculta eval bracket.sculta
 ```
 
 Sculta runs with strict manifold checking enabled by default and prints a compact observation:
 
 ```text
-OK [7.81ms] parts=1
+OK [..ms] parts=1
 - bracket: V=8 F=6 WT=ok NM=0 B=0 g=0 vol=3.200 bbox=[-2.00,-1.00,-0.20]..[2.00,1.00,0.20] size=[4.00,2.00,0.40]
   tags: back(1) bottom(1) front(1) left(1) right(1) top(1)
 diff: +bracket (vol=3.200)
@@ -71,7 +63,7 @@ EOF
 Run `eval` and emit a `.glb` mesh, a 4-view shaded PNG preview, and a 3-view orthographic SVG drawing in a single command:
 
 ```bash
-npx sculta-3d eval bracket.sculta \
+sculta eval bracket.sculta \
   --out bracket.glb \
   --render bracket.png \
   --draw bracket.svg
@@ -80,7 +72,7 @@ npx sculta-3d eval bracket.sculta \
 Sculta validates the resulting solid and prints the updated invariants plus the cross-section query:
 
 ```text
-OK [189.23ms] parts=1
+OK [..ms] parts=1
 - bracket: V=336 F=520 WT=ok NM=0 B=0 g=5 vol=2.677 bbox=[-2.00,-1.00,-0.20]..[2.00,1.00,0.20] size=[4.00,2.00,0.40]
   tags: bevel(520) bottom(176) hole(160) side(8) top(176)
 diff: +bracket (vol=2.677)
@@ -118,13 +110,13 @@ EOF
 Evaluate and export directly to `.3mf`:
 
 ```bash
-npx sculta-3d eval bracket-mm.sculta --out bracket-mm.3mf
+sculta eval bracket-mm.sculta --out bracket-mm.3mf
 ```
 
 Sculta confirms `unit=mm` in the header and embeds `unit="millimeter"` inside the `.3mf` package:
 
 ```text
-OK [65.88ms] parts=1 unit=mm
+OK [..ms] parts=1 unit=mm
 - bracket: V=336 F=520 WT=ok NM=0 B=0 g=5 vol=21980.009 bbox=[-40.00,-20.00,-4.00]..[40.00,20.00,4.00] size=[80.00,40.00,8.00]
   tags: bevel(520) bottom(176) hole(160) side(8) top(176)
 diff: +bracket (vol=21980.009)
@@ -132,10 +124,9 @@ diff: +bracket (vol=21980.009)
 
 ## What you achieved
 
-You created a verified, strictly watertight 3D part with five through-holes and beveled edges, checked its cross-section mathematically, rendered both a 4-view PNG and an SVG blueprint, and exported `.glb` and millimeter `.3mf` deliverables using only `npx sculta-3d`.
+You created a verified, strictly watertight 3D part with five through-holes and beveled edges, checked its cross-section mathematically, rendered both a 4-view PNG and an SVG blueprint, and exported `.glb` and millimeter `.3mf` deliverables using only `sculta`.
 
 ## Next steps
 
 - Connect your coding agent to Sculta over MCP: [How to connect AI agents](../how-to/connect-ai-agents.md).
-- Embed Sculta inside Node.js, Cloudflare Workers, Edge, or browsers: [How to embed sculta](../how-to/embed-wasm-js.md).
 - Read how Sculta's transactional rollback and invariants work: [Explanation: Architecture](../explanation/architecture.md).

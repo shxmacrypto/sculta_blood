@@ -1,51 +1,56 @@
-# Contributing to Sculta
+# Contributing
 
-**Sculta accepts contributions through [GitHub Issues](https://github.com/wrong-nebula/sculta/issues) only.** Pull requests are disabled. Maintainers implement changes to keep the architecture consistent and maintain code quality.
+This repository is a fork of [wrong-nebula/sculta](https://github.com/wrong-nebula/sculta) and its port to [Blood](https://github.com/anomalyco/blood). Report problems of the port in this repository's issues, with your Sculta version, the smallest script that shows the problem, what you expected and what happened. Feature ideas for the language itself belong to the [original project](https://github.com/wrong-nebula/sculta/issues).
 
-## What to include in an issue
+## Build and test
 
-Search for an existing issue first. If you find a match, add your example or feedback there. Otherwise, [open a new issue](https://github.com/wrong-nebula/sculta/issues/new).
+You need Blood 0.0.26 (see [README.md](README.md#install)). Run from the repository root:
 
-- **Bug reports** — Include your Sculta version, the smallest script or command that reproduces the problem, what you expected, and what happened. Include the exact error message if there is one.
-- **Feature requests and design proposals** — Describe what you want to do, where the current workflow falls short, and an example of the result you want. For design discussions, link to any relevant [roadmap item](ROADMAP.md) or [blueprint](contribute/README.md).
-
-*(If you're an AI agent, see [`AGENTS.md`](AGENTS.md) and [`skills/sculta/SKILL.md`](skills/sculta/SKILL.md).)*
-
-## Build & Test
-
+<!-- doc-test: skip (the full check, test and build run; CI runs them) -->
 ```bash
-cargo test                # core unit, integration & fuzz-invariant tests
-cargo build --release     # native CLI + MCP binaries
-npm run build:wasm && npm test   # WASM bundle + npm smoke tests
+blood check
+blood test src
+blood lint src
+blood build -o out/sculta --release
+blood build -o out/sculta-print --release sculta.print.main
+blood build -o out/sculta-cad --release sculta.cad.main
+blood build -o out/sculta-sheet --release sculta.sheet.main
+blood build -o out/sculta-fem --release sculta.fem.main
+python tests/docs_commands.py --bin out
+python python/tests/test_sculta_api.py
 ```
 
-Optional crates (excluded from `default-members`): `cargo build --release -p sculta-server`.
+`blood lint` reports `unwired_export` for functions that only tests or other programs call; ignore that one.
 
-## Release checklist
+`tests/docs_commands.py` runs the commands and scripts in the documentation with the programs in the folder given to `--bin`. A block that cannot run there needs a comment `<!-- doc-test: skip (reason) -->` on the line before it.
 
-Review changes on Mondays while development is active. Skip the release if there are no user-facing changes or the candidate fails verification.
+To compare with the Rust version, build `sculta.parity.main` and run it with a Rust `sculta`, the Blood one and a folder of scripts. See [PROGRESS.md](PROGRESS.md) and [PORTING.md](PORTING.md).
 
-1. Keep `main` on the next development version (for example, `0.4.8-dev`). For the release commit, set the stable version in the Cargo workspace, npm package and both lockfiles. Update the version examples in the documentation.
-2. Run `npm run build:wasm && npm test` and commit the rebuilt `wasm/sculta.wasm`. The packed-package tests check the CLI, the version embedded in GLB exports and the examples in `SKILL.md`.
-3. Wait for CI and test native packaging with the Linux and macOS/Windows workflows. Publish the GitHub release at the verified release commit on `main` with a matching tag such as `v0.4.8`. This triggers the npm and native release workflows. To retry npm publication manually, select the same tag.
-4. Verify the public npm package using `npx -y sculta-3d@latest --version`, run the documented examples against the registry tarball using `SCULTA_TARBALL=/path/to/package.tgz node tests/npm_docs_examples.mjs` from the tag, and check the native downloads and SHA-256 files.
-5. Immediately advance both manifests and lockfiles to the next `-dev` version. Rebuild the WASM file and commit it with the version changes. Keep the published examples on the stable version.
+The npm package (`lib/`, `bin/`, `wasm/`) has its own tests. Its module is built from `src/wasm` with Blood and LLVM's `wasm-ld`:
 
-## Repo Layout
+<!-- doc-test: skip (rebuilds the committed module; CI runs it) -->
+```bash
+npm run build:wasm
+npm test
+```
 
-- `crates/sculta-core` — mesh kernel, booleans, ops, UVs, spatial queries, preview renderer, import/export
-- `crates/sculta-lang` — `Sculta-Pipe` DSL, parser, evaluator, GBNF grammar
-- `crates/sculta-cli` / `sculta-mcp` / `sculta-wasm` — CLI, stdio MCP server, and `sculta` WASM package
-- `crates/sculta-server` — opt-in headless HTTP worker
-- `contribute/` — blueprints and notes for upcoming features and addons
+## Repository layout
 
-## Four Rules to Keep in Mind
+- `src/core` — mesh kernel, booleans, operations, renderer, import and export
+- `src/lang` — the `Sculta-Pipe` language
+- `src/cli`, `src/mcp`, `src/server` — the `sculta` program
+- `src/print`, `src/cad`, `src/sheet`, `src/fem` — the separate tools
+- `src/wasm` — the WebAssembly module of the npm package
+- `src/dev` — benchmarks, fuzzer and parity harness
+- `crates/` — the original Rust sources, the reference for the port. Do not edit them.
 
-1. **Keep core small:** Core `sculta` stays pure Rust with minimal deps and is guarded by `scripts/check_budgets.py` in CI (re-baselined ceilings: `<= 7.8 MB` Linux x86_64 native release binary, `<= 3.2 MB` `wasm/sculta.wasm` after `wasm-opt`, measured ~7.24 MB native / ~2.96 MB WASM on `0.5.0`).
-2. **Keep MCP compact:** Core `sculta-mcp` stays at exactly **4 tools** (`eval`, `inspect`, `tx`, `export`) under `4,200 B` compact JSON (baseline `3,767 B` / `1,241 o200k` tokens, guarded in CI by `scripts/check_budgets.py`); move niche operator docs to on-demand `inspect({ topic })` queries.
-3. **Strict watertightness by default:** `--strict` must reject non-manifold, open-boundary, inverted-winding, `NaN`, or zero-volume results and roll back cleanly.
-4. **Domain pipelines live in opt-in crates:** Big domain workflows (3D printing, UE5, etc.) go in their own workspace crate excluded from `default-members` (`0` bytes / `0` tokens added to core). Rigging, animation, map baking, and full PBR/EEVEE-class rendering are separate companion apps, not part of core Sculta.
+## Rules
+
+1. **Few dependencies.** The port uses the Blood standard library. Ask before adding a package.
+2. **Compact MCP.** `sculta mcp` has exactly four tools: `eval`, `inspect`, `tx`, `export`. Rarely used operators are documented behind `inspect({ topic })`.
+3. **Strict by default.** Strict mode rejects open, non-manifold, inside-out, non-finite and empty results and rolls back.
+4. **Same behaviour as the reference.** A difference from the Rust version needs a reason and a test.
 
 ## License
 
-Sculta is licensed under the [MIT License](LICENSE).
+[MIT](LICENSE).

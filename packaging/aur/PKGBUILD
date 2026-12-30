@@ -1,21 +1,39 @@
-# Maintainer: Sculta Contributors <https://github.com/wrong-nebula/sculta>
-# AUR package template for prebuilt static Linux binaries (#43).
-# Update `pkgver` and `sha256sums_*` from the GitHub Release `.sha256` file on each tagged release.
-pkgname=sculta-bin
-pkgver=0.6.0
+# Maintainer: Sculta Contributors
+# Builds this checkout with Blood: run `makepkg -si` in packaging/aur.
+# Blood 0.0.26 is not in the Arch repositories: install it first and keep `blood` on PATH.
+# https://github.com/anomalyco/blood/releases/tag/v0.0.26
+pkgname=sculta-blood
+pkgver=0.7.0
 pkgrel=1
-pkgdesc="Pure-Rust headless 3D polyhedral modeling engine and MCP server (prebuilt static binaries)"
+pkgdesc="Headless 3D polyhedral modeling engine and MCP server (Blood port of Sculta)"
 arch=('x86_64' 'aarch64')
 url="https://github.com/wrong-nebula/sculta"
 license=('MIT')
+depends=('glibc')
+makedepends=('clang' 'lld')
 provides=('sculta' 'sculta-mcp')
-conflicts=('sculta')
-source_x86_64=("${url}/releases/download/v${pkgver}/sculta-linux-x86_64-musl.tar.gz")
-source_aarch64=("${url}/releases/download/v${pkgver}/sculta-linux-aarch64-musl.tar.gz")
-sha256sums_x86_64=('SKIP')
-sha256sums_aarch64=('SKIP')
+conflicts=('sculta' 'sculta-bin')
+options=('!lto')
+source=()
+
+_programs=(sculta sculta-print sculta-cad sculta-sheet sculta-fem)
+
+build() {
+  [ "$(blood --version | awk '{ print $2; exit }')" = 0.0.26 ] || { echo "Blood 0.0.26 is needed" >&2; return 1; }
+  cd "$startdir/../.."
+  local name entry
+  for name in "${_programs[@]}"; do
+    if [ "$name" = sculta ]; then entry=sculta.cli.main; else entry="sculta.${name#sculta-}.main"; fi
+    blood build -o "$srcdir/$name" --release "$entry"
+  done
+}
 
 package() {
-  install -Dm755 "${srcdir}/sculta" "${pkgdir}/usr/bin/sculta"
-  install -Dm755 "${srcdir}/sculta-mcp" "${pkgdir}/usr/bin/sculta-mcp"
+  local name
+  for name in "${_programs[@]}"; do
+    install -Dm755 "$srcdir/$name" "$pkgdir/usr/bin/$name"
+  done
+  ln -s sculta "$pkgdir/usr/bin/sculta-mcp"
+  ln -s sculta "$pkgdir/usr/bin/sculta-server"
+  install -Dm644 "$startdir/../../LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

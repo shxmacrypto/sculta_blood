@@ -1,0 +1,57 @@
+name: Set up Blood
+description: Download the pinned Blood release, check its SHA-256 and set up Clang and the linker.
+
+runs:
+  using: composite
+  steps:
+    - name: Install Clang and lld (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: sudo apt-get update && sudo apt-get install -y clang lld
+
+    - name: Download and verify Blood
+      shell: bash
+      run: |
+        set -euo pipefail
+        version=0.0.26
+        case "${{ runner.os }}-${{ runner.arch }}" in
+          Linux-X64)   asset=blood-$version-linux-x86_64.tar.gz; sum=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6 ;;
+          Linux-ARM64) asset=blood-$version-linux-arm64.tar.gz; sum=5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870 ;;
+          macOS-ARM64) asset=blood-$version-macos-arm64.tar.gz; sum=d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028 ;;
+          Windows-X64) asset=blood-$version-windows-x86_64.zip; sum=99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb ;;
+          *) echo "::error::no Blood release for ${{ runner.os }} ${{ runner.arch }}"; exit 1 ;;
+        esac
+        dir="$RUNNER_TEMP/blood"
+        if [ "$RUNNER_OS" = Windows ]; then dir="$(cygpath -u "$RUNNER_TEMP")/blood"; fi
+        mkdir -p "$dir/files"
+        curl -fsSL "https://github.com/anomalyco/blood/releases/download/v$version/$asset" -o "$dir/$asset"
+        if command -v sha256sum >/dev/null; then actual=$(sha256sum "$dir/$asset"); else actual=$(shasum -a 256 "$dir/$asset"); fi
+        [ "${actual%% *}" = "$sum" ] || { echo "::error::SHA-256 mismatch for $asset"; exit 1; }
+        case "$asset" in
+          *.zip) 7z x -y -o"$dir/files" "$dir/$asset" >/dev/null ;;
+          *) tar -xzf "$dir/$asset" -C "$dir/files" ;;
+        esac
+        program=$(find "$dir/files" -maxdepth 3 -type f \( -name blood -o -name blood.exe \) | head -n 1)
+        [ -n "$program" ] || { echo "::error::no blood program in $asset"; exit 1; }
+        bin=$(dirname "$program")
+        case "$RUNNER_OS" in
+          Windows)
+            llvm='C:\Program Files\LLVM\bin'
+            cygpath -w "$bin" >> "$GITHUB_PATH"
+            echo "BLOOD_CC=$llvm\\clang.exe" >> "$GITHUB_ENV"
+            echo "BLOOD_LLVM_BIN=$llvm" >> "$GITHUB_ENV" ;;
+          Linux)
+            llvm=$(dirname "$(readlink -f /usr/bin/clang)")
+            echo "$bin" >> "$GITHUB_PATH"
+            echo "BLOOD_CC=/usr/bin/clang" >> "$GITHUB_ENV"
+            echo "BLOOD_LLVM_BIN=$llvm" >> "$GITHUB_ENV" ;;
+          macOS)
+            echo "$bin" >> "$GITHUB_PATH"
+            echo "BLOOD_CC=$(xcrun -f clang)" >> "$GITHUB_ENV" ;;
+        esac
+
+    - name: Show versions
+      shell: bash
+      run: |
+        blood --version
+        "$BLOOD_CC" --version

@@ -1,3 +1,6 @@
+<!-- doc-test: skip-file (report on the original Rust version) -->
+> **Historical report.** This was measured on the original Rust version of Sculta ([wrong-nebula/sculta](https://github.com/wrong-nebula/sculta)), not on this Blood port. Its commands refer to that version.
+
 > [!NOTE]
 > **Archived engineering snapshot (initial v0.1 architecture study).** Binary sizes, memory figures, and architecture details reflect the initial pre-build Blender audit. For current `v0.4.7` architecture and specs, see [docs/explanation/architecture.md](explanation/architecture.md) and [README.md](../README.md).
 
