@@ -65,7 +65,17 @@ export default {
 };
 ```
 
-If an isolate ever encounters a `WebAssembly.RuntimeError` (such as out-of-memory), `sculta` automatically evicts the poisoned WASM instance from its cache so the next request recovers cleanly on a fresh `WebAssembly.Instance`.
+If the module ever traps (such as out-of-memory or recursion that is too deep), the call throws a `WebAssembly.RuntimeError` whose message starts with `SCULTA_WASM_TRAP:`. `sculta` evicts the poisoned instance from its cache so the next request recovers on a fresh `WebAssembly.Instance`. The sessions of the trapped instance are lost: create new ones.
+
+## Build the module from source
+
+The module is written in [Blood](https://github.com/anomalyco/blood) (`src/wasm/`). With `blood` and its LLVM tools (`wasm-ld`) installed, on Windows, macOS or Linux:
+
+```bash
+npm run build:wasm
+```
+
+This writes `wasm/sculta.wasm` and prints its raw, gzip and brotli sizes. It runs `wasm-opt` too when it is installed.
 
 ## Vercel Edge, Netlify Edge, Fastly, and Browsers
 

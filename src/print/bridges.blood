@@ -1,0 +1,256 @@
+/// Flat ceilings: held on several sides they are bridges with a span, otherwise they need supports.
+namespace sculta.print
+
+/// Whether `face`, on the other side of edge `u v` of a ceiling at height `zc`, carries it: some
+/// solid of the face lies half a layer below the edge.
+priv fn carried_by(m: sculta.mesh.PolyMesh, topo: Topo, normal: sculta.math.Vec3, face: u64, u: u32, v: u32, zc: f64, layer_h: f64) -> bool {
+    let vs: [sculta.math.Vec3] = m.verts
+    let l = m.loop_of(face)
+    let deep = false
+    for w in l { if vs[w.to_u64()].z < zc - 0.5 * layer_h { deep = true } }
+    if !deep || !normal.is_finite() || normal.len_sq() < 0.5 || l.len() < 3 { return false }
+    // The edge as this face runs along it.
+    let a = NONE
+    let b = NONE
+    for i in 0..l.len() {
+        let p = l[i]
+        let q = l[if i + 1 == l.len() { 0 } else { i + 1 }]
+        if (p == u && q == v) || (p == v && q == u) {
+            a = p
+            b = q
+            break
+        }
+    }
+    if a == NONE { return false }
+    let pa = vs[a.to_u64()]
+    let pb = vs[b.to_u64()]
+    let e = pb.sub(pa)
+    if e.len_sq() < 1e-12 { return false }
+    let inward = normal.cross(e).normalized()
+    if !inward.is_finite() || inward.z >= -0.1 { return false }
+    let step = (0.5 * layer_h / (-inward.z)).min(2.0 * layer_h)
+    let q = pa.add(pb).mul(0.5).add_scaled(inward, step)
+    let tol = 0.05 * step + 1e-3
+    for t in topo.tris_of(face) {
+        if sculta.spatial.closest_pt_on_tri(q, vs[t[0].to_u64()], vs[t[1].to_u64()], vs[t[2].to_u64()]).sub(q).len_sq() <= tol * tol { return true }
+    }
+    false
+}
+
+pub struct Chain { pub verts: Vec<u32>, pub closed: bool }
+
+/// Join edges into runs: first the open ones, from their lowest loose end, then the loops.
+pub fn build_edge_chains(edges: [(u32, u32)]) -> Vec<Chain> {
+    let out: Vec<Chain> = []
+    if edges.len() == 0 { return out }
+    // Ends sorted by vertex, then edge: `vertex << 32 | edge << 1 | side`.
+    let ends: Vec<u64> = Vec.with_capacity(edges.len() * 2)
+    for i in 0..edges.len() {
+        ends.push((edges[i].0.to_u64() << 32) | (i << 1))
+        ends.push((edges[i].1.to_u64() << 32) | (i << 1) | 1)
+    }
+    ends.sort()
+    let used: Vec<bool> = Vec.filled(edges.len(), false)
+    for pass in 0..2 {
+        let i: u64 = 0
+        while i < ends.len() {
+            let v = ends[i] >> 32
+            let j = i + 1
+            while j < ends.len() && ends[j] >> 32 == v { j += 1 }
+            let loose = j - i == 1
+            i = j
+            if pass == 0 && !loose { continue }
+            let chain: Vec<u32> = [v.to_u32()]
+            loop {
+                let next = take_edge(edges, ends, mut used, chain[chain.len() - 1])
+                if next == NONE { break }
+                chain.push(next)
+                if pass == 1 && next == chain[0] { break }
+            }
+            if chain.len() >= 2 {
+                let closed = chain[0] == chain[chain.len() - 1] && chain.len() >= 4
+                out.push(Chain { verts: chain, closed })
+            }
+        }
+    }
+    out
+}
+
+/// Use the first free edge at `v`; its other end, or `NONE`.
+priv fn take_edge(edges: [(u32, u32)], ends: [u64], mut used: Vec<bool>, v: u32) -> u32 {
+    let key = v.to_u64() << 32
+    let k = std.slice.partition_point(ends, { e => e < key })
+    while k < ends.len() && ends[k] >> 32 == v.to_u64() {
+        let e = (ends[k] & 0xFFFF_FFFF) >> 1
+        if !used[e] {
+            used[e] = true
+            return if ends[k] & 1 == 0 { edges[e].1 } else { edges[e].0 }
+        }
+        k += 1
+    }
+    NONE
+}
+
+/// Whether every free corner lies over the hull of what holds the ceiling.
+priv fn held_around(free: [V2], hull: [V2], tol: f64) -> bool {
+    if hull.len() < 3 || hull_area_2d(hull) < 1e-6 { return false }
+    for p in free { if !point_in_convex_hull_2d(p, hull, tol) { return false } }
+    true
+}
+
+priv fn dist_to_lines(q: V2, lines: [Vec<V2>]) -> f64 {
+    let d = std.f64.INFINITY
+    for l in lines { d = d.min(min_pt_to_polyline_2d(q, l)) }
+    d
+}
+
+/// One connected ceiling with its rim split in carried and free edges.
+priv struct Ceiling { faces: Vec<u32>, rim: Vec<V2> = [], held: Vec<(u32, u32)> = [], free: Vec<(V2, V2)> = [] }
+
+/// Length to bridge, or `.None` when the ceiling hangs in the air.
+priv fn Ceiling.span(c: Ceiling, m: sculta.mesh.PolyMesh, topo: Topo, nozzle: f64) -> Option<f64> {
+    let chains = build_edge_chains(c.held)
+    if chains.len() == 0 { return .None }
+    let free: Vec<V2> = []
+    for e in c.free {
+        free.push(e.0)
+        free.push(e.1)
+    }
+    let lines: Vec<Vec<V2>> = [[xy(m.verts[v.to_u64()]) for v in h.verts] for h in chains]
+    if chains.len() == 1 {
+        if chains[0].closed {
+            if free.len() > 0 { return .None }
+            return .Some(min_hull_caliper_width(convex_hull_2d(c.rim)))
+        }
+        let line: [V2] = lines[0]
+        if is_nearly_collinear_2d(line, 0.5) || !held_around(free, convex_hull_2d(line), 0.5 * nozzle) { return .None }
+        // An alcove: twice the furthest reach from its walls, or its open mouth.
+        let reach: f64 = 0.0
+        for p in free {
+            let d = std.f64.INFINITY
+            for q in line { d = d.min(p.dist_sq(q)) }
+            reach = reach.max(d.sqrt())
+        }
+        return .Some((2.0 * reach).max(line[0].dist(line[line.len() - 1])))
+    }
+    if free.len() > 0 {
+        let all: Vec<V2> = []
+        for l in lines { for p in l { all.push(p) } }
+        if !held_around(free, convex_hull_2d(all), 0.5 * nozzle) { return .None }
+    }
+    let gap: f64 = 0.0
+    for i in 0..lines.len() {
+        let near = std.f64.INFINITY
+        for j in 0..lines.len() { if i != j { near = near.min(chain_gap_2d(lines[i], lines[j])) } }
+        if near.is_finite() { gap = gap.max(near) }
+    }
+    // Furthest point of the ceiling from anything that holds it.
+    let far: f64 = 0.0
+    for e in c.free {
+        let len = e.0.dist(e.1)
+        let parts = if len > 2.0 { (len / 2.0).ceil().max(2.0).min(16.0).to_u64() } else { 2 }
+        for s in 0..=parts {
+            let t = s.to_f64() / parts.to_f64()
+            let d = dist_to_lines(v2(e.0.x + t * (e.1.x - e.0.x), e.0.y + t * (e.1.y - e.0.y)), lines)
+            if d.is_finite() { far = far.max(d) }
+        }
+    }
+    for f in c.faces {
+        for t in topo.tris_of(f.to_u64()) {
+            let p = m.verts[t[0].to_u64()].add(m.verts[t[1].to_u64()]).add(m.verts[t[2].to_u64()]).mul(1.0 / 3.0)
+            let d = dist_to_lines(xy(p), lines)
+            if d.is_finite() { far = far.max(d) }
+        }
+    }
+    .Some(gap.max(2.0 * far))
+}
+
+/// Classify every ceiling. Returns the faces the overhang check must leave alone.
+pub fn check_bridges(m: sculta.mesh.PolyMesh, topo: Topo, pose: Pose, bed: Bed, tech: Tech, max_bridge: f64, layer_h: f64, nozzle: f64, mut r: DfmReport) -> Vec<bool> {
+    let nf = m.faces.len()
+    let ceiling: Vec<bool> = Vec.filled(nf, false)
+    let bed_top = bed.z_min + bed.tol
+    for f in 0..nf { ceiling[f] = !bed.is_bed[f] && pose.normals[f].z < -0.98 && pose.z0[f] > bed_top }
+    // Ceiling each face belongs to.
+    let group: Vec<u32> = Vec.filled(nf, NONE)
+    let stack: Vec<u32> = []
+    for seed in 0..nf {
+        if !ceiling[seed] || group[seed] != NONE { continue }
+        let id = seed.to_u32()
+        let c = Ceiling { faces: [] }
+        let z_ref = m.face_centroid(seed).z
+        let area: f64 = 0.0
+        let zc: f64 = 0.0
+        group[seed] = id
+        stack.push(id)
+        while stack.len() > 0 {
+            let f = stack[stack.len() - 1]
+            stack.truncate(stack.len() - 1)
+            c.faces.push(f)
+            area += pose.areas[f.to_u64()]
+            zc += m.face_centroid(f.to_u64()).z
+            let s = m.faces[f.to_u64()].start.to_u64()
+            for k in s..s + m.faces[f.to_u64()].n.to_u64() {
+                let e = topo.corner_edge[k]
+                if e == NONE { continue }
+                for g in topo.adj.faces_of(e.to_u64()) {
+                    let gi = g.to_u64()
+                    if ceiling[gi] && group[gi] == NONE && (m.face_centroid(gi).z - z_ref).abs() <= 0.1 {
+                        group[gi] = id
+                        stack.push(g)
+                    }
+                }
+            }
+        }
+        if area < 1e-4 { continue }
+        zc /= c.faces.len().to_f64()
+        if tech == .Sls {
+            r.bump_all(c.faces, SEV_BRIDGE)
+            r.stats.bridge_face_count += c.faces.len()
+            continue
+        }
+
+        for f in c.faces {
+            let s = m.faces[f.to_u64()].start.to_u64()
+            let n = m.faces[f.to_u64()].n.to_u64()
+            for k in 0..n {
+                let e = topo.corner_edge[s + k]
+                if e == NONE { continue }
+                let inside: u64 = 0
+                for g in topo.adj.faces_of(e.to_u64()) { if group[g.to_u64()] == id { inside += 1 } }
+                if inside != 1 { continue }
+                let u = m.corners[s + k]
+                let v = m.corners[s + (if k + 1 == n { 0 } else { k + 1 })]
+                let pu = xy(m.verts[u.to_u64()])
+                let pv = xy(m.verts[v.to_u64()])
+                c.rim.push(pu)
+                c.rim.push(pv)
+                let held = false
+                for g in topo.adj.faces_of(e.to_u64()) {
+                    if group[g.to_u64()] != id && carried_by(m, topo, pose.normals[g.to_u64()], g.to_u64(), u, v, zc, layer_h) {
+                        held = true
+                        break
+                    }
+                }
+                if held { c.held.push((u, v)) } else { c.free.push((pu, pv)) }
+            }
+        }
+
+        let place = m.face_centroid(seed).to_array()
+        let n = c.faces.len()
+        if c.span(m, topo, nozzle) is .Some(span) {
+            if span <= max_bridge + 1e-4 {
+                r.bump_all(c.faces, SEV_BRIDGE)
+                r.stats.bridge_face_count += n
+                continue
+            }
+            let sev = if span > 1.5 * max_bridge || tech == .Msla { SEV_CRITICAL } else { SEV_WARNING }
+            r.flag(.Bridges, sev, move c.faces, n, "bridge span ${fx(span, 2)} mm exceeds safe limit ${fx(max_bridge, 2)} mm at z=${fx(zc, 2)} mm", .Some(place), .Some(span), .Some(max_bridge))
+        } else {
+            let sev = if area > 4.0 * nozzle * nozzle { SEV_CRITICAL } else { SEV_WARNING }
+            r.stats.unsupported_ceiling_count += n
+            r.flag(.Bridges, sev, move c.faces, n, "unsupported downward ceiling / cantilever at z=${fx(zc, 2)} mm (area ${fx(area, 2)} mm^2) requires supports", .Some(place), .Some(area), .Some(0.0))
+        }
+    }
+    ceiling
+}

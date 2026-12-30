@@ -1,0 +1,122 @@
+namespace sculta.print
+
+@derive(Copy, Eq, Show)
+pub enum UnitMode { Auto, Meters, Millimeters }
+
+pub fn UnitMode.parse(s: str) -> UnitMode fails { PrintError } {
+    let t: str = s.trim().lower()
+    match t {
+        "auto" => .Auto,
+        "m" | "meter" | "meters" => .Meters,
+        "mm" | "millimeter" | "millimeters" => .Millimeters,
+        _ => fail invalid_unit("unknown unit '$t' (use m, mm, or auto)"),
+    }
+}
+
+pub fn UnitMode.symbol(u: UnitMode) -> str {
+    match u { .Auto => "auto", .Meters => "m", .Millimeters => "mm" }
+}
+
+/// How the coordinates of an input become millimetres.
+pub struct UnitScale {
+    pub source_unit: str
+    pub scale_to_mm: f64
+    /// Guessed from the size of the model.
+    pub inferred: bool
+    pub warnings: Vec<str>
+}
+
+pub fn UnitScale.json(u: UnitScale, mut j: J) {
+    j.obj()
+    j.kstr("source_unit", u.source_unit)
+    j.knum("scale_to_mm", u.scale_to_mm)
+    j.kbool("inferred", u.inferred)
+    j.kstrs("warnings", u.warnings)
+    j.end()
+}
+
+priv fn is_empty_box(b: sculta.math.Aabb) -> bool { b == sculta.math.Aabb.empty() }
+
+priv fn check_range(b: sculta.math.Aabb, k: f64) fails { PrintError } {
+    if !is_empty_box(b) && !(b.min.mul(k).is_finite() && b.max.mul(k).is_finite()) {
+        fail invalid_mesh("mesh coordinates overflow finite f64 range when scaled to mm")
+    }
+}
+
+/// `is_sculta_source` models are in metres unless `mode` or `explicit_scale` says otherwise.
+pub fn resolve_unit_scale(mode: UnitMode, explicit_scale: Option<f64>, is_sculta_source: bool, aabb: sculta.math.Aabb) -> UnitScale fails { PrintError } {
+    let source: Option<sculta.units.Unit> = if is_sculta_source { .Some(.Meter) } else { .None }
+    let r = resolve_input_unit(mode, explicit_scale, source, aabb)?
+    if is_sculta_source && mode == .Auto && explicit_scale.is_none() { r.inferred = true }
+    r
+}
+
+/// The unit of an input: the scale given, then `mode`, then what the format says, then the size.
+pub fn resolve_input_unit(mode: UnitMode, explicit_scale: Option<f64>, source_unit: Option<sculta.units.Unit>, aabb: sculta.math.Aabb) -> UnitScale fails { PrintError } {
+    if !is_empty_box(aabb) && !(aabb.min.is_finite() && aabb.max.is_finite()) {
+        fail invalid_mesh("mesh AABB contains non-finite coordinates")
+    }
+    let valid = aabb.is_valid()
+    let size = aabb.size()
+    let max_dim = size.x.max(size.y).max(size.z)
+    let warnings: Vec<str> = []
+
+    if explicit_scale is .Some(k) {
+        if !k.is_finite() || k <= 0.0 { fail invalid_unit("scale must be finite and > 0, got ${show_num(k)}") }
+        check_range(aabb, k)?
+        if mode != .Auto { warnings.push("explicit --scale=${show_num(k)} overrides --unit ${mode.symbol()}") }
+        return UnitScale { source_unit: "custom", scale_to_mm: k, inferred: false, warnings }
+    }
+
+    let known: Option<sculta.units.Unit> = match mode {
+        .Auto => source_unit,
+        .Meters => .Some(.Meter),
+        .Millimeters => .Some(.Millimeter),
+    }
+    let unit: sculta.units.Unit = .Millimeter
+    if known is .Some(u) {
+        unit = u
+        if u == .Meter && valid && max_dim > 5.0 {
+            warnings.push("input max dimension ${fx(max_dim, 3)} m exceeds 5.0 m; verify units")
+        }
+    } else if !valid {
+        warnings.push("mesh has empty or invalid AABB; defaulting unit to mm (scale=1.0)")
+    } else if max_dim < 2.0 {
+        unit = .Meter
+        warnings.push("mesh max dimension ${fx(max_dim, 4)} < 2.0; auto-inferred meters (scaling 1000x to mm); pass --unit mm for sub-2mm parts")
+    }
+    let k = unit.meters_per_unit() * 1000.0
+    if valid && !(max_dim * k).is_finite() {
+        fail invalid_mesh("mesh dimensions overflow finite f64 range when scaled to mm")
+    }
+    check_range(aabb, k)?
+    UnitScale { source_unit: unit.symbol().clone(), scale_to_mm: k, inferred: known.is_none(), warnings }
+}
+
+priv fn is_scale(k: f64) -> bool { k.is_finite() && k > 0.0 && (k - 1.0).abs() > 1e-12 }
+
+pub fn scale_mesh_to_mm(mesh: sculta.mesh.PolyMesh, scale_to_mm: f64) -> sculta.mesh.PolyMesh {
+    let out = mesh.clone()
+    if is_scale(scale_to_mm) { out.scale(sculta.math.Vec3.splat(scale_to_mm)) }
+    out
+}
+
+/// The scene in millimetres, its instances as parts.
+pub fn scale_scene_to_mm(scene: sculta.scene.Scene, scale_to_mm: f64) -> sculta.scene.Scene {
+    let k = if scale_to_mm.is_finite() && scale_to_mm > 0.0 { scale_to_mm } else { 1.0 }
+    let out = scene.map_world_vertices({ p => p.mul(k) })
+    if k == scale_to_mm { out.now.unit = .Millimeter }
+    out
+}
+
+pub fn scene_aabb(scene: sculta.scene.Scene) -> sculta.math.Aabb {
+    let all = sculta.math.Aabb.empty()
+    for node in scene.placed_nodes() {
+        let b = node.world_mesh().aabb()
+        if b.is_valid() {
+            all.include(b.min)
+            all.include(b.max)
+        }
+    }
+    all
+}

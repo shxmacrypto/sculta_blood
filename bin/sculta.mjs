@@ -296,9 +296,11 @@ async function main() {
           usageErr(err instanceof Error ? err.message : String(err));
         }
       }
-      session.insertAsset(filePath, bytes);
+      // A script string keeps its backslashes, so a Windows path is named with "/" in the script.
+      const assetKey = process.platform === "win32" ? filePath.replaceAll("\\", "/") : filePath;
+      session.insertAsset(assetKey, bytes);
       const yupArg = yup === null ? "" : `, yup=${yup ? "true" : "false"}`;
-      const obs = session.eval(`mesh = load(${JSON.stringify(filePath)}${yupArg})`, {
+      const obs = session.eval(`mesh = load(${JSON.stringify(assetKey)}${yupArg})`, {
         dialect: "pipe",
         strict: false,
       });

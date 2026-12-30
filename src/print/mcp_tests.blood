@@ -1,0 +1,143 @@
+/// The tool server, one line at a time.
+namespace sculta.print
+
+priv fn rpc(line: str) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } { rpc_in(line, []) }
+priv fn rpc_in(line: str, roots: [str]) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let log = Journal {}
+    answer(line, roots, mut log) ?? ""
+}
+priv fn rpc_call(tool: str, args: str, roots: [str]) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } { rpc_in("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$args}}", roots) }
+/// The text a tool answered, or `!` and the text when it failed.
+priv fn said(reply: str) -> str {
+    let t = jstr(reply, "result.content.0.text")
+    if jat(reply, "result.isError") == "false" { t } else { "!$t" }
+}
+priv fn tool(name: str, args: str) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } { said(rpc_call(name, args, [])) }
+
+test "mcp: the protocol" {
+    provide { std.sys.Host } {
+        let hello = rpc("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}")
+        assert jstr(hello, "result.protocolVersion") == "2024-11-05" && jstr(hello, "result.serverInfo.name") == "sculta-print-mcp"
+        for quiet in ["", "  ", "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":99}}"] { assert rpc(quiet) == "" }
+        for id in 100..120 {
+            let pong = rpc("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"ping\"}")
+            assert jat(pong, "id") == "$id" && jat(pong, "result") == "{}"
+        }
+        let list = rpc("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}")
+        assert jlen(list, "result.tools") == 4
+        let names: Vec<str> = [jstr(list, "result.tools.$i.name") for i in 0..4]
+        assert std.text.join(names, " ") == "print_check print_prep print_export print_profiles"
+        for c in [
+            ("{not json", "-32700", "null"), ("[1,2,3]", "-32600", "null"), ("42", "-32600", "null"),
+            ("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"nope/method\"}", "-32601", "4"),
+            ("{\"jsonrpc\":\"2.0\",\"id\":201,\"method\":\"tools/call\",\"params\":\"bad\"}", "-32602", "201"),
+            ("{\"jsonrpc\":\"2.0\",\"id\":207,\"method\":\"tools/call\",\"params\":null}", "-32602", "207"),
+            ("{\"jsonrpc\":\"2.0\",\"id\":202,\"method\":\"tools/call\",\"params\":{\"name\":\"\"}}", "-32602", "202"),
+        ] {
+            let r = rpc(c.0)
+            assert jat(r, "error.code") == c.1 && jat(r, "id") == c.2
+        }
+    }
+}
+
+test "mcp: wrong arguments are answered as failures" {
+    provide { std.sys.Host } {
+        assert tool("bogus", "{}").starts_with("!") && tool("print_check", "{}").starts_with("!")
+        assert tool("print_check", "{\"input\":\"x = box(0.02,0.02,0.02)\",\"scale\":\"bad\"}").starts_with("!")
+        for path in ["box(1,1,1).stl", "/nonexistent/part=1.stl"] { assert tool("print_check", "{\"input\":${quoted(path)}}").contains("I/O error") }
+        let box = "\"input\":\"box(0.02, 0.02, 0.02, z0=0)\""
+        assert tool("print_check", "{$box,\"printer\":\"\"}").contains("unknown printer profile ''")
+        assert tool("print_check", "{$box,\"material\":\"\"}").contains("unknown material profile ''")
+        assert jstr(tool("print_check", "{$box,\"printer\":null,\"material\":null}"), "printer_id") == "bambu_p1s"
+        assert jat(tool("print_check", "{\"input\":\"box(0.02, 0.02, 0.02, z0=0) # save as part.stl\"}"), "printable") == "true"
+    }
+}
+
+test "mcp: the four tools" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let sla = tool("print_profiles", "{\"tech\":\"sla\"}")
+        assert !sla.contains("\n") && jlen(sla, "printers") == 3 && jat(sla, "printers.0.exclusion_zones") == ""
+        let one = tool("print_profiles", "{\"printer\":\"bambu_x1c\"}")
+        assert jstr(one, "printer.id") == "bambu_x1c" && jat(one, "printer.exclusion_zones") != ""
+        let ok = tool("print_check", "{\"input\":\"p = box(0.04, 0.03, 0.02, z0=0)\",\"printer\":\"bambu_x1c\",\"material\":\"PLA\"}")
+        assert jat(ok, "printable") == "true" && jat(ok, "face_severities") == ""
+        let table = quoted(put(dir, "t.sculta", TABLE)?)
+        let bad = rpc_call("print_check", "{\"input\":$table,\"heatmap_out\":${quoted("$dir/h.png")}}", [])
+        assert jat(said(bad), "printable") == "false" && !said(bad).contains("\n")
+        assert jlen(bad, "result.content") == 2 && jstr(bad, "result.content.1.type") == "image" && jstr(bad, "result.content.1.mimeType") == "image/png"
+        assert jstr(bad, "result.content.1.data") == sculta.codecs.base64_encode(std.sys.Fs.read("$dir/h.png")?)
+        let prep = rpc_call("print_prep", "{\"input\":$table,\"printer\":\"bambu_x1c\",\"out\":${quoted("$dir/p.3mf")},\"heatmap_out\":${quoted("$dir/p.png")}}", [])
+        let t = said(prep)
+        assert !t.contains("\n") && jat(t, "rotated_from_input") == "true" && jat(t, "report.printable") == "true"
+        let best = jat(t, "best.index")
+        for i in 0..jlen(t, "top_candidates") { assert jat(t, "top_candidates.$i.index") != best }
+        assert zip_list(std.sys.Fs.read("$dir/p.3mf")?).len() == 8 && jlen(prep, "result.content") == 2
+        assert jstr(prep, "result.content.1.data") == sculta.codecs.base64_encode(std.sys.Fs.read("$dir/p.png")?)
+        let multi = quoted(put(dir, "m.sculta", "base = box(0.04, 0.04, 0.01, at=(-0.03, 0, 0), z0=0) | mat(\"a\", color=(0.2,0.4,0.9))\nlid = box(0.04, 0.04, 0.01, at=(0.03, 0, 0), z0=0) | mat(\"b\", color=(0.9,0.5,0.1))")?)
+        assert jnum(tool("print_export", "{\"input\":$multi,\"out\":${quoted("$dir/e.3mf")},\"orient\":true}"), "parts") == 2.0
+        assert zip_list(std.sys.Fs.read("$dir/e.3mf")?).len() == 8
+        assert !tool("print_export", "{\"input\":$multi,\"out\":${quoted("$dir/e.step")}}").starts_with("!")
+        assert std.sys.Fs.read_text("$dir/e.step")?.contains("SI_UNIT(.MILLI.,.METRE.)")
+    }
+}
+
+test "mcp: placement, spec and fit" {
+    provide { std.sys.Host } {
+        let fixed = tool("print_check", "{\"input\":\"units(\\\"mm\\\")\\npart = box(20,20,5,at=(10,100,2.5))\",\"printer\":\"bambu_x2d_dual\",\"placement\":\"fixed\"}")
+        assert jat(fixed, "printable") == "false" && jstr(fixed, "checked_pose.mode") == "fixed"
+        let hole = tool("print_check", "{\"input\":\"units(\\\"mm\\\")\\npart = box(44, 26, 8) | cut(cyl(3.5, 10), at=(-9, 5, 0))\",\"printer\":\"bambu_x2d\",\"spec\":$MOUNT}")
+        assert jat(hole, "printable") == "false" && jat(hole, "spec_report.passed") == "false" && jstr(hole, "spec_report.features.0.id") == "mount_a"
+        let fit = tool("print_profiles", "{\"printer\":\"bambu_p1s\",\"material\":\"PLA\",\"nozzle\":0.4,\"calibration\":$FITS,\"fit\":{\"nominal_shaft_diameter_mm\":10.0,\"radial_clearance_mm\":0.15,\"orientation\":\"vertical\"}}")
+        assert jstr(fit, "calibration_status") == "calibrated" && jnum(fit, "target_finished_bore_diameter_mm") == 10.3 && jnum(fit, "compensated_cutter_diameter_mm") == 10.5
+        let (s, line) = cli(["fit", "--shaft", "10.0", "--clearance", "0.15", "--orientation", "horizontal", "--json"])
+        assert s == 0 && jstr(line, "calibration_status") == "missing" && jnum(line, "target_finished_bore_diameter_mm") == 10.3 && jnum(line, "compensated_cutter_diameter_mm") == 10.3
+    }
+}
+
+test "mcp: nothing is read or written outside the root" {
+    provide { std.sys.Host } {
+        let base = temp_dir()?
+        std.sys.Fs.make_dir_all("$base/root")?
+        std.sys.Fs.make_dir_all("$base/outside")?
+        let tet = "v 0 0 0\nv 10 0 0\nv 0 10 0\nv 0 0 10\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n"
+        let _ = put("$base/root", "tet.obj", tet)?
+        let _ = put("$base/outside", "tet.obj", tet)?
+        let roots = sculta.fs_roots.parse_mcp_root_args(["--root", "$base/root"], .None)?
+        let src = "\"input\":\"p = box(20, 20, 10, z0=0)\""
+        let i = "$base/root"
+        let o = "$base/outside"
+        let load = quoted("p = load(\"$o/tet.obj\")")
+        for c in [
+            ("print_export", "{$src,\"out\":\"$o/a.stl\"}"), ("print_prep", "{$src,\"out\":\"$i/b.stl\",\"heatmap_out\":\"$o/b.png\"}"),
+            ("print_check", "{$src,\"heatmap_out\":\"$o/c.png\"}"), ("print_export", "{\"input\":\"$o/tet.obj\",\"out\":\"$i/d.stl\"}"),
+            ("print_export", "{\"input\":$load,\"out\":\"$i/e.stl\"}"), ("print_export", "{$src,\"out\":\"$i/../outside/f.stl\"}"),
+        ] {
+            let r = said(rpc_call(c.0, c.1, roots))
+            assert r.starts_with("!") && r.contains("outside the allowed --root")
+            if c.1.contains("d.stl") { assert r.contains("input path") }
+        }
+        let inside = quoted("p = load(\"$i/tet.obj\")")
+        assert !said(rpc_call("print_export", "{\"input\":$inside,\"out\":\"$i/g.stl\"}", roots)).starts_with("!")
+        assert !said(rpc_call("print_prep", "{\"input\":\"$i/tet.obj\",\"out\":\"$i/h.3mf\",\"heatmap_out\":\"$i/h.png\"}", roots)).starts_with("!")
+        assert std.sys.Fs.list(o)?.len() == 1 && !std.sys.Fs.exists("$i/b.stl")?
+        for f in ["g.stl", "h.3mf", "h.png"] { assert std.sys.Fs.exists("$i/$f")? }
+        assert !said(rpc_call("print_export", "{$src,\"out\":\"$o/j.stl\"}", [])).starts_with("!") && std.sys.Fs.exists("$o/j.stl")?
+        let (s, why) = cli(["--mcp", "--roots", i.clone()])
+        assert s == 2 && why.contains("--root")
+    }
+}
+
+test "mcp: the journal gets one line per call" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let rest: Vec<str> = []
+        assert take_log(["--log", "$dir/a/log.jsonl", "--root", "x"], .Some("env"), mut rest)? is .Some(p) && p == "$dir/a/log.jsonl" && rest.len() == 2
+        assert (try take_log(["--log"], .None, mut rest)).is_err() && (try take_log(["--log= "], .None, mut rest)).is_err()
+        let log = Journal { path: .Some("$dir/a/log.jsonl") }
+        for name in ["bogus", "print_profiles"] { let _ = answer("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":{\"tech\":\"sls\"}}}", [], mut log) }
+        let lines = std.sys.Fs.read_text("$dir/a/log.jsonl")?.lines()
+        assert lines.len() == 2 && jat(lines[0], "ok") == "false" && jat(lines[1], "ok") == "true"
+        assert jstr(lines[1], "rec") == "r2" && jat(lines[1], "telemetry.is_retry") == "true" && jstr(lines[1], "args.tech") == "sls"
+    }
+}

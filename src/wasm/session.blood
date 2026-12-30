@@ -1,0 +1,160 @@
+/// The exports that make sessions and change them. Names and parameters are those of the module
+/// that `lib/edge.mjs` has always loaded.
+namespace sculta.wasm
+
+pub fn main() {}
+
+/// Lets the JavaScript side recognise a module that refuses or reports shifted Booleans.
+@export("sculta_boolean_nudge_policy_version")
+pub fn policy_version() -> u32 { 2 }
+
+/// The language reference (dialect 0 = pipe, 1 = compact) or, with `gbnf`, the grammar.
+@export("sculta_spec")
+pub fn spec(dialect: u32, gbnf: u32) -> u32 needs { Glue } {
+    let text = if gbnf != 0 { sculta.lang.SPEC_PIPE_GBNF } else if dialect == 1 { sculta.lang.SPEC_COMPACT } else { sculta.lang.SPEC_PIPE }
+    done_text(text)
+}
+
+fn topic_text(topic: [u8]) -> str fails { sculta.Error } { sculta.lang.spec_topic(text_of(topic)?)? }
+
+@export("sculta_spec_topic")
+pub fn spec_topic(topic: [u8]) -> u32 needs { Glue } {
+    match try topic_text(topic) {
+        .Ok(text) => done_text(text)
+        .Err(e) => refuse(e.msg)
+    }
+}
+
+fn new_scene() -> sculta.scene.Scene {
+    let scene = sculta.scene.Scene.new()
+    scene.allow_fs_import = false
+    scene
+}
+
+@export("sculta_session_new")
+pub fn session_new() -> u32 needs { Glue } {
+    std.hot.try_with_box_mut(state_handle()) { mut state: State =>
+        let id = state.next_id
+        state.next_id = if id == std.u32.MAX { 1 } else { id + 1 }
+        state.sessions.push((id, new_scene()))
+        id
+    } ?? 0
+}
+
+@export("sculta_session_free")
+pub fn session_free(id: u32) needs { Glue } {
+    let _: Option<u64> = std.hot.try_with_box_mut(state_handle()) { mut state: State =>
+        if index_of(state, id) is .Some(i) { state.sessions.retain { s => s.0 != id } }
+        0
+    }
+}
+
+/// Sets the model unit (`m`, `cm`, `mm`, `um`, `in`, `ft`).
+@export("sculta_session_set_unit")
+pub fn session_set_unit(id: u32, unit: [u8]) -> u32 needs { Glue } {
+    match try parse_unit(unit) {
+        .Ok(u) => with_session(id) { mut scene =>
+            scene.set_unit(u)
+            .Ok(std.bytes.of_str(u.symbol()))
+        }
+        .Err(e) => refuse(e.msg)
+    }
+}
+
+fn parse_unit(name: [u8]) -> sculta.units.Unit fails { sculta.Error } { sculta.units.Unit.parse(text_of(name)?)? }
+
+/// Attaches a binary asset so that `load("name")` finds it.
+@export("sculta_session_insert_asset")
+pub fn session_insert_asset(id: u32, name: [u8], data: [u8]) -> u32 needs { Glue } {
+    match try text_of(name) {
+        .Ok(n) => with_session(id) { mut scene =>
+            let copy = Vec.with_capacity<u8>(data.len())
+            for b in data { copy.push(b) }
+            scene.insert_asset(n, move copy)
+            .Ok(std.bytes.of_str("OK"))
+        }
+        .Err(e) => refuse(e.msg)
+    }
+}
+
+fn evaluate(mut scene: sculta.scene.Scene, code: str, dialect: u32, strict: u32, unit: Option<sculta.units.Unit>) -> Vec<u8> fails { sculta.Error } {
+    scene.strict_manifold = strict != 0
+    let lang: sculta.lang.Dialect = if dialect == 1 { .Compact } else { .Pipe }
+    // The module has no clock and no files; the fixed clock means the repair hints are never cut short.
+    provide { std.sys.Fs.Empty } {
+        provide { std.sys.Clock.Fixed } {
+            std.bytes.of_str(sculta.lang.eval_script_with_unit(mut scene, lang, code, unit)?.to_json())
+        }
+    }
+}
+
+/// Runs a script; the result is the observation as JSON.
+@export("sculta_session_eval")
+pub fn session_eval(id: u32, code: [u8], dialect: u32, strict: u32) -> u32 needs { Glue } {
+    match try text_of(code) {
+        .Ok(src) => with_session(id) { mut scene => try evaluate(mut scene, src, dialect, strict, .None) }
+        .Err(e) => refuse(e.msg)
+    }
+}
+
+/// `sculta_session_eval` with a unit that is set in the same transaction.
+@export("sculta_session_eval_with_unit")
+pub fn session_eval_with_unit(id: u32, code: [u8], dialect: u32, strict: u32, unit: [u8]) -> u32 needs { Glue } {
+    match try parse_unit(unit) {
+        .Ok(u) => match try text_of(code) {
+            .Ok(src) => with_session(id) { mut scene => try evaluate(mut scene, src, dialect, strict, .Some(u)) }
+            .Err(e) => refuse(e.msg)
+        }
+        .Err(e) => refuse(e.msg)
+    }
+}
+
+fn observed(mut scene: sculta.scene.Scene, action: str, tag: str) -> Vec<u8> fails { sculta.Error } {
+    let name = tag.trim()
+    match action {
+        "checkpoint" => {
+            let t: str = if name.is_empty() { "default" } else { name.clone() }
+            scene.checkpoint(t)
+            std.bytes.of_str("OK checkpoint '$t' saved (parts=${scene.part_names().len()}, rev=r${scene.revision()})")
+        }
+        "rollback" => {
+            let rolled = ""
+            if !name.is_empty() {
+                scene.rollback(name) catch { e => { fail sculta.Error { msg: e.text() } } }
+                rolled = name.clone()
+            } else {
+                rolled = scene.rollback_latest() catch { e => { fail sculta.Error { msg: e.text() } } }
+            }
+            std.bytes.of_str("OK rolled back to '$rolled'\n${scene.observe(0.0, .None).text}")
+        }
+        "undo" => {
+            scene.undo() catch { e => { fail sculta.Error { msg: e.text() } } }
+            std.bytes.of_str("OK undo\n${scene.observe(0.0, .None).text}")
+        }
+        "reset" => {
+            scene = new_scene()
+            std.bytes.of_str("OK scene reset")
+        }
+        _ => bad<Vec<u8>>("unknown tx action '$action' (valid: checkpoint, rollback, undo, reset)")?
+    }
+}
+
+/// `checkpoint`, `rollback`, `undo` or `reset`.
+@export("sculta_session_tx")
+pub fn session_tx(id: u32, action: [u8], tag: [u8]) -> u32 needs { Glue } {
+    match try text_of(action) {
+        .Ok(a) => match try text_of(tag) {
+            .Ok(t) => with_session(id) { mut scene => try observed(mut scene, a, t) }
+            .Err(e) => refuse(e.msg)
+        }
+        .Err(e) => refuse(e.msg)
+    }
+}
+
+@export("sculta_session_mark_rendered")
+pub fn session_mark_rendered(id: u32) -> u32 needs { Glue } {
+    with_session(id) { mut scene =>
+        scene.mark_rendered()
+        .Ok(std.bytes.of_str("OK"))
+    }
+}

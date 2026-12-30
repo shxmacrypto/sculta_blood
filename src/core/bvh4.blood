@@ -360,27 +360,51 @@ pub fn Bvh4.traverse_ray_ordered(b: Bvh4, origin: sculta.math.Vec3, dir: sculta.
     if first == std.f64.INFINITY { return }
     let nodes = b.nodes.view_of()
     let indices = b.indices.view_of()
+    // A ray along an axis plane takes the careful test, any other three products per side.
+    let flat = dir.x.abs() < 1e-15 || dir.y.abs() < 1e-15 || dir.z.abs() < 1e-15
+    let ix = 1.0 / dir.x
+    let iy = 1.0 / dir.y
+    let iz = 1.0 / dir.z
+    // Entry and exit planes move out by `pad`.
+    let ox0 = origin.x + if ix < 0.0 { -pad } else { pad }
+    let oy0 = origin.y + if iy < 0.0 { -pad } else { pad }
+    let oz0 = origin.z + if iz < 0.0 { -pad } else { pad }
+    let ox1 = origin.x - if ix < 0.0 { -pad } else { pad }
+    let oy1 = origin.y - if iy < 0.0 { -pad } else { pad }
+    let oz1 = origin.z - if iz < 0.0 { -pad } else { pad }
     let stack: [(f64, u32); 64] = [(first, 0); 64]
     let top: u64 = 1
     while top > 0 {
         top -= 1
         let (d, ni) = stack[top]
         if d > best_t { continue }
-        let n = nodes[ni.to_u64()]
+        let n: view BvhNode4 = nodes[ni.to_u64()]
         let base = top
         for lane in 0..4 {
             let c = n.child[lane]
-            if c != EMPTY_CHILD {
-                let t = ray_enter(origin, dir, lane_box(n, lane), best_t, pad)
-                if t != std.f64.INFINITY && t <= best_t {
-                    let count = n.count[lane].to_u64()
-                    if count > 0 {
-                        visit(indices[c.to_u64()..c.to_u64() + count], mut best_t)
-                    } else {
-                        push_far_first(mut stack, base, top, (t, c))
-                        top += 1
-                    }
-                }
+            if c == EMPTY_CHILD { continue }
+            let t: f64 = 0.0
+            if flat {
+                t = ray_enter(origin, dir, lane_box(n, lane), best_t, pad)
+                if t == std.f64.INFINITY { continue }
+            } else {
+                let x0 = (if ix < 0.0 { n.max_x[lane] } else { n.min_x[lane] }).to_f64()
+                let x1 = (if ix < 0.0 { n.min_x[lane] } else { n.max_x[lane] }).to_f64()
+                let y0 = (if iy < 0.0 { n.max_y[lane] } else { n.min_y[lane] }).to_f64()
+                let y1 = (if iy < 0.0 { n.min_y[lane] } else { n.max_y[lane] }).to_f64()
+                let z0 = (if iz < 0.0 { n.max_z[lane] } else { n.min_z[lane] }).to_f64()
+                let z1 = (if iz < 0.0 { n.min_z[lane] } else { n.max_z[lane] }).to_f64()
+                let near = ((x0 - ox0) * ix).max((y0 - oy0) * iy).max((z0 - oz0) * iz).max(0.0)
+                let far = ((x1 - ox1) * ix).min((y1 - oy1) * iy).min((z1 - oz1) * iz)
+                t = near * (1.0 - 1e-14)
+                if !(t <= far * (1.0 + 1e-14)) || !(t <= best_t) { continue }
+            }
+            let count = n.count[lane].to_u64()
+            if count > 0 {
+                visit(indices[c.to_u64()..c.to_u64() + count], mut best_t)
+            } else {
+                push_far_first(mut stack, base, top, (t, c))
+                top += 1
             }
         }
     }

@@ -1,0 +1,19 @@
+namespace sculta.print
+
+/// An I/O error in the words Windows uses, as the Rust standard library prints it.
+pub fn io_text(e: std.sys.IoError) -> str needs { std.sys.Fs } {
+    let folder_missing = false
+    if e.kind == .NotFound {
+        let dir = std.path.parent(e.path) catch { std.NotFound => "" }
+        folder_missing = !dir.is_empty() && !(std.sys.Fs.exists(dir) catch { std.sys.IoError => false })
+    }
+    match e.kind {
+        .NotFound if folder_missing => "The system cannot find the path specified. (os error 3)",
+        .NotFound => "The system cannot find the file specified. (os error 2)",
+        .Denied | .IsDir | .NotPermitted => "Access is denied. (os error 5)",
+        .Exists => "Cannot create a file when that file already exists. (os error 183)",
+        .NotDir => "The directory name is invalid. (os error 267)",
+        .Other { code } => "os error $code",
+        k => "$k",
+    }
+}
