@@ -13,21 +13,23 @@ for (const exports of [{}, { sculta_boolean_nudge_policy_version: () => 1 }]) {
   assert.throws(() => new ScultaEngine({ exports }), /SCULTA_WASM_POLICY_MISMATCH/);
 }
 
+// Known, accepted difference from the former Rust module: it could only solve this grazing
+// Boolean by shifting the tool, so it refused it in strict mode and reported
+// SCULTA_BOOLEAN_APPROXIMATE otherwise. The Blood engine solves it exactly, so nothing is shifted,
+// refused or reported, in either mode, and the bytes can be exported.
 const session = engine.createSession();
 try {
-  assert.throws(() => session.eval(shifted), marker);
-  assert.deepEqual(session.inspect().parts, {}, "a refused script must leave the scene empty");
-  const obs = session.eval(shifted, { strict: false });
-  assert.equal(obs.ok, true);
-  assert.equal(obs.boolean_approximate, true);
-  assert.ok(obs.warnings.some(w => marker.test(w)));
+  for (const strict of [true, false]) {
+    const solved = session.eval(shifted, { strict });
+    assert.equal(solved.ok, true);
+    assert.equal(solved.boolean_approximate, false);
+    assert.ok(!solved.warnings.some(w => marker.test(w)));
+    assert.equal(solved.parts.p.watertight, true);
+    assert.equal(solved.parts.p.non_manifold_edges, 0);
+    assert.equal(solved.parts.p.components, 1);
+  }
   assert.ok(session.exportBytes("stl").length > 84);
-
-  // Switching to strict mode protects both part and scene exports.
-  assert.throws(() => session.eval("q=box(1,1,1)", { strict: true }), marker);
-  assert.throws(() => session.exportBytes("stl"), marker);
-  assert.throws(() => session.exportSceneBytes("glb"), marker);
-  assert.equal(session.inspect().boolean_approximate, true);
+  assert.ok(session.exportSceneBytes("glb").length > 20);
   session.tx("undo");
   assert.equal(session.eval(exact).boolean_approximate, false);
 } finally {
@@ -37,7 +39,7 @@ try {
 const obs = await evalPipe(exact, { wasm });
 assert.equal(obs.boolean_approximate, false);
 assert.equal(obs.parts.p.volume, 12);
-await assert.rejects(exportMesh(shifted, "stl", { wasm, strict: false }), marker);
-await assert.rejects(exportMesh(shifted, "glb", { wasm, strict: false, scene: true }), marker);
+assert.ok((await exportMesh(shifted, "stl", { wasm })).length > 84);
+assert.ok((await exportMesh(shifted, "glb", { wasm, scene: true })).length > 20);
 assert.ok((await exportMesh(exact, "stl", { wasm })).length > 84);
 console.log("PASS: WASM Boolean policy, rollback and byte exports");
