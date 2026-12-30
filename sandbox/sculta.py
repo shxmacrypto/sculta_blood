@@ -49,6 +49,17 @@ def _is_runnable(path: Path) -> bool:
         return False
 
 
+def _is_ours(path: Path) -> bool:
+    """Whether a file in the shared temp folder belongs to this user (or root)."""
+    if not hasattr(os, "getuid"):
+        return True
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_uid in (0, os.getuid()) and not info.st_mode & 0o022
+
+
 def _ensure_executable(candidate: Path) -> str | None:
     if not candidate.is_file():
         return None
@@ -64,10 +75,10 @@ def _ensure_executable(candidate: Path) -> str | None:
 
     # Fallback for noexec mounts (e.g. /mnt/data in ChatGPT VM or read-only layers):
     # copy to a writable temp directory and mark executable.
-    tmp_bin = Path(tempfile.gettempdir()) / "sculta"
+    # The folder is new and private: under a fixed name another user could have put a file first.
     try:
-        if tmp_bin.resolve() != candidate.resolve():
-            shutil.copy2(candidate, tmp_bin)
+        tmp_bin = Path(tempfile.mkdtemp(prefix="sculta_")) / "sculta"
+        shutil.copy2(candidate, tmp_bin)
         os.chmod(tmp_bin, 0o755)
         if _is_runnable(tmp_bin):
             return str(tmp_bin)
@@ -89,13 +100,14 @@ def find_binary(bin_path: str | os.PathLike[str] | None = None) -> str:
         return _CACHED_BIN
 
     here = Path(__file__).resolve().parent
+    in_tmp = Path(tempfile.gettempdir()) / "sculta"
     candidates: list[Path] = []
     if env_bin := os.environ.get("SCULTA_BIN"):
         candidates.append(Path(env_bin))
     candidates.extend(
         [
             here / "sculta",
-            Path(tempfile.gettempdir()) / "sculta",
+            *([in_tmp] if _is_ours(in_tmp) else []),
             Path("/opt/bin/sculta"),  # AWS Lambda Layer default bin path
             Path("/mnt/data/sculta"),  # ChatGPT VM uploaded file path
         ]
