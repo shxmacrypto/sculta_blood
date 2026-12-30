@@ -115,6 +115,19 @@ pub fn make_revolve_with_max_segs(profile: [(f64, f64)], segs_in: u64, max_segs:
         }
         bands.push(Band { from: i, to: ni, first, count: segs })
     }
+    // A profile this flat or thin can weld onto itself; refuse it only when it did.
+    let r_max = 0.0f64
+    let z_lo = std.f64.INFINITY
+    let z_hi = std.f64.NEG_INFINITY
+    for p in pts {
+        r_max = r_max.max(p.0)
+        z_lo = z_lo.min(p.1)
+        z_hi = z_hi.max(p.1)
+    }
+    if r_max <= 1e-6 || z_hi - z_lo <= 1e-6 {
+        let inv = sculta.invariants.MeshInvariants.compute(m)
+        if !inv.consistent_winding || inv.non_manifold_edges > 0 { fail sculta.Error { msg: "revolve profile is too flat or thin to make a closed mesh" } }
+    }
     let _ = m.ensure_outward_winding()
     if segs >= sculta.analytic.MIN_ANALYTIC_CURVED_SEGS { tag_revolve_surfaces(mut m, pts, bands) }
     (m, warning)

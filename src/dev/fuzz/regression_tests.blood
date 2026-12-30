@@ -52,3 +52,20 @@ test "regression repair 280: a second pass keeps a repaired mesh closed" {
     assert findings(4, 2832, 1) == []
     assert findings(4, 2840, 1) == []
 }
+
+test "regression shapes 138431: a revolve too flat to close is refused" {
+    let flat: [(f64, f64)] = [(0.0, 0.0), (1.4553305417900773, 1e-300), (0.0, 1e-300)]
+    assert refused(try sculta.primitives.make_revolve(flat, 257, 1), "revolve profile is too flat or thin")
+    // Exactly flat closes, and so does a thin one.
+    let disc: [(f64, f64)] = [(0.0, 0.0), (1.0, 0.0)]
+    assert (try sculta.primitives.make_revolve(disc, 32, 1)).is_ok()
+    let thin: [(f64, f64)] = [(0.0, 0.0), (1.0, 1e-7), (0.0, 1e-7)]
+    assert (try sculta.primitives.make_revolve(thin, 32, 1)).is_ok()
+}
+
+
+test "regression repair 4800: faces left doubled by splitting are dropped" {
+    assert findings(4, 4800, 1) == []
+    assert findings(4, 4954, 1) == []
+    assert findings(4, 10844, 1) == []
+}

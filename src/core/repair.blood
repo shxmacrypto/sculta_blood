@@ -168,6 +168,25 @@ priv fn split_t_junctions(mut m: sculta.mesh.PolyMesh, tol: f64, mut rep: Repair
     }
 }
 
+/// Splitting can leave two faces on the same corners: keep the first.
+priv fn drop_doubles(mut m: sculta.mesh.PolyMesh, mut rep: RepairReport) {
+    if rep.split_t_junctions == 0 { return }
+    let seen: Set<str> = Set.new()
+    let faces = std.mem.take(mut m.faces)
+    let corners = std.mem.take(mut m.corners)
+    for f in faces {
+        let ring: Vec<u32> = [corners[f.start.to_u64() + i] for i in 0..f.n.to_u64()]
+        let sorted = ring.clone()
+        sorted.sort()
+        let key = ""
+        for v in sorted {
+            std.text.push_u64(mut key, v.to_u64())
+            key.push(",")
+        }
+        if seen.insert(key) { push_loop(mut m, ring, f) } else { rep.removed_duplicate_faces += 1 }
+    }
+}
+
 /// On edges with more than two faces, keep the two that belong best to the shell.
 priv fn prune_non_manifold(mut m: sculta.mesh.PolyMesh, mut rep: RepairReport) {
     let adj = m.build_adjacency()
@@ -460,6 +479,7 @@ pub fn repair_mesh(mesh: sculta.mesh.PolyMesh, opts: RepairOptions) -> (sculta.m
     }
 
     split_t_junctions(mut out, (tol * 4.0).max(diag * 1e-5), mut rep)
+    drop_doubles(mut out, mut rep)
     prune_non_manifold(mut out, mut rep)
     if opts.fix_winding && out.faces.len() > 0 { fix_winding(mut out, mut rep) }
     if opts.fill_holes && out.faces.len() > 0 {
