@@ -398,7 +398,8 @@ priv fn each_line(most: u64, answer: ([u8]) -> Option<str>) needs { std.sys.Stdi
             while end < data.len() && data[end] != '\n' { end += 1 }
             let found = end < data.len()
             if line.len() + (end - from) > most { too_long = true } else if !too_long { line.push_bytes(data[from..end]) }
-            if !found && !eof { break }
+            // At the end of the input only text without a line end is left to answer.
+            if !found && (!eof || (line.is_empty() && !too_long)) { break }
             let reply: Option<str> = if too_long { .Some(error_reply("null", -32700, "Parse error: request exceeds $MAX_LINE_BYTES bytes")) } else { answer(line.view_of()) }
             line.clear()
             too_long = false
