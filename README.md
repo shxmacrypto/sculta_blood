@@ -92,6 +92,20 @@ Add `sculta` to any MCP client, such as Claude Code, Cursor or Codex:
 
 There is also an [agent skill](skills/sculta/SKILL.md), a [setup guide an agent can follow](docs/agent-setup.md), a [guide for agents](AGENTS.md) and a [grammar for local models](grammar/sculta_pipe.gbnf).
 
+## Use it from JavaScript
+
+`lib/`, `bin/` and `wasm/` hold a package with no dependencies for Node.js 18 or newer, browsers and edge workers. Its WebAssembly module is written in Blood too (`src/wasm/`), 3.2 MB as committed. TODO(size): final number.
+
+The committed `wasm/sculta.wasm` can be used as it is. To rebuild it you also need `wasm-ld` from LLVM:
+
+<!-- doc-test: skip (rebuilds the committed module; CI runs it) -->
+```bash
+npm run build:wasm
+npm test
+```
+
+See [How to embed sculta](docs/how-to/embed-wasm-js.md).
+
 ## Use the command line
 
 ```bash
@@ -138,6 +152,7 @@ The same script gives the same solid, with these differences:
 - Previews are PNG only; the Rust version's optional JPEG build is not ported.
 - `sculta mcp` and `sculta serve` run each engine call in a child process, so a crash in the engine gives an error reply (MCP `-32603`, HTTP `500`) and the server keeps running. The HTTP server gives up on a client that does not read its reply within 15 seconds.
 - Some extreme bevel and boolean inputs found by fuzzing run out of memory or give a non-finite result. Fixes are in progress.
+- `sculta-print` gives another verdict on 3 of 894 scripts, where the kernel builds another mesh.
 
 On 1,397 test scripts, 28 results really differ from the Rust version; [PROGRESS.md](PROGRESS.md) lists the reasons.
 

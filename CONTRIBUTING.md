@@ -26,7 +26,13 @@ python python/tests/test_sculta_api.py
 
 To compare with the Rust version, build `sculta.parity.main` and run it with a Rust `sculta`, the Blood one and a folder of scripts. See [PROGRESS.md](PROGRESS.md) and [PORTING.md](PORTING.md).
 
-The npm package (`lib/`, `bin/`, `wasm/`) has its own tests: `npm test`.
+The npm package (`lib/`, `bin/`, `wasm/`) has its own tests. Its module is built from `src/wasm` with Blood and LLVM's `wasm-ld`:
+
+<!-- doc-test: skip (rebuilds the committed module; CI runs it) -->
+```bash
+npm run build:wasm
+npm test
+```
 
 ## Repository layout
 
@@ -34,6 +40,7 @@ The npm package (`lib/`, `bin/`, `wasm/`) has its own tests: `npm test`.
 - `src/lang` — the `Sculta-Pipe` language
 - `src/cli`, `src/mcp`, `src/server` — the `sculta` program
 - `src/print`, `src/cad`, `src/sheet`, `src/fem` — the separate tools
+- `src/wasm` — the WebAssembly module of the npm package
 - `src/dev` — benchmarks, fuzzer and parity harness
 - `crates/` — the original Rust sources, the reference for the port. Do not edit them.
 

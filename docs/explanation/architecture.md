@@ -10,6 +10,7 @@ Sculta is one geometry and language core with thin surfaces around it: a command
 | `src/lang` | `Sculta-Pipe` and `Sculta-DSL` parsers, evaluator, language reference |
 | `src/cli`, `src/mcp`, `src/server` | the `sculta` program: commands, `sculta mcp`, `sculta serve` |
 | `src/print`, `src/cad`, `src/sheet`, `src/fem` | separate tools, each with a command line and an MCP server |
+| `src/wasm` | the WebAssembly module behind the JavaScript package in `lib/` and `bin/` |
 | `src/dev` | benchmarks, fuzzer, parity harness |
 
 ## One evaluation

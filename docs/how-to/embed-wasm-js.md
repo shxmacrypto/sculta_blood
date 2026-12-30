@@ -1,4 +1,4 @@
-<!-- doc-test: skip-file (JavaScript package: tested by `npm test`; the install line fetches the original project's release) -->
+<!-- doc-test: skip-file (JavaScript package: tested by `npm test`, including tests/wasm_trap.mjs; the install line fetches the original project's release) -->
 # How to embed sculta in JavaScript, Edge, and Browsers
 
 > This describes the package in `lib/`, `bin/` and `wasm/`. `npm install sculta-3d` installs the original project's release, not this fork, which has published nothing. To use this checkout, install it from its folder with `npm install /path/to/checkout`.

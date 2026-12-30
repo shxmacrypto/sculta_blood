@@ -27,7 +27,7 @@ The server rejects unknown arguments and incorrect types before executing the to
 
 ## JavaScript / TypeScript / Edge WASM API
 
-This is the API of the package in `lib/`, the same as the original project's. The `sculta-3d` package on npm is the original project's release, not this fork.
+This is the API of the package in `lib/`, the same as the original project's. Its WebAssembly module is built from `src/wasm` with Blood (`npm run build:wasm`), and a trap throws a `WebAssembly.RuntimeError` whose message starts with `SCULTA_WASM_TRAP:`. The `sculta-3d` package on npm is the original project's release, not this fork.
 
 Zero runtime dependencies and zero top-level `node:*` imports.
 

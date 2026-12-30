@@ -9,7 +9,7 @@ This is the Blood port of [wrong-nebula/sculta](https://github.com/wrong-nebula/
 | Let a coding agent install and verify Sculta for you | [Agent-driven setup runbook (`docs/agent-setup.md`)](agent-setup.md) |
 | Build and verify your first 3D part from scratch | [Tutorial: Build your first watertight part](tutorials/first-part.md) |
 | Connect Claude Code, Cursor, Codex, ChatGPT VM, or a local LLM | [How to connect AI agents (MCP, CLI, GBNF, and Sandboxes)](how-to/connect-ai-agents.md) |
-| Use the WebAssembly package in JavaScript (not yet ported) | [How to embed sculta in JS, Edge, and Browsers](how-to/embed-wasm-js.md) |
+| Use the WebAssembly package in JavaScript | [How to embed sculta in JS, Edge, and Browsers](how-to/embed-wasm-js.md) |
 | Run the HTTP server, alone or in Docker | [How to run Sculta as a server](how-to/deploy-http-server.md) |
 | Model in millimeters/inches or clean up existing meshes | [How to work with units and process existing meshes](how-to/units-and-mesh-processing.md) |
 | Look up CLI flags, exit codes and environment variables | [Reference: command line](reference/cli.md) |
@@ -23,7 +23,7 @@ This is the Blood port of [wrong-nebula/sculta](https://github.com/wrong-nebula/
 Files written for coding agents:
 
 - [`docs/agent-setup.md`](agent-setup.md): Self-contained interactive setup runbook for coding agents (with truncation guard and per-step checks).
-- [`skills/sculta/SKILL.md`](../skills/sculta/SKILL.md): Drop-in agent skill with `Sculta-Pipe` recipes.
+- [`skills/sculta/SKILL.md`](../skills/sculta/SKILL.md): Drop-in agent skill with six smoke-tested `Sculta-Pipe` recipes.
 - [`AGENTS.md`](../AGENTS.md): Compact agent workflow rules and CLI/MCP invocation guide.
 - [`llms.txt`](../llms.txt): Self-contained machine-readable language cheat sheet and repository index.
 - [`grammar/sculta_pipe.gbnf`](../grammar/sculta_pipe.gbnf): Formal GBNF grammar for constrained local-LLM decoding.
