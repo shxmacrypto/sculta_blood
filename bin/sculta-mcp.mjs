@@ -218,14 +218,19 @@ function buildToolsSchema(specPipe) {
 function parseRoots(argv, envRoot) {
   const roots = [];
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === "--root" && i + 1 < argv.length) {
-      roots.push(argv[++i]);
+    if (argv[i] === "--root") {
+      roots.push(argv[++i] ?? "");
     } else if (argv[i].startsWith("--root=")) {
       roots.push(argv[i].slice("--root=".length));
     }
   }
-  if (typeof envRoot === "string") roots.push(...envRoot.split(delimiter));
-  const given = roots.map((r) => r.trim()).filter(Boolean);
+  if (envRoot) roots.push(...envRoot.split(delimiter));
+  const given = roots.map((r) => r.trim());
+  // Fail closed, as the native server: dropping a blank or bare --root would allow every file.
+  if (given.includes("")) {
+    console.error("ERR: --root '' is not a folder");
+    process.exit(2);
+  }
   // A root that cannot be resolved allows nothing, as in the native server.
   return { limited: given.length > 0, dirs: given.map((r) => realPath(r)).filter((r) => r !== null) };
 }
