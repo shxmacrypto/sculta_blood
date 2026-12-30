@@ -310,3 +310,19 @@ test "a closed output pipe ends the session quietly" {
         std.sync.Channel.release(move input)
     }
 }
+
+test "mcp: the engine takes every line the parent accepts" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            for (most, extra, fits) in [(MAX_FRAME_BYTES, 0u64, true), (MAX_FRAME_BYTES, 1u64, false), (MAX_FRAME_BYTES + 2, 1u64, true)] {
+                let line = std.bytes.Bytes.with_capacity(MAX_FRAME_BYTES + 2)
+                for _ in 0..MAX_FRAME_BYTES - 1 + extra { line.push_byte('a') }
+                line.push_byte('\n')
+                std.sys.Stdio.Capture.feed_text(line.to_str()?)
+                let input = frames()
+                input.most = most
+                assert (next_frame(mut input) is .Line { .. }) == fits
+            }
+        }
+    }
+}

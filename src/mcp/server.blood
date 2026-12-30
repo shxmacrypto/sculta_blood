@@ -133,6 +133,8 @@ priv struct Frames {
     /// The current line is longer than a frame may be: its bytes are dropped as they arrive.
     too_long: bool = false
     eof: bool = false
+    /// The longest line, its end included.
+    most: u64 = MAX_FRAME_BYTES
 }
 
 priv enum Frame {
@@ -164,7 +166,7 @@ priv fn next_frame(mut f: Frames) -> Frame needs { std.sys.Stdio } {
         let found = end < data.len()
         let take = if found { end + 1 - start } else { end - start }
         if !f.too_long {
-            if f.pending.len() + take > MAX_FRAME_BYTES {
+            if f.pending.len() + take > f.most {
                 f.too_long = true
                 f.pending = std.bytes.Bytes.new()
             } else {
