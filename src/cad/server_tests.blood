@@ -127,6 +127,8 @@ test "server: files outside the root are neither read nor written" {
             ("cad_import_step", "{\"input\":\"ISO-10303-21;\\nEND-ISO-10303-21;\",\"out\":\"$outside/e.glb\"}"),
             ("cad_inspect_step", "{\"input\":\"$outside/part.step\"}"),
             ("cad_cnc_check", "{\"input\":\"$outside/tet.obj\"}"),
+            // A file that does not exist gets the same answer.
+            ("cad_cnc_check", "{\"input\":\"$outside/none.obj\"}"),
             ("cad_probe", "{\"input\":\"p = load(\\\"$outside/tet.obj\\\")\",\"point\":[1,1,0]}"),
             ("cad_params", "{\"input\":\"p = load(\\\"$outside/tet.obj\\\")\",\"out\":\"$root/f.glb\"}"),
         ] {
