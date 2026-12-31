@@ -1,0 +1,171 @@
+namespace sculta.boolean
+
+// The shortcuts of the kernel against the plain ways they stand in for.
+
+priv fn unit(mut seed: u64) -> f64 {
+    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (seed >> 11).to_f64() / 9007199254740992.0
+}
+
+priv fn anywhere(mut seed: u64) -> sculta.math.Vec3 {
+    let x = unit(mut seed)
+    let y = unit(mut seed)
+    sculta.math.v3(x, y, unit(mut seed))
+}
+
+/// How often `in_facet` with strips and without them differ on a star with `n` corners.
+priv fn strip_faults(n: u64, teeth: f64, start: u64) -> u64 {
+    let seed = start
+    let m = sculta.mesh.PolyMesh.new()
+    let ring: Vec<u32> = []
+    for i in 0..n {
+        let turn = std.f64.TAU * i.to_f64() / n.to_f64()
+        // Rounded radii put many corners at the same heights.
+        let r = 0.8 + teeth * (unit(mut seed) * 8.0).floor()
+        ring.push(m.add_vert(sculta.math.v3(r * turn.cos(), ((r * turn.sin()) * 64.0).round() / 64.0, 0.0)))
+    }
+    let _ = m.add_face(ring, 1)
+    let weld: Vec<u32> = []
+    for i in 0..n { weld.push(i.to_u32()) }
+    let k = Arr {
+        eps: 1e-11, pos: m.verts.clone(), weld, nb0: n.to_u32(), corners: [], prims: [], facets: [], half: [], edges: [], prim_b: 0, facet_b: 0, edge_b: 0,
+        v_half: Vec.filled<u32>(n, NONE), v_contact: Vec.filled<u32>(n, NONE), contacts: [], pairs: KeyMap.new(8), pair_points: [],
+        seams: KeyMap.new(8), links: [], chain: [], pieces: [], strips: [], strip_from: [], strip_half: [],
+    }
+    k.add_mesh(m, 0, 0, [0], true)
+    k.build_strips()
+    let f = k.facets[0]
+    if f.strips == NONE { return 1_000_000 }
+    let plain = f
+    plain.strips = NONE
+    let faults: u64 = 0
+    for i: u64 in 0..4000 {
+        let p = anywhere(mut seed).mul(2.4).sub(sculta.math.Vec3.splat(1.2))
+        // Half of the points lie level with corners.
+        if i % 2 == 0 { p.y = (p.y * 64.0).round() / 64.0 }
+        if k.in_facet(f, p) != k.in_facet(plain, p) { faults += 1 }
+    }
+    for p in m.verts { if k.in_facet(f, p) != k.in_facet(plain, p) { faults += 1 } }
+    faults
+}
+
+test "strips find the same points inside a long outline" {
+    assert strip_faults(48, 0.04, 1) == 0
+    assert strip_faults(199, 0.02, 2) == 0
+    assert strip_faults(3000, 0.001, 3) == 0
+}
+
+test "triangles below the tolerance never cross or cover anything" {
+    let seed: u64 = 7
+    let dust: u64 = 0
+    let crossing: u64 = 0
+    for i: u64 in 0..200_000 {
+        let at = anywhere(mut seed)
+        // Sizes around the tolerance, next to partners of up to a million times the size.
+        let small = PLANE_EPS * 1.5 * unit(mut seed)
+        let big = PLANE_EPS * std.f64.pow(10.0, 6.0 * unit(mut seed))
+        let half = sculta.math.Vec3.splat(0.5)
+        let p: [sculta.math.Vec3; 6] = [sculta.math.ZERO; 6]
+        for k in 0..6 {
+            let d = anywhere(mut seed).sub(half)
+            // Every fourth pair lies on one plane.
+            if i % 4 == 0 { d.z = 0.0 }
+            p[k] = at.add(d.mul(if k < 3 { small } else { big }))
+        }
+        if tri_of(p[0], p[1], p[2]) is .Some(a) {
+            if tri_of(p[3], p[4], p[5]) is .Some(b) {
+                let hit = tris_overlap(a, b, false) || tris_overlap(b, a, false) || tris_overlap(a, b, true)
+                if is_dust(a) {
+                    dust += 1
+                    assert !hit
+                } else if hit { crossing += 1 }
+            }
+        }
+    }
+    assert dust > 50_000 && crossing > 0
+}
+
+test "tiny parts next to a huge one are checked quickly" {
+    // 40 small spheres in a frame a billion times their size. Every two triangles used to be compared.
+    let m = sculta.primitives.make_box(2e9, 1.0, 1.0, 1)
+    for i: u64 in 0..40 {
+        let s = sculta.primitives.make_sphere(0.4, 24, 12, 2)
+        s.translate(sculta.math.v3(i.to_f64(), 3.0, 0.0))
+        m.append_mesh(s)
+    }
+    assert check_self_intersections(m, 400_000) == .Clear
+    // The huge part must not hide two small ones that cross.
+    let c = sculta.primitives.make_sphere(0.4, 24, 12, 2)
+    c.translate(sculta.math.v3(20.0, 3.3, 0.1))
+    m.append_mesh(c)
+    assert check_self_intersections(m, 400_000) == .Overlap
+    assert check_overlapping_components(m) == .Overlap
+}
+
+priv fn pair_lists(tree: sculta.bvh4.Bvh4, parts: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for part in 0..parts {
+        let _ = tree.leaf_pairs_part(1e-3, part, parts, { a, b =>
+            out.push((a[0].to_u64() << 32) | b[0].to_u64())
+            true
+        })
+    }
+    out.sort()
+    out
+}
+
+test "shares of the leaf pairs add up to all of them" {
+    let seed: u64 = 11
+    let boxes: Vec<sculta.math.Aabb> = []
+    for _ in 0..5000 {
+        let p = anywhere(mut seed)
+        boxes.push(sculta.math.Aabb { min: p, max: p.add(anywhere(mut seed).mul(0.05)) })
+    }
+    let tree = sculta.bvh4.Bvh4.from_boxes(boxes)
+    let all: Vec<u64> = []
+    let _ = tree.leaf_pairs(1e-3, { a, b =>
+        all.push((a[0].to_u64() << 32) | b[0].to_u64())
+        true
+    })
+    all.sort()
+    assert all.len() > 5000
+    assert pair_lists(tree, 1) == all
+    assert pair_lists(tree, 64) == all
+}
+
+/// `n` times `n` squares of a gently waving sheet, moved along.
+priv fn wavy_sheet(n: u64, shift: f64) -> sculta.mesh.PolyMesh {
+    let m = sculta.mesh.PolyMesh.new()
+    for i in 0..n + 1 {
+        for j in 0..n + 1 {
+            let x = i.to_f64() / n.to_f64() + shift
+            let _ = m.add_vert(sculta.math.v3(x, j.to_f64() / n.to_f64(), 0.05 * (12.0 * (x - 3.0 * shift)).sin()))
+        }
+    }
+    for i in 0..n {
+        for j in 0..n {
+            let a = (i * (n + 1) + j).to_u32()
+            let b = a + n.to_u32() + 1
+            let _ = m.add_face([a, b, b + 1, a + 1], 1)
+        }
+    }
+    m
+}
+
+test "threads certify big sound meshes and nothing else" {
+    provide { std.tasks.PoolTasks } {
+        let small = sculta.primitives.make_sphere(1.0, 32, 16, 1)
+        small.clear_certs()
+        certify_clear(mut small)
+        assert !small.self_intersection_certified()
+        let m = wavy_sheet(100, 0.0)
+        assert m.faces.len() >= MANY_FACES
+        let both = m.clone()
+        certify_clear(mut m)
+        if std.tasks.Tasks.width() > 1 { assert m.self_intersection_certified() }
+        both.append_mesh(wavy_sheet(100, 0.005))
+        certify_clear(mut both)
+        assert !both.self_intersection_certified()
+        assert check_self_intersections(both, SELF_INTERSECTION_BUDGET) == .Overlap
+    }
+}

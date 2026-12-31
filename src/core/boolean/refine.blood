@@ -32,11 +32,15 @@ priv fn axis_distance(m: sculta.mesh.PolyMesh, p: sculta.math.Vec3, q: sculta.ma
     let l2 = d.len_sq()
     let best = std.f64.INFINITY
     let buf: Vec<[u32; 3]> = []
+    let (lo, hi) = (p.min(q), p.max(q))
     for fi in 0..m.faces.len() {
         buf.clear()
         m.triangulate_face_into(fi, mut buf)
         for t in buf {
             let v: [sculta.math.Vec3; 3] = [m.verts[t[0].to_u64()], m.verts[t[1].to_u64()], m.verts[t[2].to_u64()]]
+            // Its box is further from the box of the segment than the best so far.
+            let gap = v[0].min(v[1]).min(v[2]).sub(hi).max(lo.sub(v[0].max(v[1]).max(v[2]))).max(sculta.math.ZERO)
+            if gap.len_sq() * (1.0 - 1e-9) > best { continue }
             for k in 0u64..20 {
                 if k >= 17 && l2 <= 1e-24 { break }
                 let s = if k < 17 { k.to_f64() / 16.0 } else { (v[k - 17].sub(p).dot(d) / l2).max(0.0).min(1.0) }

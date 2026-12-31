@@ -249,6 +249,14 @@ pub fn Arr.write(k: Arr, a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, near_
                 if side == 0 { divide.cuts(0, a, fi, mut tris) } else { divide.cuts(1, b, fi, mut tris) }
                 let first = src.start.to_u64()
                 if side == 1 { exact = false }
+                if side == 0 && tris.len() == 0 && !w.uvs && !w.colors {
+                    // Most faces of a big part come through here.
+                    let start = w.out.corners.len()
+                    for v in a.loop_of(fi) { w.out.corners.push(slot[v.to_u64()]) }
+                    w.finish_face(attrs, start)
+                    if exact { copied += 1 }
+                    continue
+                }
                 for t in 0..(if tris.len() == 0 { 1 } else { tris.len() }) {
                     let start = w.out.corners.len()
                     for i in 0..(if tris.len() == 0 { src.n.to_u64() } else { 3 }) {
