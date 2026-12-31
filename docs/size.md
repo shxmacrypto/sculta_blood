@@ -4,14 +4,18 @@ Measured on 2026-12-30 with Blood 0.0.26, Clang 23.1.7, Windows x86-64. The prog
 
 | Build | Before (`b19be59`) | Now |
 |---|---|---|
-| **`scripts/build_small.py`, what the installers and releases ship** | | **3,905,536** |
+| **`scripts/build_small.py`, what the installers and releases ship** | | **3,996,672** |
 | `blood build --release --opt z --lto full` | 4,179,968 | |
-| `blood build --release` | 6,439,424 | 6,081,024 |
+| `blood build --release` | 6,439,424 | 6,209,536 |
 | Rust `sculta.exe` | 7,404,544 | |
+
+"Now" includes 91 KB of fixes that `blood` gained during this work: the shipped build of the `b19be59` sources is 3,905,536 bytes, and the detailed weights below are of that one.
+
+The other tools, shipped build of the same sources: `sculta-print` 3,807,744, `sculta-cad` 3,884,544, `sculta-sheet` 1,373,184, `sculta-fem` 983,040.
 
 The shipped build is 36 % smaller than a plain release build and as fast.
 
-**The 1.2 MB goal is out of reach.** The smallest build that keeps every feature and check is 3,702,272 bytes, and it costs 11 to 18 % more CPU cycles on booleans, up to 36 % on one script. Deleting every safety check (which nobody should ship) removes only about 0.40 MB more. What remains is almost entirely code that exists once. See "What further steps would cost".
+**The 1.2 MB goal is out of reach.** The smallest build that keeps every feature and check is 3,702,272 bytes (same sources), and it costs 11 to 18 % more CPU cycles on booleans, up to 36 % on one script. Deleting every safety check (which nobody should ship) removes only about 0.40 MB more. What remains is almost entirely code that exists once. See "What further steps would cost".
 
 ## Build it
 
@@ -70,34 +74,34 @@ Together about 145 KB of the main program. The trap records give another 319 KB.
 
 CPU cycles of the whole process, in millions, both programs from the same source. The runs alternate. The ratio compares medians, and the one in brackets compares the smallest runs. Wall time is useless on a busy PC, and the ratios move by about 0.05 between series.
 
-`bench/csg`, 23 rounds:
+`bench/csg`, 90 rounds:
 
 | Script | Release | Shipped | Ratio |
 |---|---|---|---|
-| bracket_agent | 160.6 | 156.7 | 0.98 (1.01) |
-| chain40_holes | 250.0 | 250.7 | 1.00 (1.12) |
-| flange72_batch | 355.5 | 365.8 | 1.03 (1.02) |
-| mill_slots_bores | 103.9 | 98.5 | 0.95 (0.99) |
-| plate100_batch | 189.2 | 190.3 | 1.01 (1.02) |
-| plate20_batch | 76.1 | 64.9 | 0.85 (0.94) |
-| seq24_bosses_union | 142.3 | 144.5 | 1.02 (0.99) |
-| seq30_holes | 230.0 | 218.5 | 0.95 (0.99) |
-| **Geometric mean** | | | **0.97 (1.01)** |
+| bracket_agent | 74.6 | 71.0 | 0.95 (0.97) |
+| chain40_holes | 108.5 | 108.8 | 1.00 (0.96) |
+| flange72_batch | 97.0 | 94.4 | 0.97 (1.03) |
+| mill_slots_bores | 54.2 | 51.4 | 0.95 (0.95) |
+| plate100_batch | 82.1 | 82.1 | 1.00 (0.98) |
+| plate20_batch | 37.0 | 32.9 | 0.89 (0.91) |
+| seq24_bosses_union | 69.3 | 68.9 | 0.99 (0.99) |
+| seq30_holes | 107.5 | 110.1 | 1.02 (1.06) |
+| **Geometric mean** | | | **0.97 (0.98)** |
 
 Without the `FAST` list the mean was 1.11 to 1.18, with `flange72_batch` at 1.23 to 1.36.
 
-Other work, 9 rounds. The exports write a mesh of 31,744 faces:
+Other work, 14 rounds. The exports write a mesh of 31,744 faces:
 
 | | Ratio |
 |---|---|
-| Voxel remesh | 1.01 (0.94) |
-| Smooth blend | 1.00 (0.92) |
-| Subdivision | 0.98 (0.99) |
-| Bevel | 0.79 (0.75) |
-| Export GLB / STL / OBJ / 3MF / STEP | 1.09 / 1.08 / 0.96 / 0.97 / 1.09 (1.02 / 1.07 / 1.07 / 0.92 / 1.10) |
-| PNG preview | 1.02 (1.02) |
-| Critique | 1.00 (0.95) |
-| `unwrap` of 6,912 faces | 1.03 (1.10) |
+| Voxel remesh | 0.95 (1.01) |
+| Smooth blend | 1.04 (0.97) |
+| Subdivision | 0.99 (1.00) |
+| Bevel | 0.84 (0.86) |
+| Export GLB / STL / OBJ / 3MF / STEP | 0.96 / 1.02 / 1.09 / 1.03 / 1.06 (1.02 / 1.00 / 1.08 / 1.02 / 1.05) |
+| PNG preview | 1.04 (1.01) |
+| Critique | 0.95 (0.98) |
+| `unwrap` of 6,912 faces | 0.96 (0.97) |
 
 ## Start time
 
