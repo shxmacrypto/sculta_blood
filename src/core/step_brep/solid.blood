@@ -595,7 +595,7 @@ priv fn main_material(l: Lift, reg: Region) -> u16 {
         if mats.len() > 0 || mat != first { mats.push(mat) }
     }
     if mats.len() == 0 { return first }
-    mats.sort()
+    sculta.sort.by(mut mats, { a, b => a.cmp(b) })
     let best: u64 = 0
     let run: u64 = 0
     for i in 0..mats.len() {

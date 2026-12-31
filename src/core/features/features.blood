@@ -716,7 +716,7 @@ priv fn detect_cylinders(
         }
     }
     // Bores first, then the larger radius, then by position.
-    out.sort_by { a, b => cylinder_order(a, b) }
+    sculta.sort.by(mut out, { a, b => cylinder_order(a, b) })
     out.truncate(32)
     out
 }
@@ -805,7 +805,7 @@ priv fn detect_symmetry(m: sculta.mesh.PolyMesh, f: Faces, points: [sculta.math.
     for i in 0..m.verts.len() {
         if m.verts[i].is_finite() { by_x.push((m.verts[i].x, i.to_u32())) }
     }
-    by_x.sort_by { a, b => sculta.invariants.total_cmp(a.0, b.0) }
+    sculta.sort.by(mut by_x, { a, b => sculta.invariants.total_cmp(a.0, b.0) })
     let v_stride = std.num.max(m.verts.len() / 2048, 1)
     let f_stride = std.num.max(m.faces.len() / 1024, 1)
     let out: [bool; 3] = [false, false, false]
@@ -900,7 +900,7 @@ priv fn wall_thickness(f: Faces, points: [sculta.math.Vec3], total_area: f64, di
     }
     if valid.len() == 0 { return .None }
     let areas: [f64] = f.a
-    valid.sort_by { x, y => match sculta.invariants.total_cmp(areas[y], areas[x]) { .Equal => x.cmp(y), o => o } }
+    sculta.sort.by(mut valid, { x, y => match sculta.invariants.total_cmp(areas[y], areas[x]) { .Equal => x.cmp(y), o => o } })
     let max_rays: u64 = if solid_tris > 20_000 { 64 } else { 128 }
     let sample: Vec<u64> = []
     if valid.len() <= max_rays {
@@ -1026,7 +1026,7 @@ pub fn extract_features(mesh: sculta.mesh.PolyMesh) -> MeshFeatures {
             face_count: patches[pid].faces.len(),
         })
     }
-    planes.sort_by { a, b => plane_order(a, b) }
+    sculta.sort.by(mut planes, { a, b => plane_order(a, b) })
     planes.truncate(16)
 
     // Only faces with more than 3 corners can have their centroid off the surface.

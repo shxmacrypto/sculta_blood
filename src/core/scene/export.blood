@@ -199,10 +199,10 @@ priv fn Scene.finish_glb(s: Scene, move glb: Vec<u8>) -> Vec<u8> fails { sculta.
     let total = 20 + json.len() + glb.len() - end
     let out = std.bytes.Bytes.with_capacity(total)
     out.push_bytes(glb[0..8])
-    out.push_u32_le(total.to_u32())
-    out.push_u32_le(json.len().to_u32())
-    out.push_str("JSON")
-    out.push_str(json)
+    sculta.out.u32_le(mut out, total.to_u32())
+    sculta.out.u32_le(mut out, json.len().to_u32())
+    sculta.out.text(mut out, "JSON")
+    sculta.out.text(mut out, json)
     out.push_bytes(glb[end..])
     std.bytes.Bytes.into_vec(out)
 }

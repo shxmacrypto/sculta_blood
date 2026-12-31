@@ -61,7 +61,7 @@ pub fn PolyMesh.tag_histogram(m: PolyMesh) -> Vec<(str, u64)> {
             pairs.push((name.clone(), per_set[i]))
         }
     }
-    pairs.sort_by { a, b => a.0.cmp(b.0) }
+    sculta.sort.by(mut pairs, { a, b => a.0.cmp(b.0) })
     let out: Vec<(str, u64)> = []
     for p in pairs {
         let n = out.len()
@@ -283,7 +283,7 @@ priv fn plain_digits(s: str) -> str {
     while i < s.len() {
         let c = s.byte(i)
         if c >= '0' && c <= '9' {
-            digits.push_byte(c)
+            sculta.out.byte(mut digits, c)
         } else if c == '.' {
             point = digits.len().to_i64()
         } else if c == 'e' || c == 'E' {
@@ -301,20 +301,20 @@ priv fn plain_digits(s: str) -> str {
     let lo: i64 = 0
     while lo < hi && lo < point && d[lo.to_u64()] == '0' { lo += 1 }
     let out = std.bytes.Bytes.new()
-    if s.starts_with("-") { out.push_byte('-') }
-    if point <= 0 { out.push_byte('0') } else {
-        if lo == point { out.push_byte('0') }
-        for k in lo..point { out.push_byte(if k < n { d[k.to_u64()] } else { '0' }) }
+    if s.starts_with("-") { sculta.out.byte(mut out, '-') }
+    if point <= 0 { sculta.out.byte(mut out, '0') } else {
+        if lo == point { sculta.out.byte(mut out, '0') }
+        for k in lo..point { sculta.out.byte(mut out, if k < n { d[k.to_u64()] } else { '0' }) }
     }
     if hi > point && hi > 0 {
-        out.push_byte('.')
+        sculta.out.byte(mut out, '.')
         let k = point
         while k < 0 {
-            out.push_byte('0')
+            sculta.out.byte(mut out, '0')
             k += 1
         }
         while k < hi {
-            out.push_byte(d[k.to_u64()])
+            sculta.out.byte(mut out, d[k.to_u64()])
             k += 1
         }
     }

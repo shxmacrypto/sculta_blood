@@ -171,7 +171,7 @@ fn method_chain(line: str) -> str {
     let quoted = in_strings(line)
     let out = std.bytes.Bytes.new()
     for i in 0..line.len() {
-        if line.byte(i) == '.' && !quoted[i] && is_method_dot(line, i) { out.push_str(" | ") } else { out.push_byte(line.byte(i)) }
+        if line.byte(i) == '.' && !quoted[i] && is_method_dot(line, i) { sculta.out.text(mut out, " | ") } else { sculta.out.byte(mut out, line.byte(i)) }
     }
     out.to_str() catch { std.Malformed { .. } => line.clone() }
 }

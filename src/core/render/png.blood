@@ -3,7 +3,7 @@ namespace sculta.render
 priv fn chunk(mut out: std.bytes.Bytes, tag: str, data: [u8]) {
     out.push_u32_be(data.len().to_u32())
     let from = out.len()
-    out.push_str(tag)
+    sculta.out.text(mut out, tag)
     out.push_bytes(data)
     out.push_u32_be(std.hash.crc32(out.view_of()[from..]))
 }

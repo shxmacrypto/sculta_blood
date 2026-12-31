@@ -171,7 +171,7 @@ priv fn order_by(sizes: [(f64, f64)], kind: u64) -> Vec<u64> {
         }
         keys.push(Keyed { a, b, id: i })
     }
-    keys.sort_by { x, y => cmp_f64(y.a, x.a).then(cmp_f64(y.b, x.b)) }
+    sculta.sort.by(mut keys, { x, y => cmp_f64(y.a, x.a).then(cmp_f64(y.b, x.b)) })
     let out: Vec<u64> = Vec.with_capacity(sizes.len())
     for k in keys { out.push(k.id) }
     out

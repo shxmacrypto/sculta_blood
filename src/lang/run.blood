@@ -111,7 +111,7 @@ fn Run.warn_named_only(mut r: Run, mut sc: sculta.scene.Scene) {
             }
         }
     }
-    checks.sort_by { a, b => if a.line == b.line { a.mat.name.cmp(b.mat.name) } else { a.line.cmp(b.line) } }
+    sculta.sort.by(mut checks, { a, b => if a.line == b.line { a.mat.name.cmp(b.mat.name) } else { a.line.cmp(b.line) } })
     for c in checks {
         if c.other_owner is .Some(owner) && c.used {
             sc.push_warning("line ${c.line}: mat(\"${c.mat.name}\") with only a name creates a default material. To reuse the material on $owner, repeat its arguments.")

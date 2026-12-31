@@ -1,0 +1,49 @@
+namespace sculta.sort
+
+fn by_first(mut v: Vec<(u32, u32)>) { by(mut v, { a, b => a.0.cmp(b.0) }) }
+
+test "sorts like std at every size, equal items keep their order" {
+    let seed: u64 = 7
+    for n in [0u64, 1, 2, 3, 7, 8, 9, 16, 17, 63, 64, 65, 100, 257, 1000] {
+        for spread in [1u64, 3, 1000] {
+            let v: Vec<(u32, u32)> = []
+            for i in 0..n {
+                seed = (seed * 1103515245 + 12345) % 2147483648
+                v.push(((seed / 65536 % spread).to_u32(), i.to_u32()))
+            }
+            let want = v.clone()
+            want.sort_by { a, b => a.0.cmp(b.0) }
+            by_first(mut v)
+            assert v == want
+        }
+    }
+}
+
+test "sorts owned items" {
+    let v: Vec<str> = ["pear", "a long name that does not fit inline", "fig", "apple"]
+    by(mut v, { a, b => a.cmp(b) })
+    assert std.text.join(v, ",") == "a long name that does not fit inline,apple,fig,pear"
+}
+
+pub fn bench_shared_sort(mut b: std.perf.Bencher) -> u64 { run(mut b, true) }
+pub fn bench_std_sort(mut b: std.perf.Bencher) -> u64 { run(mut b, false) }
+
+fn run(mut b: std.perf.Bencher, shared: bool) -> u64 {
+    let base: Vec<(f64, u32)> = []
+    let seed: u64 = 7
+    for i in 0..5000 {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        base.push((seed.to_f64(), i.to_u32()))
+    }
+    let acc: u64 = 0
+    while b.step() {
+        let v = base.clone()
+        if shared {
+            by(mut v, { x, y => if x.0 < y.0 { .Less } else if x.0 > y.0 { .Greater } else { x.1.cmp(y.1) } })
+        } else {
+            v.sort_by { x, y => if x.0 < y.0 { .Less } else if x.0 > y.0 { .Greater } else { x.1.cmp(y.1) } }
+        }
+        acc = acc.wrapping_add(v[17].1.to_u64())
+    }
+    acc
+}

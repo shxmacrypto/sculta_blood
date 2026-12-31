@@ -1,0 +1,18 @@
+/// Appends to an output buffer without inlining. `std.bytes.Bytes.push_str` and its siblings are
+/// forced inline (30 to 60 bytes at every call); use these everywhere except in per-vertex loops.
+namespace sculta.out
+
+@inline(never) pub fn text(mut o: std.bytes.Bytes, s: [u8]) { o.push_bytes(s) }
+@inline(never) pub fn byte(mut o: std.bytes.Bytes, c: u8) { o.push_byte(c) }
+@inline(never) pub fn u16_le(mut o: std.bytes.Bytes, x: u16) { o.push_u16_le(x) }
+@inline(never) pub fn u32_le(mut o: std.bytes.Bytes, x: u32) { o.push_u32_le(x) }
+
+test "appends like the inline pushes" {
+    let (a, b) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    for i in 0..100u32 {
+        text(mut a, "ab"); byte(mut a, 7); u16_le(mut a, 513); u32_le(mut a, i)
+        b.push_str("ab"); b.push_byte(7); b.push_u16_le(513); b.push_u32_le(i)
+    }
+    text(mut a, "")
+    assert a.view_of() == b.view_of()
+}

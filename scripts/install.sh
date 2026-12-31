@@ -7,6 +7,7 @@
 # Env: SCULTA_INSTALL_DIR (default: ~/.local/bin)
 #      SCULTA_PROGRAMS    (default: "sculta sculta-print sculta-cad sculta-sheet sculta-fem")
 #      BLOOD              (default: blood on PATH)
+#      SCULTA_BUILD       (small: smallest programs, needs Python 3; fast: larger, a little faster)
 set -eu
 
 BLOOD_VERSION=0.0.26
@@ -27,6 +28,20 @@ case "$(uname -s)" in
   *) exe= ;;
 esac
 
+python=
+for p in python3 python; do
+  if "$p" -c 'import sys; sys.exit(sys.version_info < (3, 8))' >/dev/null 2>&1; then python=$p; break; fi
+done
+
+# build ENTRY FILE: the small build, or a plain one when Python or link-time optimisation is missing.
+build() {
+  if [ "${SCULTA_BUILD:-small}" = small ]; then
+    if [ -n "$python" ] && BLOOD="$BLOOD" "$python" scripts/build_small.py "$1" "$2"; then return 0; fi
+    echo "sculta: the small build did not work here, making a larger one" >&2
+  fi
+  "$BLOOD" build -o "$2" --release "$1"
+}
+
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
@@ -39,7 +54,7 @@ for name in $PROGRAMS; do
     *) die "unknown program '$name'" ;;
   esac
   echo "sculta: building $name"
-  "$BLOOD" build -o "$tmp/$name$exe" --release "$entry"
+  build "$entry" "$tmp/$name$exe"
 done
 
 mkdir -p "$DIR"

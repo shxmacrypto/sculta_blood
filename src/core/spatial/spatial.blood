@@ -396,7 +396,7 @@ priv fn closest_surfaces(a: Tris, b: Tris, bounds_b: sculta.math.Aabb, max_d2: f
     // Nearest triangles of `a` first, so that the bound tightens at once.
     let order: Vec<(f64, u32)> = Vec.with_capacity(a.len())
     for i in 0..a.len() { order.push((aabb_dist_sq(a.bb[i], bounds_b), i.to_u32())) }
-    order.sort_by { x, y => match sculta.invariants.total_cmp(x.0, y.0) { .Equal => x.1.cmp(y.1), o => o } }
+    sculta.sort.by(mut order, { x, y => match sculta.invariants.total_cmp(x.0, y.0) { .Equal => x.1.cmp(y.1), o => o } })
     for entry in order {
         if entry.0 >= best.d2 { break }
         let i = entry.1.to_u64()

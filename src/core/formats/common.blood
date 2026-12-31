@@ -98,7 +98,7 @@ pub fn eq_nocase(s: [u8], lit: str) -> bool {
 
 pub fn lower_str(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() { out.push_byte(lower(s.byte(i))) }
+    for i in 0..s.len() { sculta.out.byte(mut out, lower(s.byte(i))) }
     out.to_str() ?? ""
 }
 
@@ -178,8 +178,8 @@ pub fn need_u64(s: [u8], what: str) -> u64 fails { sculta.Error } {
 // ---- output ----
 
 pub fn line(mut out: std.bytes.Bytes, s: str) {
-    out.push_str(s)
-    out.push_byte(10)
+    sculta.out.text(mut out, s)
+    sculta.out.byte(mut out, 10)
 }
 
 pub fn fixed(v: f64, decimals: u64) -> str { std.text.fmt_f64_fixed_ties_even(v, decimals) }
@@ -199,11 +199,11 @@ pub fn num(v: f64) -> str {
 }
 
 pub fn push_point(mut out: std.bytes.Bytes, p: sculta.math.Vec3, sep: str) {
-    out.push_str(fmt_coord(p.x))
-    out.push_str(sep)
-    out.push_str(fmt_coord(p.y))
-    out.push_str(sep)
-    out.push_str(fmt_coord(p.z))
+    sculta.out.text(mut out, fmt_coord(p.x))
+    sculta.out.text(mut out, sep)
+    sculta.out.text(mut out, fmt_coord(p.y))
+    sculta.out.text(mut out, sep)
+    sculta.out.text(mut out, fmt_coord(p.z))
 }
 
 /// Keep ASCII letters, digits and `_`; every other character becomes `_`.
@@ -212,9 +212,9 @@ pub fn ident(name: str) -> str {
     for i in 0..name.len() {
         let c = name.byte(i)
         if c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' {
-            out.push_byte(c)
+            sculta.out.byte(mut out, c)
         } else if c < 0x80 || c >= 0xC0 {
-            out.push_byte('_')
+            sculta.out.byte(mut out, '_')
         }
     }
     out.to_str() ?? ""

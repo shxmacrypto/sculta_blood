@@ -17,7 +17,7 @@ This fork has **no releases yet**: you build it from source. The [`sculta-3d`](h
 - **Made for language models.** Scripts are short, and you pick edges by name (`top_rim`, `vertical`) instead of by number.
 - **Mistakes don't slip through.** Every result is checked for gaps and broken edges. A step that fails is undone, with an error that says why.
 - **The agent can see its work.** Each run reports size, volume and defects as text, and can render a preview image.
-- **Small.** `sculta`, with the command line, the MCP server and the HTTP server in one file, is 6.4 MB for Windows x86-64 (`blood build --release`, measured 2026-12-29). TODO(size): final numbers for each system.
+- **Small.** `sculta`, with the command line, the MCP server and the HTTP server in one file, is 4.0 MB for Windows x86-64 (the Rust one is 7.4 MB). See [docs/size.md](docs/size.md). TODO(size): Linux and macOS.
 
 TODO(speed): final timings against the Rust version.
 
@@ -37,7 +37,7 @@ sh scripts/install.sh
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 ```
 
-The scripts check the Blood version, build the programs and copy them to `~/.local/bin` (Windows: `%LOCALAPPDATA%\Programs\Sculta\bin`). They do not change your `PATH`.
+The scripts check the Blood version, build the programs and copy them to `~/.local/bin` (Windows: `%LOCALAPPDATA%\Programs\Sculta\bin`). They do not change your `PATH`. With Python 3.8 or later they make the small build ([docs/size.md](docs/size.md)); without it, or with `SCULTA_BUILD=fast`, a larger one.
 
 To build by hand:
 

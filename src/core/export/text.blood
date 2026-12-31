@@ -38,15 +38,15 @@ pub fn push_fixed6(mut out: std.bytes.Bytes, v: f64) {
             return
         }
     }
-    out.push_str(std.text.fmt_f64_fixed_ties_even(v, 6))
+    sculta.out.text(mut out, std.text.fmt_f64_fixed_ties_even(v, 6))
 }
 
 /// Three numbers with six decimals, separated by spaces.
 pub fn push_fixed6_xyz(mut out: std.bytes.Bytes, p: sculta.math.Vec3) {
     push_fixed6(mut out, p.x)
-    out.push_byte(' ')
+    sculta.out.byte(mut out, ' ')
     push_fixed6(mut out, p.y)
-    out.push_byte(' ')
+    sculta.out.byte(mut out, ' ')
     push_fixed6(mut out, p.z)
 }
 
@@ -58,7 +58,7 @@ pub fn push_usize_str(mut out: str, n: u64) { std.text.push_u64(mut out, n) }
 /// `fmt_coord(v)` onto `out`.
 pub fn push_coord(mut out: std.bytes.Bytes, v: f64) {
     let a = if v < 0.0 { -v } else { v }
-    if v == 0.0 || (a >= 1e-2 && a < 1e7) { push_fixed6(mut out, if v == 0.0 { 0.0 } else { v }) } else { out.push_str(fmt_coord(v)) }
+    if v == 0.0 || (a >= 1e-2 && a < 1e7) { push_fixed6(mut out, if v == 0.0 { 0.0 } else { v }) } else { sculta.out.text(mut out, fmt_coord(v)) }
 }
 
 /// The coordinate format of ASCII STL, PLY and OFF: more digits for very small and large values.

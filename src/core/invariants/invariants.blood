@@ -427,7 +427,7 @@ pub fn tag_counts(m: sculta.mesh.PolyMesh) -> Vec<TagCount> {
             if !found { out.push(TagCount { name: name.clone(), count: per_set[i] }) }
         }
     }
-    out.sort_by { a, b => a.name.cmp(b.name) }
+    sculta.sort.by(mut out, { a, b => a.name.cmp(b.name) })
     out
 }
 

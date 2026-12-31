@@ -44,13 +44,13 @@ pub fn glb_to_gltf_bytes(glb: [u8]) -> Vec<u8> fails { sculta.Error } {
         if found is .Some(span) {
             let (start, end) = span
             out.push_bytes(json[a..start])
-            out.push_str("{\"byteLength\":")
+            sculta.out.text(mut out, "{\"byteLength\":")
             out.push_u64(bin.len())
-            out.push_str(",\"uri\":\"data:application/octet-stream;base64,")
-            out.push_str(sculta.codecs.base64_encode(bin))
-            out.push_byte('"')
+            sculta.out.text(mut out, ",\"uri\":\"data:application/octet-stream;base64,")
+            sculta.out.text(mut out, sculta.codecs.base64_encode(bin))
+            sculta.out.byte(mut out, '"')
             push_other_fields(mut out, json[start..end])?
-            out.push_byte('}')
+            sculta.out.byte(mut out, '}')
             out.push_bytes(json[end..b])
             spliced = true
         }
@@ -79,9 +79,9 @@ priv fn push_other_fields(mut out: std.bytes.Bytes, object: [u8]) fails { sculta
         let c = std.json.Cursor.new(object)
         while c.next_field()? is .Some(f) {
             if f.key_eq("uri") || f.key_eq("byteLength") { continue }
-            out.push_str(",\"")
+            sculta.out.text(mut out, ",\"")
             out.push_bytes(f.key_raw)
-            out.push_str("\":")
+            sculta.out.text(mut out, "\":")
             out.push_bytes(f.value.raw()?)
         }
     } catch {

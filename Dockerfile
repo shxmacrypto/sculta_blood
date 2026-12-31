@@ -1,6 +1,6 @@
 # Sculta HTTP server, built with Blood. Not yet built on a test machine.
 FROM debian:trixie-slim AS builder
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates clang curl lld libc6-dev
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates clang curl lld libc6-dev python3
 RUN set -eu; \
     ver=0.0.26; \
     case "$(uname -m)" in \
@@ -15,7 +15,8 @@ WORKDIR /src
 COPY package.blood ./
 COPY src ./src
 COPY grammar ./grammar
-RUN BLOOD_CC=/usr/bin/clang /opt/blood/blood build -o /out/sculta --release
+COPY scripts ./scripts
+RUN BLOOD=/opt/blood/blood BLOOD_CC=/usr/bin/clang SCULTA_PROGRAMS=sculta SCULTA_INSTALL_DIR=/out sh scripts/install.sh
 
 FROM debian:trixie-slim
 COPY --from=builder /out/sculta /usr/local/bin/sculta
