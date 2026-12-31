@@ -1,0 +1,1 @@
+a = sphere(1.0, segs=32) | cut(sphere(0.995, segs=32)) | decimate(0.25)

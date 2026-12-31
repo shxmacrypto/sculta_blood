@@ -29,3 +29,8 @@ rt_lang_validation_issue_802_equal_radius_sphere_cut_on_cylinder_axis_passes_str
 rt_lang_visual_and_agent_loop_test_actionable_boolean_failure_diagnostics_0	Rust refuses or reports a shifted-tool boolean; Blood solves it without shifting
 rt_mcp_main_shifted_booleans_are_refused_or_reported_0	Rust refuses or reports a shifted-tool boolean; Blood solves it without shifting
 port_sweep_closed_vertical	both refuse; the point named as self-intersecting differs
+port_decimate_long_pipe	decimation breaks ties on symmetric meshes differently; both strict and watertight (Rust itself varies this much when the part is turned)
+port_decimate_near_tori	decimation breaks ties on symmetric meshes differently; both strict and watertight (Rust itself varies this much when the part is turned)
+port_decimate_nested_spheres	decimation breaks ties on symmetric meshes differently; both strict and watertight (Rust itself varies this much when the part is turned)
+port_decimate_thin_pipe	decimation breaks ties on symmetric meshes differently; both strict and watertight (Rust itself varies this much when the part is turned)
+port_remesh_flask_3	voxel remesh of a union: bounding box within 0.000004, the union triangulates differently
