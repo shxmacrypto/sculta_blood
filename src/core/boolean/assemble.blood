@@ -291,7 +291,7 @@ priv fn wedge_order(k: Arr, o: Built, face_of: [u32], uses: [u32], lo: u32, hi: 
         if fan.len() == 0 { r = into }
         fan.push((std.f64.atan2(into.dot(d.cross(r)), into.dot(r)), d.cross(into).dot(n) < 0.0, h))
     }
-    fan.sort_by { x, y => if x.0 < y.0 || (x.0 == y.0 && x.2 < y.2) { .Less } else if x.2 == y.2 { .Equal } else { .Greater } }
+    sculta.sort.by(mut fan) { x, y => if x.0 < y.0 || (x.0 == y.0 && x.2 < y.2) { .Less } else if x.2 == y.2 { .Equal } else { .Greater } }
     let m = fan.len()
     let start: u64 = if fan[0].1 { 0 } else { 1 }
     let order: Vec<u32> = []

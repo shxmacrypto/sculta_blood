@@ -244,14 +244,14 @@ pub fn solidify_mesh(mesh: sculta.mesh.PolyMesh, thickness: f64, offset: f64, op
 
     if pinched { out.weld_and_clean(std.f64.max(1e-9, std.f64.min(bb.size().len() * 1e-7, 1e-6))) }
     out.ensure_outward_winding()
+    if inside_out {
+        fail sculta.Error { msg: "solidify thickness (${num(thickness)}) turns the inner wall inside out. Reduce the thickness" }
+    }
     if out.faces.len() <= 8_000 {
         if sculta.boolean.has_self_intersections(out) {
             fail sculta.Error { msg: "solidify thickness (${num(thickness)}) produces a self-intersecting shell; reduce thickness" }
         }
         out.add_certificates(true, false)
-    }
-    if inside_out {
-        fail sculta.Error { msg: "solidify thickness (${num(thickness)}) turns the inner wall inside out. Reduce the thickness" }
     }
     out
 }

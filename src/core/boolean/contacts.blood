@@ -389,7 +389,7 @@ pub fn Arr.build_chains(mut k: Arr) {
                 if !seen { on.push((k.point(t.p).sub(o).dot(d), t.p)) }
                 c = if i < k.edge_b.to_u64() { t.next_a } else { t.next_b }
             }
-            if on.len() > 1 { on.sort_by { x, y => if x.0 < y.0 || (x.0 == y.0 && x.1 < y.1) { .Less } else if x.1 == y.1 { .Equal } else { .Greater } } }
+            if on.len() > 1 { sculta.sort.by(mut on) { x, y => if x.0 < y.0 || (x.0 == y.0 && x.1 < y.1) { .Less } else if x.1 == y.1 { .Equal } else { .Greater } } }
             for x in on { k.chain.push(x.1) }
         }
         k.edges[i].p1 = k.chain.len().to_u32()
@@ -455,7 +455,7 @@ pub fn Arr.build_seams(mut k: Arr) -> bool {
             along.push((t, p))
         }
         if off <= slack * slack {
-            if along.len() > 2 { along.sort_by { x, y => if x.0 < y.0 || (x.0 == y.0 && x.1 < y.1) { .Less } else if x.1 == y.1 { .Equal } else { .Greater } } }
+            if along.len() > 2 { sculta.sort.by(mut along) { x, y => if x.0 < y.0 || (x.0 == y.0 && x.1 < y.1) { .Less } else if x.1 == y.1 { .Equal } else { .Greater } } }
             for j in 1..along.len() {
                 let p = along[j - 1].1
                 let q = along[j].1
