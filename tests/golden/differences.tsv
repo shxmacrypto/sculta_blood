@@ -34,3 +34,4 @@ port_decimate_near_tori	decimation breaks ties on symmetric meshes differently; 
 port_decimate_nested_spheres	decimation breaks ties on symmetric meshes differently; both strict and watertight (Rust itself varies this much when the part is turned)
 port_decimate_thin_pipe	decimation breaks ties on symmetric meshes differently; both strict and watertight (Rust itself varies this much when the part is turned)
 port_remesh_flask_3	voxel remesh of a union: bounding box within 0.000004, the union triangulates differently
+spec_uv	the topic text no longer says "pure-Rust"
