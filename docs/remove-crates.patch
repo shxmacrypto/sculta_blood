@@ -1,0 +1,81 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 958e2db..283a010 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -113,21 +113,3 @@ jobs:
+         run: python3 scripts/check_budgets.py --native out/sculta --mcp out/sculta-mcp
+       - name: Verify analytic B-Rep STEP exports with OpenCASCADE
+         run: uv run --python 3.12 --with cadquery-ocp python bench/verify_occt_step.py --suite --sculta out/sculta
+-
+-  # The original sources are the reference of the port. Remove this job together with `crates/`.
+-  rust-reference:
+-    name: Rust reference tests
+-    runs-on: ubuntu-latest
+-    steps:
+-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+-        with:
+-          components: clippy
+-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+-      - name: Run Clippy lints
+-        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+-      - name: Run Rust workspace test suite
+-        run: >
+-          cargo test --locked --no-fail-fast --profile ci
+-          -p sculta-core -p sculta-lang -p sculta-cli -p sculta-mcp -p sculta-server -p sculta-print -p sculta-cad -p sculta-sheet -p sculta-fem
+-          -- --skip test_10000_fuzzed_modeling_operations_zero_crashes_zero_nans
+diff --git a/CONTRIBUTING.md b/CONTRIBUTING.md
+index a11c987..c6312b4 100644
+--- a/CONTRIBUTING.md
++++ b/CONTRIBUTING.md
+@@ -27,7 +27,7 @@ python python/tests/test_sculta_api.py
+ 
+ `tests/docs_commands.py` runs the commands and scripts in the documentation with the programs in the folder given to `--bin`. A block that cannot run there needs a comment `<!-- doc-test: skip (reason) -->` on the line before it.
+ 
+-To compare with the Rust version, build `sculta.parity.main` and run it with a Rust `sculta`, the Blood one and a folder of scripts. See [PROGRESS.md](PROGRESS.md) and [PORTING.md](PORTING.md).
++To compare with the Rust version, build [wrong-nebula/sculta](https://github.com/wrong-nebula/sculta), build `sculta.parity.main` and run it with the Rust `sculta`, the Blood one and a folder of scripts. See [PROGRESS.md](PROGRESS.md) and [PORTING.md](PORTING.md).
+ 
+ The npm package (`lib/`, `bin/`, `wasm/`) has its own tests. Its module is built from `src/wasm` with Blood and LLVM's `wasm-ld`:
+ 
+@@ -45,14 +45,14 @@ npm test
+ - `src/print`, `src/cad`, `src/sheet`, `src/fem` — the separate tools
+ - `src/wasm` — the WebAssembly module of the npm package
+ - `src/dev` — benchmarks, fuzzer and parity harness
+-- `crates/` — the original Rust sources, the reference for the port. Do not edit them.
++- `tests/golden` — recorded answers of the original Rust program
+ 
+ ## Rules
+ 
+ 1. **Few dependencies.** The port uses the Blood standard library. Ask before adding a package.
+ 2. **Compact MCP.** `sculta mcp` has exactly four tools: `eval`, `inspect`, `tx`, `export`. Rarely used operators are documented behind `inspect({ topic })`.
+ 3. **Strict by default.** Strict mode rejects open, non-manifold, inside-out, non-finite and empty results and rolls back.
+-4. **Same behaviour as the reference.** A difference from the Rust version needs a reason and a test.
++4. **Same behaviour as the original.** A difference from the Rust version needs a reason and a test.
+ 
+ ## License
+ 
+diff --git a/README.md b/README.md
+index 2fbaf05..7de5578 100644
+--- a/README.md
++++ b/README.md
+@@ -4,7 +4,7 @@
+ 
+ **3D modeling for AI agents.** Describe a part in a few lines of text and get a checked 3D model, a preview image and a CAD file. No Blender and no GPU needed.
+ 
+-This repository is a fork of [wrong-nebula/sculta](https://github.com/wrong-nebula/sculta) and a port of it from Rust to [Blood](https://github.com/anomalyco/blood). The language, the design and the tools are the work of the original project. The Rust sources in `crates/` stay here as the reference until the port is proven equal.
++This repository is a fork of [wrong-nebula/sculta](https://github.com/wrong-nebula/sculta) and a port of it from Rust to [Blood](https://github.com/anomalyco/blood). The Rust sources are no longer part of it: the original project has them, and the history here does up to commit `7d8270e`. The language, the design and the tools are the work of the original project.
+ 
+ This fork has **no releases yet**: you build it from source. The [`sculta-3d`](https://www.npmjs.com/package/sculta-3d) package on npm and the downloads on the original project's release page are the original Rust version, not this port.
+ 
+diff --git a/llms.txt b/llms.txt
+index 21ed436..59cf8db 100644
+--- a/llms.txt
++++ b/llms.txt
+@@ -1,6 +1,6 @@
+ # Sculta (Blood version)
+ 
+-> A headless 3D polyhedral modeling engine for AI agents: command line, MCP server and HTTP server in one program. No GPU, strict watertight solid verification. This is the Blood port of https://github.com/wrong-nebula/sculta (a fork; the Rust sources in `crates/` are the reference). It has no releases yet: build from source.
++> A headless 3D polyhedral modeling engine for AI agents: command line, MCP server and HTTP server in one program. No GPU, strict watertight solid verification. This is the Blood port of https://github.com/wrong-nebula/sculta (a fork; the original Rust sources are there). It has no releases yet: build from source.
+ 
+ ## Repository map
+ 
