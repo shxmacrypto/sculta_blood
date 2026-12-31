@@ -164,6 +164,7 @@ pub fn bisect_plane_direct(mesh: sculta.mesh.PolyMesh, dir: sculta.math.Vec3, d_
 pub fn bisect_mesh(mesh: sculta.mesh.PolyMesh, normal: sculta.math.Vec3, offset: f64, clear_inner: bool, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
     let n = normal.normalized()
     if !(n.len_sq() >= 1e-12) { fail sculta.Error { msg: "bisect plane normal cannot be zero" } }
+    if !offset.is_finite() { fail sculta.Error { msg: "bisect offset must be finite (got ${sculta.mesh.display(offset)})" } }
     let dir = if clear_inner { n.neg() } else { n }
     let d_plane = if clear_inner { -offset } else { offset }
     if bisect_plane_direct(mesh, dir, d_plane, op_id) is .Some(out) { return out }
