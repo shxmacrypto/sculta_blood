@@ -63,26 +63,102 @@ priv fn exchange(addr: std.sys.SocketAddr, request: str) -> str needs { std.sys.
     (try reply.to_str()).ok() ?? "binary"
 }
 
+/// Run `among_idle` or `odd_requests` against a server with two workers, and return what it says.
+priv fn with_server(idle: bool) -> str needs { std.sys.Host, std.tasks.Tasks } {
+    let .Ok(any) = try std.sys.SocketAddr.parse("127.0.0.1:0") else { return "no address" }
+    let .Ok(listener) = try std.sys.Net.listen(any, std.sys.ListenOptions {}) else { return "no listener" }
+    defer std.sys.Net.close_quiet(move listener)
+    let addr = any.with_port((try std.sys.Net.local_port(listener)).ok() ?? 0)
+    let config = Config { bind: "", workers: 2, access: Access { bound: "127.0.0.1" }, limit_ns: 0 }
+    scope {
+        let stop = std.tasks.scope_token()
+        let said = fork {
+            let text = if idle { among_idle(addr) } else { odd_requests(addr) }
+            stop.cancel()
+            text
+        }
+        let _ = try serve_on(listener, config, .None)
+        std.tasks.Task.join_ok(move said)
+    }
+}
+
+priv fn asked(addr: std.sys.SocketAddr, request: str) -> str needs { std.sys.Net } { (try exchange(addr, request)).ok() ?? "" }
+
+priv fn odd_requests(addr: std.sys.SocketAddr) -> str needs { std.sys.Net, std.sys.Clock } {
+    let first = asked(addr, "POST /nope HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\nhi")
+    if !first.starts_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 404 Not Found\r\n") { return "expect: $first" }
+    let second = asked(addr, "POST /v1/eval HTTP/1.1\r\nContent-Length: nope\r\n\r\n")
+    if !second.starts_with("HTTP/1.1 400 Bad Request\r\n") { return "length: $second" }
+    let body = "{\"code\":\"p = box(1,2,3)\"}"
+    let third = asked(addr, "POST /v1/eval HTTP/1.1\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+    if !third.contains("\"ok\":true") { return "eval: $third" }
+    // The refusal arrives whole although the client has sent more than the server reads.
+    let long: str = ""
+    for _ in 0..20000 { long.push("aaaaaaaaaa") }
+    let fourth = asked(addr, "GET /$long HTTP/1.1\r\n\r\n")
+    if !fourth.starts_with("HTTP/1.1 400 Bad Request\r\n") { return "long: $fourth" }
+    "done"
+}
+
 test "a connection answers Expect: 100-continue and refuses a bad Content-Length" {
     provide { std.sys.Host } {
-        provide { std.tasks.PoolTasks } {
-            let listener = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?, std.sys.ListenOptions {})?
-            defer std.sys.Net.close_quiet(move listener)
-            let addr = std.sys.SocketAddr.parse("127.0.0.1:${std.sys.Net.local_port(listener)?}")?
-            scope {
-                let server = fork {
-                    for _ in 0..2 {
-                        if (try std.sys.Net.accept(listener)) is .Ok(stream) { handle_connection(move stream, 2) }
-                    }
-                }
-                let first = (try exchange(addr, "POST /nope HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\nhi")).ok() ?? ""
-                assert first.starts_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 404 Not Found\r\n")
-                let second = (try exchange(addr, "POST /v1/eval HTTP/1.1\r\nContent-Length: nope\r\n\r\n")).ok() ?? ""
-                assert second.starts_with("HTTP/1.1 400 Bad Request\r\n")
-                std.tasks.Task.join_ok(move server)
-            }
-        }
+        provide { std.tasks.PoolTasks } { assert with_server(false) == "done" }
     }
+}
+
+/// `/health` while more clients than allowed say nothing, or stop in the middle.
+priv fn among_idle(addr: std.sys.SocketAddr) -> str needs { std.sys.Net, std.sys.Clock } {
+    let idle = Vec.new_linear()
+    for i in 0..MAX_CLIENTS + 20 {
+        let .Ok(c) = try std.sys.Net.connect(addr, .None) else { continue }
+        if i % 2 == 0 { let _ = try std.sys.Net.send(c, std.bytes.of_str("POST /v1/eval HTTP/1.1\r\nContent-Length: 9\r\n").view_of()) }
+        idle.push_linear(move c)
+    }
+    let t0 = std.sys.Clock.now()
+    let health = asked(addr, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let took = std.sys.Clock.now() - t0
+    idle.drain_with({ move c => std.sys.Net.close_quiet(move c) })
+    if took < HEAD_NS / 2 { health } else { "slow" }
+}
+
+test "silent clients keep nobody from being served, and too many make room" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } { assert with_server(true).contains("\"workers\":2") }
+    }
+}
+
+test "the head of a request is found and checked piece by piece" {
+    let text = "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\nrest"
+    let scan = HeadScan {}
+    let bytes = std.bytes.of_str(text)
+    for n in 0..text.len() - 4 { assert scan.advance(bytes.view_of()[..n], false)?.is_none() }
+    assert scan.advance(bytes.view_of(), false)? == .Some(text.len() - 4)
+    let short = HeadScan {}
+    assert short.advance(std.bytes.of_str("GET / HTTP/1.1").view_of(), true)? == .Some(14)
+    for bad in [("GET", 400u16), ("GET / X\nTransfer-Encoding: chunked\n\n", 501), ("GET / X\nContent-Length: 99999999\n\n", 413), ("GET / X\nHost: evil.example\n\n", 403), ("GET / X\nHost: localhost\nHost: evil.example\n\n", 400)] {
+        assert (try parse_head(std.bytes.of_str(bad.0).view_of(), Access {})) is .Err(r) && r.status == bad.1
+    }
+}
+
+test "only local and named hosts and origins are served" {
+    let a = Access { bound: "192.168.1.5" }
+    a.allow_origins("https://models.example.com/, http://b.example:81")?
+    a.allow_hosts("models.example.com")?
+    for host in ["localhost", "LOCALHOST:8080", "127.0.0.1:1", "[::1]:8080", "a.localhost", "192.168.1.5:8080", "models.example.com", "Models.Example.com:443"] {
+        assert a.problem(.Some(host.clone()), .None).is_none()
+    }
+    for host in ["evil.example", "127.0.0.1.evil.example", "localhost.evil.example", "192.168.1.6", "", "[::2]"] { assert a.problem(.Some(host.clone()), .None).is_some() }
+    for origin in ["http://localhost:3000", "http://127.0.0.1", "http://[::1]:5", "https://models.example.com", "http://b.example:81", "http://192.168.1.5:8080"] {
+        assert a.problem(.None, .Some(origin.clone())).is_none()
+    }
+    for origin in ["null", "", "http://evil.example", "http://models.example.com", "http://b.example", "https://models.example.com.evil.example", "http://localhost.evil.example"] {
+        assert a.problem(.None, .Some(origin.clone())).is_some()
+    }
+    // Everywhere: any address as a host, but not as the origin of a page.
+    let all = Access { bound: "0.0.0.0" }
+    assert all.takes_host("10.0.0.7:8080") && !all.takes_host("evil.example") && !all.takes_origin("http://6.6.6.6") && !all.takes_origin("http://0.0.0.0")
+    for bad in ["example.com", "https://", "https://a/b"] { assert (try a.allow_origins(bad)).is_err() }
+    assert (try a.allow_hosts("https://a")).is_err()
 }
 
 test "a grazing contact is solved exactly" {
