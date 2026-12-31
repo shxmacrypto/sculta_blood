@@ -124,3 +124,11 @@ test "extrude refusals" {
     assert refusal(try extrude_faces(b, .Top, -0.0, .None, 2)) == "extrude: distance must be non-zero (got -0)"
     assert refusal(try extrude_faces(b, .Top, std.f64.NAN, .None, 2)) == "extrude: distance must be finite (got NaN)"
 }
+
+test "extruding every face of a closed part moves it, whatever the rounding" {
+    // The area vectors cancel only up to noise, which used to pick the pocket path.
+    let cone = sculta.primitives.make_cone(0.5, 0.69, 2.0, 6, 1)
+    let e = extrude_faces(cone, .All, 0.5, .None, 2)?
+    assert sculta.invariants.MeshInvariants.compute(e).is_valid_solid()
+    assert (e.signed_volume() - cone.signed_volume()).abs() < 1e-9
+}

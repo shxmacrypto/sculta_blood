@@ -9,10 +9,12 @@ pub fn extrude_faces(m: sculta.mesh.PolyMesh, sel: sculta.selector.FaceSelector,
     if picked.len() == 0 { fail refuse("extrude: face selector matched 0 faces") }
     let sum = sculta.math.ZERO
     let own = sculta.math.ZERO
+    let area: f64 = 0.0
     for fi in picked {
         let twice = m.newell(fi)
         sum = sum.add(twice.normalized())
         own = own.add(twice.mul(0.5))
+        area += 0.5 * twice.len()
     }
     // Normals that cancel out leave only rounding noise, which is no direction.
     if sum.len() < 1e-9 * picked.len().to_f64() { sum = sculta.math.ZERO }
@@ -21,7 +23,8 @@ pub fn extrude_faces(m: sculta.mesh.PolyMesh, sel: sculta.selector.FaceSelector,
     let offset = along.mul(dist)
     if !offset.is_finite() { fail refuse("extrude: distance must be finite (got ${fmt_num(dist)})") }
     if dist == 0.0 { fail refuse("extrude: distance must be non-zero (got ${fmt_num(dist)})") }
-    if offset.dot(own) < 0.0 { return carve_pocket(m, picked, offset, dist, op_id)? }
+    // A closed selection has no side of its own: rounding must not send it into the pocket.
+    if offset.dot(own) < -1e-9 * area * offset.len() { return carve_pocket(m, picked, offset, dist, op_id)? }
 
     let out = m.clone()
     out.clear_certs()
