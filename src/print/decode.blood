@@ -68,6 +68,9 @@ pub fn read_word(src: str, n: sculta.sheet.json.Node, words: [str], choices: str
 
 /// The text of a file, with the system's reason when it cannot be read.
 pub fn read_text_file(path: str, what: str) -> str needs { std.sys.Fs } fails { sculta.Error } {
-    let raw = std.sys.Fs.read(path) catch { e => fail sculta.Error { msg: "failed reading $what '$path': ${io_text(e)}" } }
+    let raw = sculta.fs_roots.read_at_most(path, sculta.import.max_import_bytes()) catch {
+        std.sys.IoError { kind, path: at } => fail sculta.Error { msg: "failed reading $what '$path': ${io_text(std.sys.IoError { kind, path: at })}" },
+        _ => ?,
+    }
     std.text.from_utf8_slice(raw) catch { std.Malformed => fail sculta.Error { msg: "failed reading $what '$path': stream did not contain valid UTF-8" } }
 }

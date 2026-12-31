@@ -51,7 +51,12 @@ pub fn load_cad_path(path: str) -> LoadedCadInput needs { std.sys.Fs, std.sys.Cl
 pub fn load_cad_path_with_roots(path: str, roots: [str]) -> LoadedCadInput needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     check_root(roots, path, "input path")?
     let ext = sculta.cli.extension(path)
-    let bytes = if is_step(ext) { read_step_file_bounded(path)? } else { std.sys.Fs.read(path) catch { e => fail io_err(e) } }
+    let bytes = if is_step(ext) { read_step_file_bounded(path)? } else {
+        sculta.fs_roots.read_at_most(path, sculta.import.max_import_bytes()) catch {
+            std.sys.IoError { kind, path: at } => fail io_err(std.sys.IoError { kind, path: at }),
+            sculta.Error { msg } => fail Error.new(.InvalidGeometry, msg),
+        }
+    }
     load_cad_bytes_with_roots(bytes, ext, roots)?
 }
 

@@ -68,17 +68,10 @@ priv fn Scene.resolve_import_path(s: Scene, path: str) -> str needs { std.sys.Fs
 
 /// The bytes of a file. `what` starts the message about one that cannot be read.
 priv fn read_bounded(path: str, max: u64, what: str) -> Vec<u8> needs { std.sys.Fs } fails { sculta.Error } {
-    let bytes = try {
-        let st = std.sys.Fs.stat(std.path.resolve(path)?)?
-        if st.kind == .Dir { fail std.sys.IoError { kind: .IsDir, path: path.clone() } }
-        if st.len > max { fail err("file '$path' exceeds max size ($max bytes)") }
-        std.sys.Fs.read(path)?
-    } catch {
+    try { sculta.fs_roots.read_at_most(path, max)? } catch {
         std.sys.IoError { kind, .. } => fail err("$what: ${sculta.fs_roots.io_text(path, kind)}"),
         _ => ?,
     }
-    if bytes.len() > max { fail err("file '$path' exceeds max size ($max bytes)") }
-    bytes
 }
 
 priv fn Scene.mesh_read_limit(s: Scene) -> u64 { std.num.max(s.import_limits.max_bytes, MESH_READ_BYTES) }

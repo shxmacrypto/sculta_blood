@@ -149,6 +149,16 @@ pub fn check_inside_roots(roots: [str], p: str, what: str) needs { std.sys.Fs } 
     fail sculta.Error { msg: "$what '$p' is outside the allowed --root folder(s): $list" }
 }
 
+/// A whole file of at most `max` bytes. Its size is looked at first, so a huge one costs no memory.
+pub fn read_at_most(path: str, max: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, sculta.Error } {
+    let st = std.sys.Fs.stat(std.path.resolve(path)?)?
+    if st.kind == .Dir { fail std.sys.IoError { kind: .IsDir, path: path.clone() } }
+    if st.len > max { fail sculta.Error { msg: "file '$path' exceeds max size ($max bytes)" } }
+    let bytes = std.sys.Fs.read(path)?
+    if bytes.len() > max { fail sculta.Error { msg: "file '$path' exceeds max size ($max bytes)" } }
+    bytes
+}
+
 /// Create or replace the file at `path`. Unlike `std.sys.Fs.write` this does not wait for the disk:
 /// a flush takes longer than most exports.
 pub fn write_plain(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
