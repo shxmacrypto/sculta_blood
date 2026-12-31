@@ -19,6 +19,7 @@ The shipped build is 36 % smaller than a plain release build and as fast.
 
 ## Build it
 
+<!-- doc-test: skip (builds the program from the repository) -->
 ```bash
 export BLOOD_JOBS=3
 python scripts/build_small.py                        # sculta.cli.main -> out/sculta.exe
@@ -145,6 +146,7 @@ All of them together stay above 2.6 MB.
 
 ## Measure again
 
+<!-- doc-test: skip (builds the program from the repository) -->
 ```bash
 SCULTA_MAP=out/sculta.map python scripts/build_small.py       # Windows
 python scripts/blood_size.py out/sculta.map --top 40           # also: --grep sculta.lang

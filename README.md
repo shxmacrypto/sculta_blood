@@ -4,7 +4,7 @@
 
 **3D modeling for AI agents.** Describe a part in a few lines of text and get a checked 3D model, a preview image and a CAD file. No Blender and no GPU needed.
 
-This repository is a fork of [wrong-nebula/sculta](https://github.com/wrong-nebula/sculta) and a port of it from Rust to [Blood](https://github.com/anomalyco/blood). The language, the design and the tools are the work of the original project. The Rust sources in `crates/` stay here as the reference until the port is proven equal.
+This repository is a fork of [wrong-nebula/sculta](https://github.com/wrong-nebula/sculta) and a port of it from Rust to [Blood](https://github.com/anomalyco/blood). The Rust sources are no longer part of it: the original project has them, and the history here does up to commit `7d8270e`. The language, the design and the tools are the work of the original project.
 
 This fork has **no releases yet**: you build it from source. The [`sculta-3d`](https://www.npmjs.com/package/sculta-3d) package on npm and the downloads on the original project's release page are the original Rust version, not this port.
 
@@ -17,9 +17,8 @@ This fork has **no releases yet**: you build it from source. The [`sculta-3d`](h
 - **Made for language models.** Scripts are short, and you pick edges by name (`top_rim`, `vertical`) instead of by number.
 - **Mistakes don't slip through.** Every result is checked for gaps and broken edges. A step that fails is undone, with an error that says why.
 - **The agent can see its work.** Each run reports size, volume and defects as text, and can render a preview image.
-- **Small.** `sculta`, with the command line, the MCP server and the HTTP server in one file, is 4.0 MB for Windows x86-64 (the Rust one is 7.4 MB). See [docs/size.md](docs/size.md). TODO(size): Linux and macOS.
-
-TODO(speed): final timings against the Rust version.
+- **Small.** `sculta`, with the command line, the MCP server and the HTTP server in one file, is 4.0 MB for Windows x86-64 (the Rust one is 7.4 MB). See [docs/size.md](docs/size.md). Linux and macOS are not measured yet.
+- **Fast.** The eight models of `bench/csg` take 0.65 of the time of the Rust version on Windows, start of the program included, and a preview image 0.57. One very large smooth mesh (a torus of 73,728 faces) is still about twice as slow, because its final check runs on one core.
 
 ## Install
 
@@ -94,7 +93,7 @@ There is also an [agent skill](skills/sculta/SKILL.md), a [setup guide an agent 
 
 ## Use it from JavaScript
 
-`lib/`, `bin/` and `wasm/` hold a package with no dependencies for Node.js 18 or newer, browsers and edge workers. Its WebAssembly module is written in Blood too (`src/wasm/`), 3.2 MB as committed. TODO(size): final number.
+`lib/`, `bin/` and `wasm/` hold a package with no dependencies for Node.js 18 or newer, browsers and edge workers. Its WebAssembly module is written in Blood too (`src/wasm/`), 3.0 MB as committed (1.3 MB with gzip).
 
 The committed `wasm/sculta.wasm` can be used as it is. To rebuild it you also need `wasm-ld` from LLVM:
 

@@ -1,6 +1,6 @@
 # Sculta (Blood version)
 
-> A headless 3D polyhedral modeling engine for AI agents: command line, MCP server and HTTP server in one program. No GPU, strict watertight solid verification. This is the Blood port of https://github.com/wrong-nebula/sculta (a fork; the Rust sources in `crates/` are the reference). It has no releases yet: build from source.
+> A headless 3D polyhedral modeling engine for AI agents: command line, MCP server and HTTP server in one program. No GPU, strict watertight solid verification. This is the Blood port of https://github.com/wrong-nebula/sculta (a fork; the original Rust sources are there). It has no releases yet: build from source.
 
 ## Repository map
 

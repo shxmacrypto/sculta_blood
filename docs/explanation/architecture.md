@@ -1,6 +1,6 @@
 # Architecture
 
-Sculta is one geometry and language core with thin surfaces around it: a command line, an MCP server, an HTTP server and a WebAssembly package. The same script gives the same geometry through each. This page describes the Blood port; the Rust workspace in `crates/` is the reference it follows.
+Sculta is one geometry and language core with thin surfaces around it: a command line, an MCP server, an HTTP server and a WebAssembly package. The same script gives the same geometry through each. This page describes the Blood port; the Rust sources of the [original project](https://github.com/wrong-nebula/sculta) are the reference it follows.
 
 ## Layout
 

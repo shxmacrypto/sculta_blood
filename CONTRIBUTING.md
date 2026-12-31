@@ -29,7 +29,7 @@ python python/tests/test_sculta_api.py
 
 `tests/docs_commands.py` runs the commands and scripts in the documentation with the programs in the folder given to `--bin`. A block that cannot run there needs a comment `<!-- doc-test: skip (reason) -->` on the line before it.
 
-To compare with the Rust version, build `sculta.parity.main` and run it with a Rust `sculta`, the Blood one and a folder of scripts. See [PROGRESS.md](PROGRESS.md) and [PORTING.md](PORTING.md).
+To compare with the Rust version, build [wrong-nebula/sculta](https://github.com/wrong-nebula/sculta), build `sculta.parity.main` and run it with the Rust `sculta`, the Blood one and a folder of scripts. See [PROGRESS.md](PROGRESS.md) and [PORTING.md](PORTING.md).
 
 The npm package (`lib/`, `bin/`, `wasm/`) has its own tests. Its module is built from `src/wasm` with Blood and LLVM's `wasm-ld`:
 
@@ -47,14 +47,14 @@ npm test
 - `src/print`, `src/cad`, `src/sheet`, `src/fem` — the separate tools
 - `src/wasm` — the WebAssembly module of the npm package
 - `src/dev` — benchmarks, fuzzer and parity harness
-- `crates/` — the original Rust sources, the reference for the port. Do not edit them.
+- `tests/golden` — recorded answers of the original Rust program
 
 ## Rules
 
 1. **Few dependencies.** The port uses the Blood standard library. Ask before adding a package.
 2. **Compact MCP.** `sculta mcp` has exactly four tools: `eval`, `inspect`, `tx`, `export`. Rarely used operators are documented behind `inspect({ topic })`.
 3. **Strict by default.** Strict mode rejects open, non-manifold, inside-out, non-finite and empty results and rolls back.
-4. **Same behaviour as the reference.** A difference from the Rust version needs a reason and a test.
+4. **Same behaviour as the original.** A difference from the Rust version needs a reason and a test.
 
 ## License
 
