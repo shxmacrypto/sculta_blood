@@ -1,0 +1,64 @@
+namespace sculta.invariants
+
+test "a face that repeats a vertex makes the mesh not watertight" {
+    let repeats: [[u32; 3]; 3] = [[0, 0, 1], [0, 1, 1], [0, 1, 0]]
+    for r in repeats {
+        let mesh = sculta.primitives.make_box(1.0, 1.0, 1.0, 1)
+        let _ = mesh.add_face(r, 0)
+        let inv = MeshInvariants.compute(mesh)
+        assert !inv.watertight
+        assert inv.non_manifold_edges == 1
+    }
+}
+
+priv fn upper_code(s: str) -> bool {
+    if s.len() < 3 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c >= 'A' && c <= 'Z') || c == '_') { return false }
+    }
+    true
+}
+
+/// The codes the sources emit: the second string of a `finding(` call and the `_CODE` constants.
+priv fn emitted(files: [str]) -> Set<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let codes: Set<str> = Set.new()
+    for f in files {
+        let text = std.sys.Fs.read_text(f)?
+        for line in text.lines() {
+            if !line.contains("finding(mut out") && !line.contains("_CODE: str = ") { continue }
+            let parts = line.split("\"")
+            if parts.len() > 1 && upper_code(parts[1]) { let _ = codes.insert(parts[1].clone()) }
+        }
+    }
+    codes
+}
+
+/// The first column of the table under `## Lint codes`.
+priv fn documented(doc: str) -> Set<str> {
+    let codes: Set<str> = Set.new()
+    let inside = false
+    for line in doc.lines() {
+        let l = line.trim()
+        if l.starts_with("## ") { inside = l == "## Lint codes" }
+        if inside && l.starts_with("| `") {
+            let parts = l.split("`")
+            let _ = codes.insert(parts[1].clone())
+        }
+    }
+    codes
+}
+
+test "the CLI reference lists exactly the lint codes the program emits" {
+    provide { std.sys.Host } {
+        let code = emitted(["src/core/invariants/lint.blood", "src/core/scene/lint.blood", "src/core/boolean/report.blood"])?
+        let doc = std.sys.Fs.read_text("docs/reference/cli.md")?
+        let listed = documented(doc)
+        assert code.len() >= 13
+        assert listed.len() == code.len()
+        for c in code.items_view() { assert listed.contains(c) }
+        // A checkout with CRLF line ends reads the same.
+        let crlf = documented(doc.replace("\r\n", "\n").replace("\n", "\r\n"))
+        assert crlf.len() == listed.len()
+    }
+}

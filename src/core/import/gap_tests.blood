@@ -1,0 +1,26 @@
+namespace sculta.import
+
+test "DAE without a POSITION input reads the first source" {
+    // Seven arrays of the same length; without <vertices> nothing says which one has positions.
+    let sources: str = ""
+    for k in 1..=7u64 {
+        sources.push("<source id=\"s$k\"><float_array id=\"a$k\" count=\"12\">0 0 0 $k 0 0 0 $k 0 0 0 $k</float_array></source>")
+    }
+    let dae = "<?xml version=\"1.0\"?><COLLADA version=\"1.4.1\"><library_geometries><geometry id=\"g\" name=\"tet\"><mesh>$sources<triangles count=\"4\"><p>0 2 1 0 1 3 1 2 3 2 0 3</p></triangles></mesh></geometry></library_geometries></COLLADA>"
+    for _ in 0..5 {
+        let read = read_dae_parts(std.bytes.of_str(dae))?
+        let size: f64 = 0.0
+        for v in read.2[0].1.verts { size = size.max(v.x.max(v.y).max(v.z)) }
+        assert size == 1.0
+    }
+}
+
+test "every importer tags all faces 'imported'" {
+    let cube = sculta.primitives.make_box(2.0, 2.0, 2.0, 1)
+    for ext in ["obj", "stl", "glb", "gltf", "3mf", "ply", "off", "dae", "amf", "x3d", "wrl", "usda"] {
+        let bytes = sculta.export.export_mesh_bytes(cube, ext)?
+        let mesh = import_mesh_bytes(bytes, ext)?
+        assert mesh.faces.len() >= 6
+        for i in 0..mesh.faces.len() { assert mesh.has_tag(i, "imported") }
+    }
+}

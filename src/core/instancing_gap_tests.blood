@@ -1,0 +1,60 @@
+namespace sculta.instancing
+
+priv fn node(name: str, group: str, mesh: view sculta.mesh.PolyMesh, key: u64) -> SceneExportNode {
+    SceneExportNode { name: name.clone(), group: if group.is_empty() { .None } else { .Some(group.clone()) }, mesh, key, trs: IDENTITY }
+}
+
+test "moved, turned and scaled copies collapse to one prototype and are rebuilt exactly" {
+    let proto = sculta.primitives.make_box(0.4, 0.2, 1.2, 1)
+    let moved = proto.clone()
+    moved.translate(sculta.math.v3(3.5, -1.25, 0.8))
+    let turned = proto.clone()
+    turned.scale(sculta.math.v3(1.5, 0.75, 2.0))
+    turned.rotate_deg(25.0, -40.0, 65.0)
+    turned.translate(sculta.math.v3(-2.0, 4.0, 1.1))
+    let nodes: Vec<SceneExportNode> = [node("bar_0", "drum", proto, 1), node("bar_1", "drum", moved, 2), node("bar_2", "drum", turned, 3)]
+    let dedup = deduplicate_scene_nodes(nodes)
+    assert dedup.stats.unique_meshes == 1
+    assert dedup.stats.translation_hits == 1
+    assert dedup.stats.rigid_scale_hits == 1
+    for k in 0..dedup.instances.len() {
+        let inst = dedup.instances[k]
+        let yup = inst.trs.to_gltf_space(true, 1.0)
+        let original: view sculta.mesh.PolyMesh = nodes[inst.node].mesh
+        for i in 0..proto.verts.len() {
+            let v = proto.verts[i]
+            let o = original.verts[i]
+            assert inst.trs.apply_point(v).sub(o).len() < 1e-6
+            assert yup.apply_point(sculta.math.v3(v.x, v.z, -v.y)).sub(sculta.math.v3(o.x, o.z, -o.y)).len() < 1e-6
+        }
+    }
+}
+
+test "a mirrored copy stays its own mesh" {
+    let proto = sculta.primitives.make_cylinder(0.3, 1.0, 16, 1)
+    let mirrored = proto.clone()
+    for i in 0..mirrored.verts.len() { mirrored.verts[i].x = -mirrored.verts[i].x }
+    let nodes: Vec<SceneExportNode> = [node("a", "", proto, 1), node("b", "", mirrored, 2)]
+    assert deduplicate_scene_nodes(nodes).stats.unique_meshes == 2
+}
+
+test "the scene pack policy chooses all four ways of writing copies" {
+    let base = ClusterPackFeatures {
+        instance_count: 1, faces_per_instance: 120, verts_per_instance: 80, material_count: 1, has_uvs: false,
+        has_rotation: false, has_nonuniform_scale: false, spatial_spread_ratio: 1.0, same_group_fraction: 1.0,
+        allow_gpu_instancing: false, preserve_node_names: false,
+    }
+    assert choose_scene_pack_strategy(base) == .Standalone
+    let arch = base
+    arch.instance_count = 64
+    assert choose_scene_pack_strategy(arch) == .DataInstance
+    let grille = arch
+    grille.allow_gpu_instancing = true
+    grille.spatial_spread_ratio = 3.0
+    assert choose_scene_pack_strategy(grille) == .GpuInstance
+    let wide = grille
+    wide.spatial_spread_ratio = 28.0
+    assert choose_scene_pack_strategy(wide) == .GpuInstanceSpatialCells
+    wide.preserve_node_names = true
+    assert choose_scene_pack_strategy(wide) == .DataInstance
+}
