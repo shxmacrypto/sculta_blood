@@ -10,7 +10,7 @@ const SWEEP_BYTES: u64 = 16777216
 pub fn Scene.new() -> Scene {
     Scene {
         entries: [], free: [], now: State.new(), frames: [], free_frames: [], undo_stack: [], checkpoints: [],
-        open: [], import_roots: [], max_faces_per_part: sculta.import.max_import_faces(), assets: [],
+        open: [], import_roots: [], output_roots: [], max_faces_per_part: sculta.import.max_import_faces(), assets: [],
         query_notes: [], eval_warnings: [], subsurf_seam_warnings: [], section_reports: [],
         cache: sculta.op_cache.OpCache.off(),
     }
