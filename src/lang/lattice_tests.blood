@@ -1,0 +1,85 @@
+namespace sculta.lang
+
+// A triangular tower, 4 wide, with 2.4 per tier. Each tier has two diagonals in each of its three
+// faces, which cross in the middle, and a ring of three beams at its top: 3 + 9T beams in all. Every
+// beam ends on a post axis. The two diagonals of a face differ in thickness, so that their side
+// faces are not coplanar where they cross.
+priv const SIDE: f64 = 4.0
+priv const TIER: f64 = 2.4
+priv const POST: f64 = 0.34
+priv const RING: f64 = 0.2
+
+priv fn corner(i: u64) -> (f64, f64) {
+    let angle = 2.0 * std.f64.PI * (i % 3).to_f64() / 3.0 + 0.3
+    let r = SIDE / std.f64.sqrt(3.0)
+    (r * std.f64.cos(angle), r * std.f64.sin(angle))
+}
+
+priv fn mast(tiers: u64, round: bool) -> str {
+    let lines: Vec<str> = []
+    let height = tiers.to_f64() * TIER
+    for i in 0..3u64 {
+        let (x, y) = corner(i)
+        lines.push("box($POST, $POST, ${height + 0.6}, at=($x, $y, ${height / 2.0}))")
+    }
+    for t in 0..tiers {
+        let low = t.to_f64() * TIER
+        let high = (t + 1).to_f64() * TIER
+        for i in 0..3u64 {
+            let (ax, ay) = corner(i)
+            let (bx, by) = corner(i + 1)
+            let heading = sculta.math.to_degrees(std.f64.atan2(by - ay, bx - ax))
+            let slope = sculta.math.to_degrees(std.f64.atan2(TIER, SIDE))
+            let mx = (ax + bx) / 2.0
+            let my = (ay + by) / 2.0
+            let braces: [(f64, f64); 2] = [(0.14, 0.14), (0.11, 0.14)]
+            for k: u64 in 0..2 {
+                let (across, tall) = braces[k]
+                let z0 = if k == 0 { low } else { high }
+                let z1 = if k == 0 { high } else { low }
+                let tilt = if k == 0 { -slope } else { slope }
+                if round {
+                    lines.push("tube([($ax, $ay, $z0), ($bx, $by, $z1)], r=${across / 2.0})")
+                } else {
+                    lines.push("box(${std.f64.hypot(SIDE, TIER)}, $across, $tall) | rot(0, $tilt, 0) | rot(0, 0, $heading) | move($mx, $my, ${(low + high) / 2.0})")
+                }
+            }
+            lines.push("box($SIDE, $RING, $RING) | rot(0, 0, $heading) | move($mx, $my, $high)")
+        }
+    }
+    let script = ""
+    for i in 0..lines.len() { script.push("_beam$i = ${lines[i]}\n") }
+    script.push("tower = _beam0")
+    for i in 1..lines.len() { script.push(" | add(_beam$i)") }
+    script
+}
+
+/// The volume of the tower, after checking that it is a clean solid with the genus of its beam
+/// graph: 12T - 2.
+priv fn built(tiers: u64, round: bool) -> f64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { sculta.Error, sculta.scene.SceneError } {
+    let s = sculta.scene.Scene.new()
+    s.strict_manifold = true
+    let _ = eval_script(mut s, .Pipe, mast(tiers, round))?
+    let inv = s.get_invariants("tower")?
+    assert inv.is_valid_solid()
+    assert inv.genus == (12 * tiers - 2).to_i64()
+    assert !sculta.boolean.has_self_intersections(s.get_part("tower")?)
+    inv.volume
+}
+
+test "lang: a lattice mast of crossing beams is one clean solid" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // One tier adds this much beam volume, counting the overlaps at the joints twice.
+        let per_tier_of_beams = 3.0 * (POST * POST * TIER + RING * RING * SIDE + (0.14 * 0.14 + 0.11 * 0.14) * std.f64.hypot(SIDE, TIER))
+        let four = built(4, false)?
+        let nine = built(9, false)?
+        let sixteen = built(16, false)?
+        let first = (nine - four) / 5.0
+        let next = (sixteen - nine) / 7.0
+        assert first < per_tier_of_beams && first > 0.8 * per_tier_of_beams
+        assert next < per_tier_of_beams && next > 0.8 * per_tier_of_beams
+        assert (next - first).abs() < 1e-3 * first
+        let _ = built(4, true)?
+        let _ = built(16, true)?
+    }
+}

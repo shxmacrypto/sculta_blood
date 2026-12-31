@@ -1,0 +1,41 @@
+namespace sculta.uv
+
+priv fn path_tube(path: [[f64; 2]]) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let points: Vec<sculta.math.Vec3> = [sculta.math.v3(p[0], 0.0, p[1]) for p in path]
+    sculta.primitives.make_tube(points, 0.045, 16, false, 1)?
+}
+
+priv fn unite(body: sculta.mesh.PolyMesh, move part: sculta.mesh.PolyMesh, at: sculta.math.Vec3) -> sculta.mesh.PolyMesh needs { std.tasks.Tasks } fails { sculta.Error } {
+    part.translate(at)
+    sculta.boolean.boolean_op(body, part, .Union, .None, 9)?
+}
+
+test "unwrapping long tubes is repeatable, fold free and fills the atlas" {
+    provide { std.tasks.PoolTasks } {
+        // A handrail on two posts.
+        let rail: [[f64; 2]; 4] = [[-4.0, 0.85], [-1.5, 0.85], [1.5, 0.35], [4.0, 0.35]]
+        let base = path_tube(rail)?
+        base = unite(base, sculta.primitives.make_cylinder(0.032, 0.85, 12, 2), sculta.math.v3(-3.4, 0.0, 0.445))?
+        base = unite(base, sculta.primitives.make_cylinder(0.032, 0.35, 12, 3), sculta.math.v3(3.4, 0.0, 0.195))?
+        let again = base.clone()
+        let first = unwrap_lscm(mut base, 45.0, 0.01)?
+        let second = unwrap_lscm(mut again, 45.0, 0.01)?
+        assert first.charts == second.charts
+        assert (first.utilization - second.utilization).abs() <= 1e-12
+        assert first.inverted_tris == 0 && second.inverted_tris == 0
+        assert first.utilization >= 0.25
+        let a = sculta.export.write_glb_bytes(base, true)?
+        let b = sculta.export.write_glb_bytes(again, true)?
+        assert a.len() == b.len()
+        for i in 0..a.len() { assert a[i] == b[i] }
+
+        // The same rail with more bends, over four separate foot plates.
+        let bends: [[f64; 2]; 6] = [[-4.0, 0.85], [-2.5, 0.85], [-1.0, 0.85], [0.5, 0.60], [2.0, 0.35], [4.0, 0.35]]
+        let long = path_tube(bends)?
+        let feet: [f64; 4] = [-3.4, -1.5, 1.5, 3.4]
+        for x in feet { long = unite(long, sculta.primitives.make_box(0.32, 0.42, 0.03, 10), sculta.math.v3(x, 0.0, 0.015))? }
+        let stats = unwrap_lscm(mut long, 45.0, 0.01)?
+        assert stats.inverted_tris == 0
+        assert stats.utilization >= 0.45
+    }
+}

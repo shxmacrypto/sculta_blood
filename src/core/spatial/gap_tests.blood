@@ -1,0 +1,22 @@
+namespace sculta.spatial
+
+priv fn alike(a: f64, b: f64) -> bool { (a - b).abs() <= 1e-6 * a.abs().max(b.abs()) }
+
+priv fn pipe(r: f64, h: f64) -> sculta.mesh.PolyMesh needs { std.tasks.Tasks } fails { sculta.Error } {
+    let rod = sculta.primitives.make_cylinder(r, h, 64, 1)
+    let bore = sculta.primitives.make_cylinder(r / 2.0, h * 1.5, 64, 2)
+    sculta.boolean.boolean_op(rod, bore, .Difference, .None, 3)?
+}
+
+test "section loops are the same in metres and in millimetres" {
+    provide { std.tasks.PoolTasks } {
+        let m = section_z(sculta.primitives.make_cylinder(0.001, 0.02, 64, 1), 0.0)
+        let mm = section_z(sculta.primitives.make_cylinder(1.0, 20.0, 64, 1), 0.0)
+        assert m.loops == 1 && mm.loops == 1
+        assert alike(m.area * 1e6, mm.area)
+        assert alike(m.perimeter * 1e3, mm.perimeter)
+        assert section_z(pipe(0.001, 0.02)?, 0.0).loops == 2
+        assert section_z(pipe(1.0, 20.0)?, 0.0).loops == 2
+        assert section_z(sculta.primitives.make_cylinder(1000.0, 2000.0, 64, 1), 0.0).loops == 1
+    }
+}

@@ -1,0 +1,35 @@
+namespace sculta.bvh4
+
+priv fn hits_of(b: Bvh4, q: sculta.math.Aabb, eps: f64) -> u64 {
+    let out: Vec<u32> = []
+    b.query_aabb(q, eps, mut out)
+    out.len()
+}
+
+test "box query with a negative or NaN margin, and on a very skewed tree" {
+    let cube = sculta.primitives.make_box(10.0, 10.0, 10.0, 1).triangulated()
+    let boxes: Vec<sculta.math.Aabb> = []
+    for fi in 0..cube.faces.len() {
+        let box = sculta.math.Aabb.empty()
+        for v in cube.loop_of(fi) { box.include(cube.verts[v.to_u64()]) }
+        boxes.push(box)
+    }
+    let tree = Bvh4.from_boxes(boxes)
+    let q = sculta.math.Aabb { min: sculta.math.v3(-6.0, -6.0, -6.0), max: sculta.math.v3(6.0, 6.0, 6.0) }
+    assert hits_of(tree, q, -0.5) == 12
+    // Shrunk until it is inside out, or by NaN: nothing.
+    assert hits_of(tree, q, -7.0) == 0
+    assert hits_of(tree, q, std.f64.NAN) == 0
+
+    let deep: Vec<sculta.math.Aabb> = []
+    let all = sculta.math.Aabb.empty()
+    let x: f64 = 1.0
+    for _ in 0..200 {
+        let box = sculta.math.Aabb { min: sculta.math.v3(-x, 0.0, 0.0), max: sculta.math.v3(-x, 1.0, 1.0) }
+        all.include(box.min)
+        all.include(box.max)
+        deep.push(box)
+        x *= 2.0
+    }
+    assert hits_of(Bvh4.from_boxes(deep), all, 1.0) == 200
+}

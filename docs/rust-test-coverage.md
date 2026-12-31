@@ -9,46 +9,25 @@ Every test of `crates/`, by what it checks, not by its name. Made before the rem
 
 How much each row is worth differs. A row that names one Blood test came from an automatic match of names, calls and literals; these were not all read. A row that names modules was judged by reading the Rust assertions against the Blood test names, not every test body. A golden script compares what `sculta eval` answers, not internal state the Rust test may also have asserted.
 
-The golden set is checked by `python tests/golden.py`.
+The golden set is checked by `python tests/golden.py`. CI runs it, but it has only run on Windows so far, not on Linux or macOS.
 
 | Crate | Rust tests | covered | ported | n/a | gap |
 |---|---|---|---|---|---|
 | sculta-cad | 46 | 45 | 0 | 1 | 0 |
 | sculta-cli | 45 | 43 | 0 | 2 | 0 |
-| sculta-core | 616 | 415 | 31 | 136 | 34 |
+| sculta-core | 616 | 415 | 64 | 137 | 0 |
 | sculta-fem | 9 | 9 | 0 | 0 | 0 |
-| sculta-lang | 326 | 304 | 17 | 3 | 2 |
+| sculta-lang | 326 | 304 | 19 | 3 | 0 |
 | sculta-mcp | 28 | 28 | 0 | 0 | 0 |
-| sculta-print | 98 | 95 | 0 | 2 | 1 |
+| sculta-print | 98 | 95 | 1 | 2 | 0 |
 | sculta-server | 8 | 6 | 0 | 2 | 0 |
 | sculta-sheet | 2 | 2 | 0 | 0 | 0 |
 | sculta-wasm | 2 | 0 | 0 | 2 | 0 |
-| **all** | 1180 | 947 | 48 | 148 | 37 |
+| **all** | 1180 | 947 | 84 | 149 | 0 |
 
 ## Gaps
 
-- a triangle under one micrometre keeps its place in GLB: no Blood test (1 test)
-- instance detection statistics and the choice of pack strategy: exports are covered, the counters are not (3 tests)
-- a face that repeats an index reports not watertight: covered in part by core/invariants (1 test)
-- stack depth of the overlap check on exponentially placed shells: no Blood test (1 test)
-- an export writes exactly the triangles of a bevelled part: no Blood test (1 test)
-- an input that already overlaps still reaches the exact face goal: no Blood test (1 test)
-- features after an STL and GLB round trip, and flat rim chamfers read as planes: no Blood test (2 tests)
-- random bore plates, oblique cylinders and no false cylinders: core/features has fixed cases only (4 tests)
-- time of the overlap check on thousands of shells: no limit is tested (2 tests)
-- section loops at metre and millimetre scale: core/spatial counts loops at one scale (1 test)
-- importers share one tag allocation: a Rust memory detail, tags themselves are checked (1 test)
-- pairing of planar triangles across a hinge: used by GLB export, no direct Blood test (2 tests)
-- bevel miter creases in the preview at 25 and 40 degrees: no Blood test (1 test)
-- the lint codes listed in the documentation are not compared with the code (2 tests)
-- normals across cache groups, weighted corners, coplanar seeds and slivers: core/mesh_ops checks the common cases only (5 tests)
-- UV unwrap of very long tubes without folds: core/uv checks folds on other shapes (1 test)
-- time of the check on a thousand shells: correctness is in core/boolean/soundness (1 test)
-- distinct samplers, image format refusals and aliased image budgets: no Blood test (3 tests)
-- DAE without a POSITION input: no Blood test (1 test)
-- a lattice mast of crossing beams: no Blood test (boolean kernel) (1 test)
-- non-finite sizes refused by every kernel operation: core/primitives checks boxes only (1 test)
-- box query with a negative margin and a deep tree: no Blood test (1 test)
+None. The one Rust memory detail (a shared tag allocation) is marked n/a below.
 
 ## Every test
 
@@ -427,7 +406,7 @@ The golden set is checked by `python tests/golden.py`.
 | `glb_bulk_le_pack_matches_scalar_bytes` | n/a | Rust GLB packing fast paths; lang/glb and core/export tests check the bytes written |
 | `direct_glb_chunked_3mf_and_parallel_step_edge_cases` | covered | core/export, core/step_brep, golden scripts |
 | `push_fixed10_str_matches_std_format_across_edges_and_random` | covered | core/export: fixed-point fast path matches exact formatting, push_coord writes what fmt_coord gives |
-| `glb_weld_keeps_triangles_thinner_than_a_micrometer` | gap | a triangle under one micrometre keeps its place in GLB: no Blood test |
+| `glb_weld_keeps_triangles_thinner_than_a_micrometer` | ported | core/export/gap_tests |
 | `plain_single_material_glb_pack_handles_tris_quads_and_non_unit_normals` | covered | Blood test: core/render/blueprint:bore and bolt circle callouts are opt-in |
 | `glb_pack_scratch_generation_reuse_and_u16_narrowing_match_reference` | n/a | Rust GLB packing fast paths; lang/glb and core/export tests check the bytes written |
 
@@ -469,16 +448,16 @@ The golden set is checked by `python tests/golden.py`.
 
 | Test | Status | Where or why |
 |---|---|---|
-| `trs_exact_recovery_for_translation_rotation_and_nonuniform_scale` | gap | instance detection statistics and the choice of pack strategy: exports are covered, the counters are not |
-| `trs_dedup_rejects_reflected_or_different_topology_safely` | gap | instance detection statistics and the choice of pack strategy: exports are covered, the counters are not |
-| `int4_scene_pack_policy_routes_all_four_regimes_deterministically` | gap | instance detection statistics and the choice of pack strategy: exports are covered, the counters are not |
+| `trs_exact_recovery_for_translation_rotation_and_nonuniform_scale` | ported | core/instancing_gap_tests |
+| `trs_dedup_rejects_reflected_or_different_topology_safely` | ported | core/instancing_gap_tests |
+| `int4_scene_pack_policy_routes_all_four_regimes_deterministically` | ported | core/instancing_gap_tests |
 
 ### sculta-core/src/invariants.rs
 
 | Test | Status | Where or why |
 |---|---|---|
 | `certified_components_ignore_unused_vertices_and_merge_late_connections` | n/a | a fast path of the Rust invariants compared with the general one |
-| `repeated_triangle_index_forces_full_validation` | gap | a face that repeats an index reports not watertight: covered in part by core/invariants |
+| `repeated_triangle_index_forces_full_validation` | ported | core/invariants/gap_tests |
 | `tag_counts_merge_shared_and_separate_allocations_across_cache_limit` | n/a | tag histogram cache |
 | `check_manifold_closure_matches_compute` | n/a | a fast path of the Rust invariants compared with the general one |
 | `summary_line_fast_formatter_matches_std_format_exact` | n/a | summary line fast formatter; core/invariants checks the line |
@@ -708,7 +687,7 @@ The golden set is checked by `python tests/golden.py`.
 | `pinch_vertex_two_tetrahedra_detected_as_non_manifold` | covered | core/invariants: pinched meshes; core/scene/parts: a pinched vertex |
 | `pinch_vertex_two_cubes_sharing_corner_detected_as_non_manifold` | covered | core/invariants: pinched meshes; core/scene/parts: a pinched vertex |
 | `malformed_deserialized_mesh_oob_indices_never_panics` | covered | core/dev/fuzz and core/features: broken meshes give finite facts |
-| `bvh_exponentially_skewed_centroids_no_stack_overflow` | gap | stack depth of the overlap check on exponentially placed shells: no Blood test |
+| `bvh_exponentially_skewed_centroids_no_stack_overflow` | ported | core/boolean/gap_tests |
 | `balanced_pm45_diagonal_fins_clear_and_detect_overlap` | covered | core/boolean/soundness |
 | `micro_scale_nested_boxes_and_self_intersections_detected` | covered | core/boolean/soundness |
 | `under_fuzzed_ops_produce_valid_watertight_solids` | covered | golden scripts recorded from this test (7) |
@@ -717,7 +696,7 @@ The golden set is checked by `python tests/golden.py`.
 
 | Test | Status | Where or why |
 |---|---|---|
-| `exporters_write_exactly_the_triangles_of_a_bevelled_prop` | gap | an export writes exactly the triangles of a bevelled part: no Blood test |
+| `exporters_write_exactly_the_triangles_of_a_bevelled_prop` | ported | core/export/gap_tests |
 | `box_bevels_add_a_predictable_number_of_triangles` | covered | Blood test: core/ops/issues_bevel:box bevels add a known number of triangles |
 
 ### sculta-core/tests/boolean_nudge_branches.rs
@@ -827,7 +806,7 @@ The golden set is checked by `python tests/golden.py`.
 | `finely_divided_long_pipe_stays_clean` | ported | tests/golden/scripts/port_decimate_* (strict mode refuses a surface that crosses itself) |
 | `close_concentric_spheres_stay_clean_and_repeatable` | ported | tests/golden/scripts/port_decimate_* (strict mode refuses a surface that crosses itself) |
 | `nearly_touching_coaxial_tori_far_from_the_origin_stay_clean` | ported | tests/golden/scripts/port_decimate_* (strict mode refuses a surface that crosses itself) |
-| `an_input_that_already_overlaps_still_reaches_the_exact_goal` | gap | an input that already overlaps still reaches the exact face goal: no Blood test |
+| `an_input_that_already_overlaps_still_reaches_the_exact_goal` | ported | core/boolean/gap_tests |
 
 ### sculta-core/tests/feature_extraction.rs
 
@@ -836,13 +815,13 @@ The golden set is checked by `python tests/golden.py`.
 | `concave_faces_are_sampled_on_their_surface` | covered | core/features, golden scripts |
 | `box_planes_symmetry_and_wall_thickness` | covered | Blood test: core/features/features:box planes, symmetry, wall thickness and summary |
 | `pipe_detects_boss_bore_and_wall_thickness` | covered | core/features, golden scripts |
-| `flange_with_five_holes_survives_stl_and_glb_roundtrip` | gap | features after an STL and GLB round trip, and flat rim chamfers read as planes: no Blood test |
+| `flange_with_five_holes_survives_stl_and_glb_roundtrip` | ported | core/features/gap_tests |
 | `horizontal_bore_and_asymmetry_detection` | covered | core/features, golden scripts |
 | `sphere_and_torus_do_not_produce_false_cylinders` | covered | core/features, golden scripts |
 | `shelled_box_measures_wall_thickness` | covered | core/features, golden scripts |
 | `wall_thickness_p01_and_small_face_fallback` | covered | core/features, golden scripts |
 | `analytic_surfaces_give_machine_exact_bore_radius_even_at_low_segs` | covered | core/features, golden scripts |
-| `flat_rim_chamfers_are_planes_not_cylinders` | gap | features after an STL and GLB round trip, and flat rim chamfers read as planes: no Blood test |
+| `flat_rim_chamfers_are_planes_not_cylinders` | ported | core/features/gap_tests |
 | `coarse_stl_cylinders_keep_their_full_ring` | covered | core/features, golden scripts |
 
 ### sculta-core/tests/fuzz_converter.rs
@@ -859,10 +838,10 @@ The golden set is checked by `python tests/golden.py`.
 | Test | Status | Where or why |
 |---|---|---|
 | `fuzz_malformed_degenerate_and_nan_meshes_never_panic` | covered | core/features: broken soups and extreme scales |
-| `fuzz_60_random_multi_bore_plates_exact_recovery` | gap | random bore plates, oblique cylinders and no false cylinders: core/features has fixed cases only |
-| `fuzz_oblique_cylinders_and_counterbored_coaxial_holes` | gap | random bore plates, oblique cylinders and no false cylinders: core/features has fixed cases only |
-| `fuzz_negative_shapes_no_false_cylinders` | gap | random bore plates, oblique cylinders and no false cylinders: core/features has fixed cases only |
-| `fuzz_100_random_complex_cad_parts_determinism_and_finiteness` | gap | random bore plates, oblique cylinders and no false cylinders: core/features has fixed cases only |
+| `fuzz_60_random_multi_bore_plates_exact_recovery` | ported | core/features/gap_tests |
+| `fuzz_oblique_cylinders_and_counterbored_coaxial_holes` | ported | core/features/gap_tests |
+| `fuzz_negative_shapes_no_false_cylinders` | ported | core/features/gap_tests |
+| `fuzz_100_random_complex_cad_parts_determinism_and_finiteness` | ported | core/features/gap_tests |
 | `fuzz_extreme_scales_and_huge_translations` | covered | core/features: broken soups and extreme scales |
 | `cache_invalidation_on_mutation_and_cow_rollback` | covered | core/scene tests: rollback restores parts |
 
@@ -898,8 +877,8 @@ The golden set is checked by `python tests/golden.py`.
 
 | Test | Status | Where or why |
 |---|---|---|
-| `overlap_check_is_near_linear_on_thousands_of_shells` | gap | time of the overlap check on thousands of shells: no limit is tested |
-| `strict_eval_path_on_slivers_is_fast_and_ok` | gap | time of the overlap check on thousands of shells: no limit is tested |
+| `overlap_check_is_near_linear_on_thousands_of_shells` | ported | core/boolean/gap_tests |
+| `strict_eval_path_on_slivers_is_fast_and_ok` | ported | core/boolean/gap_tests |
 | `overlap_check_detects_crossing_contained_and_coplanar_shells` | covered | core/boolean/soundness, core/scene/parts |
 | `a_unit_drill_goes_through_a_block_of_any_size` | covered | core/scene/modeling: cuts work at every scale |
 | `millimetre_plate_small_hole_is_clean` | covered | core/scene/modeling: cuts work at every scale |
@@ -932,7 +911,7 @@ The golden set is checked by `python tests/golden.py`.
 | `issue_187_glb_primitive_without_material_keeps_the_default` | ported | tests/golden/scripts/port_glb_default_material |
 | `issue_282_shell_open_top_on_cone_is_byte_deterministic` | covered | core/ops/issues_shell |
 | `test_issue_183_concave_quad_triangulation_and_glb` | covered | core/mesh_tri: dart quads |
-| `test_issue_186_section_loops_scale_invariant` | gap | section loops at metre and millimetre scale: core/spatial counts loops at one scale |
+| `test_issue_186_section_loops_scale_invariant` | ported | core/spatial/gap_tests |
 | `issue_281_gear_shell_top_tear` | covered | core/ops/issues_shell: gear shells |
 | `stl_over_face_budget_says_too_many_triangles` | covered | cli_e2e: face budget |
 | `issue_398_loft_preserves_profile_corners` | covered | core/primitives/shapes: loft matches reference |
@@ -943,11 +922,11 @@ The golden set is checked by `python tests/golden.py`.
 | `an_unsupported_extension_is_led_to_the_closest_supported_one` | covered | core/export and core/scene/export: refused formats |
 | `a_refused_export_to_a_path_names_the_route_and_leaves_no_file` | covered | core/export and core/scene/export: refused formats |
 | `issue_795_scale_invariant_selectors_and_uppercase_coord_axes` | covered | core/selector: at any scale |
-| `issue_825_importers_share_single_imported_tag_allocation` | gap | importers share one tag allocation: a Rust memory detail, tags themselves are checked |
+| `issue_825_importers_share_single_imported_tag_allocation` | n/a | the shared tag allocation is a Rust memory detail; core/import/gap_tests checks that every importer tags every face |
 | `issue_819_strict_rejects_inverted_outer_shell_but_allows_cavities` | covered | core/scene/parts: inside-out shells are refused |
 | `issue_799_inset_merges_coplanar_regions_on_boolean_and_bisected_faces` | covered | core/ops/inset and issues_shell |
-| `planar_triangle_joins_pair_the_two_sides_of_a_flat_hinge` | gap | pairing of planar triangles across a hinge: used by GLB export, no direct Blood test |
-| `planar_triangle_joins_need_a_fold_below_the_limit_and_equal_attributes` | gap | pairing of planar triangles across a hinge: used by GLB export, no direct Blood test |
+| `planar_triangle_joins_pair_the_two_sides_of_a_flat_hinge` | ported | core/mesh_gap_tests |
+| `planar_triangle_joins_need_a_fold_below_the_limit_and_equal_attributes` | ported | core/mesh_gap_tests |
 | `issue_818_invariants_tri_fast_path_matches_general_path` | n/a | Rust triangle fast path |
 | `issue_829_pinched_vertex_skips_bad_edge_diagnosis_with_identical_message` | covered | Blood test: core/scene/parts:scene parts: a pinched vertex has no bad edges to name |
 | `issue_828_817_823_self_intersection_predicates_and_bvh_self_walk_agree` | covered | core/boolean/soundness and core/scene/lint |
@@ -955,7 +934,7 @@ The golden set is checked by `python tests/golden.py`.
 | `issue_820_indexed_triangles_export_and_glb_roundtrip` | covered | core/export: indexed triangles |
 | `shelling_gears_with_narrow_tooth_necks_keeps_a_solid` | covered | core/ops/issues_shell: gear shells with narrow necks |
 | `issue_763_many_vertex_360pt_knob_boolean_exact_without_shift` | ported | tests/golden/scripts/port_knob_360_* |
-| `issue_788_symmetric_bevel_miter_creases_and_2x_ssaa` | gap | bevel miter creases in the preview at 25 and 40 degrees: no Blood test |
+| `issue_788_symmetric_bevel_miter_creases_and_2x_ssaa` | ported | core/render/gap_tests |
 | `issue_146_svg_blueprint_hlr_and_adaptive_vol` | covered | core/render/blueprint: nine edges |
 | `issue_845_obj_import_handles_cr_only_records` | ported | tests/golden/scripts/port_obj_cr_only |
 | `issue_838_839_bevel_all_skips_flat_diagonals_and_rim_warns_skipped_holes` | covered | Blood test: core/ops/issues_bevel:all skips flat diagonals and rims tell of holes |
@@ -1001,8 +980,8 @@ The golden set is checked by `python tests/golden.py`.
 
 | Test | Status | Where or why |
 |---|---|---|
-| `lint_codes_are_documented` | gap | the lint codes listed in the documentation are not compared with the code |
-| `lint_codes_doc_handles_crlf` | gap | the lint codes listed in the documentation are not compared with the code |
+| `lint_codes_are_documented` | ported | core/invariants/gap_tests |
+| `lint_codes_doc_handles_crlf` | ported | core/invariants/gap_tests |
 
 ### sculta-core/tests/mcp_ergonomics.rs
 
@@ -1038,30 +1017,30 @@ The golden set is checked by `python tests/golden.py`.
 | Test | Status | Where or why |
 |---|---|---|
 | `flat_normals_follow_mixed_face_offsets_and_repair_late_degeneracy` | covered | core/mesh_ops: shading normals |
-| `corner_normals_stay_in_face_order_across_group_cache_evictions` | gap | normals across cache groups, weighted corners, coplanar seeds and slivers: core/mesh_ops checks the common cases only |
+| `corner_normals_stay_in_face_order_across_group_cache_evictions` | ported | core/mesh_gap_tests |
 | `identical_smoothing_masks_keep_distinct_fallbacks_when_normals_cancel` | covered | core/mesh_ops: shading normals |
 | `short_faces_keep_fallback_normals_for_missing_vertices` | covered | core/mesh_ops: shading normals |
-| `weighted_corner_normals_distinguish_edges_from_polygon_diagonals` | gap | normals across cache groups, weighted corners, coplanar seeds and slivers: core/mesh_ops checks the common cases only |
-| `coplanar_groups_compare_each_triangle_to_the_original_seed` | gap | normals across cache groups, weighted corners, coplanar seeds and slivers: core/mesh_ops checks the common cases only |
+| `weighted_corner_normals_distinguish_edges_from_polygon_diagonals` | ported | core/mesh_gap_tests |
+| `coplanar_groups_compare_each_triangle_to_the_original_seed` | ported | core/mesh_gap_tests |
 | `weighted_quad_shares_coordinates_without_changing_normal_or_area` | covered | core/mesh_ops: shading normals |
 | `degenerate_corner_fallback_keeps_area_weights_in_all_shading_modes` | covered | core/mesh_ops: shading normals |
-| `corner_weights_stay_aligned_across_degenerate_faces` | gap | normals across cache groups, weighted corners, coplanar seeds and slivers: core/mesh_ops checks the common cases only |
+| `corner_weights_stay_aligned_across_degenerate_faces` | ported | core/mesh_gap_tests |
 | `weighted_normals_keep_the_last_bit_of_a_full_fan` | covered | core/mesh_ops: shading normals |
 | `weighted_normals_apply_primary_face_across_mask_boundaries` | covered | core/mesh_ops: shading normals |
-| `zero_area_slivers_still_get_unit_normals` | gap | normals across cache groups, weighted corners, coplanar seeds and slivers: core/mesh_ops checks the common cases only |
+| `zero_area_slivers_still_get_unit_normals` | ported | core/export/gap_tests |
 | `glb_welds_repeated_corners_but_preserves_seams` | covered | lang/glb: merge and materials |
 | `glb_welds_flat_meshes_into_compact_u16_primitives_per_material` | covered | lang/glb: merge and materials |
-| `unwrapping_long_tubes_is_repeatable_fold_free_and_fills_the_atlas` | gap | UV unwrap of very long tubes without folds: core/uv checks folds on other shapes |
+| `unwrapping_long_tubes_is_repeatable_fold_free_and_fills_the_atlas` | ported | core/uv/gap_tests |
 | `every_view_frames_an_elongated_beam` | covered | core/render: every view |
-| `a_thousand_disjoint_shells_are_checked_quickly_and_exactly` | gap | time of the check on a thousand shells: correctness is in core/boolean/soundness |
+| `a_thousand_disjoint_shells_are_checked_quickly_and_exactly` | ported | core/boolean/gap_tests |
 | `test_glb_omits_unused_texcoord0_and_welds_smooth_vertices_without_45deg_splits` | covered | lang/glb: textures and UVs make the round trip, core/export |
 | `test_glb_import_keeps_texcoord0_through_a_round_trip` | covered | lang/glb: textures and UVs make the round trip, core/export |
 | `a_glb_leads_from_each_material_slot_to_its_image_and_sampler` | covered | lang/glb: textures and UVs make the round trip, core/export |
 | `imported_images_equal_the_originals_and_scenes_share_them` | covered | lang/glb: textures and UVs make the round trip, core/export |
-| `scene_preserves_distinct_texture_samplers` | gap | distinct samplers, image format refusals and aliased image budgets: no Blood test |
-| `images_need_uvs_on_export_and_a_usable_format_and_uv_set_on_import` | gap | distinct samplers, image format refusals and aliased image budgets: no Blood test |
+| `scene_preserves_distinct_texture_samplers` | ported | core/export/gap_tests |
+| `images_need_uvs_on_export_and_a_usable_format_and_uv_set_on_import` | ported | core/export/gap_tests |
 | `test_glb_import_applies_khr_texture_transform_to_texcoord0` | covered | golden scripts recorded from this test (1) |
-| `aliased_images_cannot_make_the_import_copy_more_than_the_file_holds` | gap | distinct samplers, image format refusals and aliased image budgets: no Blood test |
+| `aliased_images_cannot_make_the_import_copy_more_than_the_file_holds` | ported | core/export/gap_tests |
 | `test_auto_smooth_default_propagation_and_smooth_render` | covered | core/mesh_ops: smoothing angle |
 | `test_concave_loft_alignment_hollow_loft_and_3d_sheet` | covered | core/primitives: loft ring with a wall |
 | `remeshing_a_distant_box_preserves_its_volume_and_winding` | covered | core/remesh |
@@ -1078,7 +1057,7 @@ The golden set is checked by `python tests/golden.py`.
 | `imprint_outline_keeps_its_order` | covered | core/ops/faces: imprint outline |
 | `repair_fills_touching_holes_the_same_way` | covered | core/repair |
 | `one_sided_strips_get_the_same_winding_and_error` | covered | core/repair |
-| `dae_without_a_position_input_reads_the_first_source` | gap | DAE without a POSITION input: no Blood test |
+| `dae_without_a_position_input_reads_the_first_source` | ported | core/import/gap_tests |
 
 ### sculta-core/tests/step_analytic_brep.rs
 
@@ -1296,7 +1275,7 @@ The golden set is checked by `python tests/golden.py`.
 | `vertical_bevel_reaches_half_the_shortest_footprint_edge` | covered | golden scripts recorded from this test (2) |
 | `reserved_constant_assignment_rejected_and_bare_selector_last_assignment_diagnosed` | covered | golden scripts recorded from this test (2) |
 | `issue_80_subsurfed_loft_add_cone_left_and_right_valid_solids` | covered | golden scripts recorded from this test (2) |
-| `issue_116_lattice_mast_crossing_box_and_tube_beams` | gap | a lattice mast of crossing beams: no Blood test (boolean kernel) |
+| `issue_116_lattice_mast_crossing_box_and_tube_beams` | ported | lang/lattice_tests |
 | `glb_materials_use_the_gltf_defaults_for_omitted_pbr_factors` | ported | tests/golden/scripts/port_glb_default_material |
 | `issue_127_hollow_sphere_two_far_apart_cuts_stay_watertight` | covered | golden scripts recorded from this test (2) |
 | `issue_129_bevel_outer_rim_on_holed_and_stepped_discs` | covered | golden scripts recorded from this test (1) |
@@ -1668,7 +1647,7 @@ The golden set is checked by `python tests/golden.py`.
 | Test | Status | Where or why |
 |---|---|---|
 | `out_of_range_sizes_are_errors_and_the_limits_are_not` | covered | golden scripts recorded from this test (10) |
-| `non_finite_sizes_fail_in_the_kernel_itself` | gap | non-finite sizes refused by every kernel operation: core/primitives checks boxes only |
+| `non_finite_sizes_fail_in_the_kernel_itself` | ported | core/ops/gap_tests |
 | `a_named_list_of_meshes_is_reported_as_not_exported` | covered | golden scripts recorded from this test (5) |
 | `colours_and_material_values_out_of_range_say_what_was_used` | covered | golden scripts recorded from this test (10) |
 | `issue_765_text3d_warns_on_lowercase_and_stays_silent_on_uppercase` | covered | golden scripts recorded from this test (2) |
@@ -1854,7 +1833,7 @@ The golden set is checked by `python tests/golden.py`.
 |---|---|---|
 | `test_bvh_raycast_axes_and_skip_face` | covered | print/bvh |
 | `test_bvh_concave_ngon_and_closest_point` | covered | print/bvh |
-| `test_bvh_query_aabb_negative_eps_and_deep_overflow` | gap | box query with a negative margin and a deep tree: no Blood test |
+| `test_bvh_query_aabb_negative_eps_and_deep_overflow` | ported | core/bvh4_gap_tests |
 
 ### sculta-print/src/dfm.rs
 
