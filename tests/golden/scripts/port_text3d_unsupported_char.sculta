@@ -1,0 +1,1 @@
+a = text3d("A漢", height=1, depth=0.2)
