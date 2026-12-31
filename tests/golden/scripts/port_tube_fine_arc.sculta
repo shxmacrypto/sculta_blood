@@ -1,0 +1,1 @@
+a = tube([(cos(pi*i/128), sin(pi*i/128), 0) for i in range(65)], r=0.2, segs=24)

@@ -1,0 +1,3 @@
+#! --dialect compact
+new a box 1 1 1
+mov b 1 0 0

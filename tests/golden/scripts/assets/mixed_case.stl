@@ -1,0 +1,30 @@
+SOLID t
+FaCeT normal 0 0 0
+ outer loop
+  VERTEX 0 0 0
+  VERTEX 0 1 0
+  VERTEX 1 0 0
+ endloop
+endFaCeT
+FaCeT normal 0 0 0
+ outer loop
+  VERTEX 0 0 0
+  VERTEX 1 0 0
+  VERTEX 0 0 1
+ endloop
+endFaCeT
+FaCeT normal 0 0 0
+ outer loop
+  VERTEX 0 0 0
+  VERTEX 0 0 1
+  VERTEX 0 1 0
+ endloop
+endFaCeT
+FaCeT normal 0 0 0
+ outer loop
+  VERTEX 1 0 0
+  VERTEX 0 1 0
+  VERTEX 0 0 1
+ endloop
+endFaCeT
+ENDSOLID t

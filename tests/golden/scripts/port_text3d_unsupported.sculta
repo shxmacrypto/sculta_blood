@@ -1,0 +1,1 @@
+a = text3d("Aé", height=1, depth=0.2)

@@ -28,3 +28,4 @@ rt_lang_validation_issue_802_equal_radius_sphere_cut_on_cylinder_axis_passes_str
 rt_lang_validation_issue_802_equal_radius_sphere_cut_on_cylinder_axis_passes_strict_2	sphere of the cylinder's radius cut on its axis: Blood gives genus 1 in 2 components, Rust genus 2 in 1; same volume, both watertight
 rt_lang_visual_and_agent_loop_test_actionable_boolean_failure_diagnostics_0	Rust refuses or reports a shifted-tool boolean; Blood solves it without shifting
 rt_mcp_main_shifted_booleans_are_refused_or_reported_0	Rust refuses or reports a shifted-tool boolean; Blood solves it without shifting
+port_sweep_closed_vertical	both refuse; the point named as self-intersecting differs
