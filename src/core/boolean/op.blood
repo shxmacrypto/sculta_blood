@@ -75,7 +75,7 @@ priv fn run_pass(a: sculta.mesh.PolyMesh, b: sculta.mesh.PolyMesh, mut solid_a: 
     let k = Arr {
         eps, pos, weld, nb0, corners: [], prims: [], facets: [], half: [], edges: [], prim_b: 0, facet_b: 0, edge_b: 0,
         v_half: Vec.filled<u32>(nv, NONE), v_contact: Vec.filled<u32>(nv, NONE), contacts: [], pairs: KeyMap.new(64), pair_points: [],
-        seams: KeyMap.new(64), links: [], chain: [], pieces: [],
+        seams: KeyMap.new(64), links: [], chain: [], pieces: [], strips: [], strip_from: [], strip_half: [],
     }
     k.add_mesh(a, 0, 0, list_a, clean_a)
     k.prim_b = k.prims.len().to_u32()

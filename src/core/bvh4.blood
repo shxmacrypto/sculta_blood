@@ -214,6 +214,8 @@ priv struct Twin {
     hi: [f32; 3]
 }
 
+const WHOLE_TREE: Twin = Twin { a: 0, count: 0, b: 0, lo: [0.0, 0.0, 0.0], hi: [0.0, 0.0, 0.0] }
+
 /// Bit per lane of `n` whose box touches `lo..hi`.
 @inline priv fn lanes_touching(n: BvhNode4, lo: [f32; 3], hi: [f32; 3]) -> u32 {
     let x = (std.simd.f32x4.from_array(n.max_x) >= std.simd.f32x4.splat(lo[0])) & (std.simd.f32x4.from_array(n.min_x) <= std.simd.f32x4.splat(hi[0]))
@@ -227,70 +229,102 @@ priv struct Twin {
 /// Much cheaper than one `visit_box` per primitive.
 pub fn Bvh4.leaf_pairs(b: Bvh4, eps: f64, visit: ([u32], [u32]) -> bool) -> bool {
     if b.nodes.len() == 0 { return true }
-    let nodes = b.nodes.view_of()
-    let indices = b.indices.view_of()
-    let none: [f32; 3] = [0.0, 0.0, 0.0]
     let stack = Vec.with_capacity<Twin>(128)
-    stack.push(Twin { a: 0, count: 0, b: 0, lo: none, hi: none })
+    stack.push(WHOLE_TREE)
     while stack.len() > 0 {
         let e = stack[stack.len() - 1]
         stack.truncate(stack.len() - 1)
-        let nb: view BvhNode4 = nodes[e.b.to_u64()]
-        if e.count > 0 {
-            let leaf = indices[e.a.to_u64()..e.a.to_u64() + e.count.to_u64()]
-            let hit = lanes_touching(nb, e.lo, e.hi)
-            while hit != 0 {
-                let k = hit.trailing_zeros().to_u64()
-                hit &= hit - 1
-                let c = nb.child[k]
-                if c == EMPTY_CHILD { continue }
-                if nb.count[k] == 0 {
-                    stack.push(Twin { a: e.a, count: e.count, b: c, lo: e.lo, hi: e.hi })
-                } else if !visit(leaf, indices[c.to_u64()..c.to_u64() + nb.count[k].to_u64()]) {
-                    return false
-                }
-            }
-            continue
+        if !b.compare(e, eps, mut stack, visit) { return false }
+    }
+    true
+}
+
+/// Subtree pairs to split a tree into before parts share them.
+const SHARED_TWINS: u64 = 256
+
+/// The pairs of `leaf_pairs` in `parts` shares: each pair is in the share of one `part`.
+pub fn Bvh4.leaf_pairs_part(b: Bvh4, eps: f64, part: u64, parts: u64, visit: ([u32], [u32]) -> bool) -> bool {
+    if b.nodes.len() == 0 { return true }
+    // Every part splits the top of the tree in the same way. The leaves met there go to the first one.
+    let twins: Vec<Twin> = [WHOLE_TREE]
+    let at: u64 = 0
+    while at < twins.len() && twins.len() - at < SHARED_TWINS {
+        let e = twins[at]
+        at += 1
+        if !b.compare(e, eps, mut twins, { p, q => part != 0 || visit(p, q) }) { return false }
+    }
+    let stack = Vec.with_capacity<Twin>(128)
+    for i in at..twins.len() {
+        if i % parts != part { continue }
+        stack.push(twins[i])
+        while stack.len() > 0 {
+            let e = stack[stack.len() - 1]
+            stack.truncate(stack.len() - 1)
+            if !b.compare(e, eps, mut stack, visit) { return false }
         }
-        let same = e.a == e.b
-        let na: view BvhNode4 = nodes[e.a.to_u64()]
-        for i in 0..4 {
-            let ca = na.child[i]
-            if ca == EMPTY_CHILD { continue }
-            let count = na.count[i]
-            let lo: [f32; 3] = [f64_to_f32_down(na.min_x[i].to_f64() - eps), f64_to_f32_down(na.min_y[i].to_f64() - eps), f64_to_f32_down(na.min_z[i].to_f64() - eps)]
-            let hi: [f32; 3] = [f64_to_f32_up(na.max_x[i].to_f64() + eps), f64_to_f32_up(na.max_y[i].to_f64() + eps), f64_to_f32_up(na.max_z[i].to_f64() + eps)]
-            let hit = lanes_touching(nb, lo, hi)
-            if same {
-                // Each two lanes once: only the later ones.
-                hit &= 14u32 << i.to_u32()
-                if count == 0 {
-                    stack.push(Twin { a: ca, count: 0, b: ca, lo, hi })
-                } else {
-                    let leaf = indices[ca.to_u64()..ca.to_u64() + count.to_u64()]
-                    if !visit(leaf, leaf) { return false }
-                }
+    }
+    true
+}
+
+/// Visit the leaf pairs right below `e` and add the subtree pairs there to `stack`.
+priv fn Bvh4.compare(b: Bvh4, e: Twin, eps: f64, mut stack: Vec<Twin>, visit: ([u32], [u32]) -> bool) -> bool {
+    let nodes = b.nodes.view_of()
+    let indices = b.indices.view_of()
+    let nb: view BvhNode4 = nodes[e.b.to_u64()]
+    if e.count > 0 {
+        let leaf = indices[e.a.to_u64()..e.a.to_u64() + e.count.to_u64()]
+        let hit = lanes_touching(nb, e.lo, e.hi)
+        while hit != 0 {
+            let k = hit.trailing_zeros().to_u64()
+            hit &= hit - 1
+            let c = nb.child[k]
+            if c == EMPTY_CHILD { continue }
+            if nb.count[k] == 0 {
+                stack.push(Twin { a: e.a, count: e.count, b: c, lo: e.lo, hi: e.hi })
+            } else if !visit(leaf, indices[c.to_u64()..c.to_u64() + nb.count[k].to_u64()]) {
+                return false
             }
-            while hit != 0 {
-                let k = hit.trailing_zeros().to_u64()
-                hit &= hit - 1
-                let cb = nb.child[k]
-                if cb == EMPTY_CHILD { continue }
-                let other = nb.count[k]
-                if count == 0 && other == 0 {
-                    stack.push(Twin { a: ca, count: 0, b: cb, lo, hi })
-                } else if count > 0 && other > 0 {
-                    if !visit(indices[ca.to_u64()..ca.to_u64() + count.to_u64()], indices[cb.to_u64()..cb.to_u64() + other.to_u64()]) { return false }
-                } else if count > 0 {
-                    stack.push(Twin { a: ca, count, b: cb, lo, hi })
-                } else {
-                    // The leaf is in the other node: it takes the first place, with its padded box.
-                    stack.push(Twin {
-                        a: cb, count: other, b: ca,
-                        lo: [f64_to_f32_down(nb.min_x[k].to_f64() - eps), f64_to_f32_down(nb.min_y[k].to_f64() - eps), f64_to_f32_down(nb.min_z[k].to_f64() - eps)],
-                        hi: [f64_to_f32_up(nb.max_x[k].to_f64() + eps), f64_to_f32_up(nb.max_y[k].to_f64() + eps), f64_to_f32_up(nb.max_z[k].to_f64() + eps)],
-                    })
-                }
+        }
+        return true
+    }
+    let same = e.a == e.b
+    let na: view BvhNode4 = nodes[e.a.to_u64()]
+    for i in 0..4 {
+        let ca = na.child[i]
+        if ca == EMPTY_CHILD { continue }
+        let count = na.count[i]
+        let lo: [f32; 3] = [f64_to_f32_down(na.min_x[i].to_f64() - eps), f64_to_f32_down(na.min_y[i].to_f64() - eps), f64_to_f32_down(na.min_z[i].to_f64() - eps)]
+        let hi: [f32; 3] = [f64_to_f32_up(na.max_x[i].to_f64() + eps), f64_to_f32_up(na.max_y[i].to_f64() + eps), f64_to_f32_up(na.max_z[i].to_f64() + eps)]
+        let hit = lanes_touching(nb, lo, hi)
+        if same {
+            // Each two lanes once: only the later ones.
+            hit &= 14u32 << i.to_u32()
+            if count == 0 {
+                stack.push(Twin { a: ca, count: 0, b: ca, lo, hi })
+            } else {
+                let leaf = indices[ca.to_u64()..ca.to_u64() + count.to_u64()]
+                if !visit(leaf, leaf) { return false }
+            }
+        }
+        while hit != 0 {
+            let k = hit.trailing_zeros().to_u64()
+            hit &= hit - 1
+            let cb = nb.child[k]
+            if cb == EMPTY_CHILD { continue }
+            let other = nb.count[k]
+            if count == 0 && other == 0 {
+                stack.push(Twin { a: ca, count: 0, b: cb, lo, hi })
+            } else if count > 0 && other > 0 {
+                if !visit(indices[ca.to_u64()..ca.to_u64() + count.to_u64()], indices[cb.to_u64()..cb.to_u64() + other.to_u64()]) { return false }
+            } else if count > 0 {
+                stack.push(Twin { a: ca, count, b: cb, lo, hi })
+            } else {
+                // The leaf is in the other node: it takes the first place, with its padded box.
+                stack.push(Twin {
+                    a: cb, count: other, b: ca,
+                    lo: [f64_to_f32_down(nb.min_x[k].to_f64() - eps), f64_to_f32_down(nb.min_y[k].to_f64() - eps), f64_to_f32_down(nb.min_z[k].to_f64() - eps)],
+                    hi: [f64_to_f32_up(nb.max_x[k].to_f64() + eps), f64_to_f32_up(nb.max_y[k].to_f64() + eps), f64_to_f32_up(nb.max_z[k].to_f64() + eps)],
+                })
             }
         }
     }

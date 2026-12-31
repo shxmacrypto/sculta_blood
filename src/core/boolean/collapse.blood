@@ -4,7 +4,7 @@ namespace sculta.boolean
 /// intersect. Pairs are judged as in `check_self_intersections` for the original mesh.
 pub struct CollapseIndex {
     frame: Frame
-    /// Triangles in the unit frame; only those `usable` count.
+    /// Triangles in the unit frame; only those `usable` count, which can cross another.
     tris: Vec<Tri>
     verts: Vec<[u32; 3]>
     usable: Vec<bool>
@@ -34,7 +34,7 @@ pub fn CollapseIndex.new(box: sculta.math.Aabb, points: [sculta.math.Vec3], tria
         let x = tri_of(frame.point(points[t[0].to_u64()]), frame.point(points[t[1].to_u64()]), frame.point(points[t[2].to_u64()]))
         c.tris.push(x ?? NO_TRI)
         c.verts.push(t)
-        c.usable.push(x.is_some())
+        c.usable.push(if x is .Some(y) { !is_dust(y) } else { false })
     }
     c.rebuild()
     .Some(c)
@@ -141,7 +141,7 @@ pub fn CollapseIndex.try_collapse(mut c: CollapseIndex, u: u32, v: u32, at: scul
     for (id, now, t) in moved {
         c.tris[id] = t
         c.verts[id] = now
-        c.usable[id] = true
+        c.usable[id] = !is_dust(t)
         c.refit(id)
     }
     if 2 * c.live < c.built_live { c.rebuild() }
@@ -150,6 +150,7 @@ pub fn CollapseIndex.try_collapse(mut c: CollapseIndex, u: u32, v: u32, at: scul
 
 /// Whether face `id`, now `t`, intersects a face that touches neither `u` nor `v`.
 pub fn CollapseIndex.hits_other(c: CollapseIndex, id: u64, now: [u32; 3], t: Tri, u: u32, v: u32) -> bool {
+    if is_dust(t) { return false }
     let inner = c.starts.len() - 2
     let stack: [u64; 72] = [0; 72]
     let n: u64 = 1
