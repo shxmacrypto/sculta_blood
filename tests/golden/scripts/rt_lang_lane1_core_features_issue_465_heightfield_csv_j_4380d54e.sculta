@@ -1,1 +1,1 @@
-x = load_json("/etc/hosts")
+x = load_json("/no/such/folder/data.json")
