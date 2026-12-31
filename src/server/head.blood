@@ -1,0 +1,110 @@
+/// The first lines of an HTTP request.
+namespace sculta.server
+
+const MAX_HEADER_LINE_BYTES: u64 = 16384
+const MAX_HEADER_LINES: u64 = 128
+const MAX_HEADERS: u64 = 64
+const MAX_BODY_BYTES: u64 = 16777216
+
+struct Head {
+    method: str
+    target: str
+    body_len: u64
+    /// The client waits for `100 Continue` before it sends the body.
+    waits: bool
+}
+
+/// How far the head of a request is known.
+struct HeadScan {
+    /// Bytes looked at.
+    at: u64 = 0
+    line_start: u64 = 0
+    lines: u64 = 0
+}
+
+priv fn too_many_headers() -> Response { http_error(431, "Request Header Fields Too Large", "too many headers") }
+
+/// Look at the bytes that are new. `.Some(end)` once the empty line is there, or at the end of the
+/// input.
+fn HeadScan.advance(mut s: HeadScan, data: [u8], eof: bool) -> Option<u64> fails { Response } {
+    while s.at < data.len() {
+        s.at += 1
+        if data[s.at - 1] == '\n' {
+            let blank = is_blank(data[s.line_start..s.at])
+            s.line_start = s.at
+            s.lines += 1
+            if blank && s.lines > 1 { return .Some(s.at) }
+            if s.lines > MAX_HEADER_LINES + 1 { fail too_many_headers() }
+        } else if s.at - s.line_start > MAX_HEADER_LINE_BYTES {
+            // A long request line is a plain bad request, not a header problem.
+            if s.lines == 0 { fail http_error(400, "Bad Request", "header line exceeds limit") }
+            fail http_error(431, "Request Header Fields Too Large", "header line exceeds limit")
+        }
+    }
+    if eof { .Some(data.len()) } else { .None }
+}
+
+priv fn is_blank(line: [u8]) -> bool {
+    for c in line { if c != ' ' && c != '\t' && c != '\r' && c != '\n' { return false } }
+    true
+}
+
+/// Read the head that ends where `HeadScan` found it, and refuse what this server does not serve.
+fn parse_head(data: [u8], access: Access) -> Head fails { Response } {
+    let text = std.text.from_utf8_slice(data) catch { std.Malformed { .. } => fail http_error(400, "Bad Request", "invalid utf-8 in header") }
+    let lines = text.split("\n")
+    let words = split_words(lines[0])
+    if words.len() < 2 { fail http_error(400, "Bad Request", "malformed HTTP request") }
+    let names: Vec<str> = []
+    let values: Vec<str> = []
+    for n in 1..lines.len() {
+        let line = lines[n].trim()
+        let colon = line.find(":") ?? continue
+        let name = std.text.ascii_lower_str(line[..colon].trim())
+        let value: str = line[colon + 1..].trim().clone()
+        let known = false
+        for i in 0..names.len() {
+            if names[i] != name { continue }
+            // Two different hosts or origins: one of them is not what the browser meant.
+            if (name == "host" || name == "origin") && values[i] != value { fail http_error(400, "Bad Request", "conflicting $name headers") }
+            values[i] = value.clone()
+            known = true
+        }
+        if !known {
+            names.push(name)
+            values.push(value)
+        }
+        if names.len() > MAX_HEADERS { fail too_many_headers() }
+    }
+    if access.problem(header(names, values, "host"), header(names, values, "origin")) is .Some(problem) { fail http_error(403, "Forbidden", problem) }
+    if header(names, values, "transfer-encoding") is .Some(te) && std.text.ascii_lower_str(te).contains("chunked") {
+        fail http_error(501, "Not Implemented", "chunked transfer-encoding not supported; send Content-Length")
+    }
+    let length: u64 = 0
+    if header(names, values, "content-length") is .Some(digits) {
+        length = std.num.parse_u64(digits) catch { _ => fail http_error(400, "Bad Request", "invalid Content-Length header") }
+    }
+    if length > MAX_BODY_BYTES { fail http_error(413, "Payload Too Large", "payload exceeds $MAX_BODY_BYTES bytes") }
+    let waits = length > 0 && std.text.ascii_lower_str(header(names, values, "expect") ?? "") == "100-continue"
+    Head { method: words[0].clone(), target: words[1].clone(), body_len: length, waits }
+}
+
+priv fn header(names: [str], values: [str], name: str) -> Option<str> {
+    for i in 0..names.len() {
+        if names[i] == name { return .Some(values[i].clone()) }
+    }
+    .None
+}
+
+priv fn split_words(line: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..=line.len() {
+        let space = i == line.len() || line.byte(i) == ' ' || line.byte(i) == '\t' || line.byte(i) == '\r' || line.byte(i) == '\n'
+        if space {
+            if i > start { words.push(line[start..i].clone()) }
+            start = i + 1
+        }
+    }
+    words
+}

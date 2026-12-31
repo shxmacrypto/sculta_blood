@@ -161,7 +161,7 @@ test "the mcp answers its three methods" {
         let first = mcp_reply("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}") ?? ""
         assert first.starts_with("{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":{\"capabilities\"")
         assert mcp_reply("{\"method\":\"notifications/initialized\"}").is_none()
-        assert mcp_reply("not json").is_none()
+        assert (mcp_reply("not json") ?? "").contains("-32700") && (mcp_reply("[1]") ?? "").contains("-32600")
         assert (mcp_reply("{\"id\":\"x\",\"method\":\"nope\"}") ?? "").contains("-32601")
         let bad = mcp_reply("{\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"zzz\"}}") ?? ""
         assert bad.contains("unknown tool 'zzz'")
@@ -180,6 +180,19 @@ test "mcp: the engine process answers every line with exactly one line" {
             assert out[0].is_empty() && out[2].is_empty() && out[3].is_empty()
             assert out[1].contains("\"id\":4") && out[1].contains("\"isError\":false")
             assert out[4].contains("\"id\":5") && out[4].contains("\"isError\":false")
+        }
+    }
+}
+
+test "mcp: a line that is too long or no text gets an error, and the next line an answer" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text("0123456789\n")
+            std.sys.Stdio.Capture.feed([0xFF, 0xFE, '\n'])
+            std.sys.Stdio.Capture.feed_text("ok\n")
+            sculta.sheet.json.serve_lines(8) { line => .Some("got $line") }?
+            let out = std.sys.Stdio.Capture.stdout_text()?.lines()
+            assert out.len() == 3 && out[0].contains("-32600") && out[1].contains("-32700") && out[2] == "got ok"
         }
     }
 }

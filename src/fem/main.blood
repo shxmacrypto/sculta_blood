@@ -152,10 +152,14 @@ priv fn cmd_check(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let path = args[1].clone()
     let bytes: Vec<u8> = []
     try {
-        bytes = std.sys.Fs.read(path)?
+        bytes = sculta.fs_roots.read_at_most(path, sculta.import.max_import_bytes())?
     } catch {
         std.sys.IoError { kind } => {
             std.sys.Stdio.eprintln("failed to read $path: ${sculta.sheet.io_reason(kind, false)}")
+            return 1
+        }
+        sculta.Error { msg } => {
+            std.sys.Stdio.eprintln("failed to read $path: $msg")
             return 1
         }
     }
@@ -203,11 +207,9 @@ priv fn run_tool(name: str, args: sculta.sheet.json.Node, roots: [str]) -> scult
     if name != "fem_check" { fail sculta.Error { msg: "unknown tool '$name'" } }
     let .Some(path) = args.str_of("path") else { fail sculta.Error { msg: "missing path" } }
     sculta.fs_roots.check_inside_roots(roots, path, "input path")?
-    let bytes: Vec<u8> = []
-    try {
-        bytes = std.sys.Fs.read(path)?
-    } catch {
-        std.sys.IoError { kind } => { fail sculta.Error { msg: sculta.sheet.io_reason(kind, false) } }
+    let bytes = sculta.fs_roots.read_at_most(path, sculta.import.max_import_bytes()) catch {
+        std.sys.IoError { kind } => fail sculta.Error { msg: sculta.sheet.io_reason(kind, false) },
+        _ => ?,
     }
     let mesh = mesh_at(path, bytes)?
     let opts = FemOptions.from_json(args)?
@@ -225,7 +227,7 @@ pub fn mcp_reply_in(line: str, roots: [str]) -> Option<str> needs { std.sys.Fs }
     }
 }
 
-pub fn run_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let cmd = if args.len() > 0 { args[0].clone() } else { "help" }
     if cmd == "materials" {
         say("${sculta.sheet.json.pretty(materials_json())}\n")
@@ -252,7 +254,7 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proce
     0
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let args = std.os.args()
     run_cli(args)
 }

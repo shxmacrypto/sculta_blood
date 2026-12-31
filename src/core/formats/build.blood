@@ -95,6 +95,11 @@ pub fn push_face(mut m: sculta.mesh.PolyMesh, ring: [u32], tags: u32) -> u64 {
     fi
 }
 
+/// Refuse a face with more corners than `MAX_FACE_CORNERS`.
+pub fn check_corners(ring: [u32], format: str) fails { sculta.Error } {
+    if ring.len() > MAX_FACE_CORNERS { fail sculta.Error { msg: "$format face has ${ring.len()} corners, more than the limit of $MAX_FACE_CORNERS" } }
+}
+
 /// Give the corners of face `fi` the colours `cols[pick[k]]`.
 pub fn set_colors(mut m: sculta.mesh.PolyMesh, fi: u64, cols: [[f32; 4]], pick: [u32]) {
     let start = m.faces[fi].start.to_u64()

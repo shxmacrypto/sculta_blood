@@ -1,0 +1,87 @@
+/// Who may use the server. A page of any site can send requests to a server on the visitor's own
+/// computer, so a browser's `Origin` must be local or named by the operator. The same goes for
+/// `Host`: a page whose name was made to resolve to this computer still sends that name.
+namespace sculta.server
+
+const ORIGINS_VAR: str = "SCULTA_ALLOW_ORIGINS"
+const HOSTS_VAR: str = "SCULTA_ALLOW_HOSTS"
+
+struct Access {
+    /// The host of `--bind`, without its port.
+    bound: str = ""
+    /// Allowed besides the local ones, in lower case.
+    origins: Vec<str> = []
+    hosts: Vec<str> = []
+}
+
+/// `name` or `[address]` without a port, in lower case and without brackets.
+fn bare_host(authority: str) -> str {
+    let a = std.text.ascii_lower_str(authority.trim())
+    if a.starts_with("[") {
+        let end = a.find("]") ?? a.len()
+        return a[1..end].clone()
+    }
+    let colon = a.find(":") ?? a.len()
+    // More than one colon is an IPv6 address without brackets.
+    if a[std.num.min(colon + 1, a.len())..].contains(":") { return a }
+    let host = a[..colon]
+    if host.ends_with(".") { host[..host.len() - 1].clone() } else { host.clone() }
+}
+
+priv fn address_of(host: str) -> Option<std.sys.IpAddr> { try std.sys.IpAddr.parse(host) }
+
+/// This computer: `localhost`, a name below it, `127.x.x.x` or `::1`.
+priv fn is_local(host: str) -> bool {
+    if host == "localhost" || host.ends_with(".localhost") || host == "::1" { return true }
+    host.starts_with("127.") && address_of(host).is_some()
+}
+
+priv fn is_every_address(host: str) -> bool { host == "0.0.0.0" || host == "::" }
+
+/// Whether `host` may stand in the `Host` header.
+fn Access.takes_host(a: Access, value: str) -> bool {
+    let host = bare_host(value)
+    if is_local(host) || a.hosts.contains(host) { return true }
+    // Listening everywhere, any address of this computer is right. It is typed as numbers, which
+    // no foreign name can pretend to be.
+    if is_every_address(a.bound) { return address_of(host).is_some() }
+    host == a.bound
+}
+
+fn Access.takes_origin(a: Access, value: str) -> bool {
+    let origin = std.text.ascii_lower_str(value.trim())
+    if a.origins.contains(origin) { return true }
+    let at = origin.find("://") ?? return false
+    let host = bare_host(origin[at + 3..])
+    is_local(host) || (host == a.bound && !is_every_address(host))
+}
+
+/// Why a request with these headers is refused, or nothing. Programs that are no browser send no
+/// `Origin`.
+fn Access.problem(a: Access, host: Option<str>, origin: Option<str>) -> Option<str> {
+    if host is .Some(h) && !a.takes_host(h) { return .Some("host '$h' is not allowed; name it with --allow-host or $HOSTS_VAR") }
+    if origin is .Some(o) && !a.takes_origin(o) { return .Some("origin '$o' is not allowed; name it with --allow-origin or $ORIGINS_VAR") }
+    .None
+}
+
+/// Add the names in `text`, separated by commas.
+fn Access.allow_hosts(mut a: Access, text: str) fails { sculta.Error } {
+    for part in text.split(",") {
+        if part.trim().is_empty() { continue }
+        if part.contains("/") { fail sculta.Error { msg: "'${part.trim()}' is not a host (expected a name such as models.example.com)" } }
+        a.hosts.push(bare_host(part))
+    }
+}
+
+fn Access.allow_origins(mut a: Access, text: str) fails { sculta.Error } {
+    for part in text.split(",") {
+        let origin = std.text.ascii_lower_str(part.trim())
+        if origin.is_empty() { continue }
+        if origin.ends_with("/") { origin = origin[..origin.len() - 1].clone() }
+        let at = origin.find("://") ?? 0
+        if at == 0 || at + 3 >= origin.len() || origin[at + 3..].contains("/") {
+            fail sculta.Error { msg: "'${part.trim()}' is not an origin (expected for example https://models.example.com)" }
+        }
+        a.origins.push(origin)
+    }
+}

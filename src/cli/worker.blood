@@ -7,6 +7,29 @@ pub const WORKER_FLAG: str = "--sculta-worker"
 /// In an engine process: a request holding this environment variable's text traps, for the tests.
 pub const FAULT_VAR: str = "SCULTA_FAULT_INJECT"
 
+/// The longest time one request may run, in seconds; 0 is no limit.
+pub const TIME_FLAG: str = "--max-eval-seconds"
+pub const TIME_VAR: str = "SCULTA_MAX_EVAL_SECONDS"
+
+/// The time limit in nanoseconds from `args`, else from the environment's value, else `usual`
+/// seconds. A limit that is no number is an error, never a missing limit.
+pub fn time_limit(args: [str], env: Option<str>, usual: u64) -> u64 fails { sculta.Error } {
+    let raw: str = env.clone() ?? ""
+    for i in 0..args.len() {
+        if args[i] == TIME_FLAG {
+            if i + 1 >= args.len() { fail sculta.Error { msg: "$TIME_FLAG needs a number of seconds" } }
+            raw = args[i + 1].clone()
+        } else if args[i].starts_with("$TIME_FLAG=") {
+            raw = args[i][TIME_FLAG.len() + 1..].clone()
+        } else { continue }
+        if raw.trim().is_empty() { fail sculta.Error { msg: "$TIME_FLAG needs a number of seconds" } }
+    }
+    if raw.trim().is_empty() { return usual * 1000000000 }
+    let seconds = std.num.parse_u64(raw.trim()) catch { _ => fail sculta.Error { msg: "$TIME_FLAG must be a whole number of seconds, 0 for no limit (got '$raw')" } }
+    if seconds > 1000000000 { return 0 }
+    seconds * 1000000000
+}
+
 /// The path of the running program.
 pub fn own_program() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     if std.os.target() is .Linux && (try std.sys.Fs.resolve("/proc/self/exe")).is_ok() { return .Some("/proc/self/exe") }

@@ -263,7 +263,10 @@ pub fn import_mesh_bytes(bytes: [u8], ext: str) -> sculta.mesh.PolyMesh fails { 
 /// Import a file by its extension.
 pub fn import_mesh_with_opts(path: str, yup: Option<bool>) -> sculta.mesh.PolyMesh needs { std.sys.Fs } fails { sculta.Error } {
     let ext = file_extension(path)
-    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, .. } => fail sculta.Error { msg: "read $path: ${sculta.fs_roots.io_text(path, kind)}" } }
+    let bytes = try { sculta.fs_roots.read_at_most(path, max_import_bytes())? } catch {
+        std.sys.IoError { kind, .. } => fail sculta.Error { msg: "read $path: ${sculta.fs_roots.io_text(path, kind)}" },
+        _ => ?,
+    }
     if ext.lower() == "gltf" {
         let r = read_gltf_file_bytes(bytes, parent_dir(path), GltfOptions { yup: yup })?
         let w = GlbImportWarnings {}

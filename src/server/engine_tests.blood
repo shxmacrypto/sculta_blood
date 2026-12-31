@@ -21,3 +21,16 @@ test "only the routes that run a script use the engine" {
     assert runs_script("POST", "/v1/eval") && runs_script("POST", "/v1/process?x=1")
     assert !runs_script("GET", "/health") && !runs_script("GET", "/v1/eval")
 }
+
+test "an engine that takes longer than the limit is stopped and the client told so" {
+    provide { std.sys.Host } {
+        let e = new_engine(.Some("not used"), 300000000)
+        defer stop_engine(move e)
+        // `sort` says nothing before its input ends.
+        e.child.push_linear(std.sys.spawn_stdin(std.sys.command("sort"))?)
+        let t0 = std.sys.Clock.now()
+        let r = dispatch(mut e, "POST", "/v1/eval", std.bytes.of_str("{}").view_of(), 1)
+        assert r.status == 504 && std.text.from_utf8(r.body)?.contains("--max-eval-seconds")
+        assert std.sys.Clock.now() - t0 < 10000000000 && e.child.is_empty_linear()
+    }
+}

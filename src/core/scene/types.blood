@@ -215,6 +215,8 @@ pub struct Scene {
     pub allow_fs_import: bool = true
     pub fs_import_root: Option<str> = .None
     priv import_roots: Vec<str>
+    /// Folders that exports must stay in. Empty: anywhere.
+    pub output_roots: Vec<str>
     priv base_dir: Option<str> = .None
     /// Folder relative file paths are read from, when it is not the working folder.
     priv start_dir: Option<str> = .None

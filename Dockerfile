@@ -19,6 +19,10 @@ RUN BLOOD_CC=/usr/bin/clang /opt/blood/blood build -o /out/sculta --release
 
 FROM debian:trixie-slim
 COPY --from=builder /out/sculta /usr/local/bin/sculta
+# The server has no authentication. It listens on all interfaces of the container, which Docker needs,
+# so publish the port on this computer only:
+#   docker run --rm -p 127.0.0.1:8080:8080 sculta
+# Behind a reverse proxy, name the public host with -e SCULTA_ALLOW_HOSTS=cad.example.com
 ENV SCULTA_BIND=0.0.0.0:8080
 EXPOSE 8080
 USER nobody

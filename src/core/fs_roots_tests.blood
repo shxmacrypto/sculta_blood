@@ -126,3 +126,24 @@ test "fs_roots: a network or device path is refused by its text alone" {
     }
     for p in ["C:\\work\\a.glb", "\\\\?\\C:\\work\\a.glb", "\\work\\a.glb", "a//b.glb", ""] { assert !names_far_path(drive, p) }
 }
+
+test "fs_roots: a file over the limit is refused without being read" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sculta_most_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "a.txt")
+        write_plain(path, std.bytes.of_str("12345"))?
+        let fits = (try read_at_most(path, 5)).ok()
+        let over = try {
+            let _ = read_at_most(path, 4)?
+            ""
+        } catch {
+            sculta.Error { msg } => msg.clone(),
+            std.sys.IoError { .. } => "io",
+        }
+        let whole: Option<Vec<u8>> = try read_at_most(dir.path(), 5)
+        let folder = whole.is_none()
+        assert fits is .Some(b) && b.len() == 5 && folder
+        assert over.contains("exceeds max size (4 bytes)")
+    }
+}

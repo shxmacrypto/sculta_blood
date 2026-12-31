@@ -363,6 +363,8 @@ pub fn Json.member(v: Json, key: str) -> Option<view Json> from { v } {
     .None
 }
 
+pub fn Json.is_object(v: Json) -> bool { v is .Obj { .. } }
+
 pub fn Json.text(v: Json) -> Option<str> {
     if v is .Str(s) { .Some(s.clone()) } else { .None }
 }

@@ -328,10 +328,41 @@ test "mcp: the engine takes every line the parent accepts" {
                 for _ in 0..MAX_FRAME_BYTES - 1 + extra { line.push_byte('a') }
                 line.push_byte('\n')
                 std.sys.Stdio.Capture.feed_text(line.to_str()?)
-                let input = frames()
-                input.most = most
+                let input = frames(most)
                 assert (next_frame(mut input) is .Line { .. }) == fits
             }
+        }
+    }
+}
+
+test "mcp: a line that is not UTF-8 gets an error and does not end the session" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed([0xFF, '\n'])
+            std.sys.Stdio.Capture.feed_text("{\"id\":5,\"method\":\"ping\"}\n")
+            run(mut Session { scene: sculta.scene.Scene.new(), roots: [] }, .None)?
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("-32700") && out.contains("\"id\":5")
+        }
+    }
+}
+
+test "mcp: an engine that takes longer than the limit is stopped and the client told so" {
+    provide { std.sys.Host } {
+        let sup = Supervisor { program: "not used", kind: "mcp", args: [], stopped: ENGINE_STOPPED, child: Vec.new_linear(), history: [], limit_ns: 300000000 }
+        defer dismiss(move sup)
+        // `sort` says nothing before its input ends.
+        sup.child.push_linear(std.sys.spawn_stdin(std.sys.command("sort"))?)
+        let said = sup.ask("{\"id\":3,\"method\":\"tools/list\"}") ?? ""
+        assert said.contains("\"id\":3") && said.contains("ran longer than the limit") && sup.child.is_empty_linear()
+    }
+}
+
+test "mcp: a request that is not a JSON object is answered with an error" {
+    provide { std.sys.Host } {
+        let s = Session { scene: sculta.scene.Scene.new(), roots: [] }
+        for text in ["[1]", "7", "null"] {
+            assert (respond_to(mut s, sculta.cli.parse_json(std.bytes.of_str(text))?) ?? "").contains("-32600")
         }
     }
 }
