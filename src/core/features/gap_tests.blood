@@ -1,0 +1,268 @@
+namespace sculta.features
+
+priv fn v(x: f64, y: f64, z: f64) -> sculta.math.Vec3 { sculta.math.v3(x, y, z) }
+
+/// A small repeatable generator of numbers in `[lo, hi)`.
+priv struct Rng { state: u64 }
+
+priv fn Rng.range(mut r: Rng, lo: f64, hi: f64) -> f64 {
+    r.state = (r.state * 1103515245 + 12345) % 2147483648
+    lo + (hi - lo) * (r.state / 64).to_f64() / 33554432.0
+}
+
+priv fn Rng.count(mut r: Rng, lo: u64, hi: u64) -> u64 { r.range(lo.to_f64(), hi.to_f64()).to_u64() }
+
+priv fn bores(f: MeshFeatures) -> Vec<CylindricalFeature> {
+    let out: Vec<CylindricalFeature> = []
+    for c in f.cylinders { if c.kind == "bore" { out.push(c.clone()) } }
+    out
+}
+
+priv fn assert_finite(f: MeshFeatures) {
+    for i in 0..3u64 {
+        assert f.bbox_min[i].is_finite() && f.bbox_max[i].is_finite() && f.size[i].is_finite() && f.center[i].is_finite()
+    }
+    assert f.surface_area.is_finite()
+    for p in f.planes { assert p.area.is_finite() && p.offset.is_finite() }
+    for c in f.cylinders { assert c.radius.is_finite() && c.height.is_finite() && c.arc_deg.is_finite() }
+}
+
+/// The mesh again, written in `ext` and read back.
+priv fn through(m: sculta.mesh.PolyMesh, ext: str, unit: sculta.units.Unit) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let bytes = sculta.export.export_mesh_bytes_with_unit(m, ext, unit)?
+    sculta.import.import_mesh_bytes(bytes, ext)?
+}
+
+priv fn drill(mut s: sculta.scene.Scene, target: str, move cutter: sculta.mesh.PolyMesh) fails { sculta.scene.SceneError } {
+    let _ = s.set_part("cutter", move cutter)?
+    let _ = s.boolean_parts(target, "cutter", .Difference, false)?
+}
+
+priv fn assert_flange(f: MeshFeatures) {
+    assert f.planes.len() == 6
+    let found = bores(f)
+    assert found.len() == 5
+    assert (found[0].radius - 0.5).abs() < 0.01
+    assert found[0].center[0].abs() < 0.01 && found[0].center[1].abs() < 0.01
+    for i in 1..found.len() {
+        assert (found[i].radius - 0.25).abs() < 0.01
+        assert (found[i].height - 0.4).abs() < 0.01
+        assert found[i].axis_label == "+z"
+    }
+    assert f.symmetry[0] && f.symmetry[1] && f.symmetry[2]
+}
+
+test "a flange with five holes keeps its features through STL and GLB" {
+    let s = sculta.scene.Scene.new()
+    s.strict_manifold = true
+    let _ = s.add_box("flange", 4.0, 2.0, 0.4, v(0.0, 0.0, 0.0))?
+    drill(mut s, "flange", sculta.primitives.make_cylinder(0.5, 1.0, 32, 2))?
+    let at: [[f64; 2]; 4] = [[-1.4, -0.5], [-1.4, 0.5], [1.4, -0.5], [1.4, 0.5]]
+    for i: u64 in 0..4 {
+        let bolt = sculta.primitives.make_cylinder(0.25, 1.0, 24, 3)
+        bolt.translate(v(at[i][0], at[i][1], 0.0))
+        drill(mut s, "flange", move bolt)?
+    }
+    let mesh = s.get_part("flange")?
+    assert_flange(extract_features(mesh))
+    for ext in ["stl", "glb"] { assert_flange(extract_features(through(mesh, ext, .Meter)?)) }
+}
+
+test "flat rim chamfers are planes, not cylinders" {
+    let sizes: [[f64; 4]; 4] = [[5.0, 3.0, 2.0, 0.06], [5.0, 3.0, 2.0, 0.7], [0.9, 0.5, 0.08, 0.02], [90.0, 50.0, 8.0, 2.0]]
+    for rim in ["bottom_rim", "top_rim"] {
+        let sel = sculta.selector.EdgeSelector.parse_simple(rim)?
+        for size in sizes {
+            let block = sculta.primitives.make_box(size[0], size[1], size[2], 1)
+            let found = extract_features(sculta.ops.bevel_edges(block, sel, size[3], 1, 2)?)
+            assert found.planes.len() == 10 && found.cylinders.len() == 0
+        }
+        // The rounded coordinates and loose triangles of an STL file make no difference.
+        let plate = sculta.ops.bevel_edges(sculta.primitives.make_box(90.0, 50.0, 8.0, 1), sel, 2.0, 1, 2)?
+        let found = extract_features(through(plate, "stl", .Millimeter)?)
+        assert found.planes.len() == 10 && found.cylinders.len() == 0
+    }
+}
+
+priv fn assert_plate(f: MeshFeatures, placed: [[f64; 3]], axis: u64, offset: sculta.math.Vec3, h: f64) {
+    assert_finite(f)
+    assert f.planes.len() == 6
+    let found = bores(f)
+    assert found.len() == placed.len()
+    let labels: [str; 3] = ["+z", "+x", "+y"]
+    for p in placed {
+        let (u, w, r) = (p[0], p[1], p[2])
+        let centre = offset.add(if axis == 0 { v(u, w, 0.0) } else if axis == 1 { v(0.0, u, w) } else { v(u, 0.0, w) })
+        let matched = false
+        for b in found {
+            if b.axis_label == labels[axis] && (b.radius - r).abs() <= (0.02 * r).max(0.015)
+                && (b.height - h).abs() <= (0.02 * h).max(0.015)
+                && sculta.math.Vec3.from_array(b.center).sub(centre).len() <= (0.03 * r).max(0.02) {
+                matched = true
+            }
+        }
+        assert matched
+    }
+}
+
+test "random plates with several holes along any axis report every bore" {
+    let rng = Rng { state: 11 }
+    for case in 0..60u64 {
+        let axis = case % 3
+        let w = rng.range(6.0, 12.0)
+        let d = rng.range(5.0, 10.0)
+        let h = rng.range(0.4, 2.0)
+        let offset = v(rng.range(-500.0, 500.0), rng.range(-500.0, 500.0), rng.range(-500.0, 500.0))
+        let (sx, sy, sz) = if axis == 0 { (w, d, h) } else if axis == 1 { (h, w, d) } else { (w, h, d) }
+        let s = sculta.scene.Scene.new()
+        s.strict_manifold = true
+        let _ = s.add_box("plate", sx, sy, sz, offset)?
+        let holes = rng.count(1, 6)
+        let placed: Vec<[f64; 3]> = []
+        for _ in 0..holes * 12 {
+            if placed.len() >= holes { break }
+            let r = rng.range(0.25, 0.85)
+            let margin = r + 0.45
+            let u = rng.range(-0.5 * w + margin, 0.5 * w - margin)
+            let q = rng.range(-0.5 * d + margin, 0.5 * d - margin)
+            let clear = true
+            for p in placed { if std.f64.hypot(u - p[0], q - p[1]) <= r + p[2] + 0.35 { clear = false } }
+            if clear { placed.push([u, q, r]) }
+        }
+        assert placed.len() > 0
+        for p in placed {
+            let cyl = sculta.primitives.make_cylinder(p[2], h + 1.0, rng.count(16, 40), 2)
+            let at = if axis == 0 {
+                v(p[0], p[1], 0.0)
+            } else if axis == 1 {
+                cyl.rotate_deg(0.0, 90.0, 0.0)
+                v(0.0, p[0], p[1])
+            } else {
+                cyl.rotate_deg(90.0, 0.0, 0.0)
+                v(p[0], 0.0, p[1])
+            }
+            cyl.translate(offset.add(at))
+            drill(mut s, "plate", move cyl)?
+        }
+        let mesh = s.get_part("plate")?
+        assert_plate(extract_features(mesh), placed, axis, offset, h)
+        if case % 4 == 0 {
+            for ext in ["stl", "glb"] { assert_plate(extract_features(through(mesh, ext, .Meter)?), placed, axis, offset, h) }
+        }
+    }
+}
+
+test "oblique pipes give one bore and one boss, a counterbore two coaxial bores" {
+    let rng = Rng { state: 7 }
+    for _ in 0..20 {
+        let outer = rng.range(0.6, 2.5)
+        let inner = outer * rng.range(0.4, 0.75)
+        let h = rng.range(1.0, 5.0)
+        let segs = rng.count(18, 40)
+        let (rx, ry, rz) = (rng.range(10.0, 80.0), rng.range(10.0, 80.0), rng.range(0.0, 180.0))
+        let shift = v(rng.range(-20.0, 20.0), rng.range(-20.0, 20.0), rng.range(-20.0, 20.0))
+        let pipe = sculta.primitives.make_pipe(outer, inner, h, segs, 1)?
+        pipe.rotate_deg(rx, ry, rz)
+        pipe.translate(shift)
+        let axis = v(0.0, 0.0, 1.0).rotate_euler_xyz_deg(rx, ry, rz).normalized()
+        let f = extract_features(pipe)
+        assert_finite(f)
+        assert f.planes.len() == 2 && f.cylinders.len() == 2
+        assert bores(f).len() == 1
+        for c in f.cylinders {
+            let r = if c.kind == "bore" { inner } else { outer }
+            assert c.kind == "bore" || c.kind == "boss"
+            assert sculta.math.Vec3.from_array(c.axis).dot(axis).abs() > 0.995
+            assert (c.radius - r).abs() < 0.015 * r
+            assert (c.height - h).abs() < 0.02 * h
+            assert sculta.math.Vec3.from_array(c.center).sub(shift).len() < 0.03 * r
+        }
+    }
+    let s = sculta.scene.Scene.new()
+    s.strict_manifold = true
+    let _ = s.add_box("block", 4.0, 4.0, 1.0, v(0.0, 0.0, 0.0))?
+    let cbore = sculta.primitives.make_cylinder(0.8, 0.6, 32, 2)
+    cbore.translate(v(0.0, 0.0, 0.4))
+    drill(mut s, "block", move cbore)?
+    drill(mut s, "block", sculta.primitives.make_cylinder(0.35, 2.0, 28, 3))?
+    let found = bores(extract_features(s.get_part("block")?))
+    assert found.len() == 2
+    assert (found[0].radius - 0.8).abs() < 0.01 && (found[0].height - 0.4).abs() < 0.01
+    assert (found[1].radius - 0.35).abs() < 0.01 && (found[1].height - 0.6).abs() < 0.01
+}
+
+test "cones, bevels, prisms, spheres and tori give no cylinder" {
+    let rng = Rng { state: 5 }
+    for _ in 0..15 {
+        let r0 = rng.range(0.8, 2.5)
+        let r1 = rng.range(0.0, r0 * 0.72)
+        let cone = sculta.primitives.make_cone(r0, r1, rng.range(0.8, 3.0), rng.count(16, 40), 1)
+        assert extract_features(cone).cylinders.len() == 0
+    }
+    let block = sculta.primitives.make_box(3.0, 2.0, 1.5, 1)
+    for segs in 1..=4u64 {
+        for edges in ["vertical", "top_rim", "bottom_rim", "all"] {
+            let bevelled = sculta.ops.bevel_edges(block, sculta.selector.EdgeSelector.parse_simple(edges)?, 0.25, segs, 2)?
+            assert extract_features(bevelled).cylinders.len() == 0
+        }
+    }
+    let hex = extract_features(sculta.primitives.make_cylinder(1.0, 2.0, 6, 1))
+    assert hex.cylinders.len() == 0 && hex.planes.len() == 8
+    let grids: [[u64; 2]; 3] = [[12, 8], [20, 12], [32, 20]]
+    for g in grids {
+        assert extract_features(sculta.primitives.make_sphere(1.2, g[0], g[1], 1)).cylinders.len() == 0
+        assert extract_features(sculta.primitives.make_torus(2.2, 0.55, g[0], g[1], 2)).cylinders.len() == 0
+    }
+}
+
+priv fn complex_part(case: u64, mut rng: Rng) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let kind = case % 7
+    if kind == 0 {
+        let teeth = rng.count(10, 26)
+        let module = rng.range(0.5, 2.0)
+        let h = rng.range(1.0, 4.0)
+        let bore = (0.5 * module * teeth.to_f64() * 0.35).max(0.4)
+        let gear = sculta.primitives.make_gear(teeth, module, h, 20.0, bore, 1)?
+        let found = false
+        for c in extract_features(gear).cylinders { if c.kind == "bore" && (c.radius - bore).abs() < 0.03 * bore { found = true } }
+        assert found
+        return gear
+    }
+    if kind == 1 {
+        let profile: [(f64, f64)] = [(0.4, 0.0), (rng.range(0.7, 1.4), 0.2), (rng.range(0.5, 1.0), 0.9), (rng.range(0.8, 1.5), 1.6), (0.3, 1.8)]
+        return sculta.primitives.make_revolve(profile, rng.count(16, 36), 1)?
+    }
+    if kind == 2 {
+        let a = rng.range(0.8, 1.6)
+        let b = rng.range(0.4, 1.1)
+        let h = rng.range(1.0, 3.0)
+        let sections: Vec<(f64, Vec<(f64, f64)>)> = [(0.0, [(-a, -a), (a, -a), (a, a), (-a, a)]), (h, [(-b, -b), (b, -b), (b, b), (-b, b)])]
+        return sculta.primitives.make_loft(sections, rng.count(12, 32), 1)?
+    }
+    if kind == 3 {
+        let block = sculta.primitives.make_box(rng.range(2.0, 4.0), rng.range(2.0, 4.0), rng.range(1.5, 3.0), 1)
+        let bevelled = sculta.ops.bevel_edges(block, .Vertical, 0.2, 2, 2)?
+        return sculta.ops.shell_solid(bevelled, 0.15, true, 3)?
+    }
+    if kind == 4 { return sculta.ops.subsurf_catmull_clark(sculta.primitives.make_box(2.0, 1.5, 1.0, 1), 2, 2) }
+    if kind == 5 {
+        let cyl = sculta.primitives.make_cylinder(rng.range(0.6, 1.5), rng.range(1.5, 3.0), 24, 1)
+        let normal = v(rng.range(-1.0, 1.0), rng.range(-1.0, 1.0), 0.5).normalized()
+        return sculta.remesh.bisect_mesh(cyl, normal, 0.1, false, 2)?
+    }
+    sculta.remesh.remesh_voxel(sculta.primitives.make_box(2.0, 1.6, 1.2, 1), 0.22, 2)?
+}
+
+test "complex parts give finite features, the same on every run" {
+    let rng = Rng { state: 3 }
+    for case in 0..100u64 {
+        let mesh = complex_part(case, mut rng)?
+        let first = extract_features(mesh)
+        let second = extract_features(mesh)
+        assert_finite(first)
+        assert first.summary("part", .Meter) == second.summary("part", .Meter)
+        assert first.planes.len() == second.planes.len() && first.cylinders.len() == second.cylinders.len()
+        for i in 0..first.planes.len() { assert first.planes[i].area == second.planes[i].area }
+        for i in 0..first.cylinders.len() { assert first.cylinders[i].radius == second.cylinders[i].radius }
+    }
+}
