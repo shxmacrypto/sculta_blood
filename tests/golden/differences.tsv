@@ -16,17 +16,17 @@ stress_16_uv_unwrap_qem_decimate	decimation and UV unwrap follow the triangulati
 uv_decimate_ratio	decimation and UV unwrap follow the triangulation; volume and bbox within 2 percent
 uv_lod_alias	decimation and UV unwrap follow the triangulation; volume and bbox within 2 percent
 uv_rust_lang_008	decimation and UV unwrap follow the triangulation; volume and bbox within 2 percent
-rt_lang_audit_regressions_issue_129_bevel_outer_rim_on_holed_and_stepped_discs_0	Rust shrinks bevel(sharp) to 0.0412 to fit its slivers; Blood applies the asked 0.8 (src/lang/bevel_rim_tests.blood checks the solid)
-rt_lang_lane3_geometry_bugs_test_issue_223_decimate_preserves_watertightness_0	decimation and UV unwrap follow the triangulation; volume and bbox within 2 percent
-rt_lang_lane3_geometry_bugs_test_issue_783_strict_boolean_approximate_reports_operands_and_fix_0	Rust refuses or reports a shifted-tool boolean; Blood solves it without shifting
-rt_lang_phase1_quality_pipeline_test_multi_segment_boolean_seam_convex_and_concave_fillets_0	volume differs by 0.001 in the last printed digit
-rt_lang_tool_nudge_warning_a_shifted_union_is_refused_or_reported_0	Rust refuses or reports a shifted-tool boolean; Blood solves it without shifting
-rt_lang_tool_nudge_warning_every_way_to_write_the_union_is_covered_0	Rust refuses or reports a shifted-tool boolean; Blood solves it without shifting
-rt_lang_validation_issue_764_subsurf_boolean_seam_creases_and_wrinkle_hint_0	subsurf after a boolean: volume within 2e-5, the boolean triangulates differently
-rt_lang_validation_issue_764_subsurf_boolean_seam_creases_and_wrinkle_hint_1	subsurf after a boolean: volume within 2e-5, the boolean triangulates differently
-rt_lang_validation_issue_802_equal_radius_sphere_cut_on_cylinder_axis_passes_strict_1	sphere of the cylinder's radius cut on its axis: Blood gives genus 1 in 2 components, Rust genus 2 in 1; same volume, both watertight
-rt_lang_validation_issue_802_equal_radius_sphere_cut_on_cylinder_axis_passes_strict_2	sphere of the cylinder's radius cut on its axis: Blood gives genus 1 in 2 components, Rust genus 2 in 1; same volume, both watertight
-rt_lang_visual_and_agent_loop_test_actionable_boolean_failure_diagnostics_0	Rust refuses or reports a shifted-tool boolean; Blood solves it without shifting
+rt_lang_audit_regressions_issue_129_bevel_outer_rim_on_cc1a8039	Rust shrinks bevel(sharp) to 0.0412 to fit its slivers; Blood applies the asked 0.8 (src/lang/bevel_rim_tests.blood checks the solid)
+rt_lang_lane3_geometry_bugs_test_issue_223_decimate_pre_528a0de3	decimation and UV unwrap follow the triangulation; volume and bbox within 2 percent
+rt_lang_lane3_geometry_bugs_test_issue_783_strict_boole_1b062e7f	Rust refuses or reports a shifted-tool boolean; Blood solves it without shifting
+rt_lang_phase1_quality_pipeline_test_multi_segment_bool_a78c439d	volume differs by 0.001 in the last printed digit
+rt_lang_tool_nudge_warning_a_shifted_union_is_refused_o_6d581716	Rust refuses or reports a shifted-tool boolean; Blood solves it without shifting
+rt_lang_tool_nudge_warning_every_way_to_write_the_union_577b42a6	Rust refuses or reports a shifted-tool boolean; Blood solves it without shifting
+rt_lang_validation_issue_764_subsurf_boolean_seam_creas_e8649e63	subsurf after a boolean: volume within 2e-5, the boolean triangulates differently
+rt_lang_validation_issue_764_subsurf_boolean_seam_creas_7d409760	subsurf after a boolean: volume within 2e-5, the boolean triangulates differently
+rt_lang_validation_issue_802_equal_radius_sphere_cut_on_d724ed36	sphere of the cylinder's radius cut on its axis: Blood gives genus 1 in 2 components, Rust genus 2 in 1; same volume, both watertight
+rt_lang_validation_issue_802_equal_radius_sphere_cut_on_3daf2ed9	sphere of the cylinder's radius cut on its axis: Blood gives genus 1 in 2 components, Rust genus 2 in 1; same volume, both watertight
+rt_lang_visual_and_agent_loop_test_actionable_boolean_f_8074368d	Rust refuses or reports a shifted-tool boolean; Blood solves it without shifting
 rt_mcp_main_shifted_booleans_are_refused_or_reported_0	Rust refuses or reports a shifted-tool boolean; Blood solves it without shifting
 port_sweep_closed_vertical	both refuse; the point named as self-intersecting differs
 port_decimate_long_pipe	decimation breaks ties on symmetric meshes differently; both strict and watertight (Rust itself varies this much when the part is turned)
