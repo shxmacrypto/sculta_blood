@@ -198,6 +198,8 @@ priv fn check_out_paths(s: Session, paths: [str]) needs { std.sys.Fs } fails { T
 
 priv fn export_single_path(mut s: Session, p: str, o: ExportOptions, mut images: Vec<(sculta.render.PreviewFormat, Vec<u8>)>) -> str needs { std.sys.Host } fails { ToolError } {
     let path = on_disk(s, p)
+    // The script ran since the first check.
+    check_out_paths(s, [p.clone()])?
     let parent = sculta.cli.parent_dir(path)
     if !parent.is_empty() {
         try { std.sys.Fs.make_dir_all(parent)? } catch {
@@ -217,6 +219,7 @@ priv fn export_single_path(mut s: Session, p: str, o: ExportOptions, mut images:
                 sculta.Error { msg } => tool_error("ERR: $msg")?,
             }
         }
+        check_out_paths(s, [p.clone()])?
         try { sculta.cli.write_file(path, bytes.clone())? } catch { sculta.Error { msg } => tool_error<()>("ERR: $msg")? }
         s.scene.mark_rendered()
         let side = sculta.render.preview_size(o.size)
@@ -376,6 +379,7 @@ priv fn tx(mut s: Session, args: sculta.cli.Json) -> str fails { ToolError } {
             let fresh = s.scene.fresh_with_same_cache()
             s.scene = move fresh
             s.scene.set_fs_import_roots(s.roots)
+            s.scene.output_roots = s.roots.clone()
             s.scene.allow_fs_import = allow
             s.scene.set_script_dir(s.base_dir)
             "OK scene reset"

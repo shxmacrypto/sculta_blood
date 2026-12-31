@@ -39,11 +39,15 @@ priv fn parse_setup(args: [str]) -> Setup needs { std.sys.Stdio, std.sys.Env } f
             o.max_faces = .Some(limit("--max-faces", arg[12..arg.len()])?)
         } else if arg.starts_with("--max-import-bytes=") {
             o.max_bytes = .Some(limit("--max-import-bytes", arg[19..arg.len()])?)
+        } else if arg == sculta.cli.TIME_FLAG {
+            step = 2
         } else if arg == "--no-fs" {
             o.no_fs = true
         }
         i += step
     }
+    // The supervisor keeps the time; a bad limit must stop the server here.
+    if (try sculta.cli.time_limit(args, std.sys.Env.var(sculta.cli.TIME_VAR), 0)) is .Err(e) { sculta.cli.die<u8>(2, e.msg)? }
     o.log = log_path(args, std.sys.Env.var("SCULTA_MCP_LOG"))
     o
 }
@@ -95,6 +99,7 @@ priv fn prepare(args: Vec<str>) -> (Session, Option<str>) needs { std.sys.Host }
     let cache = std.sys.Env.var("SCULTA_OP_CACHE") ?? ""
     if cache != "0" { s.scene.enable_op_cache(OP_CACHE_BYTES) }
     s.scene.set_fs_import_roots(s.roots)
+    s.scene.output_roots = s.roots.clone()
     s.scene.set_script_dir(s.base_dir)
     if o.no_fs { s.scene.allow_fs_import = false }
     sculta.cli.apply_import_limits(mut s.scene, o.max_bytes, o.max_faces)
@@ -124,7 +129,7 @@ priv struct Journal {
 }
 
 /// The input cut into lines, none longer than a frame may be.
-priv struct Frames {
+struct Frames {
     /// The line being collected.
     pending: std.bytes.Bytes
     /// The last read, and how much of it is used.
@@ -134,19 +139,21 @@ priv struct Frames {
     too_long: bool = false
     eof: bool = false
     /// The longest line, its end included.
-    most: u64 = MAX_FRAME_BYTES
+    most: u64
 }
 
-priv enum Frame {
+enum Frame {
     Line { text: str },
     TooLong,
+    /// A line that is not UTF-8.
+    NotText,
     End,
 }
 
-priv fn frames() -> Frames { Frames { pending: std.bytes.Bytes.new(), chunk: std.bytes.Bytes.with_capacity(65536) } }
+fn frames(most: u64) -> Frames { Frames { pending: std.bytes.Bytes.new(), chunk: std.bytes.Bytes.with_capacity(65536), most } }
 
-/// The next line, trimmed and possibly empty. `End` also for input that is not UTF-8.
-priv fn next_frame(mut f: Frames) -> Frame needs { std.sys.Stdio } {
+/// The next line, trimmed and possibly empty.
+fn next_frame(mut f: Frames) -> Frame needs { std.sys.Stdio } {
     loop {
         let data = f.chunk.view_of()
         let start = f.at
@@ -183,22 +190,30 @@ priv fn take_frame(mut f: Frames) -> Frame {
         f.too_long = false
         return .TooLong
     }
-    let text = try { f.pending.to_str()? } catch { std.Malformed { .. } => return .End }
+    let text = try { f.pending.to_str()? } catch {
+        std.Malformed { .. } => {
+            f.pending.clear()
+            return .NotText
+        },
+    }
     let line: str = text.trim().clone()
     f.pending.clear()
     .Line { text: line }
 }
+
+priv fn not_text_reply() -> str { error_reply("null", PARSE_ERROR, "parse error: invalid UTF-8") }
 
 priv fn too_long_reply() -> str { error_reply("null", INVALID_REQUEST, "request exceeds $MAX_FRAME_BYTES-byte frame limit") }
 
 /// Serve requests in this process until the input ends or the reader goes away.
 priv fn run(mut s: Session, log: Option<str>) needs { std.sys.Host } fails { sculta.cli.Exit } {
     let journal = Journal { path: log.clone() }
-    let input = frames()
+    let input = frames(MAX_FRAME_BYTES)
     loop {
         match next_frame(mut input) {
             .Line { text } => { if !handle_line(mut s, mut journal, text)? { return } },
             .TooLong => { if !sculta.cli.out_line(too_long_reply())? { return } },
+            .NotText => { if !sculta.cli.out_line(not_text_reply())? { return } },
             .End => return,
         }
     }
@@ -232,6 +247,7 @@ pub fn respond_to(mut s: Session, req: sculta.cli.Json) -> Option<str> needs { s
 }
 
 priv fn respond(mut s: Session, mut journal: Journal, req: sculta.cli.Json) -> Option<str> needs { std.sys.Host } {
+    if !req.is_object() { return .Some(error_reply("null", INVALID_REQUEST, "invalid request: expected a JSON object")) }
     let .Some(id_value) = req.member("id") else { return .None }
     let id = sculta.cli.json_text(id_value.to_owned())
     let method = sculta.cli.str_at(req, "method") ?? ""

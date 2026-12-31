@@ -101,8 +101,9 @@ priv fn check_out(args: sculta.cli.Json, roots: [str]) needs { std.sys.Fs } fail
 }
 
 /// Write `scene` where the arguments say, if they do.
-priv fn export_asked(mut scene: sculta.scene.Scene, args: sculta.cli.Json) -> Option<(str, u64)> needs { std.sys.Host } fails { Error } {
+priv fn export_asked(mut scene: sculta.scene.Scene, args: sculta.cli.Json, roots: [str]) -> Option<(str, u64)> needs { std.sys.Host } fails { Error } {
     let .Some(out) = sculta.cli.str_at(args, "out") else { return .None }
+    scene.output_roots = [r.clone() for r in roots]
     let n = export_scene_to_path(mut scene, out, sculta.cli.str_at(args, "view") ?? "iso", sculta.cli.count_at(args, "size") ?? 512)?
     .Some((out, n))
 }
@@ -110,7 +111,7 @@ priv fn export_asked(mut scene: sculta.scene.Scene, args: sculta.cli.Json) -> Op
 priv fn tool_import(args: sculta.cli.Json, roots: [str]) -> str needs { std.sys.Host } fails { Error } {
     check_out(args, roots)?
     let s = import_step_bytes(step_bytes(args, roots)?)?
-    let exported = export_asked(mut s.scene, args)?
+    let exported = export_asked(mut s.scene, args, roots)?
     s.report(exported)
 }
 
@@ -169,7 +170,7 @@ priv fn tool_params(args: sculta.cli.Json, roots: [str]) -> str needs { std.sys.
     if set.is_empty() && sculta.cli.str_at(args, "out") is .None { return params_json(base, [], .None, .None) }
     let bounds = sculta.cli.flag_at(args, "enforce_bounds") ?? true
     let r = eval_with_params_with_roots(script, set, bounds, false, roots)?
-    let exported = export_asked(mut r.scene, args)?
+    let exported = export_asked(mut r.scene, args, roots)?
     params_json(r.schema, diff_params(base, set), .Some(r.scene.part_names()), exported)
 }
 
@@ -276,6 +277,7 @@ pub struct Server {
 
 /// The reply to one request, or nothing for a notification.
 pub fn Server.respond(mut s: Server, req: sculta.cli.Json) -> Option<str> needs { std.sys.Host } {
+    if !req.is_object() { return .Some(error_reply("null", -32600, "Invalid request: expected a JSON object")) }
     let .Some(id_value) = req.member("id") else { return .None }
     let id = sculta.cli.json_text(id_value.to_owned())
     let method = sculta.cli.str_at(req, "method") ?? ""
