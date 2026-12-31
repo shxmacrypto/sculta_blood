@@ -18,7 +18,7 @@ pub fn write_stl_binary_bytes(m: sculta.mesh.PolyMesh) -> Vec<u8> fails { sculta
     let est: u64 = 0
     for f in m.faces { est += std.num.max(f.n.to_u64(), 2) - 2 }
     let out = std.bytes.Bytes.with_capacity(84 + est * 50)
-    out.push_str("sculta-core 0.4 binary STL")
+    sculta.out.text(mut out, "sculta-core 0.4 binary STL")
     while out.len() < 84 { out.push_byte(0) }
     let count: u32 = 0
     let scratch: Vec<u32> = []
@@ -82,9 +82,9 @@ pub fn write_stl_ascii_bytes(m: sculta.mesh.PolyMesh, name: str) -> Vec<u8> fail
         let keep = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
         clean.push_byte(if keep { c.to_u8() } else { '_' })
     }
-    if clean.is_empty() { clean.push_str("sculta") }
+    if clean.is_empty() { sculta.out.text(mut clean, "sculta") }
     let out = std.bytes.Bytes.with_capacity(m.faces.len() * 200 + 64)
-    out.push_str("solid ")
+    sculta.out.text(mut out, "solid ")
     out.push_bytes(clean.view_of())
     out.push_byte('\n')
     let scratch: Vec<u32> = []
@@ -95,19 +95,19 @@ pub fn write_stl_ascii_bytes(m: sculta.mesh.PolyMesh, name: str) -> Vec<u8> fail
         face_triangles(m, fi, mut scratch)
         loop (k: u64 = 0) {
             if k + 2 >= scratch.len() { break }
-            out.push_str("  facet normal ")
+            sculta.out.text(mut out, "  facet normal ")
             push_fixed6_xyz(mut out, n)
-            out.push_str("\n    outer loop\n")
+            sculta.out.text(mut out, "\n    outer loop\n")
             for j in 0..3u64 {
-                out.push_str("      vertex ")
+                sculta.out.text(mut out, "      vertex ")
                 push_coords(mut out, m.verts[fv[scratch[k + j].to_u64()].to_u64()])
                 out.push_byte('\n')
             }
-            out.push_str("    endloop\n  endfacet\n")
+            sculta.out.text(mut out, "    endloop\n  endfacet\n")
             continue(k + 3)
         }
     }
-    out.push_str("endsolid ")
+    sculta.out.text(mut out, "endsolid ")
     out.push_bytes(clean.view_of())
     out.push_byte('\n')
     std.bytes.Bytes.into_vec(move out)

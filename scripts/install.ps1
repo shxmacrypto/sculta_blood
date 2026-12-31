@@ -3,11 +3,13 @@
 #   powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 #
 # Blood on Windows also needs Clang 16+, lld-link, the MSVC C++ Build Tools and the Windows SDK.
-# The user PATH is not changed.
+# The user PATH is not changed. With Python 3 the programs are the smallest ones; -Build fast makes
+# larger ones that run a little faster.
 param(
   [string]$InstallDir = $(if ($env:SCULTA_INSTALL_DIR) { $env:SCULTA_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "Programs\Sculta\bin" }),
   [string[]]$Programs = @("sculta", "sculta-print", "sculta-cad", "sculta-sheet", "sculta-fem"),
-  [string]$Blood = $(if ($env:BLOOD) { $env:BLOOD } else { "blood" })
+  [string]$Blood = $(if ($env:BLOOD) { $env:BLOOD } else { "blood" }),
+  [ValidateSet("small", "fast")][string]$Build = $(if ($env:SCULTA_BUILD) { $env:SCULTA_BUILD } else { "small" })
 )
 $ErrorActionPreference = "Stop"
 
@@ -25,6 +27,16 @@ if ($Found -ne $BloodVersion) {
   throw "Blood $BloodVersion is needed, found $Found ($Releases)"
 }
 
+# "python" may be the Microsoft Store placeholder, so it has to run.
+$Python = $null
+if ($Build -eq "small") {
+  foreach ($p in @("python", "python3", "py")) {
+    if (-not (Get-Command $p -ErrorAction SilentlyContinue)) { continue }
+    try { $answer = & $p -c "import sys; print(sys.version_info >= (3, 8))" } catch { continue }
+    if ($answer -eq "True") { $Python = $p; break }
+  }
+}
+
 $Tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("sculta-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $Tmp | Out-Null
 Push-Location $Root
@@ -35,7 +47,16 @@ try {
     elseif (@("sculta-print", "sculta-cad", "sculta-sheet", "sculta-fem") -contains $name) { $entry = "sculta.$($name.Substring(7)).main" }
     else { throw "unknown program '$name'" }
     Write-Host "sculta: building $name"
-    & $Blood build -o (Join-Path $Tmp "$name.exe") --release $entry
+    $file = Join-Path $Tmp "$name.exe"
+    $small = $false
+    if ($Python) {
+      $env:BLOOD = $Blood
+      & $Python (Join-Path $PSScriptRoot "build_small.py") $entry $file
+      $small = $LASTEXITCODE -eq 0
+    }
+    if ($small) { continue }
+    if ($Build -eq "small") { Write-Host "sculta: the small build did not work here, making a larger one" }
+    & $Blood build -o $file --release $entry
     if ($LASTEXITCODE -ne 0) { throw "building $name failed (exit $LASTEXITCODE)" }
   }
   New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null

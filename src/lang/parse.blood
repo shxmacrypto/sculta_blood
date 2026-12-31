@@ -425,7 +425,7 @@ pub fn Code.finished(c: Code, mark: u64) -> Vec<u32> {
     }
     let out: Vec<u32> = []
     for i in mark..c.nodes.len() { if !inside[i] { out.push(i.to_u32()) } }
-    out.sort_by { a, b => c.nodes[a.to_u64()].tok.cmp(c.nodes[b.to_u64()].tok) }
+    sculta.sort.by(mut out, { a, b => c.nodes[a.to_u64()].tok.cmp(c.nodes[b.to_u64()].tok) })
     out
 }
 

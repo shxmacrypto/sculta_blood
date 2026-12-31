@@ -95,12 +95,12 @@ pub fn extract_uv_features_cached(mesh: sculta.mesh.PolyMesh, angle_deg: f64, fa
             halves.push((sculta.deform.edge_key(l[i], l[(i + 1) % l.len()]), fi))
         }
     }
-    halves.sort_by { a, b =>
+    sculta.sort.by(mut halves, { a, b =>
         match a.0.cmp(b.0) {
             .Equal => a.1.cmp(b.1),
             o => o,
         }
-    }
+    })
     let edges: u64 = 0
     let interior: u64 = 0
     let flat: u64 = 0

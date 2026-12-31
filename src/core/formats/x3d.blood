@@ -13,20 +13,20 @@ priv fn x3d_shape(mut out: std.bytes.Bytes, name: str, m: sculta.mesh.PolyMesh, 
     line(mut out, "    <Group DEF=\"${xml_escape(name)}\">")
     line(mut out, "      <Shape>")
     line(mut out, "        <Appearance><Material diffuseColor=\"${fixed32(c[0], 5)} ${fixed32(c[1], 5)} ${fixed32(c[2], 5)}\" transparency=\"${fixed32(clear, 5)}\"/></Appearance>")
-    out.push_str("        <IndexedFaceSet solid=\"true\" coordIndex=\"")
+    sculta.out.text(mut out, "        <IndexedFaceSet solid=\"true\" coordIndex=\"")
     let first = true
     for fi in 0..m.faces.len() {
         for v in m.loop_of(fi) {
-            if !first { out.push_byte(' ') }
+            if !first { sculta.out.byte(mut out, ' ') }
             first = false
             out.push_u64(v.to_u64())
         }
-        out.push_str(" -1")
+        sculta.out.text(mut out, " -1")
     }
     line(mut out, "\">")
-    out.push_str("          <Coordinate point=\"")
+    sculta.out.text(mut out, "          <Coordinate point=\"")
     for vi in 0..m.verts.len() {
-        if vi > 0 { out.push_byte(' ') }
+        if vi > 0 { sculta.out.byte(mut out, ' ') }
         let v = m.verts[vi]
         push_point(mut out, if yup { zup_to_yup(v) } else { v }, " ")
     }

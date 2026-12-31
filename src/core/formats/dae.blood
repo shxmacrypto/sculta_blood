@@ -36,22 +36,22 @@ priv fn dae_geometry(mut out: std.bytes.Bytes, idx: u64, name: str, m: sculta.me
         for t in m.triangulate_face(fi) { tris.push(t) }
     }
     line(mut out, "    <geometry id=\"geo_$idx\" name=\"${xml_escape(name)}\"><mesh>")
-    out.push_str("      <source id=\"pos_$idx\"><float_array id=\"pos_arr_$idx\" count=\"${m.verts.len() * 3}\">")
+    sculta.out.text(mut out, "      <source id=\"pos_$idx\"><float_array id=\"pos_arr_$idx\" count=\"${m.verts.len() * 3}\">")
     for vi in 0..m.verts.len() {
-        if vi > 0 { out.push_byte(' ') }
+        if vi > 0 { sculta.out.byte(mut out, ' ') }
         let v = m.verts[vi]
         push_point(mut out, if yup { zup_to_yup(v) } else { v }, " ")
     }
     line(mut out, "</float_array>")
     line(mut out, "        <technique_common><accessor source=\"#pos_arr_$idx\" count=\"${m.verts.len()}\" stride=\"3\"><param name=\"X\" type=\"float\"/><param name=\"Y\" type=\"float\"/><param name=\"Z\" type=\"float\"/></accessor></technique_common></source>")
     line(mut out, "      <vertices id=\"verts_$idx\"><input semantic=\"POSITION\" source=\"#pos_$idx\"/></vertices>")
-    out.push_str("      <triangles material=\"mat_$idx\" count=\"${tris.len()}\"><input semantic=\"VERTEX\" source=\"#verts_$idx\" offset=\"0\"/><p>")
+    sculta.out.text(mut out, "      <triangles material=\"mat_$idx\" count=\"${tris.len()}\"><input semantic=\"VERTEX\" source=\"#verts_$idx\" offset=\"0\"/><p>")
     for ti in 0..tris.len() {
-        if ti > 0 { out.push_byte(' ') }
+        if ti > 0 { sculta.out.byte(mut out, ' ') }
         out.push_u64(tris[ti][0].to_u64())
-        out.push_byte(' ')
+        sculta.out.byte(mut out, ' ')
         out.push_u64(tris[ti][1].to_u64())
-        out.push_byte(' ')
+        sculta.out.byte(mut out, ' ')
         out.push_u64(tris[ti][2].to_u64())
     }
     line(mut out, "</p></triangles>")
@@ -287,7 +287,7 @@ priv fn end_tag(mut d: Dae, local: str) fails { sculta.Error } {
             if captured {
                 let (a, b) = trimmed(txt, 0, txt.len())
                 let upper = std.bytes.Bytes.with_capacity(b - a)
-                for c in txt[a..b] { upper.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c }) }
+                for c in txt[a..b] { sculta.out.byte(mut upper, if c >= 'a' && c <= 'z' { c - 32 } else { c }) }
                 d.up_axis = text_of(upper.view_of())
             }
         },
@@ -479,8 +479,8 @@ pub fn read_dae_parts(bytes: [u8]) -> (sculta.units.Unit, bool, Vec<(str, sculta
         if kind == XML_EOF { break }
         if kind == XML_TEXT {
             if !d.text_tag.is_empty() {
-                if d.text.len() > 0 { d.text.push_byte(' ') }
-                d.text.push_str(x.text)
+                if d.text.len() > 0 { sculta.out.byte(mut d.text, ' ') }
+                sculta.out.text(mut d.text, x.text)
             }
         } else if x.is_end {
             end_tag(mut d, x.local().clone())?

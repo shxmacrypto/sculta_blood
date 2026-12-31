@@ -205,7 +205,7 @@ priv fn palette_index(rgba: [u8; 4], mut pal: Vec<[u8; 4]>, mut used: u64, mut m
 }
 
 priv fn push_chunk(mut out: std.bytes.Bytes, id: str, len: u64) {
-    out.push_str(id)
+    sculta.out.text(mut out, id)
     out.push_u32_le(len.to_u32())
     out.push_u32_le(0)
 }
@@ -266,7 +266,7 @@ pub fn write_vox_bytes(m: sculta.mesh.PolyMesh, max_axis: u64) -> Vec<u8> fails 
                 if py < a.y.min(b.y).min(c.y) || py > a.y.max(b.y).max(c.y) { continue }
                 if ray_z_hit(px, py, a, b, c) is .Some(z) { hits.push((z, tri_color[t.to_u64()])) }
             }
-            hits.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+            sculta.sort.by(mut hits, { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } })
             let below: u64 = 0
             for iz in 0..nz {
                 let pz = bb.min.z + (iz.to_f64() + 0.5) * step
@@ -305,7 +305,7 @@ pub fn write_vox_bytes(m: sculta.mesh.PolyMesh, max_axis: u64) -> Vec<u8> fails 
     }
 
     let out = std.bytes.Bytes.with_capacity(1100 + cells.len())
-    out.push_str("VOX ")
+    sculta.out.text(mut out, "VOX ")
     out.push_u32_le(150)
     push_chunk(mut out, "MAIN", 0)
     let children_at = out.len() - 4

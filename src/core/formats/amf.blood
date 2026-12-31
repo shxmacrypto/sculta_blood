@@ -20,11 +20,11 @@ priv fn amf_object(mut out: std.bytes.Bytes, idx: u64, name: str, m: sculta.mesh
     line(mut out, "        <color><r>${fixed32(c[0], 5)}</r><g>${fixed32(c[1], 5)}</g><b>${fixed32(c[2], 5)}</b><a>${fixed32(c[3], 5)}</a></color>")
     for fi in 0..m.faces.len() {
         for t in m.triangulate_face(fi) {
-            out.push_str("        <triangle><v1>")
+            sculta.out.text(mut out, "        <triangle><v1>")
             out.push_u64(t[0].to_u64())
-            out.push_str("</v1><v2>")
+            sculta.out.text(mut out, "</v1><v2>")
             out.push_u64(t[1].to_u64())
-            out.push_str("</v2><v3>")
+            sculta.out.text(mut out, "</v2><v3>")
             out.push_u64(t[2].to_u64())
             line(mut out, "</v3></triangle>")
         }
@@ -240,7 +240,7 @@ priv fn read_amf_xml(src: [u8]) -> (sculta.units.Unit, Vec<(str, sculta.mesh.Pol
         let kind = x.next(src)?
         if kind == XML_EOF { break }
         if kind == XML_TEXT {
-            if !a.text_tag.is_empty() { a.text.push_str(x.text) }
+            if !a.text_tag.is_empty() { sculta.out.text(mut a.text, x.text) }
         } else if x.is_end {
             amf_end(mut a, x.local().clone())?
         } else {

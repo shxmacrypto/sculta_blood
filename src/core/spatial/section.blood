@@ -71,7 +71,7 @@ priv fn cut_segments(mesh: sculta.mesh.PolyMesh, z: f64, min_len: f64) -> Vec<Se
 priv fn count_loops(segs: [Seg], close_tol: f64, match_tol: f64) -> u64 {
     let by_x: Vec<(f64, u32)> = Vec.with_capacity(segs.len())
     for i in 0..segs.len() { by_x.push((segs[i].ax, i.to_u32())) }
-    by_x.sort_by { a, b => match sculta.invariants.total_cmp(a.0, b.0) { .Equal => a.1.cmp(b.1), o => o } }
+    sculta.sort.by(mut by_x, { a, b => match sculta.invariants.total_cmp(a.0, b.0) { .Equal => a.1.cmp(b.1), o => o } })
     let used: Vec<bool> = Vec.filled(segs.len(), false)
     let loops: u64 = 0
     for start in 0..segs.len() {

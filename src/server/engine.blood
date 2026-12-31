@@ -99,10 +99,10 @@ priv fn text_of(data: [u8]) -> str { (try std.text.from_utf8_slice(data)).ok() ?
 
 priv fn response_frame(r: Response) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(r.body.len() + 256)
-    out.push_str("${r.status} ${r.reason.len()} ${r.content_type.len()} ${r.headers.len()} ${r.body.len()}\n")
-    out.push_str(r.reason)
-    out.push_str(r.content_type)
-    out.push_str(r.headers)
+    sculta.out.text(mut out, "${r.status} ${r.reason.len()} ${r.content_type.len()} ${r.headers.len()} ${r.body.len()}\n")
+    sculta.out.text(mut out, r.reason)
+    sculta.out.text(mut out, r.content_type)
+    sculta.out.text(mut out, r.headers)
     out.push_bytes(r.body.view_of())
     out
 }

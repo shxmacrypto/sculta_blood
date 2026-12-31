@@ -237,7 +237,7 @@ priv fn panes(m: sculta.mesh.PolyMesh, normals: [sculta.math.Vec3], glass: [u32]
             }
         }
     }
-    edges.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    sculta.sort.by(mut edges, { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } })
     let parent: Vec<u32> = [i.to_u32() for i in 0..glass.len()]
     let i: u64 = 0
     while i < edges.len() {

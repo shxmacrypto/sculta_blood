@@ -135,7 +135,7 @@ priv fn callouts(mut s: str, cyls: [sculta.features.CylindricalFeature], fits: [
         bores.push(Bore { u: p.x, v: p.y, radius: c.radius, dia: c.diameter })
     }
     if bores.len() == 0 { return }
-    bores.sort_by { a, b => if a.dia != b.dia { order(b.dia, a.dia) } else if a.u != b.u { order(a.u, b.u) } else { order(a.v, b.v) } }
+    sculta.sort.by(mut bores, { a, b => if a.dia != b.dia { order(b.dia, a.dia) } else if a.u != b.u { order(a.u, b.u) } else { order(a.v, b.v) } })
 
     let groups: Vec<BoreGroup> = []
     for b in bores {

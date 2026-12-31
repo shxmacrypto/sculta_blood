@@ -167,7 +167,7 @@ priv fn arrange(segs: [((f64, f64), (f64, f64))], rule: Rule) -> Vec<Vec<(f64, f
     let seen: Map<(u64, u64), bool> = Map.new()
     for i in 0..n {
         let ts = splits[i].clone()
-        ts.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        sculta.sort.by(mut ts, { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
         let a = segs[i].0
         let b = segs[i].1
         for k in 0..ts.len() - 1 {
@@ -182,7 +182,7 @@ priv fn arrange(segs: [((f64, f64), (f64, f64))], rule: Rule) -> Vec<Vec<(f64, f
             }
         }
     }
-    keys.sort()
+    sculta.sort.by(mut keys, { a, b => a.cmp(b) })
 
     let verts = w.verts.clone()
     let edges: Vec<(u64, u64)> = []
@@ -246,7 +246,7 @@ priv fn arrange(segs: [((f64, f64), (f64, f64))], rule: Rule) -> Vec<Vec<(f64, f
             if cleaned.len() >= 3 && signed_area_2d(cleaned).abs() > diag * diag * 1e-10 { loops.push(move cleaned) }
         }
     }
-    loops.sort_by { a, b =>
+    sculta.sort.by(mut loops, { a, b =>
         let x = signed_area_2d(a)
         let y = signed_area_2d(b)
         if (x > 0.0) != (y > 0.0) {
@@ -258,7 +258,7 @@ priv fn arrange(segs: [((f64, f64), (f64, f64))], rule: Rule) -> Vec<Vec<(f64, f
         } else {
             .Equal
         }
-    }
+    })
     loops
 }
 

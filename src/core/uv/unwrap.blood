@@ -95,7 +95,7 @@ priv fn try_split(mesh: sculta.mesh.PolyMesh, prep: Prep, ch: Chart, depth: u64,
 
     let min_child: u64 = if policy.split_min_faces <= 4 { 1 } else { 2 }
     let cuts = cut_candidates(ch, prep.face_a.view_of(), ch_bb, area, fill, depth, min_child)
-    cuts.sort_by { a, b => b.score.cmp(a.score) }
+    sculta.sort.by(mut cuts, { a, b => b.score.cmp(a.score) })
     let gain_limit = ch_bb * policy.split_gain_ratio
     let pad = 0.0050 * std.f64.max(ch.w, ch.h)
     let best: Vec<Pending> = []

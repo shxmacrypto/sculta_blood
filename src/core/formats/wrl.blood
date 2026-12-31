@@ -380,23 +380,23 @@ priv fn wrl_part(mut out: std.bytes.Bytes, name: str, m: sculta.mesh.PolyMesh, y
     line(mut out, "  geometry IndexedFaceSet {")
     line(mut out, "    solid TRUE")
     line(mut out, "    coord Coordinate {")
-    out.push_str("      point [ ")
+    sculta.out.text(mut out, "      point [ ")
     for vi in 0..m.verts.len() {
-        if vi > 0 { out.push_str(", ") }
+        if vi > 0 { sculta.out.text(mut out, ", ") }
         let v = m.verts[vi]
         push_point(mut out, if yup { zup_to_yup(v) } else { v }, " ")
     }
     line(mut out, " ]")
     line(mut out, "    }")
-    out.push_str("    coordIndex [ ")
+    sculta.out.text(mut out, "    coordIndex [ ")
     let first = true
     for fi in 0..m.faces.len() {
         for v in m.loop_of(fi) {
-            if !first { out.push_str(", ") }
+            if !first { sculta.out.text(mut out, ", ") }
             first = false
             out.push_u64(v.to_u64())
         }
-        out.push_str(", -1")
+        sculta.out.text(mut out, ", -1")
     }
     line(mut out, " ]")
     line(mut out, "  }")

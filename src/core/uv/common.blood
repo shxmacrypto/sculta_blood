@@ -61,7 +61,7 @@ pub fn edge_links(m: sculta.mesh.PolyMesh, faces: [u64]) -> Vec<Kv> {
         let l = m.loop_of(faces[i])
         for c in 0..l.len() { out.push(Kv { k: sculta.deform.edge_key(l[c], l[(c + 1) % l.len()]), v: i }) }
     }
-    out.sort()
+    sculta.sort.by(mut out, { a, b => a.cmp(b) })
     out
 }
 
@@ -98,7 +98,7 @@ pub fn Prep.new(m: sculta.mesh.PolyMesh) -> Prep {
         }
         i = j
     }
-    pairs.sort()
+    sculta.sort.by(mut pairs, { a, b => a.cmp(b) })
     let nbrs: Vec<Vec<u64>> = Vec.with_capacity(nf)
     for _ in 0..nf { nbrs.push([]) }
     for i in 0..pairs.len() {

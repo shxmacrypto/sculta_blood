@@ -21,7 +21,7 @@ pub fn PolyMesh.add_intent(mut m: PolyMesh, intent: str) fails { sculta.Error } 
     }
     if m.intents.contains(norm) { return }
     m.intents.push(norm)
-    m.intents.sort()
+    sculta.sort.by(mut m.intents, { a, b => a.cmp(b) })
 }
 
 /// A range long enough to divide by: finite and above the rounding noise of its coordinates.
@@ -415,7 +415,7 @@ pub fn PolyMesh.symmetric_positions(m: PolyMesh, selected: [u64], axis: u32, thr
     let vs: [sculta.math.Vec3] = m.verts
     // Vertices by height, so that each partner search only visits a slab of the mesh.
     let by_height: Vec<(f64, u64)> = [(vs[i].at(slot), i) for i in 0..nv]
-    by_height.sort_by { a, b => if a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) { std.Ordering.Less } else { std.Ordering.Greater } }
+    sculta.sort.by(mut by_height, { a, b => if a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) { std.Ordering.Less } else { std.Ordering.Greater } })
     let out: Vec<sculta.math.Vec3> = Vec.with_capacity(selected.len())
     for v in selected {
         let p = vs[v]

@@ -1,0 +1,71 @@
+/// One stable sort for the whole program. `std.Vec.sort_by` is compiled again for every comparison
+/// (about 5 KB each); here only a small comparison and the final reordering are.
+namespace sculta.sort
+
+/// Sorts `v` by `cmp` and keeps equal items in their order.
+@inline pub fn by<T>(mut v: [T], cmp: (T, T) -> std.Ordering) {
+    let n = v.len()
+    if n < 2 { return }
+    let w: Vec<u32> = Vec.filled(2 * n, 0)
+    order(mut w, n, { i, j => cmp(v[i.to_u64()], v[j.to_u64()]) is .Greater })
+    place(mut v, w)
+}
+
+/// Moves item `from[i]` to place `i` with swaps.
+@inline(never) priv fn place<T>(mut xs: [T], from: [u32]) {
+    for i in 0..xs.len() {
+        let j = from[i].to_u64()
+        while j < i { j = from[j].to_u64() }
+        if j != i { xs.swap(i, j) }
+    }
+}
+
+/// Writes the sorted order of `0..n` to `w[0..n]`; `w[n..2 * n]` is scratch. `after(i, j)` tells
+/// whether item `i` must come after item `j`.
+@overflow(wrap) @inline(never) pub fn order(mut w: [u32], n: u64, after: (u32, u32) -> bool) {
+    for i in 0..n { w[i] = i.to_u32() }
+    let lo: u64 = 0
+    while lo < n {
+        let hi = std.num.min(lo + 8, n)
+        for i in lo + 1..hi {
+            let cur = w[i]
+            let j = i
+            while j > lo && after(w[j - 1], cur) {
+                w[j] = w[j - 1]
+                j -= 1
+            }
+            w[j] = cur
+        }
+        lo = hi
+    }
+    let size: u64 = 8
+    while size < n {
+        let at: u64 = 0
+        while at + size < n {
+            let mid = at + size
+            let end = std.num.min(mid + size, n)
+            // Runs that already follow each other need no merge.
+            if after(w[mid - 1], w[mid]) {
+                for i in at..mid { w[n + i] = w[i] }
+                let (a, b, k) = (at, mid, at)
+                while a < mid && b < end {
+                    if after(w[n + a], w[b]) {
+                        w[k] = w[b]
+                        b += 1
+                    } else {
+                        w[k] = w[n + a]
+                        a += 1
+                    }
+                    k += 1
+                }
+                while a < mid {
+                    w[k] = w[n + a]
+                    a += 1
+                    k += 1
+                }
+            }
+            at = end
+        }
+        size *= 2
+    }
+}

@@ -99,11 +99,11 @@ priv fn Scene.lint_contacts(
     mut out: Vec<sculta.invariants.LintFinding>,
     mut fresh: Vec<((u64, u64), (sculta.spatial.ContactKind, f64))>,
 ) -> Vec<sculta.spatial.PartContact> {
-    placed.sort_by { a, b =>
+    sculta.sort.by(mut placed, { a, b =>
         let ka = order_key(a.bounds.min.x)
         let kb = order_key(b.bounds.min.x)
         if ka < kb { .Less } else if kb < ka { .Greater } else { by_name(a.name, b.name) }
-    }
+    })
     let all = sculta.math.Aabb.empty()
     for p in placed {
         all.include(p.bounds.min)
@@ -145,10 +145,10 @@ priv fn Scene.lint_contacts(
             break
         }
     }
-    pairs.sort_by { a, b =>
+    sculta.sort.by(mut pairs, { a, b =>
         let first = by_name(placed[a.0].name, placed[b.0].name)
         if first == .Equal { by_name(placed[a.1].name, placed[b.1].name) } else { first }
-    }
+    })
     let views: Vec<MeshView> = []
     let trees: Vec<sculta.spatial.ContactAccel> = []
     let contacts: Vec<sculta.spatial.PartContact> = []

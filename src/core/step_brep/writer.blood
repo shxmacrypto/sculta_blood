@@ -12,7 +12,7 @@ priv fn push_fixed(mut out: std.bytes.Bytes, v: f64, digits: u64) {
     if !(a < 9e18) {
         let s = ""
         s.push_f64_ties_even(v, digits.to_u8())
-        out.push_str(s)
+        sculta.out.text(mut out, s)
         return
     }
     let unit: u64 = 1
@@ -48,7 +48,7 @@ priv fn push_fixed(mut out: std.bytes.Bytes, v: f64, digits: u64) {
         buf[pos] = (whole % 10).to_u8() + '0'
         whole /= 10
     }
-    if v.to_bits() >> 63 == 1 { out.push_byte('-') }
+    if v.to_bits() >> 63 == 1 { sculta.out.byte(mut out, '-') }
     out.push_bytes(buf[pos..32])
 }
 
@@ -59,15 +59,15 @@ priv fn push_name(mut out: std.bytes.Bytes, name: str) {
         let c = name.byte(i)
         // U+0080 to U+009F are control characters too: C2 80 to C2 9F in UTF-8.
         if after_c2 {
-            if c < 0xA0 { out.push_byte('_') } else {
-                out.push_byte(0xC2)
-                out.push_byte(c)
+            if c < 0xA0 { sculta.out.byte(mut out, '_') } else {
+                sculta.out.byte(mut out, 0xC2)
+                sculta.out.byte(mut out, c)
             }
             after_c2 = false
         } else if c == 0xC2 {
             after_c2 = true
         } else {
-            out.push_byte(if c == '\'' || c < 0x20 || c == 0x7F { '_' } else { c })
+            sculta.out.byte(mut out, if c == '\'' || c < 0x20 || c == 0x7F { '_' } else { c })
         }
     }
 }
@@ -97,8 +97,8 @@ priv fn text(mut w: Writer, fmt: str, refs: [u64], nums: [f64], name: str) {
                 }
             }
             for k in r..end {
-                if k > r { w.out.push_byte(',') }
-                w.out.push_byte('#')
+                if k > r { sculta.out.byte(mut w.out, ',') }
+                sculta.out.byte(mut w.out, '#')
                 w.out.push_u64(refs[k])
             }
             r = end
@@ -111,11 +111,11 @@ priv fn text(mut w: Writer, fmt: str, refs: [u64], nums: [f64], name: str) {
 priv fn put(mut w: Writer, fmt: str, refs: [u64], nums: [f64], name: str) -> u64 {
     let id = w.next_id
     w.next_id += 1
-    w.out.push_byte('#')
+    sculta.out.byte(mut w.out, '#')
     w.out.push_u64(id)
-    w.out.push_byte('=')
+    sculta.out.byte(mut w.out, '=')
     text(mut w, fmt, refs, nums, name)
-    w.out.push_str(";\n")
+    sculta.out.text(mut w.out, ";\n")
     id
 }
 
@@ -124,15 +124,15 @@ priv fn ent(mut w: Writer, fmt: str, refs: [u64]) -> u64 { put(mut w, fmt, refs,
 priv fn triple(mut w: Writer, keyword: str, p: sculta.math.Vec3) -> u64 {
     let id = w.next_id
     w.next_id += 1
-    w.out.push_byte('#')
+    sculta.out.byte(mut w.out, '#')
     w.out.push_u64(id)
-    w.out.push_str(keyword)
+    sculta.out.text(mut w.out, keyword)
     for i in 0..3 {
         let x = p.at(i)
-        if i > 0 { w.out.push_byte(',') }
+        if i > 0 { sculta.out.byte(mut w.out, ',') }
         push_fixed(mut w.out, if x.abs() < 1e-13 { 0.0 } else { x }, 8)
     }
-    w.out.push_str("));\n")
+    sculta.out.text(mut w.out, "));\n")
     id
 }
 

@@ -286,7 +286,7 @@ pub fn fill_inside(mut rows: Vec<Vec<Hit>>, ox: f64, h: f64, nx: u64, ny: u64, n
         for iy in 1..ny - 1 {
             let row = iz * ny + iy
             if rows[row].len() < 2 { continue }
-            rows[row].sort_by { a, b => if a.at < b.at { Ordering.Less } else if a.at > b.at { Ordering.Greater } else { Ordering.Equal } }
+            sculta.sort.by(mut rows[row], { a, b => if a.at < b.at { Ordering.Less } else if a.at > b.at { Ordering.Greater } else { Ordering.Equal } })
             let winding: i64 = 0
             for k in 0..rows[row].len() - 1 {
                 winding += rows[row][k].step

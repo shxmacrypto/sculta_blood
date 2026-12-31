@@ -16,7 +16,7 @@ priv fn round_key(v: f64, scale: f64) -> i64 {
 
 priv fn push_obj_records(mut out: std.bytes.Bytes, m: sculta.mesh.PolyMesh, yup: bool, mut off: ObjOffsets) {
     for p in m.verts {
-        out.push_str("v ")
+        sculta.out.text(mut out, "v ")
         push_fixed6_xyz(mut out, if yup { sculta.math.v3(p.x, p.z, -p.y) } else { p })
         out.push_byte('\n')
     }
@@ -39,7 +39,7 @@ priv fn push_obj_records(mut out: std.bytes.Bytes, m: sculta.mesh.PolyMesh, yup:
                     vt_map.insert(key, vt_count)
                     corner_vt.push(vt_count)
                     vt_count += 1
-                    out.push_str("vt ")
+                    sculta.out.text(mut out, "vt ")
                     push_fixed6(mut out, u.to_f64())
                     out.push_byte(' ')
                     push_fixed6(mut out, v.to_f64())
@@ -74,7 +74,7 @@ priv fn push_obj_records(mut out: std.bytes.Bytes, m: sculta.mesh.PolyMesh, yup:
             if id == vn_count {
                 vn_map.insert(key, vn_count)
                 vn_count += 1
-                out.push_str("vn ")
+                sculta.out.text(mut out, "vn ")
                 push_fixed6_xyz(mut out, n)
                 out.push_byte('\n')
             }
@@ -119,7 +119,7 @@ pub fn write_obj_bytes(m: sculta.mesh.PolyMesh) -> Vec<u8> fails { sculta.Error 
 /// Wavefront OBJ with corner normals and, when present, UVs. `yup` maps (x, y, z) to (x, z, -y).
 pub fn write_obj_bytes_with_yup(m: sculta.mesh.PolyMesh, yup: bool) -> Vec<u8> fails { sculta.Error } {
     let out = std.bytes.Bytes.with_capacity(m.verts.len() * 64 + m.faces.len() * 32 + 64)
-    out.push_str(if yup { "# Exported by sculta-core 0.4\n# up: Y\n" } else { "# Exported by sculta-core 0.4\n# up: Z\n" })
+    sculta.out.text(mut out, if yup { "# Exported by sculta-core 0.4\n# up: Y\n" } else { "# Exported by sculta-core 0.4\n# up: Z\n" })
     let off = ObjOffsets {}
     push_obj_records(mut out, m, yup, mut off)
     std.bytes.Bytes.into_vec(move out)
@@ -138,11 +138,11 @@ pub fn write_scene_obj_bytes_with_yup(parts: [(str, view sculta.mesh.PolyMesh)],
     }
     if total_v == 0 || total_f == 0 { fail sculta.Error { msg: "scene had no non-empty meshes to export" } }
     let out = std.bytes.Bytes.with_capacity(total_v * 64 + total_f * 32 + parts.len() * 24 + 64)
-    out.push_str(if yup { "# Exported by sculta-core 0.4 (multi-object scene)\n# up: Y\n" } else { "# Exported by sculta-core 0.4 (multi-object scene)\n# up: Z\n" })
+    sculta.out.text(mut out, if yup { "# Exported by sculta-core 0.4 (multi-object scene)\n# up: Y\n" } else { "# Exported by sculta-core 0.4 (multi-object scene)\n# up: Z\n" })
     let off = ObjOffsets {}
     for i in 0..parts.len() {
         if parts[i].1.verts.len() == 0 || parts[i].1.faces.len() == 0 { continue }
-        out.push_str("o ")
+        sculta.out.text(mut out, "o ")
         push_object_name(mut out, parts[i].0)
         out.push_byte('\n')
         push_obj_records(mut out, parts[i].1, yup, mut off)
@@ -152,7 +152,7 @@ pub fn write_scene_obj_bytes_with_yup(parts: [(str, view sculta.mesh.PolyMesh)],
 
 priv fn push_object_name(mut out: std.bytes.Bytes, name: str) {
     if name.len() == 0 {
-        out.push_str("part")
+        sculta.out.text(mut out, "part")
         return
     }
     for i in 0..name.len() {

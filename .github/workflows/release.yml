@@ -1,6 +1,6 @@
 name: Release binaries
 
-# Builds every program with Blood on each system. Archives are attached only when a maintainer
+# Builds every program with Blood on each system, with the small build of scripts/build_small.py. Archives are attached only when a maintainer
 # publishes a GitHub release; a manual run keeps them as workflow artifacts.
 
 on:

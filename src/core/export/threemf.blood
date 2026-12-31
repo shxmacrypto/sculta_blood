@@ -10,25 +10,25 @@ priv fn start_3mf(unit: sculta.units.Unit, capacity: u64) -> sculta.codecs.ZipWr
     z.add("[Content_Types].xml", std.bytes.of_str(CONTENT_TYPES).view_of())
     z.add("_rels/.rels", std.bytes.of_str(RELS).view_of())
     z.start_entry(MODEL_NAME)
-    z.out.push_str(r#"<?xml version="1.0" encoding="UTF-8"?><model unit=""#)
-    z.out.push_str(unit.threemf_name())
-    z.out.push_str(r#"" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources>"#)
+    sculta.out.text(mut z.out, r#"<?xml version="1.0" encoding="UTF-8"?><model unit=""#)
+    sculta.out.text(mut z.out, unit.threemf_name())
+    sculta.out.text(mut z.out, r#"" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources>"#)
     z
 }
 
 /// The `<mesh>` element of one object, coordinates unscaled.
 priv fn push_3mf_mesh(mut out: std.bytes.Bytes, m: sculta.mesh.PolyMesh) {
-    out.push_str("<mesh><vertices>")
+    sculta.out.text(mut out, "<mesh><vertices>")
     for p in m.verts {
-        out.push_str(r#"<vertex x=""#)
+        sculta.out.text(mut out, r#"<vertex x=""#)
         push_fixed6(mut out, p.x)
-        out.push_str(r#"" y=""#)
+        sculta.out.text(mut out, r#"" y=""#)
         push_fixed6(mut out, p.y)
-        out.push_str(r#"" z=""#)
+        sculta.out.text(mut out, r#"" z=""#)
         push_fixed6(mut out, p.z)
-        out.push_str(r#""/>"#)
+        sculta.out.text(mut out, r#""/>"#)
     }
-    out.push_str("</vertices><triangles>")
+    sculta.out.text(mut out, "</vertices><triangles>")
     let scratch: Vec<u32> = []
     for fi in 0..m.faces.len() {
         let fv = m.loop_of(fi)
@@ -36,17 +36,17 @@ priv fn push_3mf_mesh(mut out: std.bytes.Bytes, m: sculta.mesh.PolyMesh) {
         face_triangles(m, fi, mut scratch)
         loop (k: u64 = 0) {
             if k + 2 >= scratch.len() { break }
-            out.push_str(r#"<triangle v1=""#)
+            sculta.out.text(mut out, r#"<triangle v1=""#)
             out.push_u64(fv[scratch[k].to_u64()].to_u64())
-            out.push_str(r#"" v2=""#)
+            sculta.out.text(mut out, r#"" v2=""#)
             out.push_u64(fv[scratch[k + 1].to_u64()].to_u64())
-            out.push_str(r#"" v3=""#)
+            sculta.out.text(mut out, r#"" v3=""#)
             out.push_u64(fv[scratch[k + 2].to_u64()].to_u64())
-            out.push_str(r#""/>"#)
+            sculta.out.text(mut out, r#""/>"#)
             continue(k + 3)
         }
     }
-    out.push_str("</triangles></mesh>")
+    sculta.out.text(mut out, "</triangles></mesh>")
 }
 
 /// Text for an XML attribute; control characters become spaces.
@@ -55,23 +55,23 @@ priv fn push_xml_escaped(mut out: std.bytes.Bytes, s: str) {
     while i < s.len() {
         let c = s.byte(i)
         if c == '&' {
-            out.push_str("&amp;")
+            sculta.out.text(mut out, "&amp;")
         } else if c == '<' {
-            out.push_str("&lt;")
+            sculta.out.text(mut out, "&lt;")
         } else if c == '>' {
-            out.push_str("&gt;")
+            sculta.out.text(mut out, "&gt;")
         } else if c == '"' {
-            out.push_str("&quot;")
+            sculta.out.text(mut out, "&quot;")
         } else if c == '\'' {
-            out.push_str("&apos;")
+            sculta.out.text(mut out, "&apos;")
         } else if c < 32 || c == 127 {
-            out.push_byte(' ')
+            sculta.out.byte(mut out, ' ')
         } else if c == 0xc2 && i + 1 < s.len() && s.byte(i + 1) <= 0x9f {
             // U+0080..U+009F are control characters too.
-            out.push_byte(' ')
+            sculta.out.byte(mut out, ' ')
             i += 1
         } else {
-            out.push_byte(c)
+            sculta.out.byte(mut out, c)
         }
         i += 1
     }
@@ -88,9 +88,9 @@ pub fn write_3mf_bytes(m: sculta.mesh.PolyMesh) -> Vec<u8> fails { sculta.Error 
 pub fn write_3mf_bytes_with_unit(m: sculta.mesh.PolyMesh, unit: sculta.units.Unit) -> Vec<u8> fails { sculta.Error } {
     if m.faces.len() == 0 || m.verts.len() == 0 { fail sculta.Error { msg: "cannot export empty mesh to 3MF" } }
     let z = start_3mf(unit, m.verts.len() * 54 + m.corners.len() * 42)
-    z.out.push_str(r#"<object id="1" type="model">"#)
+    sculta.out.text(mut z.out, r#"<object id="1" type="model">"#)
     push_3mf_mesh(mut z.out, m)
-    z.out.push_str(r#"</object></resources><build><item objectid="1"/></build></model>"#)
+    sculta.out.text(mut z.out, r#"</object></resources><build><item objectid="1"/></build></model>"#)
     finish_3mf(move z)
 }
 
@@ -106,21 +106,21 @@ pub fn write_scene_3mf_bytes_with_unit(parts: [(str, view sculta.mesh.PolyMesh)]
     if used.len() == 0 { fail sculta.Error { msg: "cannot export empty scene to 3MF" } }
     let z = start_3mf(unit, size)
     for k in 0..used.len() {
-        z.out.push_str(r#"<object id=""#)
+        sculta.out.text(mut z.out, r#"<object id=""#)
         z.out.push_u64(k + 1)
-        z.out.push_str(r#"" name=""#)
+        sculta.out.text(mut z.out, r#"" name=""#)
         push_xml_escaped(mut z.out, parts[used[k]].0)
-        z.out.push_str(r#"" type="model">"#)
+        sculta.out.text(mut z.out, r#"" type="model">"#)
         push_3mf_mesh(mut z.out, parts[used[k]].1)
-        z.out.push_str("</object>")
+        sculta.out.text(mut z.out, "</object>")
     }
-    z.out.push_str("</resources><build>")
+    sculta.out.text(mut z.out, "</resources><build>")
     for k in 0..used.len() {
-        z.out.push_str(r#"<item objectid=""#)
+        sculta.out.text(mut z.out, r#"<item objectid=""#)
         z.out.push_u64(k + 1)
-        z.out.push_str(r#""/>"#)
+        sculta.out.text(mut z.out, r#""/>"#)
     }
-    z.out.push_str("</build></model>")
+    sculta.out.text(mut z.out, "</build></model>")
     finish_3mf(move z)
 }
 
