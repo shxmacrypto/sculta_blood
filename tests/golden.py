@@ -18,6 +18,7 @@ import argparse
 import concurrent.futures
 import json
 import math
+import os
 import pathlib
 import re
 import subprocess
@@ -98,6 +99,26 @@ def same(a: object, b: object) -> bool:
     return a == b
 
 
+def first_gap(a: object, b: object, where: str = "") -> str:
+    """The first place where two answers differ, in a few words."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        for k in sorted(a.keys() | b.keys()):
+            if k not in a or k not in b:
+                return f"{where}.{k}: only {'expected' if k in a else 'got'}"
+            if not same(a[k], b[k]):
+                return first_gap(a[k], b[k], f"{where}.{k}")
+    if isinstance(a, list) and isinstance(b, list) and len(a) == len(b):
+        for i, (x, y) in enumerate(zip(a, b)):
+            if not same(x, y):
+                return first_gap(x, y, f"{where}[{i}]")
+    if isinstance(a, str) and isinstance(b, str):
+        for x, y in zip(a.splitlines(), b.splitlines()):
+            if x != y:
+                at = max(0, next((i for i, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y))) - 20)
+                return f"{where}: {x[at:at + 70]!r} -> {y[at:at + 70]!r}"
+    return f"{where}: {str(a)[:70]} -> {str(b)[:70]}"
+
+
 def run_all(program: str, names: list[str], paths: dict[str, pathlib.Path]) -> dict[str, dict]:
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         return dict(zip(names, pool.map(lambda n: answer(program, paths[n]), names)))
@@ -146,8 +167,14 @@ def main() -> int:
 
     got = run_all(program, names, paths)
     wrong = [n for n in names if n not in expected or not same(comparable(expected[n]), comparable(got[n]))]
+    notes = []
     for name in wrong:
-        print(f"DIFFERS {name}")
+        gap = first_gap(comparable(expected[name]), comparable(got[name])) if name in expected else "no recorded answer"
+        notes.append(f"{name} {gap}")
+        print(f"DIFFERS {notes[-1]}")
+    if wrong and os.environ.get("GITHUB_ACTIONS"):
+        text = f"{len(wrong)} of {len(names)} differ\n" + "\n".join(notes[:40])
+        print("::error title=Golden answers::" + text.replace("%", "%25").replace("\r", "").replace("\n", "%0A"))
     print(f"{len(names)} scripts, {len(wrong)} differ, {len([n for n in names if n in listed])} listed differences")
     return 1 if wrong else 0
 

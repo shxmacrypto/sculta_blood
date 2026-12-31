@@ -54,9 +54,11 @@ jobs:
         shell: bash
         run: python tests/golden.py
       - name: Documentation commands
+        if: ${{ !cancelled() }}
         shell: bash
         run: python tests/docs_commands.py --bin out
       - name: Python client
+        if: ${{ !cancelled() }}
         shell: bash
         run: python python/tests/test_sculta_api.py
       - name: Size report
