@@ -410,6 +410,19 @@ priv fn ear_clip_hole(verts: [sculta.math.Vec3], ring: [u32], blocked: Set<u64>)
 
 @inline priv fn flat(p: sculta.math.Vec3, u: sculta.math.Vec3, v: sculta.math.Vec3) -> (f64, f64) { (p.dot(u), p.dot(v)) }
 
+priv fn simple_faces(mesh: sculta.mesh.PolyMesh) -> bool {
+    for fi in 0..mesh.faces.len() {
+        let l = mesh.loop_of(fi)
+        if l.len() < 3 { return false }
+        for i in 0..l.len() {
+            for j in i + 1..l.len() {
+                if l[i] == l[j] { return false }
+            }
+        }
+    }
+    true
+}
+
 /// Heal a dirty, open, inconsistently wound or cracked mesh while preserving sharp edges.
 pub fn repair_mesh(mesh: sculta.mesh.PolyMesh, opts: RepairOptions) -> (sculta.mesh.PolyMesh, RepairReport) {
     let before = sculta.invariants.MeshInvariants.compute(mesh)
@@ -508,6 +521,18 @@ pub fn repair_mesh(mesh: sculta.mesh.PolyMesh, opts: RepairOptions) -> (sculta.m
     out.corners = corners
 
     let after = sculta.invariants.MeshInvariants.compute(out)
+    // A large weld or T-junction reach can tear a closed mesh apart: a closed input then comes
+    // back as it was, with nothing reported as repaired.
+    if before.watertight && !after.watertight && simple_faces(mesh) {
+        return (mesh.clone(), RepairReport {
+            watertight_before: true,
+            watertight_after: true,
+            non_manifold_before: before.non_manifold_edges,
+            non_manifold_after: before.non_manifold_edges,
+            boundary_before: before.boundary_edges,
+            boundary_after: before.boundary_edges,
+        })
+    }
     rep.watertight_after = after.watertight
     rep.non_manifold_after = after.non_manifold_edges
     rep.boundary_after = after.boundary_edges

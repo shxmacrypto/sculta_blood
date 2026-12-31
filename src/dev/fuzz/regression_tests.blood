@@ -69,3 +69,9 @@ test "regression repair 4800: faces left doubled by splitting are dropped" {
     assert findings(4, 4954, 1) == []
     assert findings(4, 10844, 1) == []
 }
+
+test "regression repair 25212, 67508 and 106048: repairing a repaired mesh never opens it" {
+    assert findings(4, 25212, 1) == []
+    assert findings(4, 67508, 1) == []
+    assert findings(4, 106048, 1) == []
+}
