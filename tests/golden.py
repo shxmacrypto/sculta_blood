@@ -33,6 +33,10 @@ TIMING = re.compile(r"\[\d+(\.\d+)?(ms|s|us)\]")
 # The two programs triangulate flat regions differently, so counts of vertices,
 # faces and edges are not compared. Neither is the order of report lines.
 COUNTS = ("verts", "faces", "edges", "tris", "triangles", "tags", "tag_counts")
+# Each system words a missing file its own way.
+MISSING = re.compile(
+    r"(?:The system cannot find the (?:file|path) specified\.|No such file or directory) \(os error [23]\)"
+)
 TEXT_COUNTS = re.compile(r"\b[VF]=\d+ |(?<=\w)\(\d+\)")
 
 
@@ -46,8 +50,9 @@ def comparable(value: object, key: str = "") -> object:
         return {k: comparable(v, k) for k, v in value.items() if k not in COUNTS}
     if isinstance(value, list):
         return [comparable(v, key) for v in value]
-    if isinstance(value, str) and key in ("text", "out"):
-        return clean_text(value)
+    if isinstance(value, str):
+        value = MISSING.sub("(no such file)", value)
+        return clean_text(value) if key in ("text", "out") else value
     return value
 
 

@@ -48,8 +48,8 @@ jobs:
         if: runner.os == 'Windows'
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -InstallDir out
-      # The answers of the original program, recorded in tests/golden. Recorded and checked on
-      # Windows only so far: this step has not run on Linux or macOS.
+      # The answers of the original program, recorded in tests/golden. Recorded on
+      # Windows; a missing file is worded differently on each system and compares as equal.
       - name: Golden answers
         shell: bash
         run: python tests/golden.py
