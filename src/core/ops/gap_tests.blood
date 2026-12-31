@@ -1,0 +1,29 @@
+namespace sculta.ops
+
+priv fn refused(r: Result<sculta.mesh.PolyMesh, sculta.Error>) -> bool { r.is_err() }
+
+test "a size that is not finite fails in the kernel itself" {
+    let slab = sculta.primitives.make_box(3.0, 2.0, 0.5, 1)
+    let top = sculta.selector.FaceSelector.parse_simple("top")?
+    let up = sculta.math.v3(0.0, 0.0, 1.0)
+    assert !refused(try bevel_edges(slab, .All, 0.1, 1, 2))
+    assert !refused(try decimate_mesh(slab, 0.9, .None, 2))
+    assert !refused(try shell_solid(slab, 0.1, true, 2))
+    assert !refused(try extrude_faces(slab, top, 0.1, .None, 2))
+    assert !refused(try inset_faces(slab, top, 0.1, 0.0, 2))
+    assert !refused(try sculta.remesh.remesh_voxel(slab, 0.25, 2))
+    assert !refused(try sculta.remesh.bisect_mesh(slab, up, 0.1, false, 2))
+    let bad: [f64; 3] = [std.f64.NAN, std.f64.INFINITY, -std.f64.INFINITY]
+    let taken: Vec<str> = []
+    for size in bad {
+        if !refused(try bevel_edges(slab, .All, size, 1, 2)) { taken.push("bevel $size") }
+        if !refused(try decimate_mesh(slab, size, .None, 2)) { taken.push("decimate $size") }
+        if !refused(try shell_solid(slab, size, true, 2)) { taken.push("shell $size") }
+        if !refused(try extrude_faces(slab, top, size, .None, 2)) { taken.push("extrude $size") }
+        if !refused(try inset_faces(slab, top, size, 0.0, 2)) { taken.push("inset amount $size") }
+        if !refused(try inset_faces(slab, top, 0.1, size, 2)) { taken.push("inset depth $size") }
+        if !refused(try sculta.remesh.remesh_voxel(slab, size, 2)) { taken.push("remesh $size") }
+        if !refused(try sculta.remesh.bisect_mesh(slab, up, size, false, 2)) { taken.push("bisect $size") }
+    }
+    assert std.text.join(taken, ", ") == ""
+}
