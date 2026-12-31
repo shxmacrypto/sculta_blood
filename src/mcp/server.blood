@@ -96,6 +96,7 @@ priv fn prepare(args: Vec<str>) -> (Session, Option<str>) needs { std.sys.Host }
     if cache != "0" { s.scene.enable_op_cache(OP_CACHE_BYTES) }
     s.scene.set_fs_import_roots(s.roots)
     s.scene.set_script_dir(s.base_dir)
+    s.scene.set_start_dir(s.base_dir)
     if o.no_fs { s.scene.allow_fs_import = false }
     sculta.cli.apply_import_limits(mut s.scene, o.max_bytes, o.max_faces)
     let log = o.log.clone()
