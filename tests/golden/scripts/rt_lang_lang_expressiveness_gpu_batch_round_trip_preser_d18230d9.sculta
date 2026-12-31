@@ -1,0 +1,2 @@
+_box = box(1, 2, 3)
+        inst(_box, at=[(4*i, i, -i) for i in range(64)], rot=(20,30,40), scale=(1,2,3), name="box")

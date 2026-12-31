@@ -1,0 +1,6 @@
+units("mm")
+b_kw = box(90, 60, 32) | bevel(4, select="vertical")
+b_pos = box(90, 60, 32) | bevel("vertical", 4)
+bolt = thread(major=10, pitch=1.5, length=24)
+base = box(90, 60, 32) | shell(3)
+enclosure = base | cut(cyl(6, 12), at=[(0, -30, 14)], rot=(90, 0, 0))

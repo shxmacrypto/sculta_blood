@@ -1,0 +1,1 @@
+x = load_json("/etc/hosts")

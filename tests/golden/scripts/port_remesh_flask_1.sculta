@@ -1,0 +1,3 @@
+_belly = sphere(0.1, segs=48) | scale(1.25, 0.8, 0.7)
+_spout = tube(nurbs([(0.02, 0.01, 0.03), (0.05, 0.03, 0.09), (0.09, 0.02, 0.15), (0.16, -0.01, 0.19)], degree=3, segs=20), r=0.024)
+flask = _belly | add(_spout) | remesh(0.009)

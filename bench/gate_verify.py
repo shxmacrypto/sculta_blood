@@ -25,10 +25,11 @@ import trimesh
 
 from tasks import BLENDER_BIN, REF_DIR, TASKS
 from verify import verify_mesh
+from programs import program
 
 ROOT = Path(__file__).resolve().parent.parent
-SCULTA_BIN = ROOT / "target/release/sculta"
-MCP_BIN = ROOT / "target/release/sculta-mcp"
+SCULTA_BIN = program("sculta")
+MCP_BIN = program("sculta-mcp")
 RESULTS_DIR = ROOT / "bench/results"
 ENC = tiktoken.get_encoding("o200k_base")
 

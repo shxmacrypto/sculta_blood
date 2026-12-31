@@ -1,11 +1,11 @@
-// Build with cargo build --release -p sculta-cli before running the camera models.
+// Build with blood build -o out/sculta --release before running the camera models.
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const cli = fileURLToPath(new URL("../../target/release/sculta", import.meta.url));
+const cli = fileURLToPath(new URL("../../out/sculta", import.meta.url));
 
 export function renderFrame(input: string, fov: number, options: {
   width?: number; height?: number; eye?: number[]; target?: number[];

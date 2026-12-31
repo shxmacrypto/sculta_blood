@@ -1,0 +1,2 @@
+b = box(2, 2, 2) | bevel(all, 0.3, segs=4)
+d = box(3, 3, 2) | bevel(between(top, sides), 0.2, segs=3)

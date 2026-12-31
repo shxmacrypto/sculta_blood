@@ -1,0 +1,1 @@
+p = box(1,1,1,at=[(0,0,0),(0,0,3)]) | pattern_radial(4,r=3,union=false)

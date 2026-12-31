@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { choice, expect, host, test } from "@anomaly/tear/mbt";
 import { loadSculta, type ScultaSession } from "../lib/index.mjs";
 
-const grid = readFileSync(new URL("../crates/sculta-core/tests/fixtures/relief-grid.obj", import.meta.url));
+const grid = readFileSync(new URL("./fixtures/relief-grid.obj", import.meta.url));
 type Action = { op: "slice"; z: number };
 
 const tile = host<ScultaSession, Action, boolean>({

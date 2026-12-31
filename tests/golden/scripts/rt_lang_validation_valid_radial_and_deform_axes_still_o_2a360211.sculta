@@ -1,0 +1,1 @@
+p = box(0.4,2,0.4) | deform("curve", path=[(0,0,0),(0,2,0)], axis=y)

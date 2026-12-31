@@ -378,6 +378,7 @@ priv fn tx(mut s: Session, args: sculta.cli.Json) -> str fails { ToolError } {
             s.scene.set_fs_import_roots(s.roots)
             s.scene.allow_fs_import = allow
             s.scene.set_script_dir(s.base_dir)
+            s.scene.set_start_dir(s.base_dir)
             "OK scene reset"
         },
         _ => tool_error("ERR: unknown tx action '$action' (valid: checkpoint, rollback, undo, reset)")?,

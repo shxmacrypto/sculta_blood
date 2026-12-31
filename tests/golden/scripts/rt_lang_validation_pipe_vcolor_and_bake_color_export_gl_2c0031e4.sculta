@@ -1,0 +1,2 @@
+rock = sphere(1.0) | vcolor(low=(0.2,0.25,0.3), high=(0.7,0.75,0.8), sun=(0.4,-0.5,0.8), steps=3, ao=0.3)
+cap = box(1,1,1) | bake_color((0.9,0.4,0.2), faces="top")

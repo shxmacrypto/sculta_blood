@@ -1,0 +1,5 @@
+def peg(r, h) = cyl(r, h, segs=16) | mat("brass", color=(0.8, 0.65, 0.3), metallic=0.85, roughness=0.3)
+p0 = peg(2.0, 6.0) | move(10, 0, 3)
+b0 = box(4, 4, 4) | mat("alu", color=(0.7, 0.7, 0.75), alpha=0.8) | move(-6, 0, 2)
+_loc = box(2, 2, 2) | mat("tmp") | move(0, 0, 1)
+c0 = box(6, 6, 2) | cut(cyl(1, 4, segs=16) | mat("cut"))

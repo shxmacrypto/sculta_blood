@@ -14,6 +14,8 @@ pub fn Scene.fs_import_roots(s: Scene) -> [str] { s.import_roots }
 /// Folder that relative `include(...)` paths start from.
 pub fn Scene.set_script_dir(mut s: Scene, dir: Option<str>) { s.base_dir = dir.clone() }
 
+pub fn Scene.set_start_dir(mut s: Scene, dir: Option<str>) { s.start_dir = dir.clone() }
+
 pub fn Scene.script_dir(s: Scene) -> Option<str> { s.base_dir.clone() }
 
 /// Attach a file held in memory, for `load("name")` without a disk. At most 32 are kept.
@@ -42,12 +44,20 @@ priv fn Scene.resolve_import_path(s: Scene, path: str) -> str needs { std.sys.Fs
         }
         fail err("filesystem import disabled in sandboxed mode; upload '$path' in request assets")
     }
-    if s.fs_import_root.is_none() && s.import_roots.is_empty() { return path.clone() }
+    let full = path.clone()
+    if s.start_dir is .Some(d) {
+        let flavor = std.path.host_flavor()
+        if !std.path.is_abs_in(flavor, path) { full = std.path.join_in(flavor, d, path) }
+    }
+    if s.fs_import_root.is_none() && s.import_roots.is_empty() { return full }
     let all: Vec<str> = [r.clone() for r in s.import_roots]
     if s.fs_import_root is .Some(root) { all.push(root.clone()) }
-    if sculta.fs_roots.names_far_path(all, path) { fail err("filesystem import path '$path' is outside the allowed --root folder(s): ${std.text.join(all, ", ")}") }
-    let _ = std.path.resolve(path) catch { std.sys.IoError { kind, .. } => fail err("cannot resolve import path '$path': ${sculta.fs_roots.io_text(path, kind)}") }
-    let real = sculta.fs_roots.canonical_path(path) catch { sculta.Error { msg } => fail err("cannot resolve import path '$path': $msg") }
+    // Both forms: what the script wrote, and what will be opened.
+    if sculta.fs_roots.names_far_path(all, path) || sculta.fs_roots.names_far_path(all, full) {
+        fail err("filesystem import path '$path' is outside the allowed --root folder(s): ${std.text.join(all, ", ")}")
+    }
+    let _ = std.path.resolve(full) catch { std.sys.IoError { kind, .. } => fail err("cannot resolve import path '$path': ${sculta.fs_roots.io_text(path, kind)}") }
+    let real = sculta.fs_roots.canonical_path(full) catch { sculta.Error { msg } => fail err("cannot resolve import path '$path': $msg") }
     if !((try std.sys.Fs.exists(real)).ok() ?? false) { fail err("cannot resolve import path '$path': ${sculta.fs_roots.io_text(real, .NotFound)}") }
     if s.fs_import_root is .Some(root) {
         if !sculta.fs_roots.is_dir(root) { fail err("invalid filesystem import root '$root': not a folder") }

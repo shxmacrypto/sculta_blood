@@ -1,0 +1,2 @@
+plate=box(6,6,2) | mat("brass") | cut(cyl(1,4) | mat("black"))
+        result=plate | bevel(top_rim,0.2,segs=3)

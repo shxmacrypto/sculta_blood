@@ -1,0 +1,1 @@
+p = box(1,1,1) | cut(cyl(0.5,2)) | add(sphere(0.2))

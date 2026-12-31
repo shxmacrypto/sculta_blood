@@ -1,0 +1,1 @@
+p = box(1,1,1) | pattern_linear(3,(2,0,0),union=false) | array(2,(0,3,0),union=false)

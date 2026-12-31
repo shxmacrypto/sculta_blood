@@ -1,0 +1,2 @@
+include("mem_lib.sculta")
+b = cube(w)
