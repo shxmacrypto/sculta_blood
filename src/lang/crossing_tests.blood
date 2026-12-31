@@ -1,0 +1,60 @@
+namespace sculta.lang
+
+// Scripts where the original Rust program and this port once disagreed about a boolean.
+
+priv fn strict_volume(src: str) -> (str, f64) needs { std.sys.Fs, std.sys.Clock } {
+    let sc = sculta.scene.Scene.new()
+    sc.strict_manifold = true
+    match try eval_script(mut sc, .Pipe, src) {
+        .Err(e) => (e.msg.clone(), 0.0),
+        .Ok(_) => {
+            let m = (try sc.merged_mesh(.Some("p"))).ok()
+            ("", if m is .Some(x) { x.signed_volume() } else { 0.0 })
+        }
+    }
+}
+
+test "a disc that touches the four walls leaves a sound box" {
+    provide { std.sys.Host } {
+        let (msg, v) = strict_volume("p = box(2,2,2) | cut(cyl(1,0.25))")
+        assert msg == ""
+        assert (v - 7.2196).abs() < 1e-3
+        for s in ["box(2,2,2) | cut(cyl(1,1))", "box(2,2,2) | cut(sphere(1))", "box(4,4,4) | cut(cyl(1,0.25,at=(1,0,0)))"] { assert strict_volume("p = $s").0 == "" }
+    }
+}
+
+/// At 45 degrees `bottom` takes some tooth flanks along with the end face, and their common cutter
+/// crosses itself. Without a bore the Rust program gives a broken mesh.
+test "an inward extrude of faces at an angle is cut patch by patch" {
+    provide { std.sys.Host } {
+        let (msg, v) = strict_volume("p = gear(23,m=2.4,h=7.5,bore=2.5,rot=(45,180,-90)) | extrude(bottom,-1)")
+        assert msg == ""
+        assert (v - 15009.912).abs() < 2e-3
+        let (msg2, w) = strict_volume("p = gear(17,m=2.4,h=7.5,rot=(45,0,0)) | extrude(bottom,-1)")
+        assert msg2 == ""
+        assert (w - 9205.879).abs() < 2e-3
+    }
+}
+
+/// The Rust program accepts both. Exact arithmetic on its meshes finds faces of the flat underside
+/// folded over each other, and a bend that crosses itself before anything is cut from it.
+test "folded and bent parts that cross themselves are refused" {
+    provide { std.sys.Host } {
+        let ring = "p = revolve([(0,0),(1.25,0),(1.25,0.25),(0.71,2.25),(0,2.25)],segs=12,at=(0,1,0.75)) | radial(7,r=1)"
+        assert strict_volume(ring).0 == ""
+        assert strict_volume("$ring | subsurf(1)").0.contains("self-intersecting surface")
+        let bent = "p = union([box(1.17,0.63,1,at=(i*0.96,1.14,0)) for i in range(4)]) | deform(\"bend\",angle=45)"
+        assert strict_volume(bent).0.contains("self-intersecting surface")
+        assert strict_volume("$bent | cut(thread(0.75,1,0.5,1))").0.contains("self-intersecting surface")
+    }
+}
+
+test "a half turn in one step of a sweep is refused at the crossing" {
+    provide { std.sys.Host } {
+        let (msg, _) = strict_volume("p = sweep(circle2d(0.25,segs=8),[(0,0,0),(-1.44,-1.01,1.72)],twist=180)")
+        assert msg.contains("self-intersecting surface")
+        assert msg.contains("near (-0.720, -0.505, 0.860)")
+        assert strict_volume("p = sweep(circle2d(0.25,segs=8),[(0,0,0),(0,0,2)],twist=180)").0.contains("self-intersecting surface")
+        assert strict_volume("p = sweep(circle2d(0.25,segs=8),[(0,0,0),(-1.44,-1.01,1.72)],twist=90)").0 == ""
+    }
+}

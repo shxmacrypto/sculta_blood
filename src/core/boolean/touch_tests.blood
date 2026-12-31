@@ -1,0 +1,113 @@
+namespace sculta.boolean
+
+// Surfaces that only touch are fine, surfaces that pass through each other or themselves are not.
+
+priv fn square(mut m: sculta.mesh.PolyMesh, a: sculta.math.Vec3, b: sculta.math.Vec3, c: sculta.math.Vec3, d: sculta.math.Vec3) {
+    let i = m.add_vert(a)
+    let _ = m.add_vert(b)
+    let _ = m.add_vert(c)
+    let _ = m.add_vert(d)
+    let _ = m.add_face([i, i + 1, i + 2, i + 3], 1)
+}
+
+/// A floor, and a strip bent along a line on that floor whose two halves end at heights `p` and `q`.
+priv fn bent_over_floor(p: f64, q: f64, floor_up: bool) -> sculta.mesh.PolyMesh {
+    let m = sculta.mesh.PolyMesh.new()
+    if floor_up { square(mut m, sculta.math.v3(-2.0, -2.0, 0.0), sculta.math.v3(2.0, -2.0, 0.0), sculta.math.v3(2.0, 2.0, 0.0), sculta.math.v3(-2.0, 2.0, 0.0)) }
+    else { square(mut m, sculta.math.v3(-2.0, 2.0, 0.0), sculta.math.v3(2.0, 2.0, 0.0), sculta.math.v3(2.0, -2.0, 0.0), sculta.math.v3(-2.0, -2.0, 0.0)) }
+    let i = m.add_vert(sculta.math.v3(0.1, -0.7, 0.0))
+    let _ = m.add_vert(sculta.math.v3(0.1, 0.9, 0.0))
+    let _ = m.add_vert(sculta.math.v3(1.0, 0.9, p))
+    let _ = m.add_vert(sculta.math.v3(1.0, -0.7, p))
+    let _ = m.add_vert(sculta.math.v3(-1.0, 0.9, q))
+    let _ = m.add_vert(sculta.math.v3(-1.0, -0.7, q))
+    let _ = m.add_face([i, i + 1, i + 2, i + 3], 1)
+    let _ = m.add_face([i + 1, i, i + 5, i + 4], 1)
+    m
+}
+
+test "a fold on a face is a touch, a sheet through it is a crossing" {
+    for up in [true, false] {
+        assert check_self_intersections(bent_over_floor(1.0, 0.8, up), SELF_INTERSECTION_BUDGET) == .Clear
+        assert check_self_intersections(bent_over_floor(-1.0, -0.8, up), SELF_INTERSECTION_BUDGET) == .Clear
+        assert check_self_intersections(bent_over_floor(1.0, -0.8, up), SELF_INTERSECTION_BUDGET) == .Overlap
+        assert check_self_intersections(bent_over_floor(-1.0, 0.8, up), SELF_INTERSECTION_BUDGET) == .Overlap
+    }
+}
+
+test "a cavity that touches the walls along lines does not overlap them" {
+    for segs in [8u64, 12, 32, 48] {
+        for h in [0.25f64, 1.0] {
+            let m = boolean_op(sculta.primitives.make_box(2.0, 2.0, 2.0, 1), sculta.primitives.make_cylinder(1.0, h, segs, 2), .Difference, .None, 5)?
+            assert check_overlapping_components(m) == .Clear
+            assert check_self_intersections(m, SELF_INTERSECTION_BUDGET) == .Clear
+            let area = 0.5 * segs.to_f64() * std.f64.sin(2.0 * std.f64.PI / segs.to_f64())
+            assert (m.signed_volume() - (8.0 - area * h)).abs() < 1e-9
+        }
+    }
+    // One wall only, and a ball.
+    let side = sculta.primitives.make_cylinder(1.0, 0.25, 32, 2)
+    side.translate(sculta.math.v3(1.0, 0.0, 0.0))
+    let m = boolean_op(sculta.primitives.make_box(4.0, 4.0, 4.0, 1), side, .Difference, .None, 5)?
+    assert check_overlapping_components(m) == .Clear
+    let ball = boolean_op(sculta.primitives.make_box(2.0, 2.0, 2.0, 1), sculta.primitives.make_sphere(1.0, 32, 16, 2), .Difference, .None, 5)?
+    assert check_overlapping_components(ball) == .Clear
+}
+
+test "a cavity through a wall and a solid touching from inside still overlap" {
+    // The cavity of the test above, moved out through the wall by a hair and by a lot.
+    for d in [1e-4f64, 0.3] {
+        let m = sculta.primitives.make_box(2.0, 2.0, 2.0, 1)
+        let c = sculta.primitives.make_cylinder(1.0, 0.25, 8, 2)
+        c.flip_winding()
+        c.translate(sculta.math.v3(d, 0.0, 0.0))
+        m.append_mesh(c)
+        assert check_overlapping_components(m) == .Overlap
+    }
+    let m = sculta.primitives.make_box(2.0, 2.0, 2.0, 1)
+    m.append_mesh(sculta.primitives.make_cylinder(1.0, 0.25, 8, 2))
+    assert check_overlapping_components(m) == .Overlap
+}
+
+/// Two rings of `n` points, the upper one turned by `deg`, joined by one quad for each side.
+priv fn twisted_prism(n: u64, deg: f64) -> sculta.mesh.PolyMesh {
+    let m = sculta.mesh.PolyMesh.new()
+    for ring: u64 in 0..2 {
+        for i: u64 in 0..n {
+            let a = (360.0 * i.to_f64() / n.to_f64() + deg * ring.to_f64()) * std.f64.PI / 180.0
+            let _ = m.add_vert(sculta.math.v3(std.f64.cos(a), std.f64.sin(a), 3.0 * ring.to_f64()))
+        }
+    }
+    let k = n.to_u32()
+    for i in 0..k {
+        let j = (i + 1) % k
+        let _ = m.add_face([i, j, j + k, i + k], 1)
+    }
+    let low: Vec<u32> = []
+    let high: Vec<u32> = []
+    for i in 0..k {
+        low.push(k - 1 - i)
+        high.push(k + i)
+    }
+    let _ = m.add_face(low, 1)
+    let _ = m.add_face(high, 1)
+    m
+}
+
+test "a face whose own sides cross intersects itself" {
+    for n in [3u64, 4, 5, 6, 8, 12, 32] {
+        let (r, at) = check_self_intersections_with_witness(twisted_prism(n, 180.0), SELF_INTERSECTION_BUDGET)
+        assert r == .Overlap
+        assert at.is_some()
+        assert check_self_intersections(twisted_prism(n, 20.0), SELF_INTERSECTION_BUDGET) == .Clear
+    }
+    // Where all pairs of triangles share a corner, the point is the crossing itself.
+    let (_, at) = check_self_intersections_with_witness(twisted_prism(3, 180.0), SELF_INTERSECTION_BUDGET)
+    assert at.is_some()
+    if at is .Some(p) { assert p.sub(sculta.math.v3(0.0, 0.0, 1.5)).len() < 1e-9 }
+    // A dented quad bends one way at one diagonal only.
+    let m = sculta.mesh.PolyMesh.new()
+    square(mut m, sculta.math.v3(0.0, 0.0, 0.0), sculta.math.v3(2.0, 0.0, 0.0), sculta.math.v3(0.4, 0.4, 0.0), sculta.math.v3(0.0, 2.0, 0.0))
+    square(mut m, sculta.math.v3(0.0, 0.0, 5.0), sculta.math.v3(2.0, 0.0, 5.0), sculta.math.v3(0.4, 0.4, 5.0), sculta.math.v3(0.0, 2.0, 5.0))
+    assert check_self_intersections(m, SELF_INTERSECTION_BUDGET) == .Clear
+}

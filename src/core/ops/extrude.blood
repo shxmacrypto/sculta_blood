@@ -72,8 +72,11 @@ priv fn carve_pocket(m: sculta.mesh.PolyMesh, picked: [u64], offset: sculta.math
     if !swept.is_finite() || swept.abs() < 1e-300 {
         fail refuse("extrude: distance $d sweeps no volume (the selected faces are parallel to the extrusion direction)")
     }
-    let out = sculta.boolean.boolean_op(m, cutter, .Difference, .Some("extrude"), op_id) catch {
-        sculta.Error { msg } => fail refuse("extrude: cutting inward by $d failed: $msg")
+    let whole = try sculta.boolean.boolean_op(m, cutter, .Difference, .Some("extrude"), op_id)
+    let exact = if whole is .Ok(w) { w.nudges.len() == m.nudges.len() } else { false }
+    let apart: Option<sculta.mesh.PolyMesh> = if exact { .None } else { carve_patches(m, picked, offset, swept < 0.0, op_id) }
+    let out = if apart is .Some(w) { w } else {
+        whole? catch { sculta.Error { msg } => fail refuse("extrude: cutting inward by $d failed: $msg") }
     }
     if out.faces.len() == 0 {
         fail refuse("extrude: distance $d cuts through the whole part; nothing would remain")
@@ -86,6 +89,66 @@ priv fn carve_pocket(m: sculta.mesh.PolyMesh, picked: [u64], offset: sculta.math
         }
     }
     out
+}
+
+/// Cut the pocket of each flat patch of `picked` on its own. Patches at an angle can sweep through one
+/// another, and then their common cutter bounds no solid; one flat patch sweeps a prism. `None` when that gives no
+/// exact result either. `inward` patches are the ones whose cutter comes out inside out.
+priv fn carve_patches(m: sculta.mesh.PolyMesh, picked: [u64], offset: sculta.math.Vec3, inward: bool, op_id: u32) -> Option<sculta.mesh.PolyMesh> {
+    let patches = flat_patches(m, picked)
+    if patches.len() < 2 { return .None }
+    let out = m.clone()
+    for patch in patches {
+        let cutter = pocket_cutter(m, patch, offset, op_id)
+        let swept = cutter.signed_volume()
+        // A patch that moves out of the part carves nothing.
+        if !swept.is_finite() || swept == 0.0 || (swept < 0.0) != inward { continue }
+        if inward { cutter.flip_winding() }
+        let next = try sculta.boolean.boolean_op(out, cutter, .Difference, .Some("extrude"), op_id)
+        let .Ok(r) = next else { return .None }
+        if r.nudges.len() != m.nudges.len() { return .None }
+        out = r
+    }
+    .Some(out)
+}
+
+/// `picked` in groups of parallel faces joined by common edges, in the order of their first faces.
+priv fn flat_patches(m: sculta.mesh.PolyMesh, picked: [u64]) -> Vec<Vec<u64>> {
+    let seen: Map<u64, u64> = Map.new()
+    let group: Vec<u64> = []
+    for k in 0..picked.len() { group.push(k) }
+    for k in 0..picked.len() {
+        let l = m.loop_of(picked[k])
+        for i in 0..l.len() {
+            let (a, b) = (l[i], l[if i + 1 == l.len() { 0 } else { i + 1 }])
+            let key = (std.num.max(a, b).to_u64() << 32) | std.num.min(a, b).to_u64()
+            if seen.lookup(key) is .Some(o) {
+                if m.face_normal(picked[o]).dot(m.face_normal(picked[k])) > 1.0 - 1e-12 {
+                    let (x, y) = (root_of(group, o), root_of(group, k))
+                    group[std.num.max(x, y)] = std.num.min(x, y)
+                }
+            } else {
+                seen.insert(key, k)
+            }
+        }
+    }
+    let out: Vec<Vec<u64>> = []
+    let slot: Vec<u64> = Vec.filled(picked.len(), 0)
+    for k in 0..picked.len() {
+        let o = root_of(group, k)
+        if o == k {
+            slot[k] = out.len()
+            out.push([])
+        }
+        out[slot[o]].push(picked[k])
+    }
+    out
+}
+
+priv fn root_of(group: [u64], k: u64) -> u64 {
+    let i = k
+    while group[i] != i { i = group[i] }
+    i
 }
 
 /// The closed prism the `picked` faces sweep when they move by `offset`: the faces as its lid,
