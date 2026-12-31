@@ -1,0 +1,3 @@
+leg_l = cyl(0.4, 3, segs=20) | move(-2, 0, 0)
+leg_r = leg_l | move(4, 0, 0)
+leg_c = leg_l | bevel(top_rim, 0.05) | move(0, 3, 0)

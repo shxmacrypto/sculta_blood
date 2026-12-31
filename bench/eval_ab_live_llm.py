@@ -19,6 +19,7 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from programs import program
 
 WT_ROOT = Path(__file__).resolve().parent.parent
 MAIN_ROOT = WT_ROOT.parent.parent if WT_ROOT.parent.name == ".worktrees" else WT_ROOT
@@ -32,8 +33,8 @@ from verify import VerifyResult, verify_mesh
 
 REF_STD_DIR = MAIN_ROOT / "bench/ref_meshes"
 REF_COMPLEX_DIR = MAIN_ROOT / "bench/ref_complex"
-BIN_MAIN = MAIN_ROOT / "target/release/sculta"
-BIN_NEW = WT_ROOT / "target/release/sculta"
+BIN_MAIN = program("sculta", MAIN_ROOT)
+BIN_NEW = program("sculta", WT_ROOT)
 
 MODELS = [
     "google/gemini-4-neon",

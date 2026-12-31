@@ -33,10 +33,11 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import tiktoken
+from programs import program
 
 BENCH_DIR = Path(__file__).resolve().parent
 ROOT_DIR = BENCH_DIR.parent
-SCULTA_BIN = ROOT_DIR / "target" / "release" / "sculta"
+SCULTA_BIN = program("sculta")
 BLENDER_BIN = os.environ.get(
     "BLENDER_BIN", "/Applications/Blender.app/Contents/MacOS/Blender"
 )

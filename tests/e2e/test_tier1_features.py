@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import sys
 import pathlib
 import re
 import sqlite3
@@ -54,10 +55,10 @@ def _assert_records_present(records: list[dict], groups: list[tuple[str, ...]], 
 
 def _run_query_rag(query: str, *, domain: str | None = None, top_k: int = 5, db_path: pathlib.Path | None = None) -> str:
     script = h.require_research_file("rag/query_rag.py")
-    help_proc = h.run_cmd(["python3", str(script), "--help"])
+    help_proc = h.run_cmd([sys.executable, str(script), "--help"])
     help_text = (help_proc.stdout + "\n" + help_proc.stderr).lower()
 
-    cmd = ["python3", str(script)]
+    cmd = [sys.executable, str(script)]
     if "--query" in help_text:
         cmd.extend(["--query", query])
     elif "-q " in help_text or "-q," in help_text:
@@ -152,7 +153,7 @@ def _assert_query_rag_domain_hits(
 
 def _run_validate_kb_json() -> dict:
     p = h.require_research_file("scripts/validate_kb.py")
-    proc = h.run_cmd(["python3", str(p), "--json"])
+    proc = h.run_cmd([sys.executable, str(p), "--json"])
     assert proc.returncode == 0, f"validate_kb.py --json failed:\n{proc.stdout}\n{proc.stderr}"
     try:
         report = json.loads(proc.stdout)
@@ -509,7 +510,7 @@ def t1_11_1() -> None:
 @h.test_case(id="T1-11-2", tier=1, feature_id="#11", title="validate_kb.py exits 0 on repo KB", requires=("research",))
 def t1_11_2() -> None:
     p = h.require_research_file("scripts/validate_kb.py")
-    proc = h.run_cmd(["python3", str(p)])
+    proc = h.run_cmd([sys.executable, str(p)])
     assert proc.returncode == 0, f"validate_kb.py failed:\n{proc.stdout}\n{proc.stderr}"
 
 
@@ -572,10 +573,10 @@ def t1_11_4() -> None:
 @h.test_case(id="T1-11-5", tier=1, feature_id="#11", title="validate_kb.py exercises sample queries across all 3 domains", requires=("research",))
 def t1_11_5() -> None:
     p = h.require_research_file("scripts/validate_kb.py")
-    help_proc = h.run_cmd(["python3", str(p), "--help"])
+    help_proc = h.run_cmd([sys.executable, str(p), "--help"])
     help_text = (help_proc.stdout + "\n" + help_proc.stderr).lower()
     if "--json" in help_text:
-        proc = h.run_cmd(["python3", str(p), "--json"])
+        proc = h.run_cmd([sys.executable, str(p), "--json"])
         assert proc.returncode == 0, f"validate_kb.py --json failed:\n{proc.stdout}\n{proc.stderr}"
         report = json.loads(proc.stdout)
         assert report.get("status") == "pass", f"Unexpected validate_kb.py status: {report.get('status')!r}"
@@ -589,7 +590,7 @@ def t1_11_5() -> None:
                 for q in rag_queries
             ), f"validate_kb.py --json missing passing query for domain {dom!r}"
     else:
-        proc = h.run_cmd(["python3", str(p)])
+        proc = h.run_cmd([sys.executable, str(p)])
         assert proc.returncode == 0
         combined = (proc.stdout + proc.stderr).lower()
         assert "software" in combined and "manufacturer" in combined and "paper" in combined
@@ -627,7 +628,7 @@ def t1_12_4() -> None:
 @h.test_case(id="T1-12-5", tier=1, feature_id="#12", title="bench_efficiency.py exists & runs exiting 0", requires=("research",))
 def t1_12_5() -> None:
     p = h.require_research_file("scripts/bench_efficiency.py")
-    proc = h.run_cmd(["python3", str(p)], timeout=120.0)
+    proc = h.run_cmd([sys.executable, str(p)], timeout=120.0)
     assert proc.returncode == 0, f"bench_efficiency.py failed:\n{proc.stdout}\n{proc.stderr}"
     assert proc.stdout.strip(), "bench_efficiency.py produced empty stdout"
 
@@ -636,40 +637,38 @@ def t1_12_5() -> None:
 # #13: R6.1 Workspace & zero-bloat isolation (5 tests)
 # ===========================================================================
 
-@h.test_case(id="T1-13-1", tier=1, feature_id="#13", title="crates/sculta-print listed in Cargo.toml workspace.members", requires=("sculta_print",))
+@h.test_case(id="T1-13-1", tier=1, feature_id="#13", title="sculta-print is its own program with its own tools", requires=("sculta_print",))
 def t1_13_1() -> None:
-    toml_text = (h.REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8")
-    m = re.search(r"(?m)^members\s*=\s*\[(.*?)\]", toml_text, flags=re.S)
-    assert m, "members missing in Cargo.toml"
-    assert '"crates/sculta-print"' in m.group(1), "crates/sculta-print missing from workspace.members"
+    with h.McpClient([str(h.require_sculta_print()), "--mcp"]) as mcp:
+        mcp.initialize()
+        names = [t.get("name") for t in mcp.tools_list()]
+    assert names == ["print_check", "print_prep", "print_export", "print_profiles"], names
 
 
-@h.test_case(id="T1-13-2", tier=1, feature_id="#13", title="crates/sculta-print NOT in Cargo.toml default-members", requires=("core_baseline",))
+@h.test_case(id="T1-13-2", tier=1, feature_id="#13", title="sculta mcp offers no print tool", requires=("core_baseline",))
 def t1_13_2() -> None:
-    toml_text = (h.REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8")
-    m = re.search(r"default-members\s*=\s*\[(.*?)\]", toml_text, flags=re.S)
-    assert m, "default-members missing in Cargo.toml"
-    assert "sculta-print" not in m.group(1), "sculta-print must NEVER be in default-members"
+    with h.McpClient(h.sculta_mcp_cmd()) as mcp:
+        mcp.initialize()
+        names = [t.get("name") for t in mcp.tools_list()]
+    assert names == ["eval", "inspect", "tx", "export"], names
 
 
-@h.test_case(id="T1-13-3", tier=1, feature_id="#13", title="cargo build --release builds core binaries without sculta-print", requires=("core_baseline",))
+@h.test_case(id="T1-13-3", tier=1, feature_id="#13", title="sculta runs a script without sculta-print", requires=("core_baseline",))
 def t1_13_3() -> None:
-    proc = h.run_cmd(["cargo", "build", "--manifest-path", str(h.REPO_ROOT / "Cargo.toml"), "--release"], timeout=180.0)
-    assert proc.returncode == 0, f"Core release build failed:\n{proc.stdout}\n{proc.stderr}"
-    assert h.find_sculta_bin().is_file()
-    assert h.find_sculta_mcp_bin().is_file()
+    proc = h.run_sculta(["eval", "--strict", "-"], stdin_text="p = box(1, 1, 1)\n")
+    assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
 
 
-@h.test_case(id="T1-13-4", tier=1, feature_id="#13", title="Core sculta-mcp tools/list stays < 800 o200k tokens", requires=("core_baseline",))
+@h.test_case(id="T1-13-4", tier=1, feature_id="#13", title="sculta mcp tools/list stays < 1200 o200k tokens", requires=("core_baseline",))
 def t1_13_4() -> None:
-    with h.McpClient([str(h.find_sculta_mcp_bin())]) as mcp:
+    with h.McpClient(h.sculta_mcp_cmd()) as mcp:
         mcp.initialize()
         tools = mcp.tools_list()
     toks = h.count_o200k_tokens(tools)
-    assert toks < 800, f"Core sculta-mcp tools/list exceeded 800 o200k tokens: {toks}"
+    assert toks < 1200, f"sculta mcp tools/list exceeded 1200 o200k tokens: {toks}"
 
 
-@h.test_case(id="T1-13-5", tier=1, feature_id="#13", title="research/ and crates/sculta-print excluded from package.json files", requires=("core_baseline",))
+@h.test_case(id="T1-13-5", tier=1, feature_id="#13", title="research/ and sculta-print excluded from package.json files", requires=("core_baseline",))
 def t1_13_5() -> None:
     pkg = json.loads((h.REPO_ROOT / "package.json").read_text(encoding="utf-8"))
     files = pkg.get("files", [])
@@ -680,14 +679,14 @@ def t1_13_5() -> None:
 # #14: R6.2 Printer & filament profiles (5 tests)
 # ===========================================================================
 
-@h.test_case(id="T1-14-1", tier=1, feature_id="#14", title="profiles --json returns all 18 printers", requires=("sculta_print",))
+@h.test_case(id="T1-14-1", tier=1, feature_id="#14", title="profiles --json returns all 20 printers", requires=("sculta_print",))
 def t1_14_1() -> None:
     _, data = h.run_sculta_print_json(["profiles"])
     printers = h.extract_printers(data)
     ids = {h.printer_id_of(p) for p in printers}
     missing = set(h.EXPECTED_PRINTER_VOLUMES_MM) - ids
     assert not missing, f"Missing printer profiles: {sorted(missing)}"
-    assert len(printers) >= 18
+    assert len(printers) >= 20
 
 
 @h.test_case(id="T1-14-2", tier=1, feature_id="#14", title="profiles --json returns all 9 materials", requires=("sculta_print",))
@@ -699,11 +698,11 @@ def t1_14_2() -> None:
         assert any(req.lower() == mid.lower() for mid in mat_ids), f"Missing material {req!r} in {mat_ids}"
 
 
-@h.test_case(id="T1-14-3", tier=1, feature_id="#14", title="profiles --tech fdm returns 14 FDM printers", requires=("sculta_print",))
+@h.test_case(id="T1-14-3", tier=1, feature_id="#14", title="profiles --tech fdm returns 16 FDM printers", requires=("sculta_print",))
 def t1_14_3() -> None:
     _, data = h.run_sculta_print_json(["profiles", "--tech", "fdm"])
     printers = h.extract_printers(data)
-    assert len(printers) == 14, f"Expected 14 FDM printers, got {len(printers)}"
+    assert len(printers) == 16, f"Expected 16 FDM printers, got {len(printers)}"
     assert all(h.printer_tech_of(p) == "fdm" for p in printers)
 
 

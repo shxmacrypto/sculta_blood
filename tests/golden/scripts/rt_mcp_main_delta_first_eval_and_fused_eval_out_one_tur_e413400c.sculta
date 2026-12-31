@@ -1,0 +1,1 @@
+p2 = p2 | bevel(vertical, 0.1, segs=1)

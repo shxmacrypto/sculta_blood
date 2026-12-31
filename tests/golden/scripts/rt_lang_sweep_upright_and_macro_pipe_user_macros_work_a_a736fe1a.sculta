@@ -1,0 +1,9 @@
+def varnish(m) = m | mat("amber", color=(0.75, 0.5, 0.125))
+def finish(m, r=0.3, col=(0.2, 0.4, 0.8)) = m | mat("coat", color=col, roughness=r)
+def round_sketch(p, r=1.0) = p | fillet2d(r)
+
+a = cyl(1.5, 0.8) | varnish()
+b = varnish(cone(1, 0.4, 2) | move(0, 5, 0))
+c = box(2, 2, 2) | finish(0.45, col=(0.1, 0.8, 0.2)) | move(3, 0, 0)
+d = [box(1, 1, 1), box(1, 1, 1) | move(0.5, 0, 0)] | varnish()
+e = rect2d(10, 8) | round_sketch(2.0) | extrude2d(0, 3)

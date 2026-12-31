@@ -1,0 +1,1 @@
+p = box(2,1,1) | deform("taper", "x", 1.0)

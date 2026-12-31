@@ -1,0 +1,2 @@
+z = 2
+p = box(1,1,1) | radial(4, r=2, axis=z)

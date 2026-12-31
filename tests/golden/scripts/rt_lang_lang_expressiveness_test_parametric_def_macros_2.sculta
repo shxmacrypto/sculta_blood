@@ -1,0 +1,2 @@
+def inf(n) = inf(n + 1)
+x = inf(0)

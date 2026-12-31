@@ -1,0 +1,13 @@
+# An arc of radius 3 from 30 to 150 degrees, 5 long. The middle weight is cos(120 / 2) = 0.5, and the
+# middle control point is at 3 / cos(60) = 6.
+cx = 3 * cos(rad(30))
+vault = nurbs_surface([
+  [(cx, 0, 1.5), (0, 0, 6), (-cx, 0, 1.5)],
+  [(cx, 5, 1.5), (0, 5, 6), (-cx, 5, 1.5)]
+], weights=[[1, 0.5, 1], [1, 0.5, 1]], degree_u=2, degree_v=1, tol=0.01, thickness=0.12)
+
+sleeve = nurbs_surface([
+  [(1,0,0), (0,1,0), (-1,0,0), (0,-1,0)],
+  [(1.3,0,1), (0,1.3,1), (-1.3,0,1), (0,-1.3,1)],
+  [(1,0,2), (0,1,2), (-1,0,2), (0,-1,2)]
+], degree_u=2, degree_v=2, tol=0.02, thickness=0.08, wrap_u=true)

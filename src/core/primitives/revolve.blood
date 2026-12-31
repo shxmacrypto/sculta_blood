@@ -19,7 +19,7 @@ priv fn revolve_fill_warning(pts: [(f64, f64)]) -> Option<str> {
         if side != 0 && side != now { return .None }
         side = now
     }
-    .Some("The open revolve profile never reaches r=0, so both ends were joined to the axis. For a hollow ring, end the profile on its first point ($r0, $z0).")
+    .Some("The open revolve profile never reaches r=0, so both ends were joined to the axis. For a hollow ring, end the profile on its first point (${sculta.mesh.display(r0)}, ${sculta.mesh.display(z0)}).")
 }
 
 /// Revolve a (radius, z) profile around Z. Open profiles close to the axis; repeat the first

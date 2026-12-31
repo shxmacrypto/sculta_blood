@@ -1,4 +1,4 @@
-// Build with cargo build --release -p sculta-cli before running this native model.
+// Build with blood build -o out/sculta --release before running this native model.
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { choice, expect, host, test } from "@anomaly/tear/mbt";
 
-const cli = fileURLToPath(new URL("../../target/release/sculta", import.meta.url));
+const cli = fileURLToPath(new URL("../../out/sculta", import.meta.url));
 type Action = { op: "corner" | "edge" | "face" | "apart" };
 const moves = { corner: "2,2,2", edge: "2,2,0", face: "2,0,0", apart: "3,0,0" };
 

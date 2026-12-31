@@ -1,0 +1,2 @@
+_hollow = box(4, 4, 4) | cut(box(2, 2, 2))
+inst(_hollow, at=[(0, 0, 0), (10, 0, 0)])

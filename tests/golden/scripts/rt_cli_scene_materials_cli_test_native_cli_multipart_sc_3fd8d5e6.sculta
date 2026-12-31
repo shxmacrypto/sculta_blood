@@ -1,0 +1,2 @@
+floor = box(4, 4, 0.2, z0=0) | mat("wood", color=(0.24, 0.16, 0.10))
+        steam = sphere(0.5, at=(0, 0, 1.2)) | mat("steam", color=(1, 1, 1), alpha=0.25)

@@ -16,10 +16,11 @@ from pathlib import Path
 import numpy as np
 import tiktoken
 import trimesh
+from programs import program
 
 ROOT = Path(__file__).resolve().parent.parent
-SCULTA = str(ROOT / "target" / "release" / "sculta")
-SCULTA_MCP = str(ROOT / "target" / "release" / "sculta-mcp")
+SCULTA = str(program("sculta"))
+SCULTA_MCP = str(program("sculta-mcp"))
 BLENDER = os.environ.get("BLENDER_BIN", "/Applications/Blender.app/Contents/MacOS/Blender")
 ENC = tiktoken.get_encoding("o200k_base")
 

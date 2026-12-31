@@ -1,0 +1,1 @@
+cup = cyl(1.2, 2.4, segs=24) | shell(0.15, open_top=true)

@@ -1,0 +1,3 @@
+include("parts.sculta")
+r_base = 3
+pin = peg(h=12) | mat("red", color=accent)

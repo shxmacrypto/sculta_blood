@@ -1,0 +1,4 @@
+s = "one
+two
+three"
+value = 1 % 0

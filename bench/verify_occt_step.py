@@ -605,15 +605,15 @@ def resolve_sculta_bin(explicit: str | None) -> Path:
         return p
     repo_root = Path(__file__).resolve().parent.parent
     for cand in [
-        repo_root / "target" / "release" / "sculta",
-        repo_root / "target" / "debug" / "sculta",
+        repo_root / "out" / "sculta",
+        repo_root / "out" / "sculta.exe",
     ]:
         if cand.exists():
             return cand
     on_path = shutil.which("sculta")
     if on_path:
         return Path(on_path)
-    raise FileNotFoundError("Could not locate sculta binary; build with `cargo build --release` or pass --sculta")
+    raise FileNotFoundError("Could not locate sculta binary; build with `blood build -o out/sculta --release` or pass --sculta")
 
 
 def run_suite(sculta_bin: Path, out_dir: Path | None) -> bool:
@@ -658,7 +658,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Verify Sculta STEP exports with OpenCASCADE (cadquery-ocp).")
     parser.add_argument("files", nargs="*", type=Path, help="STEP files to validate")
     parser.add_argument("--suite", action="store_true", help="Generate and verify the 18-part analytic CAD suite + XCAF assembly + live OCCT edits")
-    parser.add_argument("--sculta", type=str, default=None, help="Path to sculta CLI binary (default: ./target/release/sculta)")
+    parser.add_argument("--sculta", type=str, default=None, help="Path to sculta CLI binary (default: ./out/sculta)")
     parser.add_argument("--out-dir", type=Path, default=None, help="Optional directory to keep generated suite STEP files")
     args = parser.parse_args()
 

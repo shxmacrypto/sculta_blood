@@ -1,0 +1,1 @@
+p = box(1,1,1) | mat("m", metallic=0.1, metallic=0.9)

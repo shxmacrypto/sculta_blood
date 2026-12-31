@@ -1,0 +1,4 @@
+base = box(2, 2, 2)
+        swollen = base | offset(0.25)
+        dome = sphere(3.0, segs=32)
+        badge = conform(rect2d(1.2, 1.2), onto=dome, t=0.15, dir=(0, 0, -1), offset=0.02)

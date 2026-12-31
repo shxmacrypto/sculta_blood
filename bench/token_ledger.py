@@ -35,6 +35,7 @@ import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from programs import program
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 RESULTS_DIR = REPO_ROOT / "bench" / "results"
@@ -775,8 +776,8 @@ def main() -> int:
     p_inv = sub.add_parser("verify-invariance", help="Verify before/after SHA-256 hashes & MCP compact JSON savings")
     p_inv.add_argument("--baseline", required=True, help="Baseline JSON captured before changes")
     p_inv.add_argument("--sculta-bin", default=str(REPO_ROOT / "target" / "debug" / "sculta"))
-    p_inv.add_argument("--mcp-bin", default=str(REPO_ROOT / "target" / "debug" / "sculta-mcp"))
-    p_inv.add_argument("--print-bin", default=str(REPO_ROOT / "target" / "debug" / "sculta-print"))
+    p_inv.add_argument("--mcp-bin", default=str(program("sculta-mcp")))
+    p_inv.add_argument("--print-bin", default=str(program("sculta-print")))
     p_inv.add_argument("--cad-bin", default=str(REPO_ROOT / "target" / "debug" / "sculta-cad"))
     p_inv.set_defaults(fn=cmd_verify_invariance)
 

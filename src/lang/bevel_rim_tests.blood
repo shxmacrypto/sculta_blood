@@ -1,0 +1,33 @@
+namespace sculta.lang
+
+// A disc of radius 20 and thickness 3, a 24-sided hole of radius 4.5 off its centre, rims 0.8.
+priv fn rims() -> str {
+    """
+    _disc = cyl(20, 3, segs=96)
+    _bore = cyl(4.5, 5, segs=24)
+    _holed = _disc | cut(_bore, at=(9, 0, 0))
+    solid_outer = _disc | bevel(outer_rim, 0.8)
+    bored_outer = _holed | bevel(outer_rim, 0.8)
+    bored_top = _holed | bevel(top_rim, 0.8)
+    bored_bottom = _holed | bevel(bottom_rim, 0.8)
+    bored_round = _holed | bevel(outer_rim, 0.8, segs=4)
+    bored_sharp = _holed | bevel(sharp, 0.8)
+    bored_diagonal = _disc | cut(_bore, at=(-7, 6.5, 0)) | bevel(outer_rim, 0.8)
+    with_boss = _disc | add(cyl(11, 4, segs=96), at=(0, 0, 2.5)) | bevel(outer_rim, 0.8)
+    """
+}
+
+test "lang bevel: outer rims of holed and stepped discs stay clean solids" {
+    provide { std.sys.Host } {
+        let s = strict()
+        let _ = eval_script(mut s, .Pipe, rims())?
+        for name in ["solid_outer", "bored_outer", "bored_top", "bored_bottom", "bored_round", "bored_sharp", "bored_diagonal", "with_boss"] {
+            assert s.get_invariants(name)?.is_valid_solid()
+            assert !sculta.boolean.has_self_intersections(s.get_part(name)?)
+        }
+        // Cutting the hole and then bevelling the outer rim removes exactly the hole.
+        let hole = 0.5 * 24.0 * 4.5 * 4.5 * std.f64.sin(2.0 * std.f64.PI / 24.0) * 3.0
+        let plain = s.get_invariants("solid_outer")?.volume
+        assert (plain - hole - s.get_invariants("bored_outer")?.volume).abs() < 0.1
+    }
+}

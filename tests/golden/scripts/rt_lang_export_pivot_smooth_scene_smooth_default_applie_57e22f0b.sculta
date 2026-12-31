@@ -1,0 +1,3 @@
+smooth(50)
+ball = sphere(1)
+facet = sphere(1) | flat()

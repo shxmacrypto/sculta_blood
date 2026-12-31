@@ -1,0 +1,1 @@
+p = sphere(1, segs=16, rings=12) | subsurf(2)

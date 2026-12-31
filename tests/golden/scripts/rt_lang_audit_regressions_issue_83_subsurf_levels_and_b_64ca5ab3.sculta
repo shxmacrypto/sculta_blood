@@ -1,0 +1,1 @@
+pebble = box(1.2, 0.9, 0.7) | subsurf(4)

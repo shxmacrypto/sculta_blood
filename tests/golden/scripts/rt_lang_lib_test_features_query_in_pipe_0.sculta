@@ -1,0 +1,3 @@
+units("mm")
+plate = box(40, 20, 4) | cut(cyl(5, 10))
+n = features(plate)

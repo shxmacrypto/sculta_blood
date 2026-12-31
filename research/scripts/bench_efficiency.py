@@ -232,16 +232,12 @@ def measure_artifacts(enc: tiktoken.Encoding) -> dict[str, Any]:
     )
     corpus_plus_report_bytes = corpus_jsonl_bytes + sizes_bytes["nurb_inspection_md"]
 
-    # Check Cargo.toml default-members and package.json files isolation statically.
-    cargo_toml = (REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    # Check package.json files isolation statically.
     pkg_json = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))
-    default_members_section = cargo_toml.split("default-members", 1)[-1].split("]", 1)[0]
-    sculta_print_excluded_from_default = "sculta-print" not in default_members_section
     pkg_files = pkg_json.get("files", [])
     research_excluded_from_npm = not any("research" in str(entry) for entry in pkg_files)
     crate_excluded_from_npm = not any("sculta-print" in str(entry) for entry in pkg_files)
 
-    assert sculta_print_excluded_from_default, "crates/sculta-print must stay excluded from default-members"
     assert research_excluded_from_npm and crate_excluded_from_npm, "package.json files must exclude research/ and sculta-print"
 
     return {
@@ -256,7 +252,6 @@ def measure_artifacts(enc: tiktoken.Encoding) -> dict[str, Any]:
             "sculta_wasm_kb": round(sizes_bytes["sculta_wasm"] / 1024, 2),
         },
         "workspace_isolation": {
-            "sculta_print_excluded_from_default_members": sculta_print_excluded_from_default,
             "research_excluded_from_npm_files": research_excluded_from_npm,
             "sculta_print_excluded_from_npm_files": crate_excluded_from_npm,
         },

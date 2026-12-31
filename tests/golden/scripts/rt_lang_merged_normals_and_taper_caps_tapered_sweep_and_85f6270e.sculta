@@ -1,0 +1,14 @@
+prof = [(-0.2,-0.2),(0.2,-0.2),(0.2,0.2),(-0.2,0.2)]
+path = [(0,0,0),(0,0,1),(0,0,2),(0,0,3)]
+
+pointed_sweep = sweep(prof, path, scale_end=0)
+spindle_sweep = sweep(prof, path, scales=[0, 1.0, 0.8, 0])
+flat_sweep    = sweep(prof, path, cap="flat")
+round_sweep   = sweep(prof, path, cap="round")
+tip_sweep     = sweep(prof, path, cap="round_tip")
+
+pointed_tube  = tube(path, r=0.25, segs=16, scale_end=0)
+pchip_tube    = tube(path, r=0.25, segs=16, scales=[0.4, 1.3, 0.7, 0.0])
+flat_tube     = tube(path, r=0.25, segs=16, cap="flat")
+round_tube    = tube(path, r=0.25, segs=16, cap="round")
+tip_tube      = tube(path, r=0.25, segs=16, cap="round_tip")

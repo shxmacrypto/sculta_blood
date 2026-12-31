@@ -1,0 +1,5 @@
+a = cyl(0.5, 1.0, segs=24, at=(-1.5, 0, 0))
+b = cyl(0.5, 1.0, segs=24, at=(1.5, 0, 0))
+slot_solid = hull(a, b)
+piped_hull = [a, b] | hull()
+cloud_hull = hull([(0, 0, 0), (2, 0, 0), (0, 2, 0), (0, 0, 2), (0.5, 0.5, 0.5)])

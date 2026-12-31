@@ -252,3 +252,18 @@ test "delta first eval and eval with outputs" {
         fused(d)
     }
 }
+
+test "relative paths are written and read in the root when started outside it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sculta-mcp")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let d: str = dir.path().clone()
+        // The tests run in the checkout, which is outside this root.
+        let (s, _) = prepare(["--root", d.clone()]) catch { sculta.cli.Exit { .. } => return }
+        let wrote = run_code(mut s, "b = box(1, 1, 1)", ",\"out\":[\"b.glb\"]")
+        assert !wrote.is_error && there("$d/b.glb")
+        assert !run_code(mut s, "c = load(\"b.glb\")", "").is_error
+        assert !tool(mut s, "tx", "{\"action\":\"reset\"}").is_error
+        assert !run_code(mut s, "c = load(\"b.glb\")", "").is_error
+    }
+}
