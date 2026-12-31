@@ -1,0 +1,3 @@
+_holes = [cyl(0.1, 2, at=(x, 0, 0)) for x in range(-1, 2)]
+plate = box(4, 2, 0.2) | cut(_holes)
+grid = box(4, 4, 0.2) | cut(_holes, at=[(0, -1, 0), (0, 1, 0)])

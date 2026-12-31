@@ -373,12 +373,25 @@ pub fn Scene.export_scene_bytes(s: Scene, ext: str) -> Vec<u8> fails { SceneErro
     }
 }
 
+/// Refuse a path outside `output_roots`. Called right before each write: a folder on the way may
+/// have become a link since the caller looked.
+pub fn Scene.check_output(s: Scene, path: str) needs { std.sys.Fs } fails { SceneError } {
+    sculta.fs_roots.check_inside_roots(s.output_roots, path, "output path") catch { e => fail failed(e) }
+}
+
+/// Write `bytes` to `path`, if that is allowed.
+fn Scene.save_to(s: Scene, path: str, move bytes: Vec<u8>) needs { std.sys.Fs } fails { SceneError } {
+    s.check_output(path)?
+    sculta.export.save_file(path, bytes) catch { e => fail failed(e) }
+}
+
 /// Write every part and instance to `path`, in the format of its extension. Returns the file size.
 pub fn Scene.export_scene_path(s: Scene, path: str) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { SceneError } {
     s.require_unperturbed_session()?
     let ext = sculta.export.path_extension(path).lower()
     if ext == "blend" {
         let glb = s.export_scene_glb_bytes(true)?
+        s.check_output(path)?
         sculta.export.write_blend_from_glb_bytes(glb, path) catch { e => fail failed(e) }
         return try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 }
     }
@@ -387,7 +400,7 @@ pub fn Scene.export_scene_path(s: Scene, path: str) -> u64 needs { std.sys.Env, 
     if ext == "pdf" || !known.contains(ext) { fail unknown_scene_format(ext, known) }
     let bytes = s.export_scene_bytes(ext)?
     let size = bytes.len()
-    sculta.export.save_file(path, bytes) catch { e => fail failed(e) }
+    s.save_to(path, move bytes)?
     size
 }
 
@@ -400,11 +413,13 @@ pub fn Scene.export(s: Scene, path: str, part_opt: Option<str>) -> sculta.invari
         if ext == "glb" || ext == "gltf" {
             let bytes = s.export_part_glb_bytes(.Some(name))?
             if ext == "gltf" { bytes = sculta.formats.glb_to_gltf_bytes(bytes) catch { e => fail failed(e) } }
-            sculta.export.save_file(path, bytes) catch { e => fail failed(e) }
+            s.save_to(path, move bytes)?
         } else {
+            s.check_output(path)?
             sculta.export_opts.export_mesh_with_options_named(v.mesh(), path, s.glb_options(true), name) catch { e => fail failed(e) }
         }
     } else {
+        s.check_output(path)?
         sculta.export_opts.export_mesh_with_options(v.mesh(), path, s.glb_options(true)) catch { e => fail failed(e) }
     }
     inv

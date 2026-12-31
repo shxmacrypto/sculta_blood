@@ -127,6 +127,8 @@ test "server: files outside the root are neither read nor written" {
             ("cad_import_step", "{\"input\":\"ISO-10303-21;\\nEND-ISO-10303-21;\",\"out\":\"$outside/e.glb\"}"),
             ("cad_inspect_step", "{\"input\":\"$outside/part.step\"}"),
             ("cad_cnc_check", "{\"input\":\"$outside/tet.obj\"}"),
+            // A file that does not exist gets the same answer.
+            ("cad_cnc_check", "{\"input\":\"$outside/none.obj\"}"),
             ("cad_probe", "{\"input\":\"p = load(\\\"$outside/tet.obj\\\")\",\"point\":[1,1,0]}"),
             ("cad_params", "{\"input\":\"p = load(\\\"$outside/tet.obj\\\")\",\"out\":\"$root/f.glb\"}"),
         ] {
@@ -224,6 +226,15 @@ test "server: the engine process answers every line with exactly one line" {
             assert out[0].is_empty() && out[2].is_empty() && out[3].is_empty()
             assert out[1].contains("\"id\":4") && out[1].contains("\"isError\":false")
             assert out[4].contains("\"id\":5") && out[4].contains("\"isError\":false")
+        }
+    }
+}
+
+test "server: a line that is not a JSON object is answered with an error" {
+    provide { std.sys.Host } {
+        let s = Server { roots: [] }
+        for (line, code) in [("[1]", "-32600"), ("7", "-32600"), ("{nope", "-32700")] {
+            assert (s.answer(std.bytes.of_str(line)) ?? "").contains(code)
         }
     }
 }

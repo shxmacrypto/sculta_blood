@@ -499,13 +499,6 @@ def run_validation(
         stage4_errs.append(f"Total research/ size {total_research_bytes} bytes > 5 MiB cap")
 
     # Cargo / npm / .gitignore isolation checks
-    cargo_toml = (REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8")
-    m_def = re.search(r"default-members\s*=\s*\[([^\]]*)\]", cargo_toml, re.DOTALL)
-    if not m_def:
-        stage4_errs.append("Cargo.toml missing default-members")
-    elif "sculta-print" in m_def.group(1) or "research" in m_def.group(1):
-        stage4_errs.append("Cargo.toml default-members must exclude sculta-print and research")
-
     pkg_json = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))
     if any("research" in str(entry) for entry in pkg_json.get("files", [])):
         stage4_errs.append("package.json files must exclude research/")

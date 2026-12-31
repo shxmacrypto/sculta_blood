@@ -9,7 +9,8 @@ pub fn Scene.render_preview(s: Scene, path: str, part_opt: Option<str>, size: u6
 /// `view` is quad, front, back, right, left, top or iso.
 pub fn Scene.render_preview_view(s: Scene, path: str, part_opt: Option<str>, size: u64, view: str) needs { std.sys.Fs } fails { SceneError } {
     let v = s.mesh_view(part_opt)?
-    sculta.render.render_view_png(v.mesh(), path, size, view) catch { e => fail SceneError.OpFailed { msg: e.msg.clone() } }
+    let png = sculta.render.render_view_png_bytes(v.mesh(), size, view) catch { e => fail SceneError.OpFailed { msg: e.msg.clone() } }
+    s.save_to(path, move png)?
 }
 
 pub fn Scene.render_preview_scene(s: Scene, path: str, size: u64) needs { std.sys.Fs } fails { SceneError } {

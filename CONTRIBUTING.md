@@ -16,6 +16,7 @@ blood build -o out/sculta-print --release sculta.print.main
 blood build -o out/sculta-cad --release sculta.cad.main
 blood build -o out/sculta-sheet --release sculta.sheet.main
 blood build -o out/sculta-fem --release sculta.fem.main
+python tests/golden.py
 python tests/docs_commands.py --bin out
 python python/tests/test_sculta_api.py
 ```
@@ -23,6 +24,8 @@ python python/tests/test_sculta_api.py
 `python scripts/build_small.py [ENTRY] [OUT]` makes the smaller programs that the installers and the release workflow ship. See [docs/size.md](docs/size.md) before adding code: it lists what weighs and which helpers (`sculta.sort.by`, `sculta.out.*`) keep it down.
 
 `blood lint` reports `unwired_export` for functions that only tests or other programs call; ignore that one.
+
+`tests/golden.py` compares what `out/sculta eval` answers for about 2,500 scripts with the recorded answers of the original Rust program. A new difference needs a fix, or a line with its reason in `tests/golden/differences.tsv` and then `python tests/golden.py --accept`.
 
 `tests/docs_commands.py` runs the commands and scripts in the documentation with the programs in the folder given to `--bin`. A block that cannot run there needs a comment `<!-- doc-test: skip (reason) -->` on the line before it.
 

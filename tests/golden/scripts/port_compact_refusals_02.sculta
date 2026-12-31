@@ -1,0 +1,3 @@
+#! --dialect compact
+new a box 1 1 1
+shl a 0.1 open extra

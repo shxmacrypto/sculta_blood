@@ -229,3 +229,27 @@ test "scene import: 32 attached files are kept, the oldest goes first" {
     assert s.assets.len() == 32 && find(s.assets, "a0").is_none() && find(s.assets, "a32").is_some()
     assert find(s.assets, "a5") is .Some(i) && s.assets[i].1 == [99]
 }
+
+test "scene import: a glTF reads no buffer outside the root through a link" {
+    provide { std.sys.Host } {
+        let base = std.r#test.TempDir.with_prefix("sculta-gltf-root")?.keep()
+        let root = std.path.join(base, "root")
+        let out = std.path.join(base, "out")
+        std.sys.Fs.make_dir_all(std.path.join(root, "sub"))?
+        std.sys.Fs.make_dir_all(out)?
+        std.r#test.make_dir_link(std.path.join(root, "link"), out)?
+        // One triangle: (0,0,0) (1,0,0) (0,1,0).
+        let tri = sculta.codecs.base64_decode("AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA", 36)?
+        std.sys.Fs.write(std.path.join(out, "t.bin"), tri.clone())?
+        std.sys.Fs.write(std.path.join(root, "sub/t.bin"), tri)?
+        for (name, uri) in [("bad", "link/t.bin"), ("good", "sub/t.bin")] {
+            std.sys.write_text(std.path.join(root, "$name.gltf"), "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"buffers\":[{\"uri\":\"$uri\",\"byteLength\":36}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":36}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}]}")?
+        }
+        let s = Scene.new()
+        // Without roots nothing is limited.
+        assert s.load_asset_mesh(std.path.join(root, "bad.gltf"))?.faces.len() == 1
+        s.set_fs_import_roots([sculta.fs_roots.canonical_path(root)?])
+        assert s.load_asset_mesh(std.path.join(root, "good.gltf"))?.faces.len() == 1
+        assert why(try s.load_asset_mesh(std.path.join(root, "bad.gltf"))).contains("outside the allowed --root")
+    }
+}

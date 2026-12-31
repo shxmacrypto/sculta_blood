@@ -9,6 +9,8 @@
 - **Server identity**: `{ "name": "sculta-mcp", "version": "0.7.0" }`.
 - **Supported methods**: `initialize`, `ping`, `tools/list`, `tools/call`.
 - **Engine crashes**: each call runs in a child process. A crash answers `-32603` and the server replays the session.
+- **Time limit (opt-in)**: `sculta mcp --max-eval-seconds N` or `SCULTA_MAX_EVAL_SECONDS` stops a call that runs longer, answers `-32603` and keeps the session as it was before the call. It is off by default. The other tool servers (`sculta-print`, `sculta-cad`, `sculta-sheet`, `sculta-fem`) read the variable only.
+- **Unreadable input**: a line that is not JSON or not UTF-8 answers `-32700`; the session stays usable.
 - **File-access roots (opt-in)**: start the server with `--root DIR` (repeatable) or `SCULTA_MCP_ROOT=DIR[:DIR]` to confine `eval.out`, `export.path`/`paths`, and `load()`/`import()` files to those folders. Symlinks (including dangling links) are resolved and `..` is collapsed before the check; a request with any path outside the roots is refused whole, before anything is written. Without a root the server is unrestricted. `sculta mcp`, `sculta-print --mcp` and `sculta-cad --mcp` exit 2 when a root is blank, a `--root` has no folder, or a root is not an existing folder. Recommended whenever an agent can be steered by untrusted content.
 - **Relative paths** in `sculta mcp` resolve from the launch folder if it is inside any configured root. When launched outside all configured roots, the server uses the first root for exports and imports. For example, `out: ["b.glb"]` writes `<first-root>/b.glb`.
 - **Session journals** set via `--log` or `SCULTA_MCP_LOG` keep relative paths anchored to the launch folder. If a write fails, the server warns once on stderr and keeps trying to log later calls.
@@ -104,6 +106,11 @@ Start it with `sculta serve`.
 | --- | --- | --- | --- |
 | `--bind`, `-b` | `SCULTA_BIND` | `127.0.0.1:8080` (the `Dockerfile` sets `0.0.0.0:8080`) | TCP `host:port` bind address. |
 | `--workers`, `-w` | `SCULTA_WORKERS` | `available_parallelism().clamp(1, 8)` | Clamped to `1..=64`. |
+| `--max-eval-seconds` | `SCULTA_MAX_EVAL_SECONDS` | `60` | Time limit of one script or mesh request. `0` turns it off. |
+| `--allow-host` (repeatable) | `SCULTA_ALLOW_HOSTS` (commas) | None | Extra names accepted in `Host`. |
+| `--allow-origin` (repeatable) | `SCULTA_ALLOW_ORIGINS` (commas) | None | Extra origins accepted in `Origin`, such as `https://app.example.com`. |
+
+Local names (`localhost`, `127.0.0.1`, `[::1]`) and the host given with `--bind` are always accepted. When the server listens on all interfaces, any IP address is accepted in `Host`, but not in `Origin`. A request without `Origin` is accepted. The server sends no CORS headers.
 
 ### Routes
 
@@ -131,6 +138,11 @@ Start it with `sculta serve`.
 | Max request body size | `16 MiB` | `413 Payload Too Large` |
 | Max header line / header count | `16 KiB` per line, `128` lines, `64` unique headers | `431 Request Header Fields Too Large` |
 | Chunked request bodies | Rejected (`Content-Length` required) | `501 Not Implemented` |
-| Worker queue capacity | `workers * 8` pending connections | `503 Service Unavailable` |
-| Socket read/write timeouts | `15` seconds each | Connection closed |
+| `Host` or `Origin` not allowed | See [Configuration](#configuration) | `403 Forbidden` |
+| Worker queue capacity | `workers * 8` waiting requests | `503 Service Unavailable` with `Retry-After` |
+| Time to send the request | `10` seconds for the head, `15` for the body | Connection closed |
+| Time to read the reply | `15` seconds | Connection closed |
+| Open connections | `512`; the oldest one that is not being worked on makes room | Connection closed |
+| Time per script | `--max-eval-seconds` (`60` seconds) | `504 Gateway Timeout` |
+| Corners per imported face | `16,384` | `422 Unprocessable Entity` |
 | Engine crash | The engine runs in a child process | `500 Internal Server Error` |

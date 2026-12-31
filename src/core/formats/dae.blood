@@ -537,6 +537,7 @@ priv fn build_instance(d: Dae, n: u64, gi: u64, up: u64) -> sculta.mesh.PolyMesh
         }
         k += len.to_u64()
         ring_close(mut ring)
+        check_corners(ring, "DAE")?
         if flip { reverse(mut ring) }
         if ring.len() >= 3 { let _ = push_face(mut m, ring, tags) }
     }

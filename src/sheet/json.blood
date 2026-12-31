@@ -553,46 +553,43 @@ pub fn wrong_type(src: str, n: Node, want: str) -> sculta.Error {
 
 // ---- stdio --------------------------------------------------------------------------------
 
+/// The longest line of a client. It may hold a whole model.
+const MAX_LINE_BYTES: u64 = 67108864
+
 /// Read JSON-RPC lines from stdin and answer each one that `handle` answers.
 pub fn serve(handle: str -> Option<str>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let pending = std.bytes.Bytes.new()
-    let done = false
-    while !done {
-        // What is left from the last read holds no line end.
-        let seen = pending.len()
-        done = std.sys.Stdio.read_in(mut pending)? == 0
-        let all = pending.view_of()
-        let from: u64 = 0
-        for i in (if done { 0 } else { seen })..all.len() {
-            let last = done && i + 1 == all.len()
-            if all[i] != '\n' && !last { continue }
-            let line = (try std.text.from_utf8_slice(all[from..i + 1])).ok()
-            from = i + 1
-            if line is .Some(l) {
-                if handle(l.trim()) is .Some(reply) {
-                    let out = reply.clone()
-                    out.push("\n")
-                    std.sys.Stdio.write_out(out)?
-                }
-            }
+    serve_lines(MAX_LINE_BYTES, handle)?
+}
+
+fn serve_lines(most: u64, handle: str -> Option<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let input = sculta.mcp.frames(most)
+    loop {
+        let reply: Option<str> = match sculta.mcp.next_frame(mut input) {
+            .Line { text } => handle(text),
+            .TooLong => .Some(rpc_error(-32600, "request exceeds $MAX_LINE_BYTES-byte frame limit")),
+            .NotText => .Some(rpc_error(-32700, "parse error: invalid UTF-8")),
+            .End => return,
         }
-        if from > 0 {
-            let rest: Vec<u8> = []
-            for i in from..all.len() { rest.push(all[i]) }
-            pending.clear()
-            pending.push_bytes(rest)
-        }
+        if reply is .Some(text) { std.sys.Stdio.write_out("$text\n")? }
     }
+}
+
+/// An error for a line whose `id` cannot be known.
+priv fn rpc_error(code: i64, message: str) -> str {
+    let quoted = std.bytes.Bytes.new()
+    push_string(mut quoted, message)
+    "{\"error\":{\"code\":$code,\"message\":${into_str(move quoted)}},\"id\":null,\"jsonrpc\":\"2.0\"}"
 }
 
 /// Serve a tool without state. The engine process answers its parent with `handle`; any other
 /// call listens to the client and keeps such a process, started with the options `args`.
 /// `handle` also gets the number of tool calls that engines before this one answered.
 pub fn serve_guarded(kind: str, args: [str], is_engine: bool, handle: (str, u64) -> Option<str>)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     if is_engine {
         let earlier: u64 = 0
-        serve() { line => .Some(match sculta.mcp.order_of(line) {
+        // Two bytes more for the parent's mark and a line end the client may have left out.
+        serve_lines(MAX_LINE_BYTES + 2) { line => .Some(match sculta.mcp.order_of(line) {
             .Request { text } => handle(text.trim(), earlier) ?? "",
             .Count { calls } => {
                 earlier = calls
@@ -609,11 +606,11 @@ pub fn serve_guarded(kind: str, args: [str], is_engine: bool, handle: (str, u64)
 /// The envelope both programs share. `tools` is the JSON of their tool list and `call` runs one.
 pub fn answer(line: str, server: str, version: str, tools: str, call: (str, Node) -> (Node, bool)) -> Option<str> needs { std.sys.Fs } {
     if line.len() == 0 { return .None }
-    let req = (try parse(line)).ok() ?? null()
+    let req = parse(line) catch { sculta.Error { msg } => return .Some(rpc_error(-32700, "parse error: $msg")) }
     let at_id = get(req, "id")
     let at_method = get(req, "method")
     let at_params = get(req, "params")
-    let .Obj(fields) = req.v else { return .None }
+    let .Obj(fields) = req.v else { return .Some(rpc_error(-32600, "invalid request: expected a JSON object")) }
     let .Some(i) = at_id else { return .None }
     let method = ""
     if at_method is .Some(m) && fields[m].node.v is .Str(s) { method = s.clone() }

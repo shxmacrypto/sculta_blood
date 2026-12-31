@@ -1,0 +1,4 @@
+smooth(40)
+flat()
+ball = sphere(1)
+round = sphere(1) | smooth(60)

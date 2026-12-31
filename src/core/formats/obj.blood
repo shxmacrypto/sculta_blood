@@ -157,6 +157,7 @@ pub fn read_obj_parts(bytes: [u8], yup: Option<bool>) -> Vec<(str, sculta.mesh.P
             }
             k += n.to_u64()
             ring_close(mut ring)
+            check_corners(ring, "OBJ")?
             if ring.len() >= 3 { let _ = push_face(mut m, ring, tags) }
         }
         if m.faces.len() > 0 {

@@ -1,0 +1,2 @@
+grid = [[(0, 0, 0), (1, 0, 0)], [(0, 1, 0.1), (1, 1, 0.1)]]
+        leaf_open = sheet(grid, t=0, open=true)

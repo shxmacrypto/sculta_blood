@@ -4,13 +4,12 @@
  */
 
 import { execFile } from "node:child_process";
-import { mkdir, realpath, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
-let seq = 0;
 
 /** Convert `.glb` bytes into a `.blend` file using a local Blender executable. */
 export async function writeBlendFromGlbBytes(glbBytes, outPath) {
@@ -19,8 +18,9 @@ export async function writeBlendFromGlbBytes(glbBytes, outPath) {
   await mkdir(dirname(outPath), { recursive: true });
   const absOut = join(await realpath(dirname(outPath)), basename(outPath));
 
-  const tmpGlb = join(tmpdir(), `sculta_blend_bridge_${process.pid}_${++seq}.glb`);
-  await writeFile(tmpGlb, glbBytes);
+  // A private folder: in a shared temp folder, a link waiting under a guessed name would be followed.
+  const tmpDir = await mkdtemp(join(tmpdir(), "sculta_blend_bridge_"));
+  const tmpGlb = join(tmpDir, "in.glb");
 
   const py =
     `import bpy; bpy.ops.wm.read_factory_settings(use_empty=True); ` +
@@ -29,7 +29,7 @@ export async function writeBlendFromGlbBytes(glbBytes, outPath) {
 
   const envBin = process.env.BLENDER_BIN?.trim();
   const candidates = envBin
-    ? [envBin]
+    ? [/[\\/]/.test(envBin) ? resolve(envBin) : envBin]
     : process.platform === "darwin"
       ? ["blender", "/Applications/Blender.app/Contents/MacOS/Blender"]
       : ["blender"];
@@ -39,12 +39,16 @@ export async function writeBlendFromGlbBytes(glbBytes, outPath) {
     Math.max(5_000, Number(process.env.BLENDER_TIMEOUT_SECS || 60) * 1000 || 60_000)
   );
   try {
+    await writeFile(tmpGlb, glbBytes);
     let lastErr = null;
     for (const bin of candidates) {
       try {
         // Blender reads its flags in order, so the exit code must be set before the script runs.
         await execFileAsync(bin, ["--background", "--factory-startup", "--python-exit-code", "1", "--python-expr", py], {
           timeout: timeoutMs,
+          // The paths are absolute. Windows looks for a bare program name in the working folder
+          // first, where an untrusted project could have put its own blender.exe.
+          cwd: tmpDir,
         });
         return;
       } catch (err) {
@@ -64,6 +68,6 @@ export async function writeBlendFromGlbBytes(glbBytes, outPath) {
         `install Blender or set BLENDER_BIN=/path/to/blender)`
     );
   } finally {
-    await unlink(tmpGlb).catch(() => {});
+    await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }
 }

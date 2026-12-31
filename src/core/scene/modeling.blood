@@ -234,6 +234,7 @@ pub fn Scene.map_world_vertices(s: Scene, map: sculta.math.Vec3 -> sculta.math.V
     out.fs_import_root = s.fs_import_root.clone()
     out.set_fs_import_roots(s.fs_import_roots())
     out.set_script_dir(s.script_dir())
+    out.set_start_dir(s.start_dir)
     out.max_statements = s.max_statements
     out.assets = s.assets.clone()
     out.query_notes = s.query_notes.clone()

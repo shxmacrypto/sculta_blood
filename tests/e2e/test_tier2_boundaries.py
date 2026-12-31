@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import pathlib
 import re
 import shutil
@@ -53,7 +54,7 @@ def _run_validate_kb_on_mutated_copy(mutator) -> None:
         dst_research = pathlib.Path(td) / "research"
         shutil.copytree(src_research, dst_research)
         mutator(dst_research)
-        proc = h.run_cmd(["python3", str(dst_research / "scripts" / "validate_kb.py")], cwd=dst_research.parent)
+        proc = h.run_cmd([sys.executable, str(dst_research / "scripts" / "validate_kb.py")], cwd=dst_research.parent)
         assert proc.returncode != 0, (
             f"Expected validate_kb.py to fail on corrupted copy, but it exited 0!\n"
             f"STDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
@@ -62,9 +63,9 @@ def _run_validate_kb_on_mutated_copy(mutator) -> None:
 
 def _run_query_rag_raw(query: str, *, domain: str | None = None, top_k: int = 5, db_path: pathlib.Path | None = None):
     script = h.require_research_file("rag/query_rag.py")
-    help_proc = h.run_cmd(["python3", str(script), "--help"])
+    help_proc = h.run_cmd([sys.executable, str(script), "--help"])
     help_text = (help_proc.stdout + "\n" + help_proc.stderr).lower()
-    cmd = ["python3", str(script)]
+    cmd = [sys.executable, str(script)]
     if "--query" in help_text:
         cmd.extend(["--query", query])
     elif "-q " in help_text or "-q," in help_text:
@@ -89,16 +90,6 @@ def _run_query_rag_raw(query: str, *, domain: str | None = None, top_k: int = 5,
     if "--json" in help_text:
         cmd.append("--json")
     return h.run_cmd(cmd)
-
-
-def _git_merge_base_main() -> str:
-    mb = h.run_cmd(["git", "merge-base", "main", "HEAD"])
-    assert mb.returncode == 0 and mb.stdout.strip(), (
-        f"Failed to compute git merge-base main HEAD: rc={mb.returncode}, stderr={mb.stderr}"
-    )
-    base = mb.stdout.strip()
-    assert re.fullmatch(r"[0-9a-f]{40}", base), f"Unexpected merge-base SHA: {base!r}"
-    return base
 
 
 def _canonical_bench_json(doc: dict) -> dict:
@@ -673,18 +664,18 @@ def t2_10_4() -> None:
 @h.test_case(id="T2-10-5", tier=2, feature_id="#10", title="build_rag.py rebuilds SQLite index cleanly into temp DB", requires=("research",))
 def t2_10_5() -> None:
     build_script = h.require_research_file("rag/build_rag.py")
-    help_text = h.run_cmd(["python3", str(build_script), "--help"]).stdout.lower()
+    help_text = h.run_cmd([sys.executable, str(build_script), "--help"]).stdout.lower()
     with h.temp_dir() as td:
         tmp_db = pathlib.Path(td) / "test_kb.sqlite"
         if "--out" in help_text:
-            proc = h.run_cmd(["python3", str(build_script), "--out", str(tmp_db)])
+            proc = h.run_cmd([sys.executable, str(build_script), "--out", str(tmp_db)])
         elif "--db" in help_text:
-            proc = h.run_cmd(["python3", str(build_script), "--db", str(tmp_db)])
+            proc = h.run_cmd([sys.executable, str(build_script), "--db", str(tmp_db)])
         else:
             src_research = build_script.parents[1]
             copy_r = pathlib.Path(td) / "research"
             shutil.copytree(src_research, copy_r)
-            proc = h.run_cmd(["python3", str(copy_r / "rag" / "build_rag.py")])
+            proc = h.run_cmd([sys.executable, str(copy_r / "rag" / "build_rag.py")])
             tmp_db = copy_r / "rag" / "sculta_print_kb.sqlite"
         assert proc.returncode == 0, f"build_rag.py failed: {proc.stdout}\n{proc.stderr}"
         assert tmp_db.is_file() and tmp_db.stat().st_size > 0
@@ -787,7 +778,7 @@ def t2_11_4() -> None:
 @h.test_case(id="T2-11-5", tier=2, feature_id="#11", title="Validator reports structured summary counts", requires=("research",))
 def t2_11_5() -> None:
     p = h.require_research_file("scripts/validate_kb.py")
-    proc = h.run_cmd(["python3", str(p), "--json"])
+    proc = h.run_cmd([sys.executable, str(p), "--json"])
     assert proc.returncode == 0, f"validate_kb.py --json failed: {proc.stderr}"
     report = json.loads(proc.stdout)
     assert report.get("status") == "pass"
@@ -828,7 +819,7 @@ def t2_12_1() -> None:
 @h.test_case(id="T2-12-2", tier=2, feature_id="#12", title="bench_efficiency.py outputs structured JSON or tabular metrics", requires=("research",))
 def t2_12_2() -> None:
     p = h.require_research_file("scripts/bench_efficiency.py")
-    proc = h.run_cmd(["python3", str(p), "--runs", "3", "--rag-runs", "3", "--json"], timeout=120.0)
+    proc = h.run_cmd([sys.executable, str(p), "--runs", "3", "--rag-runs", "3", "--json"], timeout=120.0)
     assert proc.returncode == 0, f"bench_efficiency.py --json failed: {proc.stderr}"
     data = json.loads(proc.stdout)
     assert data.get("tokenizer") == "o200k_base"
@@ -912,8 +903,8 @@ def t2_12_4() -> None:
 @h.test_case(id="T2-12-5", tier=2, feature_id="#12", title="bench_efficiency.py deterministic output keys across repeated runs", requires=("research",))
 def t2_12_5() -> None:
     p = h.require_research_file("scripts/bench_efficiency.py")
-    p1 = h.run_cmd(["python3", str(p), "--json"], timeout=120.0)
-    p2 = h.run_cmd(["python3", str(p), "--json"], timeout=120.0)
+    p1 = h.run_cmd([sys.executable, str(p), "--json"], timeout=120.0)
+    p2 = h.run_cmd([sys.executable, str(p), "--json"], timeout=120.0)
     assert p1.returncode == 0 and p2.returncode == 0
     d1 = json.loads(p1.stdout)
     d2 = json.loads(p2.stdout)
@@ -936,60 +927,46 @@ def t2_12_5() -> None:
 # #13: R6.1 Workspace & zero-bloat isolation boundaries (5 tests)
 # ===========================================================================
 
-@h.test_case(id="T2-13-1", tier=2, feature_id="#13", title="Cargo.lock adds 0 new external crates", requires=("core_baseline",))
+@h.test_case(id="T2-13-1", tier=2, feature_id="#13", title="The package takes no external dependency", requires=("core_baseline",))
 def t2_13_1() -> None:
-    base = _git_merge_base_main()
-    diff = h.run_cmd(["git", "diff", base, "--", "Cargo.lock"])
-    assert diff.returncode == 0
-    added = [ln for ln in diff.stdout.splitlines() if ln.startswith("+name = ") and 'sculta-print' not in ln]
-    assert not added, f"Unexpected new crates added to Cargo.lock: {added}"
+    manifest = (h.REPO_ROOT / "package.blood").read_text(encoding="utf-8")
+    assert "Dep {" not in manifest, manifest
 
 
-@h.test_case(id="T2-13-2", tier=2, feature_id="#13", title="Core crates unmodified vs main", requires=("core_baseline",))
+@h.test_case(id="T2-13-2", tier=2, feature_id="#13", title="The engine, language, CLI and MCP do not import sculta.print", requires=("core_baseline",))
 def t2_13_2() -> None:
-    base = _git_merge_base_main()
-    diff = h.run_cmd([
-        "git",
-        "diff",
-        base,
-        "--",
-        "crates/sculta-core",
-        "crates/sculta-lang",
-        "crates/sculta-cli",
-        "crates/sculta-mcp",
-        "crates/sculta-wasm",
-    ])
-    assert diff.returncode == 0
-    assert diff.stdout.strip() == "", f"Core crates modified vs merge-base {base}:\n{diff.stdout[:800]}"
+    users = []
+    for area in ("core", "lang", "cli", "mcp", "server", "wasm"):
+        for path in (h.REPO_ROOT / "src" / area).rglob("*.blood"):
+            if "sculta.print." in path.read_text(encoding="utf-8"):
+                users.append(str(path.relative_to(h.REPO_ROOT)))
+    assert not users, users
 
 
-@h.test_case(id="T2-13-3", tier=2, feature_id="#13", title="Core sculta & sculta-mcp release binary sizes match baseline (0 bloat)", requires=("core_baseline",))
+@h.test_case(id="T2-13-3", tier=2, feature_id="#13", title="The sculta program stays under its size budget", requires=("core_baseline",))
 def t2_13_3() -> None:
-    sculta_sz = h.find_sculta_bin().stat().st_size
-    mcp_sz = h.find_sculta_mcp_bin().stat().st_size
-    assert sculta_sz == h.BASELINE_SIZES["sculta"], f"sculta size changed: {sculta_sz} != {h.BASELINE_SIZES['sculta']}"
-    assert mcp_sz == h.BASELINE_SIZES["sculta-mcp"], f"sculta-mcp size changed: {mcp_sz} != {h.BASELINE_SIZES['sculta-mcp']}"
+    size = h.find_sculta_bin().stat().st_size
+    assert size < h.SIZE_LIMITS["sculta"], f"sculta is {size} bytes"
 
 
-@h.test_case(id="T2-13-4", tier=2, feature_id="#13", title="wasm/sculta.wasm size matches baseline (< 800 KB, 0 bloat)", requires=("core_baseline",))
+@h.test_case(id="T2-13-4", tier=2, feature_id="#13", title="wasm/sculta.wasm stays under its size budget", requires=("core_baseline",))
 def t2_13_4() -> None:
-    wasm_path = h.REPO_ROOT / "wasm" / "sculta.wasm"
-    assert wasm_path.is_file(), "Missing wasm/sculta.wasm"
-    sz = wasm_path.stat().st_size
-    assert sz == h.BASELINE_SIZES["wasm"] and sz < 800 * 1024, f"wasm/sculta.wasm size={sz}"
+    size = (h.REPO_ROOT / "wasm" / "sculta.wasm").stat().st_size
+    assert size < h.SIZE_LIMITS["wasm"], f"wasm/sculta.wasm is {size} bytes"
 
 
-@h.test_case(id="T2-13-5", tier=2, feature_id="#13", title="Core workspace cargo test --release passes 100%", requires=("core_baseline",))
+@h.test_case(id="T2-13-5", tier=2, feature_id="#13", title="sculta-print has exactly its four MCP tools", requires=("sculta_print",))
 def t2_13_5() -> None:
-    proc = h.run_cmd(["cargo", "test", "--manifest-path", str(h.REPO_ROOT / "Cargo.toml"), "--release"], timeout=180.0)
-    assert proc.returncode == 0, f"Core cargo test --release failed:\n{proc.stdout}\n{proc.stderr}"
+    with h.McpClient([str(h.require_sculta_print()), "--mcp"]) as mcp:
+        mcp.initialize()
+        assert len(mcp.tools_list()) == 4
 
 
 # ===========================================================================
 # #14: R6.2 Printer & filament profile boundaries (5 tests)
 # ===========================================================================
 
-@h.test_case(id="T2-14-1", tier=2, feature_id="#14", title="All 18 printer build volumes match spec", requires=("sculta_print",))
+@h.test_case(id="T2-14-1", tier=2, feature_id="#14", title="All 20 printer build volumes match spec", requires=("sculta_print",))
 def t2_14_1() -> None:
     _, data = h.run_sculta_print_json(["profiles"])
     by_id = {h.printer_id_of(p): p for p in h.extract_printers(data)}

@@ -1,0 +1,1 @@
+export_mesh_bytes_opts(obj) must honor ExportSettings smoothing

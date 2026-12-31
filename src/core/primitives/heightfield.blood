@@ -83,6 +83,7 @@ pub fn make_heightfield_from_grid(heights: [Vec<f64>], cell_x: f64, cell_y: f64,
         if have != nc { fail sculta.Error { msg: "heightfield row $r has $have entries, expected $nc" } }
         for h in heights[r] {
             if !h.is_finite() { fail sculta.Error { msg: "heightfield contains non-finite elevation" } }
+            if !(h * z_scale).is_finite() { fail sculta.Error { msg: "heightfield elevation times z_scale is not finite ($h * $z_scale)" } }
             min_top = min_top.min(h * z_scale)
         }
     }

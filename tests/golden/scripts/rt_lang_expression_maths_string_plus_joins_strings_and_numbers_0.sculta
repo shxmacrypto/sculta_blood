@@ -1,0 +1,3 @@
+def book(c, n) = box(1, 1, 1) | mat("book_" + n, color=c)
+b1 = book((1, 0, 0), "red")
+b2 = book((0, 0, 1), "blue") | move(2, 0, 0)

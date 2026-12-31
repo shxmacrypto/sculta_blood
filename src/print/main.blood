@@ -1,7 +1,7 @@
 namespace sculta.print
 
 priv const HELP: str = """
-    sculta-print 0.4.2 — pure-Rust 3D printing DFM audit, orientation & .3mf/.step export
+    sculta-print 0.4.2 — 3D printing DFM audit, orientation & .3mf/.step export
 
     USAGE:
     sculta-print check <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--placement auto|fixed] [--spec <path.json>] [--calibration <path.json>] [--heatmap <path.png>] [--skip-wall-thickness] [--layer-height <f64>] [--nozzle <f64>] [--json] [--detail summary|compact|full] [--include-faces]

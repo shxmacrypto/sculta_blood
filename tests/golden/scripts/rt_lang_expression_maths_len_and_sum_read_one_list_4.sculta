@@ -1,0 +1,3 @@
+sum = 2.5
+len = 4
+v = sum([len, sum]) * len([sum, len])

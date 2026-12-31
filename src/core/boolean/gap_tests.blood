@@ -1,0 +1,110 @@
+namespace sculta.boolean
+
+// The time limits here are generous: they catch a search that stops being near linear, not a slow
+// or busy machine.
+priv const LIMIT_NS: u64 = 60_000_000_000
+
+priv fn v(x: f64, y: f64, z: f64) -> sculta.math.Vec3 { sculta.math.v3(x, y, z) }
+
+test "exponentially placed shells are checked without running out of stack" {
+    provide { std.sys.Host } {
+        let t0 = std.sys.Clock.now()
+        let m = sculta.mesh.PolyMesh.new()
+        let x: f64 = 1.0
+        for _ in 0..500 {
+            let s = 0.02 * x
+            add_tet(mut m, v(x, 0.0, 0.0), v(x + s, 0.0, 0.0), v(x, s, 0.0), v(x, 0.0, s))
+            x *= 1.5
+        }
+        assert check_overlapping_components(m) == .Clear
+        // One crossing tet at the start: the check above was not empty.
+        add_tet(mut m, v(1.005, 0.005, -0.01), v(1.015, 0.005, -0.01), v(1.005, 0.015, -0.01), v(1.005, 0.005, 0.03))
+        assert check_overlapping_components(m) == .Overlap
+        assert std.sys.Clock.now() - t0 < LIMIT_NS
+    }
+}
+
+test "a thousand disjoint shells are checked quickly and exactly" {
+    provide { std.sys.Host } {
+        let crowd = sculta.mesh.PolyMesh.new()
+        for x in 0..25u64 {
+            for y in 0..8u64 {
+                for z in 0..5u64 { crowd.append_mesh(cube_at(0.4, 0.7 * x.to_f64(), 0.7 * y.to_f64(), 0.7 * z.to_f64())) }
+            }
+        }
+        let t0 = std.sys.Clock.now()
+        assert !has_overlapping_components(crowd)
+        assert std.sys.Clock.now() - t0 < LIMIT_NS
+        // One more cube reaching 0.05 into the cube at (8.4, 2.8, 1.4).
+        crowd.append_mesh(cube_at(0.2, 8.65, 2.85, 1.45))
+        assert has_overlapping_components(crowd)
+        // An inward shell well inside another one bounds a void and is no overlap.
+        let void = cube_at(0.8, 0.3, -0.2, 0.1)
+        void.flip_winding()
+        let casting = cube_at(3.0, 0.0, 0.0, 0.0)
+        casting.append_mesh(void)
+        assert !has_overlapping_components(casting)
+    }
+}
+
+priv fn cube_at(size: f64, x: f64, y: f64, z: f64) -> sculta.mesh.PolyMesh {
+    let cube = sculta.primitives.make_box(size, size, size, 1)
+    cube.translate(v(x, y, z))
+    cube
+}
+
+/// `n` thin parallel tetrahedra along a diagonal: their boxes all overlap, they do not.
+priv fn slivers(n: u64) -> sculta.mesh.PolyMesh {
+    let half = std.f64.sqrt(0.5)
+    let spacing = 5.0 / n.to_f64()
+    let width = (spacing / 4.0).min(0.001)
+    let m = sculta.mesh.PolyMesh.new()
+    for i in 0..n {
+        let start = v(i.to_f64() * spacing, 0.0, 0.0)
+        add_tet(mut m, start, start.add(v(half * width, -half * width, 0.0)), start.add(v(0.0, 0.0, width)), start.add(v(half * 10.0, half * 10.0, 0.0)))
+    }
+    m
+}
+
+test "thousands of slivers and loose shells are checked in near linear time" {
+    provide { std.sys.Host } {
+        let loose = sculta.mesh.PolyMesh.new()
+        let state: u64 = 1
+        for cell in 0..6000u64 {
+            state = (state * 1103515245 + 12345) % 2147483648
+            let r = (state / 65536 % 1000).to_f64() / 1000.0
+            let o = v((cell % 19).to_f64() + 0.2 * r, (cell / 19 % 19).to_f64() + 0.2 * (1.0 - r), (cell / 361).to_f64() + 0.1 * r)
+            let size = 0.5 + 0.1 * r
+            add_tet(mut loose, o, o.add(v(size, 0.0, 0.0)), o.add(v(0.0, size, 0.0)), o.add(v(0.0, 0.0, size)))
+        }
+        let thin = slivers(8000)
+        let t0 = std.sys.Clock.now()
+        assert check_overlapping_components(thin) == .Clear
+        assert check_overlapping_components(loose) == .Clear
+        assert std.sys.Clock.now() - t0 < LIMIT_NS
+    }
+}
+
+test "the strict path on thousands of slivers is quick and has no overlap warning" {
+    provide { std.sys.Host } {
+        let thin = slivers(4000)
+        let t0 = std.sys.Clock.now()
+        let s = sculta.scene.Scene.new()
+        s.strict_manifold = true
+        let inv = s.set_part("m", thin)?
+        assert inv.components == 4000
+        let seen = s.observe(0.0, .None)
+        assert std.sys.Clock.now() - t0 < LIMIT_NS
+        for w in seen.warnings { assert !w.contains("overlap") }
+    }
+}
+
+test "decimating an input that already overlaps still reaches the exact face goal" {
+    let pair = sculta.primitives.make_sphere(1.0, 16, 8, 1)
+    let other = sculta.primitives.make_sphere(1.0, 16, 8, 2)
+    other.translate(v(0.83, 0.12, 0.04))
+    pair.append_mesh(other)
+    assert check_self_intersections(pair, SELF_INTERSECTION_BUDGET) == .Overlap
+    let out = sculta.ops.decimate_mesh(pair, 0.25, .Some(100), 3)?
+    assert out.faces.len() == 100
+}

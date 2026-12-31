@@ -17,6 +17,9 @@ const ENGINE_STOPPED: str = "internal error: the engine stopped while handling t
 /// The same for tools that keep no session, but may have written a file.
 pub const TOOL_STOPPED: str = "internal error: the engine stopped while handling this request; the server is ready for the next one"
 
+/// The limit in seconds when the environment holds one that is no number.
+const FALLBACK_SECONDS: u64 = 60
+
 /// What the parent asks of its engine.
 pub enum Order {
     Request { text: str },
@@ -40,12 +43,13 @@ pub fn order_of(line: str) -> Order needs { std.sys.Env } {
 /// Answer the parent's lines until it closes the pipe.
 priv fn engine(mut s: Session, log: Option<str>) needs { std.sys.Host } fails { sculta.cli.Exit } {
     let journal = Journal { path: log.clone() }
-    let input = frames()
+    // The longest line of a client, the parent's mark and a line end the client may have left out.
+    let input = frames(MAX_FRAME_BYTES + 2)
     loop {
         let line = match next_frame(mut input) {
             .Line { text } => text,
-            // The parent sends no frame longer than a client may send.
-            .TooLong | .End => return,
+            // The parent sends no longer frame, and only text.
+            .TooLong | .NotText | .End => return,
         }
         let reply = ""
         match order_of(line) {
@@ -83,6 +87,8 @@ pub struct Supervisor {
     history: Vec<str>
     /// Tool calls so far; the journal numbers its records with it.
     calls: u64 = 0
+    /// The longest a request may take; 0 is no limit. Redoing earlier calls is not limited.
+    limit_ns: u64 = 0
 }
 
 /// What the parent needs to know about a request before the engine sees it.
@@ -90,6 +96,8 @@ priv struct Kind {
     id: Option<str> = .None
     is_call: bool = false
     changes: bool = false
+    /// `tx` with `reset`: nothing before it is left in the session.
+    resets: bool = false
 }
 
 priv fn kind_of(line: str) -> Kind {
@@ -102,12 +110,16 @@ priv fn kind_of(line: str) -> Kind {
     if req.member("params") is .Some(params) {
         let name = sculta.cli.str_at(params.to_owned(), "name") ?? ""
         k.changes = name == "eval" || name == "tx"
+        if name == "tx" && params.member("arguments") is .Some(a) {
+            k.resets = (sculta.cli.str_at(a.to_owned(), "action") ?? "") == "reset"
+        }
     }
     k
 }
 
-/// Send one line and read the line that answers it. `.None` when the engine is gone.
-priv fn exchange(mut child: std.sys.PipeChild, mark: u8, line: str) -> Option<str> needs { std.sys.Process } {
+/// Send one line and read the line that answers it. `.None` when the engine is gone, or silent at
+/// `deadline`.
+priv fn exchange(mut child: std.sys.PipeChild, mark: u8, line: str, deadline: u64) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
     let frame = std.bytes.Bytes.with_capacity(line.len() + 2)
     frame.push_byte(mark)
     frame.push_str(line)
@@ -115,7 +127,9 @@ priv fn exchange(mut child: std.sys.PipeChild, mark: u8, line: str) -> Option<st
     try { child.write_all(frame.view_of())? } catch { std.sys.IoError { .. } => return .None }
     let got = std.bytes.Bytes.new()
     loop {
-        let n = (try child.read_some(mut got)).ok() ?? 0
+        let now = if deadline == std.u64.MAX { 0 } else { std.sys.Clock.now() }
+        if now >= deadline { return .None }
+        let n = if deadline == std.u64.MAX { (try child.read_some(mut got)).ok() ?? 0 } else { (try child.read_within(mut got, deadline - now)).ok() ?? 0 }
         if n == 0 { return .None }
         let v = got.view_of()
         if v[v.len() - 1] == '\n' { return (try std.text.from_utf8_slice(v[0..v.len() - 1])).ok() }
@@ -131,7 +145,7 @@ priv fn dismiss(move sup: Supervisor) needs { std.sys.Process } {
 }
 
 /// Start an engine and bring it to the state of the session. A call that traps again is forgotten.
-priv fn restore(mut sup: Supervisor) -> bool needs { std.sys.Process, std.sys.Stdio } {
+priv fn restore(mut sup: Supervisor) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     loop {
         drop_engine(mut sup)
         let spawned = try { sculta.cli.spawn_worker(sup.program, sup.kind, sup.args)? } catch {
@@ -159,10 +173,10 @@ priv fn restore(mut sup: Supervisor) -> bool needs { std.sys.Process, std.sys.St
     }
 }
 
-priv fn send(mut sup: Supervisor, mark: u8, line: str) -> Option<str> needs { std.sys.Process } {
+priv fn send(mut sup: Supervisor, mark: u8, line: str, deadline: u64 = std.u64.MAX) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
     if sup.child.is_empty() { return .None }
     let child = try { sup.child.pop_linear()? } catch { std.NotFound => return .None }
-    let reply = exchange(mut child, mark, line)
+    let reply = exchange(mut child, mark, line, deadline)
     sup.child.push_linear(move child)
     reply
 }
@@ -171,10 +185,16 @@ priv fn send(mut sup: Supervisor, mark: u8, line: str) -> Option<str> needs { st
 /// `kind` and `args`. `false`, without a call of `listen`, when none can be started at all. No
 /// engine is left when this returns.
 pub fn supervised<E>(kind: str, args: [str], stopped: str, listen: (mut Supervisor) -> () fails E) -> bool
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails E {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails E {
     let .Some(program) = sculta.cli.own_program() else { return false }
     let own: Vec<str> = [a.clone() for a in args]
-    let sup = Supervisor { program, kind: kind.clone(), args: own, stopped: stopped.clone(), child: Vec.new_linear(), history: [] }
+    let limit_ns = sculta.cli.time_limit(own, std.sys.Env.var(sculta.cli.TIME_VAR), 0) catch {
+        sculta.Error { msg } => {
+            sculta.cli.err_line("WARN: $msg; using $FALLBACK_SECONDS s")
+            FALLBACK_SECONDS * 1000000000
+        },
+    }
+    let sup = Supervisor { limit_ns, program, kind: kind.clone(), args: own, stopped: stopped.clone(), child: Vec.new_linear(), history: [] }
     defer dismiss(move sup)
     if !restore(mut sup) { return false }
     listen(mut sup)?
@@ -186,30 +206,37 @@ pub fn supervised<E>(kind: str, args: [str], stopped: str, listen: (mut Supervis
 }
 
 /// The reply to one client line, if it wants one.
-pub fn Supervisor.ask(mut sup: Supervisor, line: str) -> Option<str> needs { std.sys.Process, std.sys.Stdio } {
+pub fn Supervisor.ask(mut sup: Supervisor, line: str) -> Option<str> needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     if line.is_empty() { return .None }
     let kind = kind_of(line)
     // The engine stopped at an earlier request, or could not be started then.
     if sup.child.is_empty() { let _ = restore(mut sup) }
-    let reply = send(mut sup, REQUEST, line)
+    let deadline = if sup.limit_ns == 0 { std.u64.MAX } else { std.sys.Clock.now() + sup.limit_ns }
+    let reply = send(mut sup, REQUEST, line, deadline)
     if kind.is_call { sup.calls += 1 }
     if reply is .Some(text) {
-        if kind.changes { sup.history.push(line.clone()) }
+        // Otherwise a long session would keep, and redo after a trap, all it ever ran.
+        if kind.resets && text.contains("\"isError\":false") { sup.history.clear() } else if kind.changes { sup.history.push(line.clone()) }
         return if text.is_empty() { .None } else { .Some(text) }
     }
+    let too_slow = deadline != std.u64.MAX && std.sys.Clock.now() >= deadline
     drop_engine(mut sup)
     let .Some(id) = kind.id else { return .None }
+    if too_slow {
+        return .Some(error_reply(id, INTERNAL_ERROR, "the request ran longer than the limit of ${sup.limit_ns / 1000000000} s (${sculta.cli.TIME_FLAG} or ${sculta.cli.TIME_VAR}) and was stopped; it was not applied"))
+    }
     .Some(error_reply(id, INTERNAL_ERROR, sup.stopped))
 }
 
 /// Serve the client through an engine process. `false` when none can be started at all.
 priv fn supervise(args: Vec<str>) -> bool needs { std.sys.Host } fails { sculta.cli.Exit } {
     supervised<sculta.cli.Exit>("mcp", args, ENGINE_STOPPED) { mut sup =>
-        let input = frames()
+        let input = frames(MAX_FRAME_BYTES)
         loop {
             let reply: Option<str> = match next_frame(mut input) {
                 .End => break,
                 .TooLong => .Some(too_long_reply()),
+                .NotText => .Some(not_text_reply()),
                 .Line { text } => sup.ask(text),
             }
             if reply is .Some(text) { if !sculta.cli.out_line(text)? { break } }

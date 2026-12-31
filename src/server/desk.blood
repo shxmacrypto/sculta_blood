@@ -1,0 +1,302 @@
+/// The front desk of the HTTP server: one task that accepts every client, reads the requests and
+/// sends the replies, waiting for all of them at once. Only requests that run a script go to a
+/// worker. So a client that is slow or says nothing takes no worker, and `/health` is answered
+/// while all workers are busy.
+namespace sculta.server
+
+/// Time for the first lines of a request, then for its body, then for the client to take the reply.
+const HEAD_NS: u64 = 10000000000
+const BODY_NS: u64 = 15000000000
+const REPLY_NS: u64 = 15000000000
+/// After the reply, what the client still sends is dropped for this long: closing at once would
+/// make its system throw the reply away.
+const LINGER_NS: u64 = 1000000000
+/// Clients at the same time, besides those whose script waits or runs. One more, and the client
+/// that has been here longest makes room.
+const MAX_CLIENTS: u64 = 512
+/// Bytes of requests and replies held for clients.
+const MAX_HELD_BYTES: u64 = 268435456
+
+const LISTENER: u64 = 0
+const WAKER: u64 = 1
+const FIRST_CLIENT: u64 = 2
+
+/// A request for a worker, and its answer.
+struct Job { id: u64, method: str, target: str, body: Vec<u8> }
+struct Done { id: u64, reply: std.bytes.Bytes }
+
+@derive(std.Eq, Copy) priv enum Phase { Head, Body, Working, Reply, Linger }
+
+/// One client. Its socket is at the same place in `Desk.streams`.
+priv struct Client {
+    id: u64
+    phase: Phase = .Head
+    deadline: u64
+    /// Received and not yet used, or the reply.
+    data: std.bytes.Bytes
+    scan: HeadScan = HeadScan {}
+    head: Head = Head { method: "", target: "", body_len: 0, waits: false }
+    /// Where the body starts, or how much of the reply is sent.
+    at: u64 = 0
+    eof: bool = false
+}
+
+priv struct Desk {
+    streams: Vec<std.os.Fd>
+    clients: Vec<Client> = []
+    next_id: u64 = FIRST_CLIENT
+    poller: std.sys.Poller
+    access: Access
+    workers: u64
+}
+
+/// The whole reply as it goes over the wire.
+fn wire(resp: Response) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(resp.body.len() + 256)
+    out.push_str("HTTP/1.1 ${resp.status} ${resp.reason}\r\nContent-Type: ${resp.content_type}\r\nContent-Length: ${resp.body.len()}\r\nConnection: close\r\n${resp.headers}\r\n")
+    out.push_bytes(resp.body.view_of())
+    out
+}
+
+priv fn busy(reason: str) -> Response {
+    let resp = refusal(503, "Service Unavailable", reason)
+    resp.headers = "Retry-After: 1\r\n"
+    resp
+}
+
+/// Serve `listener` until the scope this runs in is cancelled.
+fn run_desk(listener: std.os.Fd, access: Access, workers: u64, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, tell: std.sync.Channel<std.sys.Waker>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let d = Desk { streams: Vec.new_linear(), poller: std.sys.Poll.open()?, access: access.clone(), workers }
+    defer close_desk(move d)
+    std.sys.Poll.register_fd(mut d.poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    for _ in 0..workers {
+        let waker = d.poller.waker(std.sys.Token { raw: WAKER })?
+        match tell.send(move waker) {
+            .Ok(_) => {},
+            .Err(e) => match move e { .Full { item } | .Closed { item } => std.sys.Waker.release(move item) },
+        }
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64)
+    scope {
+        while !std.tasks.scope_token().is_cancelled() {
+            let _ = std.sys.Poll.wait(mut d.poller, mut events, d.time_left())?
+            for e in events {
+                if e.token.raw == LISTENER { d.admit(listener) } else if e.token.raw != WAKER {
+                    if d.find(e.token.raw) is .Some(i) { d.move_on(i, jobs) }
+                }
+            }
+            while done.try_recv() is .Ok(answer) {
+                if d.find(answer.id) is .Some(i) { d.reply(i, answer.reply) }
+            }
+            d.expire()
+        }
+    }
+}
+
+priv fn close_desk(move d: Desk) needs { std.sys.Net, std.sys.Poll } {
+    let _ = try std.sys.Poll.close(mut d.poller)
+    d.streams.drain_with({ move fd => std.sys.Net.close_quiet(move fd) })
+}
+
+priv fn Desk.find(d: Desk, id: u64) -> Option<u64> {
+    for i in 0..d.clients.len() { if d.clients[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Until the next deadline.
+priv fn Desk.time_left(d: Desk) -> Option<u64> needs { std.sys.Clock } {
+    let first = std.u64.MAX
+    for c in d.clients { if c.phase != .Working { first = std.num.min(first, c.deadline) } }
+    if first == std.u64.MAX { return .None }
+    let now = std.sys.Clock.now()
+    .Some(if first > now { first - now } else { 0 })
+}
+
+/// Take the clients that wait at the door.
+priv fn Desk.admit(mut d: Desk, listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    for _ in 0..64 {
+        let stream = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) {
+                    std.sys.Stdio.eprintln("WARN: accept failed")
+                    std.sys.Clock.sleep(std.time.millis(10))
+                }
+                return
+            },
+        }
+        let id = d.next_id
+        d.next_id += 1
+        let watched = try std.sys.Poll.register_fd(mut d.poller, stream.borrow(), std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))
+        if watched.is_err() {
+            std.sys.Net.close_quiet(move stream)
+            continue
+        }
+        d.streams.push_linear(move stream)
+        d.clients.push(Client { id, deadline: std.sys.Clock.now() + HEAD_NS, data: std.bytes.Bytes.new() })
+        d.make_room()
+    }
+}
+
+/// Send away those who have been here longest while there are too many, or they hold too much.
+priv fn Desk.make_room(mut d: Desk) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        let (count, held, holders): (u64, u64, u64) = (0, 0, 0)
+        let (first, first_holder): (Option<u64>, Option<u64>) = (.None, .None)
+        for i in 0..d.clients.len() {
+            if d.clients[i].phase == .Working { continue }
+            count += 1
+            if first.is_none() { first = .Some(i) }
+            let n = d.clients[i].data.len()
+            held += n
+            if n > MAX_HEADER_LINE_BYTES {
+                holders += 1
+                if first_holder.is_none() { first_holder = .Some(i) }
+            }
+        }
+        if held > MAX_HELD_BYTES && holders > 1 && first_holder is .Some(i) { d.drop_client(i) }
+        else if count > MAX_CLIENTS && first is .Some(i) { d.drop_client(i) }
+        else { return }
+    }
+}
+
+priv fn Desk.drop_client(mut d: Desk, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let _ = d.clients.remove(i) catch { std.NotFound => return }
+    let stream = d.streams.remove(i) catch { std.NotFound => return }
+    let _ = try std.sys.Poll.deregister_fd(mut d.poller, stream.borrow())
+    std.sys.Net.close_quiet(move stream)
+}
+
+/// Close or answer those whose time is over.
+priv fn Desk.expire(mut d: Desk) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let i: u64 = 0
+    while i < d.clients.len() {
+        let id = d.clients[i].id
+        if d.clients[i].deadline <= now {
+            match d.clients[i].phase {
+                .Head => if d.clients[i].data.is_empty() { d.drop_client(i) } else { d.answer(i, http_error(408, "Request Timeout", "request read timeout")) },
+                .Body => d.answer(i, http_error(408, "Request Timeout", "request body read timeout")),
+                .Reply | .Linger => d.drop_client(i),
+                .Working => {},
+            }
+        }
+        // Another client stands here when this one is gone.
+        if i < d.clients.len() && d.clients[i].id == id { i += 1 }
+    }
+}
+
+/// The socket of client `i` is ready.
+priv fn Desk.move_on(mut d: Desk, i: u64, jobs: std.sync.Channel<Job>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    match d.clients[i].phase {
+        .Working => {},
+        .Reply => d.send_more(i),
+        .Linger => {
+            let scrap = std.bytes.Bytes.new()
+            match try std.sys.Net.recv_upto(d.streams.view_linear()[i], mut scrap, 65536) {
+                .Ok(n) => if n == 0 { d.drop_client(i) },
+                .Err(e) => if !(e.kind is .WouldBlock) { d.drop_client(i) },
+            }
+        },
+        .Head | .Body => {
+            match try std.sys.Net.recv_upto(d.streams.view_linear()[i], mut d.clients[i].data, 262144) {
+                .Ok(n) => { d.clients[i].eof = n == 0 },
+                .Err(e) => {
+                    if !(e.kind is .WouldBlock) { d.drop_client(i) }
+                    return
+                },
+            }
+            d.read_on(i, jobs)
+        },
+    }
+}
+
+/// Use what has arrived.
+priv fn Desk.read_on(mut d: Desk, i: u64, jobs: std.sync.Channel<Job>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    if d.clients[i].phase == .Head {
+        // A client that says nothing and leaves wants nothing.
+        if d.clients[i].eof && d.clients[i].data.is_empty() { return d.drop_client(i) }
+        let read = try d.take_head(i)
+        match move read {
+            .Ok(whole) => if !whole { return },
+            .Err(refused) => return d.answer(i, refused),
+        }
+    }
+    let have = d.clients[i].data.len() - d.clients[i].at
+    let want = d.clients[i].head.body_len
+    if have < want {
+        if d.clients[i].eof { d.answer(i, http_error(400, "Bad Request", "incomplete request body")) } else { d.make_room() }
+        return
+    }
+    let start = d.clients[i].at
+    let (method, target): (str, str) = (d.clients[i].head.method.clone(), d.clients[i].head.target.clone())
+    if !runs_script(method, target) {
+        let resp = route(method, target, d.clients[i].data.view_of()[start..start + want], d.workers)
+        return d.answer(i, resp)
+    }
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(d.clients[i].data.view_of()[start..start + want])
+    let id = d.clients[i].id
+    if jobs.try_send(Job { id, method, target, body: std.bytes.Bytes.into_vec(move body) }).is_err() {
+        return d.answer(i, busy("worker queue saturated"))
+    }
+    d.clients[i].phase = .Working
+    d.clients[i].data = std.bytes.Bytes.new()
+    // Nothing the client does matters until the answer is there.
+    let _ = try std.sys.Poll.deregister_fd(mut d.poller, d.streams.view_linear()[i].borrow())
+}
+
+/// Read the head of the request, if all of it is there.
+priv fn Desk.take_head(mut d: Desk, i: u64) -> bool needs { std.sys.Net, std.sys.Clock } fails { Response } {
+    let eof = d.clients[i].eof
+    let scan = d.clients[i].scan
+    let found = scan.advance(d.clients[i].data.view_of(), eof)?
+    d.clients[i].scan = scan
+    let .Some(end) = found else { return false }
+    let head = parse_head(d.clients[i].data.view_of()[..end], d.access)?
+    if head.waits {
+        let go = std.bytes.Bytes.new()
+        go.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+        // It fits in the buffer of a socket that has sent nothing. A lost client shows later.
+        let _ = try std.sys.Net.send_from(d.streams.view_linear()[i], go, 0)
+    }
+    d.clients[i].head = head
+    d.clients[i].at = end
+    d.clients[i].phase = .Body
+    d.clients[i].deadline = std.sys.Clock.now() + BODY_NS
+    true
+}
+
+priv fn Desk.answer(mut d: Desk, i: u64, resp: Response) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } { d.reply(i, wire(resp)) }
+
+priv fn Desk.reply(mut d: Desk, i: u64, move out: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let was_working = d.clients[i].phase == .Working
+    d.clients[i].phase = .Reply
+    d.clients[i].data = out
+    d.clients[i].at = 0
+    d.clients[i].deadline = std.sys.Clock.now() + REPLY_NS
+    let token = std.sys.Token { raw: d.clients[i].id }
+    let writable = std.sys.Interest.of(.Writable)
+    let fd = d.streams.view_linear()[i].borrow()
+    let watched = if was_working { try std.sys.Poll.register_fd(mut d.poller, fd, token, writable) } else { try std.sys.Poll.modify_fd(mut d.poller, fd, token, writable) }
+    if watched.is_err() { d.drop_client(i) }
+}
+
+priv fn Desk.send_more(mut d: Desk, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let sent = std.sys.Net.send_from(d.streams.view_linear()[i], d.clients[i].data, d.clients[i].at) catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .WouldBlock) { d.drop_client(i) }
+            return
+        },
+    }
+    d.clients[i].at += sent
+    if d.clients[i].at < d.clients[i].data.len() { return }
+    d.clients[i].data = std.bytes.Bytes.new()
+    d.clients[i].phase = .Linger
+    d.clients[i].deadline = std.sys.Clock.now() + LINGER_NS
+    let _ = try std.sys.Net.shutdown_write(d.streams.view_linear()[i])
+    let token = std.sys.Token { raw: d.clients[i].id }
+    let watched = try std.sys.Poll.modify_fd(mut d.poller, d.streams.view_linear()[i].borrow(), token, std.sys.Interest.of(.Readable))
+    if watched.is_err() { d.drop_client(i) }
+}

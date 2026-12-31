@@ -19,7 +19,7 @@ priv fn revolve_fill_warning(pts: [(f64, f64)]) -> Option<str> {
         if side != 0 && side != now { return .None }
         side = now
     }
-    .Some("The open revolve profile never reaches r=0, so both ends were joined to the axis. For a hollow ring, end the profile on its first point ($r0, $z0).")
+    .Some("The open revolve profile never reaches r=0, so both ends were joined to the axis. For a hollow ring, end the profile on its first point (${sculta.mesh.display(r0)}, ${sculta.mesh.display(z0)}).")
 }
 
 /// Revolve a (radius, z) profile around Z. Open profiles close to the axis; repeat the first
@@ -61,6 +61,9 @@ pub fn make_revolve_with_max_segs(profile: [(f64, f64)], segs_in: u64, max_segs:
         clean.push((r, p.1))
     }
     if clean.len() < 2 { fail sculta.Error { msg: "revolve profile collapsed to fewer than 2 distinct points" } }
+    let off_axis = false
+    for p in clean { if p.0 > 0.0 { off_axis = true } }
+    if !off_axis { fail sculta.Error { msg: "revolve profile encloses no volume: every point is on the axis (r = 0)" } }
     let head = clean[0]
     let last = clean[clean.len() - 1]
     let closed = std.f64.hypot(head.0 - last.0, head.1 - last.1) < 1e-7
@@ -111,6 +114,19 @@ pub fn make_revolve_with_max_segs(profile: [(f64, f64)], segs_in: u64, max_segs:
             }
         }
         bands.push(Band { from: i, to: ni, first, count: segs })
+    }
+    // A profile this flat or thin can weld onto itself; refuse it only when it did.
+    let r_max = 0.0f64
+    let z_lo = std.f64.INFINITY
+    let z_hi = std.f64.NEG_INFINITY
+    for p in pts {
+        r_max = r_max.max(p.0)
+        z_lo = z_lo.min(p.1)
+        z_hi = z_hi.max(p.1)
+    }
+    if r_max <= 1e-6 || z_hi - z_lo <= 1e-6 {
+        let inv = sculta.invariants.MeshInvariants.compute(m)
+        if !inv.consistent_winding || inv.non_manifold_edges > 0 { fail sculta.Error { msg: "revolve profile is too flat or thin to make a closed mesh" } }
     }
     let _ = m.ensure_outward_winding()
     if segs >= sculta.analytic.MIN_ANALYTIC_CURVED_SEGS { tag_revolve_surfaces(mut m, pts, bands) }

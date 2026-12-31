@@ -1,0 +1,3 @@
+p = box(1,1,1)
+# another line
+ | mat("a # label")

@@ -360,6 +360,7 @@ priv fn oriented(pts: [(f64, f64)], ccw: bool) -> Vec<(f64, f64)> {
 pub fn make_extrude_2d_with_holes(outer_in: [(f64, f64)], holes_in: [Vec<(f64, f64)>], z0: f64, z1: f64, op_id: u32) -> sculta.mesh.PolyMesh fails { sculta.Error } {
     if outer_in.len() < 3 { fail sculta.Error { msg: "extrude2d requires at least 3 outer polygon points" } }
     if holes_in.len() > 32 { fail sculta.Error { msg: "extrude2d exceeds maximum of 32 holes" } }
+    if !z0.is_finite() || !z1.is_finite() { fail sculta.Error { msg: "extrude2d heights must be finite (z0=$z0, z1=$z1)" } }
     let z_lo = if z0 <= z1 { z0 } else { z1 }
     let z_hi = if z0 <= z1 { z1 } else { z0 }
     if (z_hi - z_lo).abs() < 1e-6 { fail sculta.Error { msg: "extrude2d height must be non-zero" } }

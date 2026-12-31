@@ -1,0 +1,175 @@
+namespace sculta.mesh
+
+priv fn points_mesh(points: [sculta.math.Vec3]) -> PolyMesh {
+    let m = PolyMesh.new()
+    for p in points { let _ = m.add_vert(p) }
+    m
+}
+
+priv fn p(x: f64, y: f64, z: f64) -> sculta.math.Vec3 { sculta.math.v3(x, y, z) }
+priv fn close(a: sculta.math.Vec3, b: sculta.math.Vec3, tol: f64) -> bool { a.sub(b).len() <= tol }
+
+test "corner normals stay in face order when smoothing groups recur" {
+    let pts: Vec<sculta.math.Vec3> = [p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0)]
+    for i in 0..6u64 {
+        let a = 2.0 * std.f64.PI * i.to_f64() / 6.0
+        pts.push(p(0.0, std.f64.cos(a), std.f64.sin(a)))
+    }
+    let m = points_mesh(pts)
+    m.smooth_angle_deg = .Some(1.0)
+    m.weighted_normals = true
+    let groups: [u32; 8] = [0, 1, 0, 2, 3, 4, 5, 0]
+    for i in 0..8u64 {
+        let g = groups[i] + 2
+        let turned: [u32; 3] = if i % 3 == 0 { [0, 1, g] } else if i % 3 == 1 { [1, g, 0] } else { [g, 0, 1] }
+        let _ = m.add_face(turned, 1)
+    }
+    let (normals, offsets) = m.compute_corner_normals_flat()
+    for fi in 0..m.faces.len() {
+        for k in offsets[fi]..offsets[fi + 1] { assert close(normals[k], m.face_normal(fi), 1e-12) }
+    }
+    assert close(normals[0], normals[offsets[2] + 1], 0.0)
+    assert close(normals[0], normals[offsets[7] + 2], 0.0)
+}
+
+priv fn tilted(second: u32, tag: str) -> Vec<sculta.math.Vec3> {
+    let m = points_mesh([p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0), p(1.0, 1.0, 0.0), p(0.0, 1.0, 0.0), p(-1.0, 0.0, 0.0005)])
+    if tag.is_empty() {
+        let _ = m.add_face([0, second, 4], 1)
+    } else {
+        let _ = m.add_face_with_tag([0, second, 4], 1, tag)
+    }
+    let _ = m.add_face([0, 1, 2, 3], 2)
+    let (n, offsets) = m.compute_corner_normals_flat()
+    assert offsets[0] == 0 && offsets[1] == 3 && offsets[2] == 7
+    n
+}
+
+test "weighted corner normals tell edges from polygon diagonals" {
+    // Vertex 1 belongs only to the quad. Its normal tilts only when the triangle shares the closing
+    // edge and has the same bevel status.
+    let edge = tilted(3, "")
+    assert edge[4].x > 1e-5
+    assert close(edge[0], edge[3], 0.0) && close(edge[1], edge[6], 0.0)
+    assert close(tilted(2, "")[4], p(0.0, 0.0, 1.0), 0.0)
+    assert close(tilted(3, "bevel")[4], p(0.0, 0.0, 1.0), 0.0)
+}
+
+test "coplanar groups compare each triangle to the first one" {
+    let m = points_mesh([p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0), p(0.0, 1.0, 0.0), p(-1.0, 0.0, 0.001), p(0.0, -1.0, 0.0013)])
+    let _ = m.add_face([0, 1, 2], 1)
+    let _ = m.add_face([0, 2, 2], 2)
+    let _ = m.add_face([2, 3, 0], 3)
+    let _ = m.add_face([3, 4, 0], 4)
+    let n = m.compute_corner_normals()
+    assert (n[0][1].x - 0.0005).abs() < 1e-9 && n[0][1].y == 0.0
+    assert n[3][1].y > 0.001
+    for v in n[1] { assert v.is_finite() }
+}
+
+test "corner weights stay aligned across degenerate faces" {
+    let m = points_mesh([p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0), p(1.0, 1.0, 0.0), p(0.0, 0.0, 1.0), p(1.0, 0.0, 1.0), p(0.5, 0.0, 0.0), p(0.0, 1.0, 0.0)])
+    let _ = m.add_face([0, 1, 2], 1)
+    let _ = m.add_face([0, 5, 1], 2)
+    let _ = m.add_face([1, 0, 3, 4], 3)
+    let _ = m.add_face([0, 3, 6], 4)
+    m.smooth_angle_deg = .Some(100.0)
+    // The origin sees 45 degrees of +Z, 90 of +Y and 90 of -X. The quad has twice the area of
+    // either triangle.
+    for weighted in [false, true] {
+        m.weighted_normals = weighted
+        let (n, offsets) = m.compute_corner_normals_flat()
+        assert offsets[1] == 3 && offsets[2] == 6 && offsets[3] == 10 && offsets[4] == 13
+        let y = if weighted { 4.0 } else { 2.0 }
+        let origin = p(-2.0, y, 1.0).normalized()
+        assert close(n[0], origin, 1e-12) && close(n[7], origin, 1e-12) && close(n[10], origin, 1e-12)
+        let right = p(0.0, y, 2.0).normalized()
+        assert close(n[1], right, 1e-12) && close(n[6], right, 1e-12)
+    }
+    m.smooth_angle_deg = .None
+    let (flat, _) = m.compute_corner_normals_flat()
+    assert close(flat[0], p(0.0, 0.0, 1.0), 0.0) && close(flat[7], p(0.0, 1.0, 0.0), 0.0) && close(flat[10], p(-1.0, 0.0, 0.0), 0.0)
+    for k in 3..6 { assert flat[k].is_finite() }
+}
+
+/// Three triangles; the last two share a hinge through `(0,0,0)` and `(3,1,0)`, folded by `fold`.
+priv fn hinge(fold: f64) -> PolyMesh {
+    let pin = p(3.0, 1.0, 0.0)
+    let side = p(-1.0, 3.0, 0.0).normalized()
+    let tip = pin.mul(0.5).add(side.mul(std.f64.cos(fold))).add(p(0.0, 0.0, std.f64.sin(fold)))
+    let m = points_mesh([p(9.0, 0.0, 0.0), p(9.0, 1.0, 0.0), p(8.0, 0.0, 0.0), p(0.0, 0.0, 0.0), pin, pin.mul(0.5).sub(side), tip])
+    let _ = m.add_face([0, 1, 2], 1)
+    let _ = m.add_face([5, 4, 3], 1)
+    let _ = m.add_face([6, 3, 4], 1)
+    m
+}
+
+test "planar triangle joins pair the two sides of a flat hinge" {
+    let flat = hinge(0.0)
+    let joins = flat.planar_triangle_joins([0, 1, 2], 0.01)?
+    assert joins.len() == 1
+    assert joins[0].faces[0] == 1 && joins[0].faces[1] == 2
+    let quad: Vec<sculta.math.Vec3> = []
+    for i in 0..4u64 {
+        let at = joins[0].corners[i]
+        assert flat.loop_of(at.0)[at.1] == joins[0].verts[i]
+        quad.push(flat.verts[joins[0].verts[i].to_u64()])
+    }
+    for i in 0..4u64 {
+        let here = quad[i]
+        let next = quad[(i + 1) % 4]
+        let after = quad[(i + 2) % 4]
+        assert next.sub(here).cross(after.sub(next)).z > 0.0
+    }
+    // Half the product of the diagonals: the hinge, and the two tips at distance 1 from it.
+    let area = 0.5 * quad[2].sub(quad[0]).cross(quad[3].sub(quad[1])).z
+    assert (area - std.f64.sqrt(10.0)).abs() < 1e-12
+}
+
+priv fn joined(m: PolyMesh, limit: f64) -> bool fails { sculta.Error } {
+    m.planar_triangle_joins([2, 1], limit)?.len() > 0
+}
+
+/// The hinge with UVs projected from above, then one attribute of face 2 changed. Corners 1 and 2
+/// of that face lie on the hinge.
+priv fn spoiled(what: str) -> bool fails { sculta.Error } {
+    let m = hinge(0.0)
+    let uvs: Vec<[f32; 2]> = []
+    for f in 0..m.faces.len() {
+        for v in m.loop_of(f) {
+            let at = m.verts[v.to_u64()]
+            uvs.push([(at.x / 9.0).to_f32(), (at.y / 9.0).to_f32()])
+        }
+    }
+    m.uvs = move uvs
+    let s = m.faces[2].start.to_u64()
+    match what {
+        "tip" => m.uvs[s][0] += 0.5,
+        "seam1" => m.uvs[s + 1][1] += 0.125,
+        "seam2" => m.uvs[s + 2][1] += 0.125,
+        "one side" => for k in 0..3u64 { m.uvs[s + k] = [std.f32.NAN, std.f32.NAN] },
+        "material" => m.faces[2].mat_id = 3,
+        _ => {}
+    }
+    joined(m, 0.01)?
+}
+
+test "planar triangle joins need a small fold and equal attributes" {
+    let folds: [f64; 4] = [0.0, 0.03, 0.4, 1.2]
+    for fold in folds {
+        for signed in [fold, -fold] {
+            let m = hinge(signed)
+            assert joined(m, fold + 1e-3)?
+            assert !joined(m, (fold - 1e-3).max(0.0))?
+        }
+    }
+    assert spoiled("nothing")?
+    assert spoiled("tip")?
+    for what in ["seam1", "seam2", "one side", "material"] { assert !spoiled(what)? }
+    let flat = hinge(0.0)
+    let bad: [f64; 3] = [-1e-3, std.f64.NAN, std.f64.INFINITY]
+    for limit in bad {
+        assert (try flat.planar_triangle_joins([1, 2], limit)).is_err()
+    }
+    assert (try flat.planar_triangle_joins([1, 3], 0.01)).is_err()
+}

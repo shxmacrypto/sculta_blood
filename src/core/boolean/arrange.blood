@@ -36,7 +36,15 @@ pub struct Facet {
     s1: u32
     /// A sliver that folded up when its long side was split at its own corner.
     folded: bool = false
+    /// Strips over its outline, when that is long.
+    strips: u32 = NONE
 }
+
+/// The outline of a facet sorted into strips along its second flat axis, so that a point is only
+/// compared with the edges at its height. The half-edges of strip `i` are listed in `strip_half`
+/// from `strip_from[first + i]` to the next entry.
+@derive(Copy)
+pub struct Strips { lo: f64, hi: f64, scale: f64, n: u64, first: u64 }
 
 @derive(Copy)
 pub struct HalfEdge { org: u32, dst: u32, edge: u32, facet: u32, next_e: u32, next_v: u32 }
@@ -83,6 +91,9 @@ pub struct Arr {
     links: Vec<Link>
     chain: Vec<u32>
     pieces: Vec<Piece>
+    strips: Vec<Strips>
+    strip_from: Vec<u32>
+    strip_half: Vec<u32>
 }
 
 @inline priv fn flat(axis: u64, swap: bool, p: sculta.math.Vec3) -> [f64; 2] {

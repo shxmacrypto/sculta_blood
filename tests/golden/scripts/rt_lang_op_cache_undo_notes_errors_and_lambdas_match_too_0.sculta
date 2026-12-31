@@ -1,0 +1,2 @@
+skin = icosphere(1, 2) | unwrap()
+fixed = box(1, 1, 1, at=(5, 0, 0)) | repair()

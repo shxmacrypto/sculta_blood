@@ -1,0 +1,1 @@
+p = box(1, 1, 2, z0=0) | deform("shear", axis=z, angle=45, dir=-y)

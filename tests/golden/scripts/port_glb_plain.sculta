@@ -1,0 +1,1 @@
+a = load("assets/plain.glb")

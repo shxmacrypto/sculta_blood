@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import json
 import pathlib
-import re
 import sys
 import time
 import traceback
@@ -112,12 +111,9 @@ def run_dry_run_checks(all_tests: list[h.TestCase]) -> dict[str, Any]:
             except ValueError:
                 stl_results[stl_name] = "expected_invalid_ok"
 
-    # 4. Zero-bloat Cargo.toml / package.json isolation check
+    # 4. package.json ships no research or print files
     isolation: dict[str, Any] = {}
     try:
-        toml_text = (h.REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8")
-        m = re.search(r"default-members\s*=\s*\[(.*?)\]", toml_text, flags=re.S)
-        assert m and "sculta-print" not in m.group(1), "sculta-print in Cargo.toml default-members"
         pkg = json.loads((h.REPO_ROOT / "package.json").read_text(encoding="utf-8"))
         files = pkg.get("files", [])
         assert not any("research" in f or "sculta-print" in f for f in files), f"package.json leak: {files}"
@@ -125,7 +121,7 @@ def run_dry_run_checks(all_tests: list[h.TestCase]) -> dict[str, Any]:
     except Exception as exc:
         isolation["ok"] = False
         isolation["error"] = str(exc)
-        errors.append(f"Zero-bloat isolation check: {exc}")
+        errors.append(f"Isolation check: {exc}")
 
     return {
         "mode": "dry-run",

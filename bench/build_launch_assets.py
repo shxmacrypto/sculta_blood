@@ -14,9 +14,10 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
+from programs import program
 
 ROOT = Path(__file__).resolve().parent.parent
-SCULTA_BIN = ROOT / "target/release/sculta"
+SCULTA_BIN = program("sculta")
 OUT_DIR = ROOT / "assets/launch"
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 

@@ -309,6 +309,7 @@ priv fn parse_faceset(mut w: Wrl, src: [u8], name: str, xf: [[f64; 4]; 4], color
             if ring.len() >= 3 {
                 if w.faces >= MAX_IMPORT_FACES { fail sculta.Error { msg: "VRML exceeds max face budget ($MAX_IMPORT_FACES)" } }
                 ring_close(mut ring)
+                check_corners(ring, "VRML")?
                 if flip { reverse(mut ring) }
                 if ring.len() >= 3 {
                     let _ = push_face(mut m, ring, tags)

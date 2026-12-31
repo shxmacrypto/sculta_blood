@@ -1,0 +1,1 @@
+bad = box(2, 2, 1) | inset(top, 5)

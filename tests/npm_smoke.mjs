@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync, readFileSync, statSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync, readFileSync, statSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1309,6 +1309,23 @@ section(flange, 0.0)
   console.log("PASS 5/5: MCP stdio server bin/sculta-mcp.mjs (fused eval+out, auto-lint, DAG provenance, inline hints, batch paths[], view, inspect(part+features), delta-first, staleness, --log, native parity, #144/#168/#171)");
 
   // 6. Opt-in --root confinement: refuse writes/loads outside the root (all-or-nothing), follow symlinks (including dangling)
+  // A --root without a folder stops the server: dropping it would allow every file.
+  for (const args of [["--root"], ["--root", " "], ["--root="]]) {
+    const run = spawnSync(process.execPath, [join(ROOT, "bin", "sculta-mcp.mjs"), ...args], { input: "", encoding: "utf-8" });
+    assert.equal(run.status, 2, `${JSON.stringify(args)} must stop the server`);
+    assert.match(run.stderr, /is not a folder/);
+  }
+  // The bridge leaves no file behind and names the program it looked for.
+  {
+    const { writeBlendFromGlbBytes } = await import("../bin/blend-bridge.mjs");
+    const before = readdirSync(tmpdir()).filter((f) => f.startsWith("sculta_blend_bridge_")).length;
+    const saved = process.env.BLENDER_BIN;
+    process.env.BLENDER_BIN = "no-such-blender-program";
+    await assert.rejects(writeBlendFromGlbBytes(new Uint8Array(4), join(tmp, "x.blend")), /not found/);
+    if (saved === undefined) delete process.env.BLENDER_BIN;
+    else process.env.BLENDER_BIN = saved;
+    assert.equal(readdirSync(tmpdir()).filter((f) => f.startsWith("sculta_blend_bridge_")).length, before);
+  }
   const rootDir = join(tmp, "root");
   const outsideDir = join(tmp, "outside");
   mkdirSync(rootDir, { recursive: true });

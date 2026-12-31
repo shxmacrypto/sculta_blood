@@ -1,0 +1,7 @@
+bowl = revolve([
+  (18, 0), (26, 0), (30, 8), (28, 8), (24, 1.5), (18, 1.5), (18, 0)
+], segs=48)
+_rib = box(6, 1.2, 7.5, at=(27, 0, 4.0))
+_ribs = _rib | radial(16, axis=z)
+_rim = pipe(30.5, 27.5, 1.2, segs=48, z0=7.4)
+stadium = bowl | add(_ribs) | add(_rim)

@@ -90,9 +90,9 @@ pub fn make_gear_helical(teeth: u64, module: f64, height: f64, pressure_angle_de
         for i in 0..32u64 { hole.push(polar(bore, 2.0 * std.f64.PI * i.to_f64() / 32.0)) }
     }
     if helix_deg.abs() <= 1e-9 {
-        if hole.len() == 0 { return make_extrude_2d(profile, -hz, hz, op_id)? }
+        if hole.len() == 0 { return closed_gear(make_extrude_2d(profile, -hz, hz, op_id)?, "gear")? }
         let holes: Vec<Vec<(f64, f64)>> = [move hole]
-        return sculta.curves.make_extrude_2d_with_holes(profile, holes, -hz, hz, op_id)?
+        return closed_gear(sculta.curves.make_extrude_2d_with_holes(profile, holes, -hz, hz, op_id)?, "gear")?
     }
 
     // Twist about Z keeps the middle plane on +X, so opposite hands mesh in phase.
@@ -159,6 +159,15 @@ pub fn make_gear_helical(teeth: u64, module: f64, height: f64, pressure_angle_de
         }
     }
     let _ = m.ensure_outward_winding()
+    closed_gear(m, "gear")?
+}
+
+/// Sizes near the limits of a number collapse points together and leave a mesh that is no solid.
+priv fn closed_gear(move m: sculta.mesh.PolyMesh, what: str) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let inv = sculta.invariants.MeshInvariants.compute(m)
+    if !inv.watertight || !inv.consistent_winding || inv.non_manifold_edges > 0 {
+        fail sculta.Error { msg: "$what: sizes are too extreme to build a closed mesh (check module, bore and rim thickness)" }
+    }
     m
 }
 
@@ -191,7 +200,7 @@ pub fn make_gear_internal(teeth: u64, module: f64, height: f64, pressure_angle_d
     let outer: Vec<(f64, f64)> = [polar(r_outer, 2.0 * std.f64.PI * i.to_f64() / outer_segs.to_f64()) for i in 0..outer_segs]
     let holes: Vec<Vec<(f64, f64)>> = [move inner]
     let hz = height * 0.5
-    sculta.curves.make_extrude_2d_with_holes(outer, holes, -hz, hz, op_id)?
+    closed_gear(sculta.curves.make_extrude_2d_with_holes(outer, holes, -hz, hz, op_id)?, "internal gear")?
 }
 
 /// Straight bevel gear: a spur gear whose top tapers toward the pitch cone apex.

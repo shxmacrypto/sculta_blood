@@ -215,7 +215,11 @@ pub struct Scene {
     pub allow_fs_import: bool = true
     pub fs_import_root: Option<str> = .None
     priv import_roots: Vec<str>
+    /// Folders that exports must stay in. Empty: anywhere.
+    pub output_roots: Vec<str>
     priv base_dir: Option<str> = .None
+    /// Folder relative file paths are read from, when it is not the working folder.
+    priv start_dir: Option<str> = .None
     pub max_faces_per_part: u64
     /// Byte and face budgets of the files a script loads.
     pub import_limits: sculta.import.Limits = sculta.import.Limits {}

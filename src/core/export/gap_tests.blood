@@ -1,0 +1,251 @@
+namespace sculta.export
+
+priv fn png() -> Vec<u8> {
+    [
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x02, 0x00, 0x00, 0x00, 0xfd, 0xd4, 0x9a,
+        0x73, 0x00, 0x00, 0x00, 0x16, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0xb8, 0xa3, 0xa1, 0xa1,
+        0x71, 0xc2, 0x86, 0x41, 0xce, 0xe6, 0xd2, 0x87, 0x3b, 0x46, 0x00, 0x23, 0x2c, 0x05, 0x83, 0x89,
+        0x2c, 0x74, 0xf2, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ]
+}
+
+/// Only the signature of a JPEG matters here: nothing decodes it.
+priv fn jpeg() -> Vec<u8> { [0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46] }
+
+priv fn textured(sampler: [u16; 4]) -> sculta.mesh.PolyMesh fails { sculta.Error } {
+    let block = sculta.primitives.make_box(1.5, 1.0, 0.5, 1)
+    let _ = sculta.uv.unwrap_lscm(mut block, 45.0, 0.01)?
+    let label = sculta.mesh.Material.default()
+    label.name = "label"
+    label.color = [1.0, 1.0, 1.0, 1.0]
+    label.emissive = [1.0, 1.0, 1.0]
+    label.base_color_tex = .Some(sculta.mesh.Texture { name: "albedo", mime: "image/png", data: png(), sampler })
+    label.emissive_tex = .Some(sculta.mesh.Texture { name: "", mime: "image/jpeg", data: jpeg(), sampler: [0, 0, 0, 0] })
+    block.materials = []
+    let _ = block.add_material(move label)
+    for i in 0..block.faces.len() { block.faces[i].mat_id = 0 }
+    block
+}
+
+priv fn doc_of(glb: [u8]) -> std.json.Value fails { std.json.Bad } {
+    let len = le32(glb, 12)
+    std.json.Value.parse_bytes(glb[20..20 + len])?
+}
+
+priv fn le32(b: [u8], at: u64) -> u64 {
+    b[at].to_u64() | (b[at + 1].to_u64() << 8) | (b[at + 2].to_u64() << 16) | (b[at + 3].to_u64() << 24)
+}
+
+priv fn key(v: std.json.Value, k: str) -> std.json.Value { v.get(k) catch { std.NotFound => std.json.Value.Null } }
+priv fn item(v: std.json.Value, i: u64) -> std.json.Value { v.at(i) catch { std.NotFound => std.json.Value.Null } }
+priv fn num(v: std.json.Value) -> u64 { v.as_u64() ?? 1000000 }
+
+test "glb keeps a triangle thinner than a micrometre, with and without UVs" {
+    let m = sculta.mesh.PolyMesh.new()
+    let _ = m.add_vert(sculta.math.v3(0.001, 0.0, 0.0))
+    let _ = m.add_vert(sculta.math.v3(0.001, 0.00000014, 0.0))
+    let _ = m.add_vert(sculta.math.v3(0.003, 0.0, 0.0))
+    let _ = m.add_face([0, 1, 2], 1)
+    for with_uvs in [false, true] {
+        if with_uvs { m.uvs = [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]] }
+        let prims = pack_primitives(m, true, 1.0, false)
+        assert prims[0].indices.len() == 3
+        assert prims[0].positions.len() == 3
+    }
+}
+
+priv fn u32_count_of_triangles(format: str, file: [u8]) -> u64 fails { std.json.Bad } {
+    if format == "stl" {
+        let stated = le32(file, 80)
+        assert file.len() == 84 + 50 * stated
+        return stated
+    }
+    if format == "glb" {
+        let doc = doc_of(file)?
+        let meshes = key(doc, "meshes")
+        let corners: u64 = 0
+        for m in 0..meshes.len() {
+            let prims = key(item(meshes, m), "primitives")
+            for p in 0..prims.len() {
+                let indices = num(key(item(prims, p), "indices"))
+                corners += num(key(item(key(doc, "accessors"), indices), "count"))
+            }
+        }
+        return corners / 3
+    }
+    let text = std.text.from_utf8_lossy(sculta.codecs.to_vec(file))
+    if format == "3mf" { return text.split(" v3=\"").len() - 1 }
+    let corners: u64 = 0
+    let polygons: u64 = 0
+    for line in text.lines() {
+        if !line.starts_with("f ") { continue }
+        polygons += 1
+        for c in line.split(" ") { if !c.is_empty() { corners += 1 } }
+        corners -= 1
+    }
+    corners - 2 * polygons
+}
+
+/// Solids with straight, round, concave and stepped edges.
+priv fn props() -> Vec<(str, sculta.mesh.PolyMesh)> needs { std.tasks.Tasks } fails { sculta.Error } {
+    let boss = sculta.primitives.make_box(1.4, 1.2, 0.8, 2)
+    boss.translate(sculta.math.v3(0.2, 0.0, 0.7))
+    let drill = sculta.primitives.make_cylinder(0.6, 3.0, 28, 2)
+    let bored = sculta.boolean.boolean_op(sculta.primitives.make_box(3.0, 2.4, 1.2, 1), drill, .Difference, .None, 3)?
+    let stepped = sculta.boolean.boolean_op(sculta.primitives.make_box(3.0, 2.4, 0.8, 1), boss, .Union, .None, 3)?
+    [
+        ("drum", sculta.primitives.make_cylinder(1.3, 1.6, 36, 1)),
+        ("stepped block", move stepped),
+        ("bored block", move bored),
+        ("block", sculta.primitives.make_box(3.0, 2.4, 1.8, 1)),
+    ]
+}
+
+test "exports hold exactly the triangles of a bevelled part" {
+    provide { std.tasks.PoolTasks } {
+        let checked: u64 = 0
+        for prop in props()? {
+            for edges in ["outer_rim", "bottom_rim", "top_rim", "sharp:50", "vertical", "all"] {
+                let sel = sculta.selector.EdgeSelector.parse_simple(edges)?
+                if sel.select(prop.1).len() == 0 {
+                    assert prop.0 == "drum" && edges == "vertical"
+                    continue
+                }
+                let cuts: [u64; 3] = [3, 1, 2]
+                for segments in cuts {
+                    let bevelled = sculta.ops.bevel_edges(prop.1, sel, 0.07, segments, 10)?
+                    let solid = sculta.invariants.MeshInvariants.compute(bevelled)
+                    assert solid.is_valid_solid()
+                    for format in ["glb", "3mf", "obj", "stl"] {
+                        let file = export_mesh_bytes(bevelled, format)?
+                        assert u32_count_of_triangles(format, file)? == solid.tris
+                    }
+                    checked += 1
+                }
+            }
+        }
+        assert checked == 69
+    }
+}
+
+test "a zero area sliver still gets unit normals, in the mesh and in GLB" {
+    let m = sculta.primitives.make_box(1.0, 1.0, 1.0, 1)
+    m.translate(sculta.math.v3(1000.0, -500.0, 250.0))
+    let middle = m.add_vert(m.verts[0].add(m.verts[1]).mul(0.5))
+    let _ = m.add_face([0, middle, 1], 2)
+    let angles: [Option<f64>; 2] = [.None, .Some(38.0)]
+    for i: u64 in 0..2 {
+        m.smooth_angle_deg = angles[i]
+        m.weighted_normals = angles[i].is_some()
+        for face in m.compute_corner_normals() {
+            for n in face { assert n.is_finite() && (n.len() - 1.0).abs() <= 1e-6 }
+        }
+        for prim in pack_primitives(m, true, 1.0, false) {
+            for n in prim.normals {
+                assert (n[0] * n[0] + n[1] * n[1] + n[2] * n[2] - 1.0).abs() <= 1e-4
+            }
+        }
+    }
+}
+
+test "a scene keeps different texture samplers apart" {
+    let a = textured([9728, 9728, 33071, 33071])?
+    let b = textured([9729, 9729, 10497, 10497])?
+    let parts: Vec<NamedPart> = [
+        NamedPart { name: "a", mesh: a, translation: [0.0, 0.0, 0.0] },
+        NamedPart { name: "b", mesh: b, translation: [3.0, 0.0, 0.0] },
+    ]
+    let doc = doc_of(write_scene_glb_bytes(parts, true)?)?
+    let nodes = key(doc, "nodes")
+    let filters: Vec<u64> = []
+    for i in 0..nodes.len() {
+        let mesh = num(key(item(nodes, i), "mesh"))
+        let mat = num(key(item(key(item(key(doc, "meshes"), mesh), "primitives"), 0), "material"))
+        let slot = key(key(item(key(doc, "materials"), mat), "pbrMetallicRoughness"), "baseColorTexture")
+        let tex = num(key(slot, "index"))
+        let sampler = num(key(item(key(doc, "textures"), tex), "sampler"))
+        filters.push(num(key(item(key(doc, "samplers"), sampler), "magFilter")))
+    }
+    assert filters.len() == 2 && filters[0] == 9728 && filters[1] == 9729
+}
+
+test "images are left out of a GLB when the part has no UVs" {
+    let bare = textured([0, 0, 0, 0])?
+    bare.uvs = []
+    let parts: Vec<NamedPart> = [NamedPart { name: "bare", mesh: bare, translation: [0.0, 0.0, 0.0] }]
+    for glb in [write_glb_bytes(bare, true)?, write_scene_glb_bytes(parts, true)?] {
+        let doc = doc_of(glb)?
+        assert doc.get_view("images").is_none() && doc.get_view("textures").is_none()
+        let text = doc.encode()
+        assert !text.contains("TEXCOORD_0") && !text.contains("baseColorTexture") && !text.contains("emissiveTexture")
+    }
+}
+
+priv fn push_f32(mut out: std.bytes.Bytes, v: f32) { out.push_u32_le(v.to_bits()) }
+
+/// A GLB of one triangle with UVs, followed by `image`; `aliases` materials each show their own
+/// image entry over the same bytes.
+priv fn triangle_glb(image: [u8], aliases: u64, texcoord: u64) -> Vec<u8> {
+    let bin = std.bytes.Bytes.new()
+    let points: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    let uvs: [f32; 6] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0]
+    for v in points { push_f32(mut bin, v) }
+    for v in uvs { push_f32(mut bin, v) }
+    bin.push_bytes(image)
+    while bin.len() % 4 != 0 { bin.push_byte(0) }
+    let images: Vec<str> = []
+    let textures: Vec<str> = []
+    let materials: Vec<str> = []
+    let prims: Vec<str> = []
+    for i in 0..aliases {
+        images.push("{\"mimeType\":\"image/png\",\"bufferView\":2}")
+        textures.push("{\"source\":$i}")
+        let name: str = if i == 0 { "label" } else { "look $i" }
+        materials.push("{\"name\":\"$name\",\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":$i,\"texCoord\":$texcoord}}}")
+        prims.push("{\"attributes\":{\"POSITION\":0,\"TEXCOORD_0\":1},\"material\":$i}")
+    }
+    let json = std.bytes.Bytes.new()
+    json.push_str("{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":${bin.len()}}],")
+    json.push_str("\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":24},")
+    json.push_str("{\"buffer\":0,\"byteOffset\":60,\"byteLength\":${image.len()}}],")
+    json.push_str("\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]},")
+    json.push_str("{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"}],")
+    json.push_str("\"images\":[${std.text.join(images, ",")}],\"textures\":[${std.text.join(textures, ",")}],")
+    json.push_str("\"materials\":[${std.text.join(materials, ",")}],\"meshes\":[{\"primitives\":[${std.text.join(prims, ",")}]}],")
+    json.push_str("\"nodes\":[{\"mesh\":0}],\"scenes\":[{\"nodes\":[0]}],\"scene\":0}")
+    while json.len() % 4 != 0 { json.push_byte(32) }
+    assemble_glb(move json, bin)
+}
+
+test "import drops images it cannot use: another UV set or another format" {
+    let good = sculta.import.read_glb_bytes(triangle_glb(png(), 1, 0))?
+    assert good.materials[0].base_color_tex.is_some()
+    let other_uvs = sculta.import.read_glb_bytes(triangle_glb(png(), 1, 1))?
+    assert other_uvs.materials[0].base_color_tex.is_none()
+    let riff: Vec<u8> = [0x52, 0x49, 0x46, 0x46, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]
+    let wrong = sculta.import.read_glb_bytes(triangle_glb(riff, 1, 0))?
+    assert wrong.materials[0].base_color_tex.is_none()
+}
+
+test "aliased images cannot make the import copy more than the file holds" {
+    let counts: [u64; 4] = [1, 4, 100, 400]
+    for aliases in counts {
+        let glb = triangle_glb(png(), aliases, 0)
+        let json_len = le32(glb, 12)
+        let bin_len = le32(glb, 20 + json_len)
+        let mesh = sculta.import.read_glb_bytes(glb)?
+        let copies: u64 = 0
+        let copied: u64 = 0
+        for m in mesh.materials {
+            if m.base_color_tex is .Some(t) {
+                copies += 1
+                copied += t.data.len()
+            }
+        }
+        assert copied <= bin_len
+        // Images are only left out once there is no room for another one.
+        assert copies == aliases || copied + png().len() > bin_len
+        assert (copies == aliases) == (aliases * png().len() <= bin_len)
+    }
+}

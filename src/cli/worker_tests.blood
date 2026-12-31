@@ -1,0 +1,18 @@
+namespace sculta.cli
+
+test "worker: a bare program name is never taken from the working folder" {
+    provide { std.sys.Host } {
+        // The tests run in the package folder, so these files are "in the working folder".
+        assert (try std.sys.Fs.resolve("package.blood")).is_ok()
+        assert program_named("package.blood").is_none()
+        assert program_named("./package.blood").is_some()
+    }
+}
+
+test "worker: the time limit comes from the option, then the environment, then the default" {
+    let s: u64 = 1000000000
+    assert time_limit([], .None, 60)? == 60 * s && time_limit([], .Some("5"), 60)? == 5 * s
+    assert time_limit(["--max-eval-seconds", "7"], .Some("5"), 60)? == 7 * s && time_limit(["--max-eval-seconds=0"], .None, 60)? == 0
+    for bad in ["", "-1", "1.5", "soon"] { assert (try time_limit(["--max-eval-seconds", bad.clone()], .None, 60)).is_err() }
+    assert (try time_limit(["--max-eval-seconds"], .None, 60)).is_err() && (try time_limit([], .Some("soon"), 60)).is_err()
+}

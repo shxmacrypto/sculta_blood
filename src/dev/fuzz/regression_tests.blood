@@ -1,0 +1,71 @@
+/// One test for each fault the fuzzer found and that is fixed, with the inputs of its seed.
+namespace sculta.fuzz
+
+priv fn refused(r: Result<sculta.mesh.PolyMesh, sculta.Error>, start: str) -> bool {
+    match r {
+        .Ok(_) => false,
+        .Err(e) => e.msg.starts_with(start),
+    }
+}
+
+test "regression primitives 623: a pipe with a NaN radius is refused" {
+    let nan = 0.0f64 / 0.0
+    assert refused(try sculta.primitives.make_pipe(4.476037429214348, nan, 5.921469316149763, 32, 1), "pipe radii and height must be finite")
+    assert refused(try sculta.primitives.make_pipe(std.f64.INFINITY, 1.0, 1.0, 16, 1), "pipe radii and height must be finite")
+    assert findings(0, 623, 1) == []
+}
+
+test "regression shapes 746: a revolve that lies on the axis is refused" {
+    let profile: [(f64, f64)] = [(0.0, 0.0), (0.0, 0.2826414820713973)]
+    assert refused(try sculta.primitives.make_revolve(profile, 29, 1), "revolve profile encloses no volume")
+}
+
+test "regression shapes 914, 2994 and 9437: gears of extreme size are closed or refused" {
+    assert refused(try sculta.primitives.make_gear(24, 1e154, 3.998141949594034, 21.92076838266356, 0.84021916509411, 1), "gear: ")
+    assert refused(try sculta.primitives.make_bevel_gear(10, 1.753933988948131, 45.61040022068308, -std.f64.INFINITY, 20.0, 1e-300, 1), "gear: sizes are too extreme")
+    assert refused(try sculta.primitives.make_gear_internal(16, 1.157652884420115, 1.5615415869253622, 19.238978740679542, 1e300, 1), "internal gear: sizes are too extreme")
+    // Sizes the Rust builds stay accepted.
+    assert (try sculta.primitives.make_gear(24, 1.0, 3.0, 20.0, 1e-9, 1)).is_ok()
+    assert (try sculta.primitives.make_gear(12, 1e100, 1e100, 20.0, 0.0, 1)).is_ok()
+    assert (try sculta.primitives.make_bevel_gear(10, 1.75, 45.6, -std.f64.INFINITY, 20.0, 0.0, 1)).is_ok()
+}
+
+test "regression shapes 1872: a heightfield that overflows is refused" {
+    let heights: Vec<Vec<f64>> = []
+    for h in [1e300f64, 1.0] { heights.push([h, h, h, h, h]) }
+    assert refused(try sculta.primitives.make_heightfield_from_grid(heights.view_of(), 1.9, 0.57, -0.73, 1e154, 1), "heightfield elevation times z_scale")
+}
+
+test "regression curves 379: an extrude with holes to an infinite height is refused" {
+    let square: [(f64, f64)] = [(-10.0, -10.0), (10.0, -10.0), (10.0, 10.0), (-10.0, 10.0)]
+    let holes: [Vec<(f64, f64)>] = []
+    assert refused(try sculta.curves.make_extrude_2d_with_holes(square, holes, -0.95, std.f64.INFINITY, 1), "extrude2d heights must be finite")
+    assert findings(2, 379, 1) == []
+}
+
+test "regression curves 562: an infinite sweep twist is refused" {
+    assert findings(2, 562, 1) == []
+}
+
+test "regression repair 280: a second pass keeps a repaired mesh closed" {
+    assert findings(4, 280, 1) == []
+    assert findings(4, 2832, 1) == []
+    assert findings(4, 2840, 1) == []
+}
+
+test "regression shapes 138431: a revolve too flat to close is refused" {
+    let flat: [(f64, f64)] = [(0.0, 0.0), (1.4553305417900773, 1e-300), (0.0, 1e-300)]
+    assert refused(try sculta.primitives.make_revolve(flat, 257, 1), "revolve profile is too flat or thin")
+    // Exactly flat closes, and so does a thin one.
+    let disc: [(f64, f64)] = [(0.0, 0.0), (1.0, 0.0)]
+    assert (try sculta.primitives.make_revolve(disc, 32, 1)).is_ok()
+    let thin: [(f64, f64)] = [(0.0, 0.0), (1.0, 1e-7), (0.0, 1e-7)]
+    assert (try sculta.primitives.make_revolve(thin, 32, 1)).is_ok()
+}
+
+
+test "regression repair 4800: faces left doubled by splitting are dropped" {
+    assert findings(4, 4800, 1) == []
+    assert findings(4, 4954, 1) == []
+    assert findings(4, 10844, 1) == []
+}

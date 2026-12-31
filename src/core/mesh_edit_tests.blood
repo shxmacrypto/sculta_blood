@@ -1,0 +1,72 @@
+namespace sculta.mesh
+
+// The cases of crates/sculta-core/tests/wave2d_core_apis.rs that had no Blood test.
+
+priv fn solid(m: PolyMesh) -> bool { sculta.invariants.MeshInvariants.compute(m).is_valid_solid() }
+
+priv fn refused(r: Result<(PolyMesh, Vec<u64>), sculta.Error>) -> bool { r.is_err() }
+
+test "walls of an extrusion unfold from the cap" {
+    let base = sculta.primitives.make_box(2.0, 2.0, 1.0, 1)
+    let m = sculta.ops.extrude_faces(base, .Top, 0.5, .None, 2)?
+    let cap: u64 = 0
+    let walls: Vec<u64> = []
+    for f in 0..m.faces.len() {
+        if m.has_tag(f, "cap") { cap = f }
+        if m.has_tag(f, "wall") { walls.push(f) }
+    }
+    assert walls.len() == 4
+    let square: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+    let uv = m.extrusion_wall_uvs(cap, walls[0], square)?
+    assert uv[0][0] == 0.0 && uv[0][1] == -0.25 && uv[1][0] == 1.0 && uv[2][1] == 0.0 && uv[3][0] == 0.0
+    let same: [[f32; 2]; 4] = [[0.5, 0.5], [0.5, 0.5], [0.5, 0.5], [0.5, 0.5]]
+    assert (try m.extrusion_wall_uvs(cap, walls[0], same)).is_err()
+}
+
+test "a short edge dissolves into its near end" {
+    // A 2 x 2 x 2 box with one more vertex an eighth of the way along the first edge of face 0.
+    let m = sculta.primitives.make_box(2.0, 2.0, 2.0, 1)
+    let a = m.loop_of(0)[0]
+    let b = m.loop_of(0)[1]
+    let extra = m.add_vert(m.verts[a.to_u64()].add(m.verts[b.to_u64()].sub(m.verts[a.to_u64()]).mul(0.125)))
+    let out = PolyMesh.new()
+    for p in m.verts { let _ = out.add_vert(p) }
+    for f in 0..m.faces.len() {
+        let l = m.loop_of(f)
+        let ring: Vec<u32> = []
+        for i in 0..l.len() {
+            ring.push(l[i])
+            let next = l[(i + 1) % l.len()]
+            if (l[i] == a && next == b) || (l[i] == b && next == a) { ring.push(extra) }
+        }
+        let _ = out.add_face(ring, 1)
+    }
+    assert solid(out)
+    let edge: [u64; 2] = [a.to_u64(), extra.to_u64()]
+    let (cut, map) = out.dissolve_short_edge(edge, 0.3)?
+    assert cut.verts.len() == 8 && cut.faces.len() == 6 && solid(cut)
+    assert map[extra.to_u64()] == map[a.to_u64()]
+    assert refused(try out.dissolve_short_edge(edge, 0.25))
+}
+
+test "bisecting edges adds midpoints to both faces" {
+    let m = sculta.primitives.make_box(2.0, 4.0, 6.0, 1)
+    let l = m.loop_of(0)
+    let edges: [[u64; 2]] = [[l[1].to_u64(), l[0].to_u64()], [l[1].to_u64(), l[2].to_u64()]]
+    let out = m.bisect_edges(edges)?
+    assert out.verts.len() == 10 && out.faces.len() == 6 && solid(out)
+    assert out.loop_of(0).len() == 6
+    let diagonal: [[u64; 2]] = [[l[0].to_u64(), l[2].to_u64()]]
+    assert (try m.bisect_edges(diagonal)).is_err()
+}
+
+test "unsubdividing recovers the faces of the original box" {
+    let fine = sculta.ops.subsurf_catmull_clark(sculta.primitives.make_box(2.0, 3.0, 4.0, 1), 2, 2)
+    let none = fine.unsubdivide_plan(0, 0)?
+    assert none.survivors.len() == 0 && none.quads.len() == fine.faces.len()
+    assert fine.unsubdivide_plan(0, 2)?.quads.len() == 24
+    let full = fine.unsubdivide_plan(0, 4)?
+    assert full.survivors.len() == 4 && full.quads.len() == 6
+    assert full.survivors[0].len() == 50 && full.survivors[3].len() == 8
+    assert (try fine.unsubdivide_plan(0, 5)).is_err()
+}

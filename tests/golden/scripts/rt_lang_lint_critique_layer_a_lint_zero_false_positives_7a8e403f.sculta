@@ -1,0 +1,4 @@
+units("mm")
+m = 2.0
+g1 = gear(16, module=m, h=8, bore=6)
+g2 = gear(24, module=m, h=8, bore=8) | rot(0, 0, 180/24) | move(m*(16+24)/2, 0, 0)
