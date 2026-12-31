@@ -14,6 +14,8 @@ pub fn Scene.fs_import_roots(s: Scene) -> [str] { s.import_roots }
 /// Folder that relative `include(...)` paths start from.
 pub fn Scene.set_script_dir(mut s: Scene, dir: Option<str>) { s.base_dir = dir.clone() }
 
+pub fn Scene.set_start_dir(mut s: Scene, dir: Option<str>) { s.start_dir = dir.clone() }
+
 pub fn Scene.script_dir(s: Scene) -> Option<str> { s.base_dir.clone() }
 
 /// Attach a file held in memory, for `load("name")` without a disk. At most 32 are kept.
@@ -42,9 +44,20 @@ priv fn Scene.resolve_import_path(s: Scene, path: str) -> str needs { std.sys.Fs
         }
         fail err("filesystem import disabled in sandboxed mode; upload '$path' in request assets")
     }
-    if s.fs_import_root.is_none() && s.import_roots.is_empty() { return path.clone() }
-    let _ = std.path.resolve(path) catch { std.sys.IoError { kind, .. } => fail err("cannot resolve import path '$path': ${sculta.fs_roots.io_text(path, kind)}") }
-    let real = sculta.fs_roots.canonical_path(path) catch { sculta.Error { msg } => fail err("cannot resolve import path '$path': $msg") }
+    let full = path.clone()
+    if s.start_dir is .Some(d) {
+        let flavor = std.path.host_flavor()
+        if !std.path.is_abs_in(flavor, path) { full = std.path.join_in(flavor, d, path) }
+    }
+    if s.fs_import_root.is_none() && s.import_roots.is_empty() { return full }
+    let all: Vec<str> = [r.clone() for r in s.import_roots]
+    if s.fs_import_root is .Some(root) { all.push(root.clone()) }
+    // Both forms: what the script wrote, and what will be opened.
+    if sculta.fs_roots.names_far_path(all, path) || sculta.fs_roots.names_far_path(all, full) {
+        fail err("filesystem import path '$path' is outside the allowed --root folder(s): ${std.text.join(all, ", ")}")
+    }
+    let _ = std.path.resolve(full) catch { std.sys.IoError { kind, .. } => fail err("cannot resolve import path '$path': ${sculta.fs_roots.io_text(path, kind)}") }
+    let real = sculta.fs_roots.canonical_path(full) catch { sculta.Error { msg } => fail err("cannot resolve import path '$path': $msg") }
     if !((try std.sys.Fs.exists(real)).ok() ?? false) { fail err("cannot resolve import path '$path': ${sculta.fs_roots.io_text(real, .NotFound)}") }
     if s.fs_import_root is .Some(root) {
         if !sculta.fs_roots.is_dir(root) { fail err("invalid filesystem import root '$root': not a folder") }
@@ -65,17 +78,10 @@ priv fn Scene.resolve_import_path(s: Scene, path: str) -> str needs { std.sys.Fs
 
 /// The bytes of a file. `what` starts the message about one that cannot be read.
 priv fn read_bounded(path: str, max: u64, what: str) -> Vec<u8> needs { std.sys.Fs } fails { sculta.Error } {
-    let bytes = try {
-        let st = std.sys.Fs.stat(std.path.resolve(path)?)?
-        if st.kind == .Dir { fail std.sys.IoError { kind: .IsDir, path: path.clone() } }
-        if st.len > max { fail err("file '$path' exceeds max size ($max bytes)") }
-        std.sys.Fs.read(path)?
-    } catch {
+    try { sculta.fs_roots.read_at_most(path, max)? } catch {
         std.sys.IoError { kind, .. } => fail err("$what: ${sculta.fs_roots.io_text(path, kind)}"),
         _ => ?,
     }
-    if bytes.len() > max { fail err("file '$path' exceeds max size ($max bytes)") }
-    bytes
 }
 
 priv fn Scene.mesh_read_limit(s: Scene) -> u64 { std.num.max(s.import_limits.max_bytes, MESH_READ_BYTES) }
@@ -138,6 +144,17 @@ pub fn Scene.load_asset_mesh_with_opts(s: Scene, path_or_key: str, yup: Option<b
     s.load_asset_mesh_with_warnings(path_or_key, yup, mut w)?
 }
 
+/// The files a `.gltf` in `dir` refers to must lie inside the roots too: a link next to it may not.
+priv fn Scene.check_gltf_files(s: Scene, bytes: [u8], dir: str) needs { std.sys.Fs } fails { sculta.Error } {
+    if s.fs_import_root.is_none() && s.import_roots.is_empty() { return }
+    for (uri, _) in sculta.import.gltf_external_uris(bytes) {
+        let full = "$dir/$uri"
+        // The reader reports a missing file, and leaves out an unsafe name.
+        if !sculta.import.safe_relative(uri) || !((try std.sys.Fs.exists(full)).ok() ?? false) { continue }
+        let _ = s.resolve_import_path(full)?
+    }
+}
+
 /// Load a mesh from an attached asset or a file. `yup` overrides the axis convention of the file.
 /// Formats that declare a unit are scaled to the scene's.
 pub fn Scene.load_asset_mesh_with_warnings(s: Scene, path_or_key: str, yup: Option<bool>, mut warnings: sculta.import.GlbImportWarnings) -> sculta.mesh.PolyMesh needs { std.sys.Fs } fails { sculta.Error } {
@@ -150,6 +167,7 @@ pub fn Scene.load_asset_mesh_with_warnings(s: Scene, path_or_key: str, yup: Opti
         read_bounded(real, s.mesh_read_limit(), "read $real")?
     }
     if ext.is_empty() && asset.is_some() { ext = "glb" }
+    if ext == "gltf" && from is .Some(dir) { s.check_gltf_files(bytes, dir)? }
     let unit: Option<sculta.units.Unit> = .Some(.Meter)
     let m = match ext {
         "glb" => sculta.import.read_glb_limited(bytes, yup, s.import_limits, mut warnings)?,

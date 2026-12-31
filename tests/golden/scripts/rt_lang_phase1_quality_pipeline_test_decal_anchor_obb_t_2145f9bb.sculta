@@ -1,0 +1,1 @@
+decal_anchor("serial_no", part="laser_box", size=(1.5, 12.0), at=(6.6, -25.2, 29.0), normal=left, up=-y, mode="silkscreen")

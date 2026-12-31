@@ -1,0 +1,1 @@
+a = load("assets/quantized_1.glb")

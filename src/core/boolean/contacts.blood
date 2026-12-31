@@ -5,20 +5,88 @@ namespace sculta.boolean
 /// `p` is inside facet `f`, seen along the dropped axis. Exact, except on the outline itself.
 pub fn Arr.in_facet(k: Arr, f: Facet, p: sculta.math.Vec3) -> bool {
     let q = flat(f.axis, f.swap, p)
-    let half = k.half.view_of()
     let turns: i64 = 0
-    for h in f.h0..f.h1 {
-        let e = half[h.to_u64()]
-        let a = k.flat_of(f, e.org)
-        let b = k.flat_of(f, e.dst)
-        if (a[1] <= q[1]) != (b[1] <= q[1]) {
-            let o = sculta.cdt.orient2d(a, b, q)
-            if a[1] <= q[1] {
-                if o > 0.0 { turns += 1 }
-            } else if o < 0.0 { turns -= 1 }
-        }
+    if f.strips != NONE {
+        let s = k.strips[f.strips.to_u64()]
+        if !(q[1] >= s.lo && q[1] < s.hi) { return false }
+        let at = s.first + s.strip_of(q[1])
+        for h in k.strip_half[k.strip_from[at].to_u64()..k.strip_from[at + 1].to_u64()] { turns += k.turn_at(f, h, q) }
+    } else {
+        for h in f.h0..f.h1 { turns += k.turn_at(f, h, q) }
     }
     turns > 0
+}
+
+/// How half-edge `h` turns around `q`: 1 when it passes upwards on its right, -1 downwards, else 0.
+@inline pub fn Arr.turn_at(k: Arr, f: Facet, h: u32, q: [f64; 2]) -> i64 {
+    let e = k.half[h.to_u64()]
+    let a = k.flat_of(f, e.org)
+    let b = k.flat_of(f, e.dst)
+    if (a[1] <= q[1]) == (b[1] <= q[1]) { return 0 }
+    let o = sculta.cdt.orient2d(a, b, q)
+    if a[1] <= q[1] { if o > 0.0 { 1 } else { 0 } } else if o < 0.0 { -1 } else { 0 }
+}
+
+/// Never falls as `y` grows, so the strips of an edge's ends have every height between them.
+@inline pub fn Strips.strip_of(s: Strips, y: f64) -> u64 {
+    let i = ((y - s.lo) * s.scale).to_u64()
+    if i < s.n { i } else { s.n - 1 }
+}
+
+/// Outlines from this many edges on get strips.
+const LONG_OUTLINE: u32 = 48
+
+/// Sort long outlines into strips.
+pub fn Arr.build_strips(mut k: Arr) {
+    let count: Vec<u32> = []
+    for fi in 0..k.facets.len() {
+        let f = k.facets[fi]
+        let edges = f.h1 - f.h0
+        if edges < LONG_OUTLINE { continue }
+        let s = Strips { lo: std.f64.INFINITY, hi: std.f64.NEG_INFINITY, scale: 0.0, n: std.num.min((edges / 4).to_u64(), 1024), first: k.strip_from.len() }
+        for h in f.h0..f.h1 {
+            let y = k.flat_of(f, k.half[h.to_u64()].org)[1]
+            s.lo = s.lo.min(y)
+            s.hi = s.hi.max(y)
+        }
+        s.scale = s.n.to_f64() / (s.hi - s.lo)
+        if !s.scale.is_finite() || !(s.scale > 0.0) { continue }
+        count.clear()
+        for _ in 0..s.n { count.push(0) }
+        let total: u32 = 0
+        for h in f.h0..f.h1 {
+            let (i, j) = k.strips_under(f, s, h)
+            for t in i..j { count[t] += 1 }
+            total += (j - i).to_u32()
+        }
+        // Edges as tall as the facet gain nothing.
+        if total > 8 * edges { continue }
+        let at = k.strip_half.len().to_u32()
+        for t in 0..s.n {
+            k.strip_from.push(at)
+            at += count[t]
+            count[t] = at - count[t]
+        }
+        k.strip_from.push(at)
+        for _ in 0..total { k.strip_half.push(0) }
+        for h in f.h0..f.h1 {
+            let (i, j) = k.strips_under(f, s, h)
+            for t in i..j {
+                k.strip_half[count[t].to_u64()] = h
+                count[t] += 1
+            }
+        }
+        k.facets[fi].strips = k.strips.len().to_u32()
+        k.strips.push(s)
+    }
+}
+
+/// The strips half-edge `h` passes. Level ones pass none.
+@inline pub fn Arr.strips_under(k: Arr, f: Facet, s: Strips, h: u32) -> (u64, u64) {
+    let e = k.half[h.to_u64()]
+    let a = k.flat_of(f, e.org)[1]
+    let b = k.flat_of(f, e.dst)[1]
+    if a == b { (0, 0) } else { (s.strip_of(a.min(b)), s.strip_of(a.max(b)) + 1) }
 }
 
 /// `p` is inside facet `f` or on its outline.
@@ -181,6 +249,7 @@ pub fn Arr.find_contacts(mut k: Arr, verts_a: [u32], verts_b: [u32]) {
     let lim = eps * eps
     let ea = k.edge_b.to_u64()
     let fa = k.facet_b.to_u64()
+    k.build_strips()
     let boxes = Vec.with_capacity<sculta.math.Aabb>(k.edges.len())
     for e in k.edges { boxes.push(seg_box(k.point(e.a), k.point(e.b))) }
     let fbox = Vec.with_capacity<sculta.math.Aabb>(k.facets.len())

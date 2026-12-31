@@ -30,7 +30,7 @@ priv fn drop_missing_step(path: str) -> Option<str> needs { std.sys.Fs } {
         if i < path.len() && !std.path.is_sep_in(flavor, path.byte(i)) { continue }
         let part = path[start..i]
         if part == ".." && name.1 > name.0 {
-            let there = std.sys.Fs.exists(path[..name.1]) catch { std.sys.IoError { .. } => true }
+            let there = std.sys.Fs.exists(path[..name.1].clone()) catch { std.sys.IoError { .. } => true }
             if !there {
                 let out: str = path[..name.0].clone()
                 out.push(if i < path.len() { path[i + 1..] } else { "." })
@@ -113,14 +113,33 @@ pub fn parse_mcp_root_args(args: [str], env_root: Option<str>) -> Vec<str> needs
     parse_roots_from(args, env_root)?
 }
 
+/// Whether `p` names another computer or a device (`\\server\share`, `\\.\pipe\x`) while every root
+/// is on a drive. Such a path must be refused by its text: only looking at it makes Windows send
+/// the user's credentials to the server it names.
+pub fn names_far_path(roots: [str], p: str) -> bool {
+    if roots.len() == 0 || std.path.host_flavor() != .Windows || !is_far(p) { return false }
+    for root in roots { if is_far(root) { return false } }
+    true
+}
+
+priv fn is_far(p: str) -> bool {
+    let q = p.replace("\\", "/")
+    let device = q.starts_with("//?/") || q.starts_with("//./") || q.starts_with("/??/")
+    // A device prefix before a drive (`\\?\C:\x`) stays on this computer.
+    if device { return !(q.len() > 5 && q.byte(5) == ':') }
+    q.starts_with("//")
+}
+
 /// Refuse `p` when roots are set and it does not resolve inside one of them. `what` names the path
 /// in the error, for example "output path".
 pub fn check_inside_roots(roots: [str], p: str, what: str) needs { std.sys.Fs } fails { sculta.Error } {
     if roots.len() == 0 { return }
-    let real = canonical_path(p)?
-    let flavor = std.path.host_flavor()
-    for root in roots {
-        if real == root || std.path.is_under_in(flavor, real, root) { return }
+    if !names_far_path(roots, p) {
+        let real = canonical_path(p)?
+        let flavor = std.path.host_flavor()
+        for root in roots {
+            if real == root || std.path.is_under_in(flavor, real, root) { return }
+        }
     }
     let list = ""
     for i in 0..roots.len() {
@@ -128,6 +147,16 @@ pub fn check_inside_roots(roots: [str], p: str, what: str) needs { std.sys.Fs } 
         list.push(roots[i])
     }
     fail sculta.Error { msg: "$what '$p' is outside the allowed --root folder(s): $list" }
+}
+
+/// A whole file of at most `max` bytes. Its size is looked at first, so a huge one costs no memory.
+pub fn read_at_most(path: str, max: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, sculta.Error } {
+    let st = std.sys.Fs.stat(std.path.resolve(path)?)?
+    if st.kind == .Dir { fail std.sys.IoError { kind: .IsDir, path: path.clone() } }
+    if st.len > max { fail sculta.Error { msg: "file '$path' exceeds max size ($max bytes)" } }
+    let bytes = std.sys.Fs.read(path)?
+    if bytes.len() > max { fail sculta.Error { msg: "file '$path' exceeds max size ($max bytes)" } }
+    bytes
 }
 
 /// Create or replace the file at `path`. Unlike `std.sys.Fs.write` this does not wait for the disk:

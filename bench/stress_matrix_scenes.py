@@ -30,14 +30,15 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import tiktoken
 import trimesh
+from programs import program
 
 ENC = tiktoken.get_encoding("o200k_base")
 WT_ROOT = Path(__file__).resolve().parent.parent
 MAIN_ROOT = WT_ROOT.parent.parent if WT_ROOT.parent.name == ".worktrees" else WT_ROOT
 
-NATIVE_AFTER = WT_ROOT / "target/release/sculta-mcp"
+NATIVE_AFTER = program("sculta-mcp", WT_ROOT)
 WASM_AFTER = ["node", str(WT_ROOT / "bin/sculta-mcp.mjs")]
-NATIVE_BEFORE = MAIN_ROOT / "target/release/sculta-mcp"
+NATIVE_BEFORE = program("sculta-mcp", MAIN_ROOT)
 
 UNIT_TO_M = {
     "m": 1.0,

@@ -70,6 +70,7 @@ pub fn read_obj_bytes_limited(bytes: [u8], yup: Option<bool>, limits: Limits) ->
                 sculta.formats.ring_push(mut ring, id)
             }
             sculta.formats.ring_close(mut ring)
+            sculta.formats.check_corners(ring, "OBJ")?
             if ring.len() >= 3 { let _ = sculta.formats.push_face(mut m, ring, tags) }
         }
     }

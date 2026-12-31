@@ -1,0 +1,2 @@
+units("mm")
+part = rect2d(40, 30, r=3) | extrude2d(0, 6)

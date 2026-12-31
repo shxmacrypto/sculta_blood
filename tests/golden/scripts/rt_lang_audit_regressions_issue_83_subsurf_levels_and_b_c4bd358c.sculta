@@ -1,0 +1,1 @@
+brick = box(2.4, 1.1, 0.7) | bevel(all, 0.65)

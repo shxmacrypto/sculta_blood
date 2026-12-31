@@ -1,0 +1,6 @@
+t3 = (1, 2, 3)
+n_len = len(t3)
+n_sum = sum(t3)
+n_cat = len(t3 + (4, 5, 6))
+n_comp = sum([v * 2 for v in t3])
+m3 = box(2, 2, 2) | move(t3) | pivot(t3) | mat("c", color=(0.2, 0.4, 0.6))

@@ -1,0 +1,1 @@
+bevel(all) + unwrap() must produce byte-identical GLB

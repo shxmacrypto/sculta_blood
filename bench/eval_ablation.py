@@ -23,8 +23,9 @@ from typing import Any, Dict, List, Optional, Tuple
 from eval_baseline import MODELS, call_openrouter, count_toks, load_api_key
 from tasks import REF_DIR, TASKS, TaskSpec
 from verify import VerifyResult, verify_mesh
+from programs import program
 
-SCULTA_BIN = str(Path(__file__).resolve().parent.parent / "target/release/sculta")
+SCULTA_BIN = str(program("sculta"))
 WRITE_LOCK = threading.Lock()
 
 

@@ -333,3 +333,42 @@ test "importers weld equal positions in first seen order" {
         assert m.loop_of(1)[0] == 3 && m.loop_of(1)[1] == 1 && m.loop_of(1)[2] == 4
     }
 }
+
+/// A flat face with `n` corners in each text format that can hold one.
+priv fn big_faces(n: u64) -> Vec<(str, str)> {
+    let rows = std.bytes.Bytes.new()
+    let commas = std.bytes.Bytes.new()
+    let obj = std.bytes.Bytes.new()
+    let ids = std.bytes.Bytes.new()
+    let refs = std.bytes.Bytes.new()
+    for i in 0..n {
+        let a = 6.283185307179586 * i.to_f64() / n.to_f64()
+        let p = "${a.cos() * 100.0} ${a.sin() * 100.0} 0"
+        rows.push_str("$p\n")
+        obj.push_str("v $p\n")
+        commas.push_str(if i == 0 { "(${p.replace(" ", ", ")})" } else { ", (${p.replace(" ", ", ")})" })
+        ids.push_str(" $i")
+        refs.push_str(" ${i + 1}")
+    }
+    let (pts, idx) = (rows.to_str() ?? "", ids.to_str() ?? "")
+    let list = idx.trim().replace(" ", ", ")
+    [
+        ("obj", "${obj.to_str() ?? ""}f${refs.to_str() ?? ""}\n"),
+        ("off", "OFF\n$n 1 0\n$pts$n$idx\n"),
+        ("ply", "ply\nformat ascii 1.0\nelement vertex $n\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list int int vertex_indices\nend_header\n$pts$n$idx\n"),
+        ("usda", "#usda 1.0\ndef Mesh \"m\"\n{\n int[] faceVertexCounts = [$n]\n int[] faceVertexIndices = [$list]\n point3f[] points = [${commas.to_str() ?? ""}]\n}\n"),
+        ("wrl", "#VRML V2.0 utf8\nShape { geometry IndexedFaceSet { coord Coordinate { point [ ${pts.trim().replace("\n", ", ")} ] } coordIndex [ $list, -1 ] } }\n"),
+        ("x3d", "<X3D><Scene><Shape><IndexedFaceSet coordIndex=\"$idx -1\"><Coordinate point=\"${pts.replace("\n", " ")}\"/></IndexedFaceSet></Shape></Scene></X3D>"),
+    ]
+}
+
+test "every reader refuses a face with too many corners" {
+    for file in big_faces(12) { assert sculta.import.import_mesh_bytes(std.bytes.of_str(file.1), file.0)?.faces.len() == 1 }
+    for file in big_faces(sculta.formats.MAX_FACE_CORNERS + 1) {
+        let got = try sculta.import.import_mesh_bytes(std.bytes.of_str(file.1), file.0)
+        assert got is .Err(e) && e.msg.contains("more than the limit of")
+        if file.0 == "obj" { assert (try sculta.import.read_obj_parts(std.bytes.of_str(file.1))).is_err() }
+    }
+    let ring: Vec<u32> = Vec.filled(sculta.formats.MAX_FACE_CORNERS, 0)
+    sculta.formats.check_corners(ring, "X")?
+}

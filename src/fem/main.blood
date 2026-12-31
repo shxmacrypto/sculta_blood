@@ -152,10 +152,14 @@ priv fn cmd_check(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let path = args[1].clone()
     let bytes: Vec<u8> = []
     try {
-        bytes = std.sys.Fs.read(path)?
+        bytes = sculta.fs_roots.read_at_most(path, sculta.import.max_import_bytes())?
     } catch {
         std.sys.IoError { kind } => {
             std.sys.Stdio.eprintln("failed to read $path: ${sculta.sheet.io_reason(kind, false)}")
+            return 1
+        }
+        sculta.Error { msg } => {
+            std.sys.Stdio.eprintln("failed to read $path: $msg")
             return 1
         }
     }
@@ -198,15 +202,14 @@ priv fn tool_error(msg: str) -> (sculta.sheet.json.Node, bool) {
     (sculta.sheet.json.obj([sculta.sheet.json.field("error", sculta.sheet.json.text(msg))]), true)
 }
 
-priv fn run_tool(name: str, args: sculta.sheet.json.Node) -> sculta.sheet.json.Node needs { std.sys.Fs } fails { sculta.Error } {
+priv fn run_tool(name: str, args: sculta.sheet.json.Node, roots: [str]) -> sculta.sheet.json.Node needs { std.sys.Fs } fails { sculta.Error } {
     if name == "fem_materials" { return materials_json() }
     if name != "fem_check" { fail sculta.Error { msg: "unknown tool '$name'" } }
     let .Some(path) = args.str_of("path") else { fail sculta.Error { msg: "missing path" } }
-    let bytes: Vec<u8> = []
-    try {
-        bytes = std.sys.Fs.read(path)?
-    } catch {
-        std.sys.IoError { kind } => { fail sculta.Error { msg: sculta.sheet.io_reason(kind, false) } }
+    sculta.fs_roots.check_inside_roots(roots, path, "input path")?
+    let bytes = sculta.fs_roots.read_at_most(path, sculta.import.max_import_bytes()) catch {
+        std.sys.IoError { kind } => fail sculta.Error { msg: sculta.sheet.io_reason(kind, false) },
+        _ => ?,
     }
     let mesh = mesh_at(path, bytes)?
     let opts = FemOptions.from_json(args)?
@@ -214,14 +217,17 @@ priv fn run_tool(name: str, args: sculta.sheet.json.Node) -> sculta.sheet.json.N
 }
 
 /// The answer to one line of the MCP stream, or nothing for a notification.
-pub fn mcp_reply(line: str) -> Option<str> needs { std.sys.Fs } {
+pub fn mcp_reply(line: str) -> Option<str> needs { std.sys.Fs } { mcp_reply_in(line, []) }
+
+/// The same, where a mesh must lie below one of `roots` (empty: anywhere).
+pub fn mcp_reply_in(line: str, roots: [str]) -> Option<str> needs { std.sys.Fs } {
     let listed = sculta.sheet.json.compact((try sculta.sheet.json.parse(TOOL_LIST)).ok() ?? sculta.sheet.json.null())
     sculta.sheet.json.answer(line, "sculta-fem", "0.1.0", listed) { name, args =>
-        try { (run_tool(name, args)?, false) } catch { sculta.Error { msg } => tool_error(msg) }
+        try { (run_tool(name, args, roots)?, false) } catch { sculta.Error { msg } => tool_error(msg) }
     }
 }
 
-pub fn run_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let cmd = if args.len() > 0 { args[0].clone() } else { "help" }
     if cmd == "materials" {
         say("${sculta.sheet.json.pretty(materials_json())}\n")
@@ -230,8 +236,15 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proce
     if cmd == "check" { return cmd_check(args) }
     let is_engine = cmd == sculta.cli.WORKER_FLAG
     if cmd == "mcp" || is_engine {
+        let options = args[std.num.min(if is_engine { 2 } else { 1 }, args.len())..]
+        let roots = sculta.fs_roots.parse_mcp_root_args(options, std.sys.Env.var(sculta.fs_roots.ROOT_ENV)) catch {
+            sculta.Error { msg } => {
+                std.sys.Stdio.eprintln("ERR: $msg")
+                return 2
+            }
+        }
         return try {
-            sculta.sheet.json.serve_guarded("fem", [], is_engine, { line, _ => mcp_reply(line) })?
+            sculta.sheet.json.serve_guarded("fem", options, is_engine, { line, _ => mcp_reply_in(line, roots) })?
             0
         } catch {
             std.sys.IoError { kind } => { std.sys.Stdio.eprintln("mcp error: ${sculta.sheet.io_reason(kind, false)}"); 1 }
@@ -241,7 +254,7 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proce
     0
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let args = std.os.args()
     run_cli(args)
 }

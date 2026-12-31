@@ -132,6 +132,14 @@ pub fn load_sniffed(b: [u8], roots: [str]) -> LoadedInput needs { std.sys.Fs, st
     load_script(text, "stdin", roots)?
 }
 
+/// The bytes of a file no larger than an importer takes.
+priv fn read_input(path: str) -> Vec<u8> needs { std.sys.Fs } fails { PrintError } {
+    sculta.fs_roots.read_at_most(path, sculta.import.max_import_bytes()) catch {
+        std.sys.IoError { kind, path: at } => fail io_failure(std.sys.IoError { kind, path: at }),
+        sculta.Error { msg } => fail runtime("I/O error: $msg"),
+    }
+}
+
 /// Load a file, or standard input for `-`. Files must lie under `roots` unless it is empty.
 pub fn load_input_path(path: str, roots: [str]) -> LoadedInput needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { PrintError } {
     if path == "-" {
@@ -144,12 +152,12 @@ pub fn load_input_path(path: str, roots: [str]) -> LoadedInput needs { std.sys.F
     if stem.is_empty() { stem = "sculta_part" }
     match ext {
         "sculta" => {
-            let bytes = std.sys.Fs.read(path) catch { e => fail io_failure(e) }
+            let bytes = read_input(path)?
             let text = std.text.from_utf8_slice(bytes) catch { std.Malformed => fail runtime("I/O error: stream did not contain valid UTF-8") }
             load_script(text, stem, roots)?
         }
         "stl" | "obj" | "glb" => {
-            let bytes = std.sys.Fs.read(path) catch { e => fail io_failure(e) }
+            let bytes = read_input(path)?
             load_mesh_bytes(bytes, ext, stem)?
         }
         _ => {
@@ -177,7 +185,7 @@ pub fn load_input_or_inline(input: str, roots: [str]) -> LoadedInput needs { std
     if input == "-" { fail invalid_mesh("stdin '-' is not supported in MCP mode") }
     if input.trim().is_empty() { fail invalid_mesh("empty input") }
     let code = input.contains("\n") || input.contains("=") || input.contains("|") || input.contains("(")
-    let there = if input.contains("\n") { false } else { std.sys.Fs.exists(input) catch { std.sys.IoError => false } }
+    let there = if input.contains("\n") || sculta.fs_roots.names_far_path(roots, input) { false } else { std.sys.Fs.exists(input) catch { std.sys.IoError => false } }
     let file = is_path(input) || (there && !sculta.fs_roots.is_dir(input))
     if code && !file { load_script(input, "inline", roots)? } else { load_input_path(input, roots)? }
 }

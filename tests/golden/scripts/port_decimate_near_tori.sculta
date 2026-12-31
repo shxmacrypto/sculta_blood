@@ -1,0 +1,1 @@
+a = torus(1.0, 0.12) | add(torus(1.244, 0.12)) | add(torus(1.488, 0.12)) | move(1200, -600, 75) | decimate(0.25)

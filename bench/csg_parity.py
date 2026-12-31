@@ -11,7 +11,7 @@ scripts embedded in `bench/stress_matrix_100.py` / `bench/stress_matrix_scenes.p
 their incremental-edit follow-ups). The stress-matrix modules import `numpy`, `tiktoken` and
 `trimesh` at the top; these are stubbed when missing because only the script text is needed.
 
-    python3 bench/csg_parity.py --baseline /path/to/main/sculta [--candidate target/release/sculta]
+    python3 bench/csg_parity.py --baseline /path/to/main/sculta [--candidate out/sculta]
 """
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ import sys
 import tempfile
 import types
 from pathlib import Path
+from programs import program
 
 ROOT = Path(__file__).resolve().parent.parent
 PART_RE = re.compile(
@@ -110,7 +111,7 @@ def bbox_close(a: str, b: str) -> bool:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--baseline", required=True)
-    ap.add_argument("--candidate", default=str(ROOT / "target" / "release" / "sculta"))
+    ap.add_argument("--candidate", default=str(program("sculta")))
     ap.add_argument("--only", help="substring filter on script names")
     args = ap.parse_args()
 

@@ -1,0 +1,1 @@
+label = text3d("Hi", 2.0, 0.4, font="mini.ttf")

@@ -1,0 +1,2 @@
+group("body/arm", "hand", pivot=(4,0,3))
+load_scene("arm.glb")

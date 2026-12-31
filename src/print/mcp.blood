@@ -99,15 +99,16 @@ priv fn spec_arg(a: sculta.sheet.json.Node, roots: [str]) -> Option<SpecContract
     }
 }
 
-priv fn heatmap_of(l: LoadedInput, r: DfmReport, path: Option<str>) -> Option<Vec<u8>> needs { std.sys.Fs } fails { sculta.Error, PrintError } {
+priv fn heatmap_of(l: LoadedInput, r: DfmReport, path: Option<str>, roots: [str]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { sculta.Error, PrintError } {
     let .Some(p) = path else { return .None }
-    .Some(save_heatmap(l, r, p) catch {
-        PrintError { usage: u, msg } => fail PrintError { usage: u, msg },
-        std.sys.IoError { kind, path: at, .. } => fail err("failed writing heatmap '$p': ${io_text(std.sys.IoError { kind, path: at })}"),
-    })
+    let png = render_heatmap_png(l.merged(), r.face_severities, 512)?
+    check_out(roots, path)?
+    std.sys.Fs.write_atomic(p, png) catch { e => fail err("failed writing heatmap '$p': ${io_text(e)}") }
+    .Some(png)
 }
 
-priv fn save_out(path: str, bytes: [u8]) needs { std.sys.Fs } fails { sculta.Error } {
+priv fn save_out(path: str, bytes: [u8], roots: [str]) needs { std.sys.Fs } fails { sculta.Error } {
+    check_out(roots, .Some(path.clone()))?
     std.sys.Fs.write_atomic(path, bytes) catch { e => fail err("failed writing '$path': ${io_text(e)}") }
 }
 
@@ -149,7 +150,7 @@ priv fn tool_check(a: sculta.sheet.json.Node, roots: [str], mut j: J) -> Option<
     if spec is .Some(c) {
         verdict = .Some(verify_spec(w.mm.merged(), c, FitContext { printer_id: w.printer.id.clone(), nozzle_mm: o.nozzle_mm ?? w.printer.default_nozzle_mm, material_id: w.material.id.clone(), fits }))
     }
-    let png = heatmap_of(w.mm, r, heatmap)?
+    let png = heatmap_of(w.mm, r, heatmap, roots)?
     report_json(mut j, r, w.mm.part_count(), w.unit, verdict, heatmap)
     png
 }
@@ -162,9 +163,9 @@ priv fn tool_prep(a: sculta.sheet.json.Node, roots: [str], mut j: J) -> Option<V
     let w = job_of(a, roots)?
     let (turned, r) = w.mm.auto_orient(w.printer, w.material, DfmOptions {})?
     if out is .Some(p) {
-        save_out(p, turned.export_bytes(extension_of(p), w.printer, w.material, Export3mfOptions { part_name: turned.label.clone() })?)?
+        save_out(p, turned.export_bytes(extension_of(p), w.printer, w.material, Export3mfOptions { part_name: turned.label.clone() })?, roots)?
     }
-    let png = heatmap_of(turned, r.report, heatmap)?
+    let png = heatmap_of(turned, r.report, heatmap, roots)?
     j.obj()
     j.kbool("rotated_from_input", r.rotated)
     j.kint("candidates_evaluated", r.candidates.len())
@@ -201,7 +202,7 @@ priv fn tool_export(a: sculta.sheet.json.Node, roots: [str], mut j: J) needs { s
     o.nozzle_mm = nozzle
     let Job { mm, unit, printer, material } = job_of(a, roots)?
     let e = build_export(move mm, out, orient, printer, material, move o, Export3mfOptions { nozzle_mm: nozzle })?
-    save_out(out, e.bytes)?
+    save_out(out, e.bytes, roots)?
     e.json(mut j, out, printer, material, "unit_scale", unit)
 }
 

@@ -1,0 +1,11 @@
+x = 5
+x = box(2, 2, 2)
+y = x | move(3, 0, 0)
+c1 = cyl(1.5, 4) | move(0, 5, 0)
+c2 = cylinder(1.0, 3.0, 16)
+def pair(r, h, dx) = cyl(r, h, 12) | move(dx, 0, 0)
+p1 = pair(0.5, 2.0, -4.0)
+p2 = pair(0.6, 2.5, -8.0)
+_tmp = box(1, 1, 1)
+c_dist = clearance(x, y)
+sec = section(c2, 0)

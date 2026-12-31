@@ -113,6 +113,7 @@ pub fn read_off_bytes(bytes: [u8]) -> sculta.mesh.PolyMesh fails { sculta.Error 
                 }
             }
         }
+        check_corners(ring, "OFF")?
         push_ring(mut m, mut ring, mut cols, tags)
     }
     if m.faces.len() == 0 { fail sculta.Error { msg: "OFF contained no valid faces" } }

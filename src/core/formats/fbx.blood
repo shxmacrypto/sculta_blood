@@ -545,6 +545,7 @@ priv fn place(mut out: FbxOut, verts: [f64], index: [i64], name: str, xf: [[f64;
         if is_end {
             if out.faces >= MAX_IMPORT_FACES { fail sculta.Error { msg: "FBX exceeds max face budget ($MAX_IMPORT_FACES)" } }
             ring_close(mut ring)
+            check_corners(ring, "FBX")?
             if flip { reverse(mut ring) }
             if ring.len() >= 3 {
                 let _ = push_face(mut m, ring, tags)

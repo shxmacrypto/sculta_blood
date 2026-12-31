@@ -630,6 +630,8 @@ fn Run.mesh_list(mut r: Run, xs: [Val]) -> Vec<sculta.mesh.PolyMesh> fails { scu
     if xs.len() > MAX_BATCH_POINTS {
         fail bad("list of ${xs.len()} meshes exceeds limit ($MAX_BATCH_POINTS). Split into batches of $MAX_BATCH_POINTS or fewer, or use inst(shape, at=[...]) for repeated copies")
     }
+    // Three numbers are a point, not a list of meshes.
+    if xs.len() == 3 && xs[0] is .Num(_) && xs[1] is .Num(_) && xs[2] is .Num(_) { fail bad("expected mesh") }
     let out = Vec.with_capacity<sculta.mesh.PolyMesh>(xs.len())
     for i in 0..xs.len() {
         let .Mesh(k) = xs[i] else { fail bad("expected mesh or list of meshes (item $i is not a mesh)") }

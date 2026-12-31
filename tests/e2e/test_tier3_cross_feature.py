@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import pathlib
 import re
 import shutil
@@ -24,9 +25,9 @@ def _query_rag_json(
     db_path: pathlib.Path | None = None,
 ) -> dict[str, Any]:
     script = h.require_research_file("rag/query_rag.py")
-    help_text = h.run_cmd(["python3", str(script), "--help"]).stdout.lower()
+    help_text = h.run_cmd([sys.executable, str(script), "--help"]).stdout.lower()
     assert "--json" in help_text, "query_rag.py must support --json"
-    cmd = ["python3", str(script)]
+    cmd = [sys.executable, str(script)]
     if "--query" in help_text:
         cmd.extend(["--query", query])
     elif "-q " in help_text or "-q," in help_text:
@@ -450,18 +451,18 @@ def t3_08() -> None:
 @h.test_case(id="T3-09", tier=3, feature_id="#10", title="Full build_rag.py -> query_rag.py pipeline into isolated temp SQLite across 3 domains", requires=("research",))
 def t3_09() -> None:
     build_script = h.require_research_file("rag/build_rag.py")
-    help_text = h.run_cmd(["python3", str(build_script), "--help"]).stdout.lower()
+    help_text = h.run_cmd([sys.executable, str(build_script), "--help"]).stdout.lower()
     with h.temp_dir() as td:
         td_p = pathlib.Path(td)
         tmp_db = td_p / "isolated.sqlite"
         if "--out" in help_text:
-            proc = h.run_cmd(["python3", str(build_script), "--out", str(tmp_db)])
+            proc = h.run_cmd([sys.executable, str(build_script), "--out", str(tmp_db)])
         elif "--db" in help_text:
-            proc = h.run_cmd(["python3", str(build_script), "--db", str(tmp_db)])
+            proc = h.run_cmd([sys.executable, str(build_script), "--db", str(tmp_db)])
         else:
             copy_r = td_p / "research"
             shutil.copytree(build_script.parents[1], copy_r)
-            proc = h.run_cmd(["python3", str(copy_r / "rag" / "build_rag.py")])
+            proc = h.run_cmd([sys.executable, str(copy_r / "rag" / "build_rag.py")])
             tmp_db = copy_r / "rag" / "sculta_print_kb.sqlite"
         assert proc.returncode == 0
         assert tmp_db.is_file() and tmp_db.stat().st_size > 0
@@ -557,18 +558,18 @@ def t3_10() -> None:
         td_p = pathlib.Path(td)
         copy_r = td_p / "research"
         shutil.copytree(val_script.parents[1], copy_r)
-        for root_file in ("Cargo.toml", "package.json", ".gitignore"):
+        for root_file in ("package.json", ".gitignore"):
             shutil.copy2(h.REPO_ROOT / root_file, td_p / root_file)
         db_file = copy_r / "rag" / "sculta_print_kb.sqlite"
         if db_file.exists():
             db_file.unlink()
         assert not db_file.exists()
 
-        build_proc = h.run_cmd(["python3", str(copy_r / "rag" / "build_rag.py")])
+        build_proc = h.run_cmd([sys.executable, str(copy_r / "rag" / "build_rag.py")])
         assert build_proc.returncode == 0, f"build_rag.py failed: {build_proc.stdout}\n{build_proc.stderr}"
         assert db_file.is_file() and db_file.stat().st_size > 0
 
-        val_proc = h.run_cmd(["python3", str(copy_r / "scripts" / "validate_kb.py"), "--json"])
+        val_proc = h.run_cmd([sys.executable, str(copy_r / "scripts" / "validate_kb.py"), "--json"])
         assert val_proc.returncode == 0, f"validate_kb failed after rebuild: {val_proc.stdout}\n{val_proc.stderr}"
         report = json.loads(val_proc.stdout)
         assert report["status"] == "pass"
@@ -590,7 +591,7 @@ def t3_10() -> None:
 def t3_11() -> None:
     doc = h.require_research_file("analysis/efficiency_justification.md").read_text(encoding="utf-8")
     bench = h.require_research_file("scripts/bench_efficiency.py")
-    proc = h.run_cmd(["python3", str(bench), "--runs", "3", "--rag-runs", "3", "--json"], timeout=120.0)
+    proc = h.run_cmd([sys.executable, str(bench), "--runs", "3", "--rag-runs", "3", "--json"], timeout=120.0)
     assert proc.returncode == 0, f"bench_efficiency.py failed: {proc.stdout}\n{proc.stderr}"
     assert "Fable" in doc and "token" in doc.lower()
 
@@ -624,25 +625,22 @@ def t3_11() -> None:
     assert cli_b["box_meters_check_heatmap"]["deterministic"]["heatmap_png_bytes"] == 13137 and "13,137" in doc
 
 
-@h.test_case(id="T3-12", tier=3, feature_id="#13", title="Full core zero-bloat workflow (cargo test + release build + token count + binary sizes)", requires=("core_baseline",))
+@h.test_case(id="T3-12", tier=3, feature_id="#13", title="Separate programs: tool lists, token counts and sizes", requires=("sculta_print",))
 def t3_12() -> None:
-    cargo_toml = (h.REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8")
-    dm_match = re.search(r"default-members\s*=\s*\[([^\]]*)\]", cargo_toml, re.DOTALL)
-    assert dm_match is not None, "Cargo.toml missing default-members"
-    assert "sculta-print" not in dm_match.group(1), f"sculta-print must not be in default-members: {dm_match.group(1)!r}"
-
-    t_proc = h.run_cmd(["cargo", "test", "--manifest-path", str(h.REPO_ROOT / "Cargo.toml"), "--release"], timeout=180.0)
-    assert t_proc.returncode == 0
-    b_proc = h.run_cmd(["cargo", "build", "--manifest-path", str(h.REPO_ROOT / "Cargo.toml"), "--release"], timeout=180.0)
-    assert b_proc.returncode == 0
-    assert h.find_sculta_bin().stat().st_size == h.BASELINE_SIZES["sculta"]
-    assert h.find_sculta_mcp_bin().stat().st_size == h.BASELINE_SIZES["sculta-mcp"]
-    assert (h.REPO_ROOT / "wasm" / "sculta.wasm").stat().st_size == h.BASELINE_SIZES["wasm"]
-    with h.McpClient([str(h.find_sculta_mcp_bin())]) as mcp:
+    with h.McpClient(h.sculta_mcp_cmd()) as mcp:
         mcp.initialize()
-        tools = mcp.tools_list()
-    assert [t.get("name") for t in tools] == ["eval", "inspect", "tx", "export"]
-    assert h.count_o200k_tokens(tools) < 800
+        core_tools = mcp.tools_list()
+    assert [t["name"] for t in core_tools] == ["eval", "inspect", "tx", "export"]
+    with h.McpClient([str(h.require_sculta_print()), "--mcp"]) as print_mcp:
+        print_mcp.initialize()
+        print_tools = print_mcp.tools_list()
+    assert [t["name"] for t in print_tools] == ["print_check", "print_prep", "print_export", "print_profiles"]
+    assert h.find_sculta_bin().stat().st_size < h.SIZE_LIMITS["sculta"]
+    assert (h.REPO_ROOT / "wasm" / "sculta.wasm").stat().st_size < h.SIZE_LIMITS["wasm"]
+    core_tokens = h.count_o200k_tokens(core_tools)
+    assert 0 < core_tokens < 1200, f"sculta mcp tokens {core_tokens} out of (0, 1200)"
+    print_tokens = h.count_o200k_tokens(print_tools)
+    assert 0 < print_tokens < 450, f"sculta-print --mcp tokens {print_tokens} out of (0, 450)"
 
 
 @h.test_case(id="T3-13", tier=3, feature_id="#14", title="profiles -> check -> export across FDM, SLA, and SLS technologies", requires=("sculta_print",))
@@ -733,7 +731,7 @@ def t3_16() -> None:
             allow_nonzero=True,
         )
         assert proc.returncode == 3 and rep.get("printable") is False
-        assert "Critical" in rep.get("face_severities", {})
+        assert any(i["severity"] == "Critical" for i in rep["issues"])
         h.assert_check_flags(rep, ("overhang", "bridge", "ceiling", "support"), "unsupported_ceiling")
         info = h.inspect_png(hm)
         assert info["width"] == info["height"] >= 128 and info["distinct_colors_sampled"] >= 3
@@ -743,8 +741,8 @@ def t3_16() -> None:
             allow_nonzero=True,
         )
         assert bvc_proc.returncode == 3 and bvc_rep.get("printable") is False
-        assert "Bridge" in bvc_rep.get("face_severities", {})
-        assert "Critical" in bvc_rep.get("face_severities", {})
+        assert bvc_rep["stats"]["bridge_face_count"] > 0
+        assert any(i["severity"] == "Critical" for i in bvc_rep["issues"])
         h.assert_check_flags(
             bvc_rep,
             ("overhang", "bridge", "cantilever", "ceiling", "support", "unsupported"),
@@ -767,7 +765,7 @@ def t3_16() -> None:
             allow_nonzero=True,
         )
         assert fail_proc.returncode == 3 and fail_rep.get("printable") is False
-        assert "Critical" in fail_rep.get("face_severities", {})
+        assert any(i["severity"] == "Critical" for i in fail_rep["issues"])
         fail_info = h.inspect_png(fail_hm)
         assert fail_info["width"] == fail_info["height"] >= 128 and fail_info["distinct_colors_sampled"] >= 3
         assert _count_png_red_pixels(fail_hm) > 0

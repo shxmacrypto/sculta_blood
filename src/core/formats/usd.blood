@@ -484,6 +484,7 @@ priv fn usd_mesh(mut u: Usd, o: Own, name: str, xf: [[f64; 4]; 4]) fails { scult
         }
         cursor += cnt
         ring_close(mut ring)
+        check_corners(ring, "USDA")?
         if flip { reverse(mut ring) }
         if ring.len() >= 3 {
             let _ = push_face(mut m, ring, tags)

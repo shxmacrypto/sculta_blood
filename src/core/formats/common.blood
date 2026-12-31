@@ -2,6 +2,8 @@ namespace sculta.formats
 
 pub const MAX_IMPORT_BYTES: u64 = 33554432
 pub const MAX_IMPORT_FACES: u64 = 200000
+/// Corners of one imported face. The time to cut a face into triangles grows with their square.
+pub const MAX_FACE_CORNERS: u64 = 16384
 pub const MAX_IMPORT_VERTS: u64 = 600000
 
 // ---- text tokenizer, shared by every text format ----

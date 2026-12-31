@@ -4,7 +4,7 @@ Package {
     src: "src"
     entry: "sculta.cli.main"
     // The WebAssembly module (src/wasm): its export names and the C file that holds its globals,
-    // which is empty on other targets.
-    ffi: Ffi { symbols: ["sculta_*", "sc_*"], common: Link { c_sources: ["src/wasm/glue.c"] } }
+    // which is empty on other targets. src/cli/heap.c sets how Windows keeps freed memory.
+    ffi: Ffi { symbols: ["sculta_*", "sc_*"], common: Link { c_sources: ["src/wasm/glue.c", "src/cli/heap.c"] } }
     windows: Windows { product: "Sculta", description: "3D modeling for AI agents" }
 }

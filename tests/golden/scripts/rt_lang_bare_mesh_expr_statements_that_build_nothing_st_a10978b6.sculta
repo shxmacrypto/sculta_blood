@@ -1,0 +1,10 @@
+units("mm")
+base = box(12, 8, 3) | cut(cyl(1.5, 4))
+knob = sphere(2, at=(20, 0, 0))
+section(base, 0.5)
+clearance(base, knob)
+features(base)
+smooth(40)
+knob
+2 + 3
+# done

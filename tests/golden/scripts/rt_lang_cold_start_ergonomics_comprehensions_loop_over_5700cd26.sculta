@@ -1,0 +1,3 @@
+xs = [x * 2 for x in []]
+ys = xs + [1, 3]
+u = union([box(1, 1, 1, at=(y, 0, 0)) for y in ys])

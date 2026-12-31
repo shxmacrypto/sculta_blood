@@ -17,8 +17,8 @@ pub fn command_usage(cmd: str) -> Option<str> {
         "ledger" => "[--json] [--schema-tokens N] [--skill-file FILE]... [--transcript FILE]... [--vision-tokens-per-image N] [session.jsonl|-]",
         "spec" => "[--dialect|-d pipe|compact] [[--topic|-t] TOPIC] [--gbnf]",
         "doctor" => "[--json]",
-        "mcp" => "[--root DIR]... [--log FILE] [--no-fs] [--max-faces N] [--max-import-bytes N]",
-        "serve" => "[--bind 127.0.0.1:8080] [--workers 4]",
+        "mcp" => "[--root DIR]... [--log FILE] [--no-fs] [--max-faces N] [--max-import-bytes N] [--max-eval-seconds N]",
+        "serve" => "[--bind 127.0.0.1:8080] [--workers 4] [--max-eval-seconds 60] [--allow-origin ORIGIN]... [--allow-host HOST]...",
         "version" => return .Some("sculta version | sculta --version | sculta -V"),
         _ => return .None,
     }

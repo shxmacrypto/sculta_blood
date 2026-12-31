@@ -12,14 +12,14 @@ stdio, captures `SCULTA_MCP_LOG` traces, and grades every task on:
 
 Modes:
   # Offline deterministic self-test (no API key needed; verifies all 5 tasks + graders via real MCP):
-  python3 bench/eval_mcp_ax.py --self-test --server target/debug/sculta-mcp
+  python3 bench/eval_mcp_ax.py --self-test --server "out/sculta mcp"
 
   # Live single-server run via OpenRouter:
-  python3 bench/eval_mcp_ax.py --model anthropic/claude-haiku-5.5 --server target/release/sculta-mcp
+  python3 bench/eval_mcp_ax.py --model anthropic/claude-haiku-5.5 --server "out/sculta mcp"
 
   # Paired A/B run comparing two MCP servers (e.g., native vs WASM, or old vs new binary):
   python3 bench/eval_mcp_ax.py --model anthropic/claude-haiku-5.5 \\
-      --server-a "target/release/sculta-mcp" --label-a native \\
+      --server-a "out/sculta mcp" --label-a native \\
       --server-b "node bin/sculta-mcp.mjs"   --label-b wasm
 """
 from __future__ import annotations
@@ -39,6 +39,7 @@ import urllib.request
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from programs import program
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "tests" / "e2e"))
@@ -792,6 +793,8 @@ def _resolve_server_cmd(cmd_str: str) -> List[str]:
     resolved: List[str] = []
     for p in parts:
         cand = REPO_ROOT / p
+        if not cand.exists() and cand.with_name(cand.name + ".exe").exists():
+            cand = cand.with_name(cand.name + ".exe")
         if not Path(p).is_absolute() and cand.exists():
             resolved.append(str(cand.resolve()))
         else:
@@ -803,7 +806,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Sculta MCP Agent Experience (AX) Eval Harness")
     ap.add_argument("--self-test", action="store_true", help="Run offline deterministic oracle calls against MCP server(s)")
     ap.add_argument("--model", default="anthropic/claude-haiku-5.5", help="OpenRouter model slug for live evals")
-    ap.add_argument("--server", default=None, help="Single MCP server command (e.g. 'target/debug/sculta-mcp')")
+    ap.add_argument("--server", default=None, help="Single MCP server command (e.g. 'out/sculta mcp')")
     ap.add_argument("--server-a", default=None, help="Arm A MCP server command for A/B eval")
     ap.add_argument("--label-a", default="arm_a", help="Label for Arm A")
     ap.add_argument("--server-b", default=None, help="Arm B MCP server command for A/B eval")
@@ -822,7 +825,7 @@ def main() -> int:
         if args.server_b:
             arms.append((args.label_b, _resolve_server_cmd(args.server_b)))
     else:
-        default_cmd = args.server or str(e2e_helpers.find_sculta_mcp_bin())
+        default_cmd = args.server or f'"{program("sculta-mcp").as_posix()}"'
         arms.append(("sculta-mcp", _resolve_server_cmd(default_cmd)))
 
     tasks = build_ax_tasks()

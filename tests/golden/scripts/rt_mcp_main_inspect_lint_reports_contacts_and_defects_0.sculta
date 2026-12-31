@@ -1,0 +1,2 @@
+base = box(3, 3, 1, z0=0) | bevel(vertical, 0.2)
+top = cyl(0.6, 1.5, segs=24) | on(base)

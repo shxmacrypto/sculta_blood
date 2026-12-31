@@ -143,3 +143,29 @@ test "scene export: a part keeps its name when the pivot moves its node" {
     let j = json_of(s.export_part_glb_bytes(.None)?)
     assert j.contains("\"name\":\"lid\"") && j.contains("\"translation\":[0.0,30.0,")
 }
+
+test "scene export: a folder that became a link after the first check is refused at the write" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sculta-scene-roots")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = sculta.fs_roots.canonical_path(dir.path())?
+        std.sys.Fs.make_dir_all("$base/root")?
+        std.sys.Fs.make_dir_all("$base/outside")?
+        let s = Scene.new()
+        s.output_roots = ["$base/root"]
+        let _ = s.set_part("part", slab())?
+        s.check_output("$base/root/later/a.glb")?
+        std.r#test.make_dir_link("$base/root/later", "$base/outside")?
+        for ext in ["glb", "obj", "stl", "step", "blend"] {
+            assert (try s.export_scene_path("$base/root/later/a.$ext")) is .Err(e) && e.text().contains("outside the allowed --root")
+            assert (try s.export("$base/root/later/a.$ext", .None)) is .Err(e) && e.text().contains("outside the allowed --root")
+        }
+        assert (try s.render_preview("$base/root/later/a.png", .None, 64)).is_err()
+        assert (try s.render_preview_scene_view("$base/root/later/a.png", 64, "iso")).is_err()
+        assert (try s.export_blueprint_svg("$base/root/later/a.svg", .None)).is_err()
+        assert (try s.export_blueprint_svg_scene("$base/root/later/a.svg")).is_err()
+        let none_outside = std.sys.Fs.list("$base/outside")?.is_empty()
+        let _ = s.export_scene_path("$base/root/a.stl")?
+        assert none_outside
+    }
+}

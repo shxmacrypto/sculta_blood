@@ -1,0 +1,7 @@
+_dome = sphere(10, segs=32, rings=16)
+proj_bar = box(4, 1.5, 1.0) | map_surface(_dome, mode="project", dir="top", offset=-0.1, subdivs=4)
+
+_cyl = cyl(8, 20, segs=48)
+wrap_rib = box(10, 1.2, 1.2) | map_surface(_cyl, mode="wrap", axis=z, offset=-0.1, subdivs=4)
+
+rad_fin = box(6, 1.0, 1.0) | map_surface(_dome, mode="radial", dir="top", offset=-0.1, subdivs=4)

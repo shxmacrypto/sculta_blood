@@ -1,0 +1,1 @@
+p = cube([4,2,0.4], center=true).cut(cylinder(r=0.5, h=1))

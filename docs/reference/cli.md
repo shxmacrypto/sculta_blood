@@ -162,12 +162,14 @@ Use `sculta-print check part.sculta` to check overhangs, bridges, cantilevers an
 | `SCULTA_MAX_IMPORT_BYTES` | `sculta mcp` | Size limit of an imported file. |
 | `SCULTA_OP_CACHE` | `sculta mcp` | Operation cache. |
 | `SCULTA_BIND`, `SCULTA_WORKERS` | `sculta serve` | Address and worker count. |
+| `SCULTA_ALLOW_HOSTS`, `SCULTA_ALLOW_ORIGINS` | `sculta serve` | Extra `Host` names and `Origin` values to accept, separated by commas. |
+| `SCULTA_MAX_EVAL_SECONDS` | `sculta serve`, all MCP servers | Time limit of one call in seconds; `0` turns it off. Default: 60 for `serve`, off for MCP. |
 | `SCULTA_BIN` | `sandbox/sculta.py`, `python/` | Path of the `sculta` program. |
 
 ## `mcp` and `serve`
 
-- `sculta mcp [--root DIR]... [--log FILE] [--no-fs] [--max-faces N] [--max-import-bytes N]`
-- `sculta serve [--bind 127.0.0.1:8080] [--workers 4]`
+- `sculta mcp [--root DIR]... [--log FILE] [--no-fs] [--max-faces N] [--max-import-bytes N] [--max-eval-seconds N]`
+- `sculta serve [--bind 127.0.0.1:8080] [--workers 4] [--max-eval-seconds 60] [--allow-origin ORIGIN]... [--allow-host HOST]...`
 
 See [MCP and HTTP](apis.md).
 

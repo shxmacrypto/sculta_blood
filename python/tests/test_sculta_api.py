@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -70,6 +72,34 @@ class TestScultaPythonApi(unittest.TestCase):
         self.assertIn("wipeout_iter_3", str(ctx.exception))
         # Original `plate` is untouched and still inspects cleanly
         self.assertAlmostEqual(plate.volume(), raw_vol, delta=1e-3)
+
+
+class TestSandboxHelper(unittest.TestCase):
+    def test_copies_to_a_private_folder_and_skips_files_of_others(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "sculta_sandbox", Path(__file__).resolve().parents[2] / "sandbox" / "sculta.py"
+        )
+        helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper)
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source"
+            source.write_text("x")
+            shared = Path(tmp) / "sculta"
+            shared.write_text("someone else's")
+            # In place it cannot run, as on a noexec mount; the copy can.
+            with mock.patch.object(helper.tempfile, "tempdir", tmp), mock.patch.object(
+                helper, "_is_runnable", lambda p: p != source
+            ):
+                found = Path(helper._ensure_executable(source))
+            self.assertNotEqual(found, shared)
+            self.assertNotEqual(found.parent, Path(tmp))
+            self.assertEqual(shared.read_text(), "someone else's")
+            if not hasattr(os, "getuid"):
+                return  # Windows: each user has a temp folder of their own.
+            os.chmod(shared, 0o644)
+            self.assertTrue(helper._is_ours(shared))
+            os.chmod(shared, 0o666)
+            self.assertFalse(helper._is_ours(shared))
 
 
 if __name__ == "__main__":

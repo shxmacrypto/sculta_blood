@@ -302,6 +302,7 @@ pub fn read_ply_bytes(bytes: [u8]) -> sculta.mesh.PolyMesh fails { sculta.Error 
             }
         }
         k += raw.lens[f].to_u64()
+        check_corners(ring, "PLY")?
         push_ring(mut m, mut ring, mut cols, tags)
     }
     if m.faces.len() == 0 { fail sculta.Error { msg: "PLY contained no valid faces" } }
