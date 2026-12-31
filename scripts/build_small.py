@@ -1,7 +1,8 @@
 """The release build: the smallest program that keeps every feature and check. See docs/size.md.
 
 usage: python scripts/build_small.py [ENTRY] [OUT]      (sculta.cli.main, out/sculta[.exe])
-env:   BLOOD (blood on PATH), BLOOD_CC (clang on PATH)
+env:   BLOOD (blood on PATH), BLOOD_CC (clang on PATH), SCULTA_MAP=FILE (Windows: also writes a link map
+       for scripts/blood_size.py)
 
 Runs `blood build --release --opt z --lto full` with scripts/small_cc.py standing in for clang.
 """

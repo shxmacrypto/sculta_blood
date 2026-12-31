@@ -17,7 +17,7 @@ This fork has **no releases yet**: you build it from source. The [`sculta-3d`](h
 - **Made for language models.** Scripts are short, and you pick edges by name (`top_rim`, `vertical`) instead of by number.
 - **Mistakes don't slip through.** Every result is checked for gaps and broken edges. A step that fails is undone, with an error that says why.
 - **The agent can see its work.** Each run reports size, volume and defects as text, and can render a preview image.
-- **Small.** `sculta`, with the command line, the MCP server and the HTTP server in one file, is 6.4 MB for Windows x86-64 (`blood build --release`, measured 2026-12-29). TODO(size): final numbers for each system.
+- **Small.** `sculta`, with the command line, the MCP server and the HTTP server in one file, is 3.9 MB for Windows x86-64 (the Rust one is 7.4 MB). See [docs/size.md](docs/size.md). TODO(size): Linux and macOS.
 
 TODO(speed): final timings against the Rust version.
 

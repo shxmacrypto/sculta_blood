@@ -76,6 +76,8 @@ def main():
     elif os.name == "nt" and "-flto=full" in args and any(a.startswith("@") for a in args):
         # Not in package.blood: there it turns off the result cache of `blood test`.
         args += ["-Wl,/delayload:WS2_32.dll", "-Wl,/delayload:bcrypt.dll", "-ldelayimp"]
+        if os.environ.get("SCULTA_MAP"):
+            args.append("-Wl,/lldmap:" + os.path.abspath(os.environ["SCULTA_MAP"]))
     code = subprocess.run([CLANG] + args).returncode
     if mine:
         os.remove(mine)
