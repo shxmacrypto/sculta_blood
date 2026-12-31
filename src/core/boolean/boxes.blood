@@ -66,7 +66,7 @@ priv fn BoxPoints.keep_face(mut p: BoxPoints, mut w: Writer, m: sculta.mesh.Poly
             let q = w.out.verts[j]
             if q != a && q != b && q.min(lo) == lo && q.max(hi) == hi && (!p.apart || p.side[j] == side) { cuts.push((q.sub(a).len_sq(), j.to_u32())) }
         }
-        cuts.sort_by { x, y => if x.0 < y.0 { .Less } else if x.0 > y.0 { .Greater } else { .Equal } }
+        sculta.sort.by(mut cuts) { x, y => if x.0 < y.0 { .Less } else if x.0 > y.0 { .Greater } else { .Equal } }
         for (_, j) in cuts {
             w.out.corners.push(j)
             if w.uvs || w.colors { w.blend_corner(m, fi, w.out.verts[j.to_u64()]) }
