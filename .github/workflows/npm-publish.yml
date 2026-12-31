@@ -29,9 +29,9 @@ jobs:
             echo "::error::Expected a stable version and tag v$v, got $GITHUB_REF"
             exit 1
           fi
-          versions=$(npm view sculta-3d versions --json)
+          versions=$(npm view sculta-blood versions --json)
           if jq -e --arg v "$v" 'index($v) != null' <<< "$versions"; then
-            echo "::error::sculta-3d@$v is already on npm"
+            echo "::error::sculta-blood@$v is already on npm"
             exit 1
           fi
       - name: Pack once and test the release tarball

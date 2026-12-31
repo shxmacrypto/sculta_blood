@@ -56,7 +56,7 @@
           '';
           meta = with pkgs.lib; {
             description = "Headless 3D polyhedral modeling engine for AI agents";
-            homepage = "https://github.com/wrong-nebula/sculta";
+            homepage = "https://github.com/shxmacrypto/sculta_blood";
             license = licenses.mit;
             mainProgram = builtins.head programs;
           };

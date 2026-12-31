@@ -74,7 +74,7 @@ jobs:
           (cd kit && zip -9 "../dist/sculta-sandbox-${{ matrix.name }}.zip" sculta sculta.py SKILL.md)
           version=$(sed -n 's/^ *version: "\([^"]*\)".*/\1/p' package.blood | head -n 1)
           cp -a out/. deb/usr/bin/
-          printf 'Package: sculta\nVersion: %s\nSection: graphics\nPriority: optional\nArchitecture: %s\nDepends: libc6\nMaintainer: Sculta Contributors <https://github.com/wrong-nebula/sculta>\nDescription: Headless 3D polyhedral modeling engine and MCP server\n' \
+          printf 'Package: sculta\nVersion: %s\nSection: graphics\nPriority: optional\nArchitecture: %s\nDepends: libc6\nMaintainer: Sculta Contributors <https://github.com/shxmacrypto/sculta_blood>\nDescription: Headless 3D polyhedral modeling engine and MCP server\n' \
             "$version" "${{ matrix.deb_arch }}" > deb/DEBIAN/control
           dpkg-deb --root-owner-group --build deb "dist/sculta_${version}_${{ matrix.deb_arch }}.deb"
           cd dist && sha256sum *.zip *.deb >> "${{ matrix.name }}.sha256"

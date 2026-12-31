@@ -1,14 +1,14 @@
-<!-- doc-test: skip-file (JavaScript package: tested by `npm test`, including tests/wasm_trap.mjs; the install line fetches the original project's release) -->
+<!-- doc-test: skip-file (JavaScript package: tested by `npm test`, including tests/wasm_trap.mjs; the install line needs the published package) -->
 # How to embed sculta in JavaScript, Edge, and Browsers
 
-> This describes the package in `lib/`, `bin/` and `wasm/`. `npm install sculta-3d` installs the original project's release, not this fork, which has published nothing. To use this checkout, install it from its folder with `npm install /path/to/checkout`.
+> This describes the package in `lib/`, `bin/` and `wasm/`. Its name is `sculta-blood`; it is not on npm yet. (`sculta-3d` on npm is the original project's Rust version.) Until it is published, install it from its folder with `npm install /path/to/checkout`.
 
 Use this guide to evaluate `Sculta-Pipe` scripts, manage stateful modeling sessions, and export meshes or renders inside Node.js (`>=18.0.0`), Bun, Deno, Cloudflare Workers, Vercel/Netlify Edge, Fastly Compute, or browsers using the zero-dependency `sculta` npm package.
 
 ## Install the package
 
 ```bash
-npm install sculta-3d
+npm install sculta-blood
 ```
 
 `sculta` has zero runtime dependencies and zero top-level `node:*` imports. Its `package.json` `exports` map automatically selects the right entry point per runtime:
@@ -25,7 +25,7 @@ Use the top-level helpers when each request builds an independent part:
 
 ```js
 import { writeFile } from "node:fs/promises";
-import { evalPipe, exportMesh, renderPng, drawSvg } from "sculta-3d";
+import { evalPipe, exportMesh, renderPng, drawSvg } from "sculta-blood";
 
 const code = `
 units("mm")
@@ -58,7 +58,7 @@ Supported `exportMesh` formats are `"glb"`, `"step"`, `"stp"`, `"3mf"`, `"stl"`,
 No `nodejs_compat` flag or manual `.wasm` wiring is required. Wrangler resolves `sculta` through the `workerd` condition to `lib/workerd.mjs`:
 
 ```js
-import { exportMesh } from "sculta-3d";
+import { exportMesh } from "sculta-blood";
 
 export default {
   async fetch(req) {
@@ -82,19 +82,19 @@ This writes `wasm/sculta.wasm` and prints its raw, gzip and brotli sizes. It run
 
 ## Vercel Edge, Netlify Edge, Fastly, and Browsers
 
-Import the `.wasm` asset using the `.wasm`-suffixed subpath (`sculta-3d/sculta.wasm`, matching edge bundler rules) or pass a `fetch()` `Response`:
+Import the `.wasm` asset using the `.wasm`-suffixed subpath (`sculta-blood/sculta.wasm`, matching edge bundler rules) or pass a `fetch()` `Response`:
 
 ```js
 // Edge bundler (Vercel Edge / Netlify Edge / Fastly)
-import scultaWasm from "sculta-3d/sculta.wasm";
-import { exportMesh } from "sculta-3d";
+import scultaWasm from "sculta-blood/sculta.wasm";
+import { exportMesh } from "sculta-blood";
 
 const glb = await exportMesh("a = box(1, 1, 1)", "glb", { wasm: scultaWasm, strict: true });
 ```
 
 ```js
 // Browser / Web Worker (uses WebAssembly.instantiateStreaming when content-type is application/wasm)
-import { loadSculta } from "sculta-3d/edge";
+import { loadSculta } from "sculta-blood/edge";
 
 const engine = await loadSculta(fetch("/sculta.wasm"));
 const session = engine.createSession();
@@ -112,7 +112,7 @@ When your application applies iterative edits, maintains named checkpoints, or e
 
 ```js
 import { writeFile } from "node:fs/promises";
-import { loadSculta } from "sculta-3d";
+import { loadSculta } from "sculta-blood";
 
 const engine = await loadSculta();
 const session = engine.createSession();
@@ -146,7 +146,7 @@ Always call `session.free()` inside a `finally` block to release memory allocate
 ## Query the compiled spec and GBNF grammar at runtime
 
 ```js
-import { getSpec, getSpecTopic } from "sculta-3d";
+import { getSpec, getSpecTopic } from "sculta-blood";
 
 const pipeSpec = await getSpec({ dialect: "pipe" });
 const gbnfGrammar = await getSpec({ gbnf: true });

@@ -29,7 +29,7 @@ python python/tests/test_sculta_api.py
 
 `tests/docs_commands.py` runs the commands and scripts in the documentation with the programs in the folder given to `--bin`. A block that cannot run there needs a comment `<!-- doc-test: skip (reason) -->` on the line before it.
 
-To compare with the Rust version, build [wrong-nebula/sculta](https://github.com/wrong-nebula/sculta), build `sculta.parity.main` and run it with the Rust `sculta`, the Blood one and a folder of scripts. See [PROGRESS.md](PROGRESS.md) and [PORTING.md](PORTING.md).
+To compare with the Rust version, build [wrong-nebula/sculta](https://github.com/wrong-nebula/sculta), build `sculta.parity.main` and run it with the Rust `sculta`, the Blood one and a folder of scripts. See [PORTING.md](PORTING.md).
 
 The npm package (`lib/`, `bin/`, `wasm/`) has its own tests. Its module is built from `src/wasm` with Blood and LLVM's `wasm-ld`:
 

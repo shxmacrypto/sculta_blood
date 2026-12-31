@@ -19,7 +19,7 @@
 - [src/lang](src/lang): `Sculta-Pipe` parser and evaluator
 - [src/cli](src/cli), [src/mcp](src/mcp), [src/server](src/server): the `sculta` program
 - [src/print](src/print), [src/cad](src/cad), [src/sheet](src/sheet), [src/fem](src/fem): `sculta-print`, `sculta-cad`, `sculta-sheet`, `sculta-fem`
-- [PROGRESS.md](PROGRESS.md): state of the port
+- [docs/rust-test-coverage.md](docs/rust-test-coverage.md): what the tests cover of the original version
 - [sandbox/sculta.py](sandbox/sculta.py): Python wrapper for offline sandboxes
 - [python/](python): typed Python CAD API
 
@@ -77,7 +77,7 @@ sculta convert part.glb -o part.3mf,part.step,preview.png
 
 ## Where it runs
 
-Linux x86-64 and arm64, macOS 15+ on Apple silicon, Windows 10/11 x86-64 (experimental in Blood). The WebAssembly package in `lib/`, `bin/` and `wasm/` (module written in Blood, `src/wasm/`) is for Node.js, browsers and edge workers. The `sculta-3d` package on npm is the original project's release, not this fork.
+Linux x86-64 and arm64, macOS 15+ on Apple silicon, Windows 10/11 x86-64 (experimental in Blood). The WebAssembly package in `lib/`, `bin/` and `wasm/` (module written in Blood, `src/wasm/`) is for Node.js, browsers and edge workers. It is named `sculta-blood` and is not on npm yet; `sculta-3d` there is the original project's release.
 
 ## MCP tools (`sculta mcp`)
 

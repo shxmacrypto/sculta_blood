@@ -29,7 +29,7 @@ The server rejects unknown arguments and incorrect types before executing the to
 
 ## JavaScript / TypeScript / Edge WASM API
 
-This is the API of the package in `lib/`, the same as the original project's. Its WebAssembly module is built from `src/wasm` with Blood (`npm run build:wasm`), and a trap throws a `WebAssembly.RuntimeError` whose message starts with `SCULTA_WASM_TRAP:`. The `sculta-3d` package on npm is the original project's release, not this fork.
+This is the API of the package in `lib/`, the same as the original project's. Its WebAssembly module is built from `src/wasm` with Blood (`npm run build:wasm`), and a trap throws a `WebAssembly.RuntimeError` whose message starts with `SCULTA_WASM_TRAP:`. The package is named `sculta-blood` and is not on npm yet; `sculta-3d` there is the original project's release.
 
 Zero runtime dependencies and zero top-level `node:*` imports.
 
@@ -37,10 +37,10 @@ Zero runtime dependencies and zero top-level `node:*` imports.
 
 | Import / Condition | Target | Behavior |
 | --- | --- | --- |
-| `"sculta-3d"` (`workerd`) | `lib/workerd.mjs` | Zero-boilerplate Cloudflare Workers entry; statically imports `../wasm/sculta.wasm`. |
-| `"sculta-3d"` (`edge-light`, `fastly`, `browser`) or `"sculta-3d/edge"` | `lib/edge.mjs` | Pure Web-standard loader (zero `node:*` references); accepts `WebAssembly.Module`, `Response`, `Uint8Array`, or URL. |
-| `"sculta-3d"` (`node`, `default`) | `lib/index.mjs` | Universal entry with lazy local-file loader for Node.js (`>=18`), Bun, and Deno. |
-| `"sculta-3d/sculta.wasm"` / `"sculta-3d/wasm"` | `wasm/sculta.wasm` | Prebuilt `wasm32-unknown-unknown` module (`lib/wasm.d.ts` typed as `WebAssembly.Module`). |
+| `"sculta-blood"` (`workerd`) | `lib/workerd.mjs` | Zero-boilerplate Cloudflare Workers entry; statically imports `../wasm/sculta.wasm`. |
+| `"sculta-blood"` (`edge-light`, `fastly`, `browser`) or `"sculta-blood/edge"` | `lib/edge.mjs` | Pure Web-standard loader (zero `node:*` references); accepts `WebAssembly.Module`, `Response`, `Uint8Array`, or URL. |
+| `"sculta-blood"` (`node`, `default`) | `lib/index.mjs` | Universal entry with lazy local-file loader for Node.js (`>=18`), Bun, and Deno. |
+| `"sculta-blood/sculta.wasm"` / `"sculta-blood/wasm"` | `wasm/sculta.wasm` | Prebuilt `wasm32-unknown-unknown` module (`lib/wasm.d.ts` typed as `WebAssembly.Module`). |
 
 ### Top-level functions
 
@@ -59,7 +59,7 @@ Zero runtime dependencies and zero top-level `node:*` imports.
 A session can also render a cutout for compositing:
 
 ```js
-import { loadSculta } from "sculta-3d";
+import { loadSculta } from "sculta-blood";
 
 const session = (await loadSculta()).createSession();
 session.eval(`flange = box(4, 2, 0.4) | cut(cyl(0.5, 1))`);

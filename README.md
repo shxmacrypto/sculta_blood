@@ -148,14 +148,12 @@ The same script gives the same solid, with these differences:
 - Some nearly touching cuts that Rust refuses are solved.
 - A face whose own sides cross, such as `sweep(..., twist=180)` over one straight step, is refused as a self-intersection; Rust notices it only sometimes. Two more kinds of self-crossing parts that Rust accepts are refused (`src/lang/crossing_tests.blood`).
 - A zero scale such as `inst(..., scale=(1,0,2))` is refused.
-- Cutting a subdivided 9-sided cone (`cone(0.4, 0.6, 2, segs=9) | subsurf(1)`) with a thin box loses volume. This is an open bug.
 - Previews are PNG only; the Rust version's optional JPEG build is not ported.
 - `sculta mcp` and `sculta serve` run each engine call in a child process, so a crash in the engine gives an error reply (MCP `-32603`, HTTP `500`) and the server keeps running. The HTTP server gives up on a client that does not read its reply within 15 seconds.
 - `sculta serve` refuses requests whose `Host` or `Origin` is not local (`--allow-host`, `--allow-origin`) and stops a script after 60 seconds (`--max-eval-seconds`). Importers refuse a face with more than 16,384 corners.
-- Some extreme bevel and boolean inputs found by fuzzing run out of memory or give a non-finite result. Fixes are in progress.
 - `sculta-print` gives another verdict on 3 of 894 scripts, where the kernel builds another mesh.
 
-On 1,397 test scripts, 28 results really differ from the Rust version; [PROGRESS.md](PROGRESS.md) lists the reasons.
+On 2,493 recorded scripts, 37 answers differ from the Rust version; [tests/golden/differences.tsv](tests/golden/differences.tsv) gives the reason for each.
 
 ## Documentation
 

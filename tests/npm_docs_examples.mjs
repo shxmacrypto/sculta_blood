@@ -1,5 +1,5 @@
 // Run the documented examples against the packed npm tarball, the way an agent on the
-// zero-install path (`npx -y sculta-3d ...`) would. Catches docs that teach syntax the
+// zero-install path (`npx -y sculta-blood ...`) would. Catches docs that teach syntax the
 // published package rejects (#372): it packs the package, installs nothing, and runs the
 // tarball's own `bin/sculta.mjs` on every ```sculta block in SKILL.md plus the
 // list-of-mesh forms SKILL.md documents.
@@ -94,7 +94,7 @@ try {
   const lintBadProfile = sculta(pkgDir, ["lint", "--profile", "nope", "-"], 'p = box(1,1,1)\n');
   assert.equal(lintBadProfile.code, 2, `expected exit 2 on bad --profile, got ${lintBadProfile.code}`);
 
-  console.log(`OK npm docs examples: sculta-3d@${pkgVersion}, ${recipes.length} SKILL.md recipes, ${listForms.length} list-of-mesh forms, ${issue859Forms.length} #859 forms + --profile`);
+  console.log(`OK npm docs examples: sculta-blood@${pkgVersion}, ${recipes.length} SKILL.md recipes, ${listForms.length} list-of-mesh forms, ${issue859Forms.length} #859 forms + --profile`);
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }
