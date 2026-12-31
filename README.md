@@ -147,6 +147,7 @@ The same script gives the same solid, with these differences:
 - PNG previews and `.glb` files differ in byte size. Rendered pixels differ by 0.005 to 0.10 of 255 on average.
 - The sampled wall thickness can differ slightly.
 - Some nearly touching cuts that Rust refuses are solved.
+- A face whose own sides cross, such as `sweep(..., twist=180)` over one straight step, is refused as a self-intersection; Rust notices it only sometimes. Two more kinds of self-crossing parts that Rust accepts are refused (`src/lang/crossing_tests.blood`).
 - A zero scale such as `inst(..., scale=(1,0,2))` is refused.
 - Cutting a subdivided 9-sided cone (`cone(0.4, 0.6, 2, segs=9) | subsurf(1)`) with a thin box loses volume. This is an open bug.
 - Previews are PNG only; the Rust version's optional JPEG build is not ported.
