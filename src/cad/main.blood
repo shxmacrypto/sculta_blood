@@ -21,7 +21,7 @@ fn Done.line(mut d: Done, text: str) {
 @cold
 priv fn usage(msg: str) -> Stop { Stop { code: USAGE, msg: msg.clone() } }
 
-priv const ABOUT: str = "pure-Rust STEP/NURBS import, CNC DFM, ISO 286 fits, parametric schemas & spatial probing"
+priv const ABOUT: str = "STEP/NURBS import, CNC DFM, ISO 286 fits, parametric schemas & spatial probing"
 
 priv const HELP: str = """
     USAGE:
